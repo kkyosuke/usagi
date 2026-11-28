@@ -87,7 +87,7 @@ logout 後も端末の OS ユーザー情報・DNS の参照先を保持しま�
 お気に入りは保存中も操作でき、登録・解除の結果は session 一覧のお気に入りマーカーへ反映されます。
 Agent 同士は [handoff・message](document/07-mcp.md#同じ-session-の-agent-間通信) でやり取りします。
 MCP で作成した session の Agent も、[背景観測](document/03-tui.md#home-frame-loop-と背景観測-lane)でワークスペースを切り替えずに表示へ反映されます。
-MCP を接続する Agent には、起動時に人への質問を [user decision](document/10-session-roles.md#tools-fragment) で送り、TUI で回答できるよう指示します。
+MCP を接続する Agent には、起動時に人への質問を [user decision](document/10-session-roles.md#tools-fragment) で送り、TUI で回答できるよう指示します。回答すると、質問したチャットに通知が届きます。チャットが停止中なら、同じ会話を再開したときに届きます。
 質問は別のワークスペースを表示中でも届き、質問元のワークスペース・session を確認してその場で回答できます。
 回答確定後の質問が遅れた一覧更新で再び開かれることはなく、破棄した回答も一覧へ戻りません。
 Agent は保留中の質問と未受信の回答を一覧から回収でき、作成時に通信が切れて質問IDを受け取れなかった場合も再取得できます。回答はAgentが明示的に受信確認するまで保持します。依頼元がなくなった回答もTUIの保存済み回答一覧で確認し、人が明示的に破棄できます。取得手順は [User decision](document/07-mcp.md#user-decision) を参照してください。

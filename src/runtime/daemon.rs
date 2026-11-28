@@ -927,10 +927,10 @@ const CLIENT_NOFILE_TARGET: u64 =
     CLIENT_CONNECTION_RESERVED_FDS + CLIENT_CONNECTION_FDS * CLIENT_CONNECTION_LIMIT_CEILING as u64;
 
 /// How often the decision maintenance worker makes due expiries durable and
-/// drains the resolved-decision outbox.
+/// notifies live conversations about unread answers.
 ///
 /// This bounds how long an already expired decision can still be read as
-/// `Pending`. A tick that finds nothing due performs two small reads and no
+/// `Pending`. A tick that finds nothing due reads one decision snapshot and performs no
 /// write: expiry no longer takes the store lock or fsyncs unless something
 /// actually changed.
 const DECISION_MAINTENANCE_TICK: Duration = Duration::from_millis(250);

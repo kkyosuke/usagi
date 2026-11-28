@@ -39,6 +39,11 @@ fn lost_creation_reply_recovers_the_answer_without_a_key_or_known_id() {
     drop(store);
 
     let store = UserDecisionStore::new(dir.path());
+    let mut expected = BTreeMap::from([
+        (request.decision_id, request.owner.clone()),
+        (unrelated.decision_id, unrelated.owner.clone()),
+    ]);
+    assert_eq!(store.maintain(Utc::now()).unwrap(), expected);
     let before = std::fs::read(store.path()).unwrap();
     let owners = [pending.owner.clone(), request.owner.clone()];
     let page = store
@@ -94,6 +99,8 @@ fn lost_creation_reply_recovers_the_answer_without_a_key_or_known_id() {
         [] as [UserDecision; 0]
     );
     assert!(store.ack_event(recovered.decision_id).unwrap());
+    expected.remove(&recovered.decision_id);
+    assert_eq!(store.maintain(Utc::now()).unwrap(), expected);
     let remaining = store
         .inbox_page(
             UserDecisionScope::Owners(&owners),

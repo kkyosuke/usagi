@@ -5390,7 +5390,14 @@ fn decision_maintenance_never_writes_when_nothing_is_due_and_honors_shutdown() {
     let shutdown = Arc::new(ShutdownRequest::new());
     let stopper = Arc::clone(&shutdown);
 
-    let handle = spawn_decision_maintenance(decisions, shutdown, Duration::from_millis(1)).unwrap();
+    let handle = spawn_decision_maintenance(
+        decisions,
+        empty_agent_runtime(DispatchStore::new(&daemon)),
+        AdmissionGate::new(DaemonGeneration::new(), GenerationRole::Active),
+        shutdown,
+        Duration::from_millis(1),
+    )
+    .unwrap();
     // Let several ticks run, then stop: the worker must observe the request
     // rather than needing its tick to be short.
     std::thread::sleep(Duration::from_millis(30));
@@ -5419,7 +5426,9 @@ fn decision_maintenance_stops_at_an_already_requested_shutdown() {
     let shutdown = Arc::new(ShutdownRequest::new());
     shutdown.request();
     spawn_decision_maintenance(
-        Arc::new(UserDecisionStore::new(daemon)),
+        Arc::new(UserDecisionStore::new(&daemon)),
+        empty_agent_runtime(DispatchStore::new(&daemon)),
+        AdmissionGate::new(DaemonGeneration::new(), GenerationRole::Active),
         shutdown,
         Duration::from_secs(30),
     )

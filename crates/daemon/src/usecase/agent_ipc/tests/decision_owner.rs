@@ -230,6 +230,74 @@ impl Conversation {
 }
 
 #[test]
+fn decision_reminders_retry_failed_writes_and_follow_only_the_exact_conversation() {
+    use usagi_core::domain::id::UserDecisionId;
+
+    let mut conversation = Conversation::delegated();
+    let owner = conversation.owner();
+    let id = UserDecisionId::new();
+    let mut unread = BTreeMap::from([(id, owner.clone())]);
+    let mut notified = BTreeMap::new();
+    let now = std::time::Instant::now();
+
+    pty_mut(&mut conversation.agent).writes.clear();
+    pty_mut(&mut conversation.agent).write_failure = true;
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert!(notified.is_empty());
+    pty_mut(&mut conversation.agent).write_failure = false;
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert_eq!(notified.get(&id), Some(&(conversation.operation(), now)));
+    let first_prompt = pty(&conversation.agent).writes.clone();
+    assert!(first_prompt.ends_with(b"\r"));
+    assert_eq!(
+        pty(&conversation.agent).selected.as_ref(),
+        Some(&conversation.current.terminal)
+    );
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert_eq!(pty(&conversation.agent).writes, first_prompt);
+
+    // A successful terminal write is not an agent receipt. Replay if the
+    // provider never consumed the first reminder.
+    let now = now + std::time::Duration::from_secs(300);
+    pty_mut(&mut conversation.agent).writes.clear();
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert_eq!(pty(&conversation.agent).writes, first_prompt);
+
+    conversation.finish();
+    let late = UserDecisionId::new();
+    unread.insert(late, owner);
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert!(!notified.contains_key(&late));
+    conversation.resume();
+    pty_mut(&mut conversation.agent).writes.clear();
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert_eq!(pty(&conversation.agent).writes, first_prompt);
+    assert_eq!(
+        pty(&conversation.agent).selected.as_ref(),
+        Some(&conversation.current.terminal)
+    );
+    assert_eq!(notified.get(&id), Some(&(conversation.operation(), now)));
+    assert_eq!(notified.get(&late), Some(&(conversation.operation(), now)));
+    unread.clear();
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert!(notified.is_empty());
+}
+
+#[test]
 fn exact_resume_keeps_decision_owner_and_caller_after_source_and_dispatch_gc() {
     let mut conversation = Conversation::delegated();
     let owner = conversation.owner();
@@ -309,6 +377,19 @@ fn fresh_conversation_on_the_same_agent_resets_decision_authority() {
             &conversation.scope,
         )
         .unwrap();
+    let unread = BTreeMap::from([(
+        usagi_core::domain::id::UserDecisionId::new(),
+        previous.clone(),
+    )]);
+    let mut notified = BTreeMap::new();
+    let now = std::time::Instant::now();
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert!(
+        notified.is_empty(),
+        "a replacement chat must not receive a late answer"
+    );
     let next = conversation.owner();
     assert_eq!(next.run_id, operation);
     assert_ne!(next, previous);
@@ -513,6 +594,12 @@ fn decision_owner_rejects_unknown_stale_or_non_running_credentials() {
             .is_err()
     );
     let credential = conversation.credential();
+    let unread = BTreeMap::from([(
+        usagi_core::domain::id::UserDecisionId::new(),
+        conversation.owner(),
+    )]);
+    let mut notified = BTreeMap::new();
+    let now = std::time::Instant::now();
     let operation = conversation.operation();
     conversation
         .agent
@@ -524,6 +611,13 @@ fn decision_owner_rejects_unknown_stale_or_non_running_credentials() {
             .agent
             .mcp_user_decision_owner(&credential)
             .is_err()
+    );
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert!(
+        notified.is_empty(),
+        "a completed dispatch cannot receive a reminder"
     );
     conversation
         .agent
@@ -545,6 +639,24 @@ fn decision_owner_rejects_unknown_stale_or_non_running_credentials() {
             .agent
             .mcp_user_decision_owner(&credential)
             .is_err()
+    );
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert!(notified.is_empty());
+    conversation
+        .agent
+        .mcp_callers
+        .get_mut(&credential)
+        .unwrap()
+        .runtime
+        .agent_runtime_id = AgentRuntimeId::new();
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert!(
+        notified.is_empty(),
+        "a stale credential cannot select a terminal"
     );
 }
 
