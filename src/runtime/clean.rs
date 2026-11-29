@@ -18,18 +18,22 @@ use usagi_core::infrastructure::paths;
 use usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore;
 use usagi_core::infrastructure::store::workspace::Storage;
 use usagi_core::infrastructure::workspace_state;
+use usagi_core::usecase::capacity_claim::{KeepReason, ReleaseReason};
 use usagi_core::usecase::clean::{
-    CleanCandidate, CleanInventory, DaemonWorkspaceData, HelperRole, ObservedCapacityClaim,
-    ObservedProcess, RegisteredWorkspace,
+    CleanCandidate, CleanInventory, DaemonWorkspaceData, HelperRole, KeptCapacityClaim,
+    ObservedCapacityClaim, ObservedProcess, RegisteredWorkspace,
 };
 use usagi_daemon::infrastructure::resource_store::AllocatorFile;
 use usagi_daemon::infrastructure::unix_transport::ensure_private_dir;
 use usagi_daemon::usecase::authority::registry::RegistryDocument;
-use usagi_daemon::usecase::generation::GenerationRole;
+use usagi_daemon::usecase::generation::{GenerationRole, ProcessIdentity, ProcessObservation};
 use usagi_daemon::usecase::resources::allocator::{
-    AllocatorDocument, CapacityPolicy, ClaimState, ResourceAllocator,
+    AllocatorDocument, CapacityPolicy, ResourceAllocator,
 };
+use usagi_daemon::usecase::resources::durable::assess_claims;
 use usagi_daemon::usecase::resources::shard::ShardDocument;
+
+use crate::runtime::daemon::observe_generation_process;
 
 /// Discover and optionally remove orphan resources. Discovery is always done
 /// first, so an apply run prints the exact same plan it is about to execute.
@@ -45,6 +49,7 @@ pub(crate) fn run(
         writeln!(err, "clean: incomplete inventory: {warning}")?;
     }
     let candidates = usagi_core::usecase::clean::plan(&discovery.inventory);
+    let kept = usagi_core::usecase::clean::kept_claims(&discovery.inventory);
     if candidates.is_empty() {
         if discovery.warnings.is_empty() {
             writeln!(out, "clean: no unlinked resources found")?;
@@ -54,6 +59,7 @@ pub(crate) fn run(
                 "clean: no removable resources found; inventory was incomplete"
             )?;
         }
+        report_kept_claims(out, &kept)?;
         return Ok(clean_exit_code(discovery.warnings.len()));
     }
 
@@ -66,6 +72,7 @@ pub(crate) fn run(
     for candidate in &candidates {
         writeln!(out, "  {}", describe(candidate))?;
     }
+    report_kept_claims(out, &kept)?;
     if !apply {
         writeln!(out, "run `usagi clean --apply` to remove safe candidates")?;
         if candidates.iter().any(CleanCandidate::requires_force) {
@@ -100,6 +107,48 @@ pub(crate) fn run(
         "clean: removed {removed}, protected {protected}, failed {failed}"
     )?;
     Ok(clean_exit_code(failed))
+}
+
+/// Say which capacity claims the plan left alone, and why.
+///
+/// These hold a pool slot that nothing will release on its own, so staying
+/// silent would leave an operator with an exhausted pool and a plan that claims
+/// there is nothing to do. They are never candidates: releasing one could hand
+/// its slot to a second child while the first is still alive.
+fn report_kept_claims(out: &mut dyn Write, kept: &[KeptCapacityClaim]) -> io::Result<()> {
+    if kept.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "clean: {} capacity claim(s) kept (never released by `usagi clean`)",
+        kept.len()
+    )?;
+    for claim in kept {
+        writeln!(out, "  {}", describe_kept(claim))?;
+    }
+    Ok(())
+}
+
+fn describe_kept(claim: &KeptCapacityClaim) -> String {
+    let KeptCapacityClaim {
+        resource_id,
+        owner,
+        pool,
+        reason,
+    } = claim;
+    let why = match reason {
+        KeepReason::AmbiguousOutcome => {
+            "its launch outcome is ambiguous, so its child may still be running"
+        }
+        KeepReason::OwnerProcessUnproven => {
+            "its retired owner's process is not proved gone, so a launch may still be finishing"
+        }
+        KeepReason::Backed => "an owner shard still accounts for it",
+        KeepReason::OwnerRegistered => "its owner is still registered",
+        KeepReason::RegistryUnknown => "the generation registry could not be read",
+    };
+    format!("{pool} capacity claim {resource_id} held by generation {owner}: {why}")
 }
 
 fn clean_exit_code(failed: usize) -> ExitCode {
@@ -348,21 +397,37 @@ fn apply_selected_resource(
 }
 
 /// Read the shared allocator, every owner shard, and the generation registry,
-/// and describe each capacity claim they disagree about.
+/// and describe each capacity claim that still holds a slot.
 #[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=leaked_capacity_claims_are_classified_from_the_three_documents
 fn discover_capacity_claims(daemon_dir: &Path) -> Vec<ObservedCapacityClaim> {
     let Some(allocator) = read_json::<AllocatorDocument>(&daemon_dir.join("allocations.json"))
     else {
         return Vec::new();
     };
-    let shards = std::fs::read_dir(daemon_dir.join("shards"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| read_json::<ShardDocument>(&entry.path()))
-        .collect::<Vec<_>>();
+    let shards = read_shards(daemon_dir);
     let registry = read_json::<RegistryDocument>(&daemon_dir.join("generations.json"));
-    classify_capacity_claims(&allocator, &shards, registry.as_ref())
+    classify_capacity_claims(
+        &allocator,
+        &shards,
+        registry.as_ref(),
+        &mut observe_generation_process,
+    )
+}
+
+/// Every owner shard this data home retains. A missing directory is a daemon
+/// that never launched anything, and an unreadable document is skipped: the
+/// claims it would have backed then read as unbacked, which the registry and
+/// outcome conditions still have to agree with before anything is released.
+fn read_shards(daemon_dir: &Path) -> Vec<ShardDocument> {
+    let mut shards = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(daemon_dir.join("shards")) {
+        for entry in entries.flatten() {
+            if let Some(shard) = read_json::<ShardDocument>(&entry.path()) {
+                shards.push(shard);
+            }
+        }
+    }
+    shards
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=leaked_capacity_claims_are_classified_from_the_three_documents
@@ -370,98 +435,111 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// Decide, from the three documents alone, which claims are leaks.
+/// Describe every capacity-holding claim from the three documents alone.
 ///
-/// A claim is a leak only when *both* of its release paths are impossible: no
-/// owner shard accounts for the resource, so no exit can ever be published for
-/// it, and the generation registry does not list the owner, so that generation
-/// is not running and can never publish again. Either fact alone is not enough
-/// — a claim is written just before its owner's shard entry, so a running owner
-/// briefly has an unbacked claim that is about to become ordinary state.
+/// This adds no condition of its own. The facts come from
+/// [`assess_claims`] — the same reading the daemon's hydrate uses — and the
+/// verdict is `CapacityClaimFacts::disposition`, so `usagi clean` offers exactly
+/// the claims the daemon itself would reclaim and nothing else. A registry that
+/// cannot be read proves nothing about any owner, so no claim becomes a
+/// candidate.
 fn classify_capacity_claims(
     allocator: &AllocatorDocument,
     shards: &[ShardDocument],
     registry: Option<&RegistryDocument>,
+    observe: &mut dyn FnMut(&ProcessIdentity) -> ProcessObservation,
 ) -> Vec<ObservedCapacityClaim> {
-    let backed = shards
-        .iter()
-        .flat_map(|shard| &shard.resources)
-        .map(|entry| entry.resource.terminal_id.as_str())
-        .collect::<BTreeSet<_>>();
-    // Without a readable registry nothing is provably retired, so every owner is
-    // treated as still listed and no claim becomes a candidate.
-    let listed = registry.map(|document| {
-        document
-            .generations
-            .iter()
-            .filter(|entry| entry.role != GenerationRole::Retired)
-            .map(|entry| entry.generation.as_str())
-            .collect::<BTreeSet<_>>()
-    });
-    allocator
-        .claims
-        .iter()
-        .filter(|claim| claim.state != ClaimState::Released)
-        .map(|claim| {
-            let owner = claim.owner.as_str();
-            ObservedCapacityClaim {
-                backed: backed.contains(claim.resource.terminal_id.as_str().as_str()),
-                owner_registered: listed.as_ref().is_none_or(|listed| listed.contains(&owner)),
-                resource_id: claim.resource.terminal_id.as_str(),
-                pool: claim.kind.pool().to_owned(),
-                owner,
-            }
+    let owners = registry.map(|document| document.claim_owners(observe));
+    assess_claims(allocator, shards, owners.as_ref())
+        .into_iter()
+        .map(|claim| ObservedCapacityClaim {
+            resource_id: claim.resource.terminal_id.as_str(),
+            owner: claim.owner.as_str(),
+            pool: claim.kind.pool().to_owned(),
+            facts: claim.facts,
         })
         .collect()
 }
 
-/// Release one leaked claim, re-proving it is still a leak under the allocator
-/// lock.
+/// What re-checking a planned release found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReleaseCheck {
+    /// Still a provable leak: release exactly this resource.
+    Release(usagi_core::domain::id::TerminalRef),
+    /// The claim no longer holds capacity — this run's daemon or an earlier
+    /// pass already released it. Nothing is left to do.
+    AlreadyReleased,
+    /// The claim still holds capacity but the shared condition no longer
+    /// releases it.
+    NoLongerProvable,
+}
+
+/// Evaluate the whole shared condition again for one planned release.
 ///
-/// Discovery and application are separate moments and a daemon may have started
-/// in between, so the release is refused unless the claim is still the exact one
-/// that was planned: same resource, same owner, still holding capacity.
-#[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=leaked_capacity_claims_are_classified_from_the_three_documents
+/// Discovery and application are separate moments: a daemon may have started,
+/// written the missing shard entry, or sealed the launch as ambiguous in
+/// between. Re-reading only the registry would miss the last two, so the
+/// condition is evaluated against the documents as they are under the allocator
+/// update, and the release is refused unless the claim is still the exact one
+/// that was planned: same resource, same owner, still a leak.
+fn recheck_release(
+    allocator: &AllocatorDocument,
+    shards: &[ShardDocument],
+    registry: Option<&RegistryDocument>,
+    observe: &mut dyn FnMut(&ProcessIdentity) -> ProcessObservation,
+    resource_id: &str,
+    owner: &str,
+) -> ReleaseCheck {
+    let owners = registry.map(|document| document.claim_owners(observe));
+    let planned = assess_claims(allocator, shards, owners.as_ref())
+        .into_iter()
+        .find(|claim| {
+            claim.resource.terminal_id.as_str() == resource_id && claim.owner.as_str() == owner
+        });
+    match planned {
+        None => ReleaseCheck::AlreadyReleased,
+        Some(claim) if claim.facts.release_reason().is_some() => {
+            ReleaseCheck::Release(claim.resource)
+        }
+        Some(_) => ReleaseCheck::NoLongerProvable,
+    }
+}
+
+/// Release one leaked claim, re-proving it is still a leak under the allocator
+/// update ([`recheck_release`]).
+#[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=a_planned_release_is_rechecked_against_the_whole_shared_condition
 fn release_capacity_claim(resource_id: &str, owner: &str) -> io::Result<()> {
     let data_dir = paths::data_dir().map_err(io::Error::other)?;
     let daemon_dir = data_dir.join("daemon");
-    let registry = read_json::<RegistryDocument>(&daemon_dir.join("generations.json"));
-    if registry.is_none_or(|document| {
-        document
-            .generations
-            .iter()
-            .filter(|entry| entry.role != GenerationRole::Retired)
-            .any(|entry| entry.generation.as_str() == owner)
-    }) {
-        return Err(io::Error::other(
-            "the claim's owning generation is registered again",
-        ));
-    }
     let allocator = ResourceAllocator::new(
         AllocatorFile::new(&data_dir)?,
         // Releasing never admits, so the limits are never consulted here.
         CapacityPolicy::new(0, 0),
     );
-    allocator
+    let (check, _) = allocator
         .update(|document| {
-            let Some(resource) = document
-                .claims
-                .iter()
-                .find(|claim| {
-                    claim.resource.terminal_id.as_str() == resource_id
-                        && claim.owner.as_str() == owner
-                        && claim.state != ClaimState::Released
-                })
-                .map(|claim| claim.resource.clone())
-            else {
-                // Already released, by this run's daemon or an earlier pass.
-                return Ok(());
-            };
-            let active = DaemonGeneration::new();
-            document.release_unowned(active, &resource)
+            let shards = read_shards(&daemon_dir);
+            let registry = read_json::<RegistryDocument>(&daemon_dir.join("generations.json"));
+            let check = recheck_release(
+                document,
+                &shards,
+                registry.as_ref(),
+                &mut observe_generation_process,
+                resource_id,
+                owner,
+            );
+            if let ReleaseCheck::Release(resource) = &check {
+                document.release_unowned(DaemonGeneration::new(), resource)?;
+            }
+            Ok(check)
         })
-        .map(|_| ())
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    if check == ReleaseCheck::NoLongerProvable {
+        return Err(io::Error::other(
+            "the claim is no longer a provable leak: its owner or its child may be live",
+        ));
+    }
+    Ok(())
 }
 
 /// End one helper process, fenced on the identity observed when it was
@@ -731,8 +809,13 @@ fn describe(candidate: &CleanCandidate) -> String {
             resource_id,
             owner,
             pool,
+            reason,
         } => {
-            format!("{pool} capacity claim {resource_id} held by the retired generation {owner}")
+            let owner_state = match reason {
+                ReleaseReason::OwnerUnlisted => "which the generation registry no longer lists",
+                ReleaseReason::OwnerRetired => "which is retired and whose process is gone",
+            };
+            format!("{pool} capacity claim {resource_id} held by generation {owner}, {owner_state}")
         }
         CleanCandidate::Process {
             pid,
@@ -982,9 +1065,9 @@ impl GitRunner for SystemGit {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccountedProcess, GitOutput, GitRunner, acquire_exclusive_fence, classify_capacity_claims,
-        clean_exit_code, collect_accounted_processes, describe, ensure_data_unlinked,
-        ensure_managed_worktree, parse_helper_processes, remove_daemon_data,
+        AccountedProcess, GitOutput, GitRunner, acquire_exclusive_fence, clean_exit_code,
+        collect_accounted_processes, describe, ensure_data_unlinked, ensure_managed_worktree,
+        parse_helper_processes, remove_daemon_data,
     };
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -992,6 +1075,7 @@ mod tests {
     use usagi_core::domain::daemon::DaemonRecord;
     use usagi_core::domain::id::DaemonGeneration;
     use usagi_core::infrastructure::ipc::BuildIdentity;
+    use usagi_core::usecase::capacity_claim::ReleaseReason;
     use usagi_core::usecase::clean::{CleanCandidate, HelperRole};
     use usagi_daemon::usecase::authority::registry::{GenerationEntry, RegistryDocument};
     use usagi_daemon::usecase::generation::{GenerationRole, ProcessIdentity};
@@ -1222,116 +1306,320 @@ not a process line
 
     /// The leak this repairs is an *absence*, so the classifier has to read three
     /// documents that disagree: the allocator still holds the claim, no owner
-    /// shard mentions the resource, and the generation registry no longer lists
-    /// the owner. Only a claim that fails both release paths is a candidate.
-    #[test]
-    fn leaked_capacity_claims_are_classified_from_the_three_documents() {
+    /// shard mentions the resource, and the generation registry proves the owner
+    /// can never act again. The verdict is the shared release condition's, so
+    /// this pins what `usagi clean` feeds it — and that a planned release is
+    /// re-proved against the same documents before it is applied.
+    mod capacity {
         use usagi_core::domain::id::{
-            OperationId, TerminalId, TerminalRef, WorkspaceId, WorktreeId,
+            DaemonGeneration, OperationId, TerminalId, TerminalRef, WorkspaceId, WorktreeId,
+        };
+        use usagi_core::infrastructure::ipc::BuildIdentity;
+        use usagi_core::usecase::capacity_claim::{
+            ClaimDisposition, ClaimOwnerStanding, KeepReason, ReleaseReason,
+        };
+        use usagi_core::usecase::clean::ObservedCapacityClaim;
+        use usagi_daemon::usecase::authority::registry::{GenerationEntry, RegistryDocument};
+        use usagi_daemon::usecase::generation::{
+            GenerationRole, ProcessIdentity, ProcessObservation,
         };
         use usagi_daemon::usecase::resources::allocator::{
-            AllocatorDocument, ClaimState, ResourceClaim, ResourceKind,
+            AllocatorDocument, CapacityPolicy, ClaimState, ResourceKind,
         };
-        use usagi_daemon::usecase::resources::shard::{
-            ResourceState, ShardDocument, ShardResource,
-        };
+        use usagi_daemon::usecase::resources::shard::ShardDocument;
 
-        let retired = DaemonGeneration::new();
-        let live = DaemonGeneration::new();
-        let reference = |owner: DaemonGeneration| TerminalRef {
-            daemon_generation: owner,
-            terminal_id: TerminalId::new(),
-            workspace_id: WorkspaceId::new(),
-            session_id: None,
-            worktree_id: WorktreeId::new(),
-        };
-        let claim =
-            |resource: &TerminalRef, owner: DaemonGeneration, state: ClaimState| ResourceClaim {
-                resource: resource.clone(),
-                kind: ResourceKind::Agent,
-                owner,
-                operation: OperationId::new(),
-                digest: "digest".to_owned(),
-                state,
-                revision: 2,
-            };
+        use super::super::{ReleaseCheck, classify_capacity_claims, recheck_release};
 
-        let leaked = reference(retired);
-        let backed = reference(retired);
-        let live_owner = reference(live);
-        let released = reference(retired);
-        let allocator = AllocatorDocument {
-            claims: vec![
-                claim(&leaked, retired, ClaimState::Live),
-                claim(&backed, retired, ClaimState::Live),
-                claim(&live_owner, live, ClaimState::Live),
-                claim(&released, retired, ClaimState::Released),
-            ],
-            ..AllocatorDocument::default()
-        };
-        let mut shard = ShardDocument::empty(retired);
-        shard.resources.push(ShardResource {
-            resource: backed.clone(),
-            kind: ResourceKind::Agent,
-            operation: OperationId::new(),
-            digest: "digest".to_owned(),
-            process: None,
-            state: ResourceState::Running,
-            payload: None,
-            revision: 1,
-        });
-        let registry = RegistryDocument {
-            generations: vec![
-                GenerationEntry {
-                    generation: live,
-                    role: GenerationRole::Active,
-                    endpoint: "generations/live/daemon.sock".to_owned(),
-                    process: ProcessIdentity {
-                        pid: 7,
-                        start_identity: "live-start".to_owned(),
-                        process_group: 7,
-                    },
-                    expected_build: BuildIdentity::default(),
-                    verified_build: None,
-                    revision: 1,
+        /// The three documents, with one claim per interesting standing.
+        struct Documents {
+            allocator: AllocatorDocument,
+            shards: Vec<ShardDocument>,
+            registry: RegistryDocument,
+            unlisted: DaemonGeneration,
+            retired: DaemonGeneration,
+            leaked: TerminalRef,
+            retired_leak: TerminalRef,
+            backed: TerminalRef,
+            live_owner: TerminalRef,
+            ambiguous: TerminalRef,
+            released: TerminalRef,
+        }
+
+        fn reference(owner: DaemonGeneration) -> TerminalRef {
+            TerminalRef {
+                daemon_generation: owner,
+                terminal_id: TerminalId::new(),
+                workspace_id: WorkspaceId::new(),
+                session_id: None,
+                worktree_id: WorktreeId::new(),
+            }
+        }
+
+        fn entry(generation: DaemonGeneration, role: GenerationRole, pid: u32) -> GenerationEntry {
+            GenerationEntry {
+                generation,
+                role,
+                endpoint: format!("generations/{pid}/daemon.sock"),
+                process: ProcessIdentity {
+                    pid,
+                    start_identity: format!("start-{pid}"),
+                    process_group: pid,
                 },
-                GenerationEntry {
-                    generation: retired,
-                    role: GenerationRole::Retired,
-                    endpoint: "generations/retired/daemon.sock".to_owned(),
-                    process: ProcessIdentity {
-                        pid: 6,
-                        start_identity: "retired-start".to_owned(),
-                        process_group: 6,
-                    },
-                    expected_build: BuildIdentity::default(),
-                    verified_build: None,
-                    revision: 1,
-                },
-            ],
-            ..RegistryDocument::default()
-        };
+                expected_build: BuildIdentity::default(),
+                verified_build: None,
+                revision: 1,
+            }
+        }
 
-        let observed = classify_capacity_claims(&allocator, &[shard.clone()], Some(&registry));
-        let candidate = |resource: &TerminalRef| {
+        fn documents() -> Documents {
+            let unlisted = DaemonGeneration::new();
+            let retired = DaemonGeneration::new();
+            let live = DaemonGeneration::new();
+            let leaked = reference(unlisted);
+            let retired_leak = reference(retired);
+            let backed = reference(unlisted);
+            let live_owner = reference(live);
+            let ambiguous = reference(unlisted);
+            let released = reference(unlisted);
+            let mut allocator = AllocatorDocument::default();
+            let mut operations = Vec::new();
+            for resource in [
+                &leaked,
+                &retired_leak,
+                &backed,
+                &live_owner,
+                &ambiguous,
+                &released,
+            ] {
+                let operation = OperationId::new();
+                allocator
+                    .reserve(
+                        &operation,
+                        "digest",
+                        ResourceKind::Agent,
+                        resource.daemon_generation,
+                        resource,
+                        CapacityPolicy::new(8, 8),
+                    )
+                    .unwrap();
+                operations.push(operation);
+            }
+            allocator.mark_ambiguous(&operations[4], 1).unwrap();
+            allocator
+                .mark_failed(
+                    &operations[5],
+                    usagi_daemon::usecase::resources::allocator::LaunchFailure::Spawn,
+                    1,
+                )
+                .unwrap();
+            assert_eq!(
+                allocator.claim(&released).unwrap().state,
+                ClaimState::Released
+            );
+            let mut shard = ShardDocument::empty(unlisted);
+            shard
+                .reserve(&operations[2], "digest", ResourceKind::Agent, &backed)
+                .unwrap();
+            Documents {
+                allocator,
+                shards: vec![shard],
+                registry: RegistryDocument {
+                    generations: vec![
+                        entry(live, GenerationRole::Active, 7),
+                        entry(retired, GenerationRole::Retired, 6),
+                    ],
+                    ..RegistryDocument::default()
+                },
+                unlisted,
+                retired,
+                leaked,
+                retired_leak,
+                backed,
+                live_owner,
+                ambiguous,
+                released,
+            }
+        }
+
+        fn disposition(
+            observed: &[ObservedCapacityClaim],
+            resource: &TerminalRef,
+        ) -> Option<ClaimDisposition> {
             observed
                 .iter()
                 .find(|claim| claim.resource_id == resource.terminal_id.as_str())
-                .map(|claim| !claim.backed && !claim.owner_registered)
-        };
-        assert_eq!(candidate(&leaked), Some(true));
-        // Its owner's shard still accounts for it, so an exit can still arrive.
-        assert_eq!(candidate(&backed), Some(false));
-        // Its owner is registered, so it may be a launch mid-commit.
-        assert_eq!(candidate(&live_owner), Some(false));
-        // A released claim holds no slot and is not reported at all.
-        assert_eq!(candidate(&released), None);
-        assert_eq!(observed.len(), 3);
-        assert!(observed.iter().all(|claim| claim.pool == "agent"));
+                .map(|claim| claim.facts.disposition())
+        }
 
-        // An unreadable registry proves nothing retired, so nothing is swept.
-        let blind = classify_capacity_claims(&allocator, &[shard], None);
-        assert!(blind.iter().all(|claim| claim.owner_registered));
+        #[test]
+        fn leaked_capacity_claims_are_classified_from_the_three_documents() {
+            let world = documents();
+            let observed = classify_capacity_claims(
+                &world.allocator,
+                &world.shards,
+                Some(&world.registry),
+                &mut |_| ProcessObservation::Gone,
+            );
+            assert_eq!(
+                disposition(&observed, &world.leaked),
+                Some(ClaimDisposition::Release(ReleaseReason::OwnerUnlisted))
+            );
+            // Listed as retired, and its recorded process is proved gone.
+            assert_eq!(
+                disposition(&observed, &world.retired_leak),
+                Some(ClaimDisposition::Release(ReleaseReason::OwnerRetired))
+            );
+            // Its owner's shard still accounts for it, so an exit can still arrive.
+            assert_eq!(
+                disposition(&observed, &world.backed),
+                Some(ClaimDisposition::Keep(KeepReason::Backed))
+            );
+            // Its owner is registered, so it may be a launch mid-commit.
+            assert_eq!(
+                disposition(&observed, &world.live_owner),
+                Some(ClaimDisposition::Keep(KeepReason::OwnerRegistered))
+            );
+            // A child may exist, exactly as the daemon's own reclaim refuses.
+            assert_eq!(
+                disposition(&observed, &world.ambiguous),
+                Some(ClaimDisposition::Keep(KeepReason::AmbiguousOutcome))
+            );
+            // A released claim holds no slot and is not reported at all.
+            assert_eq!(disposition(&observed, &world.released), None);
+            assert_eq!(observed.len(), 5);
+            assert!(observed.iter().all(|claim| claim.pool == "agent"));
+            assert!(
+                observed
+                    .iter()
+                    .filter(|claim| claim.resource_id == world.leaked.terminal_id.as_str())
+                    .all(|claim| claim.owner == world.unlisted.as_str())
+            );
+
+            // A retired role alone is not proof: until the process is proved
+            // gone the owner may still be finishing a launch.
+            let unproven = classify_capacity_claims(
+                &world.allocator,
+                &world.shards,
+                Some(&world.registry),
+                &mut |_| ProcessObservation::Unknown,
+            );
+            assert_eq!(
+                disposition(&unproven, &world.retired_leak),
+                Some(ClaimDisposition::Keep(KeepReason::OwnerProcessUnproven))
+            );
+
+            // An unreadable registry proves nothing about any owner, so nothing
+            // is swept and the process table is never consulted.
+            let blind =
+                classify_capacity_claims(&world.allocator, &world.shards, None, &mut |_| {
+                    ProcessObservation::Gone
+                });
+            assert!(
+                blind
+                    .iter()
+                    .all(|claim| claim.facts.owner == ClaimOwnerStanding::Unknown)
+            );
+            assert!(
+                blind
+                    .iter()
+                    .all(|claim| claim.facts.release_reason().is_none())
+            );
+        }
+
+        #[test]
+        fn shards_are_read_from_the_data_home_and_unreadable_ones_are_skipped() {
+            let home = tempfile::tempdir().unwrap();
+            assert_eq!(super::super::read_shards(home.path()), Vec::new());
+
+            let shards = home.path().join("shards");
+            std::fs::create_dir(&shards).unwrap();
+            let owner = DaemonGeneration::new();
+            std::fs::write(
+                shards.join("owner.json"),
+                serde_json::to_string(&ShardDocument::empty(owner)).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(shards.join("torn.json"), "{ not json").unwrap();
+
+            let read = super::super::read_shards(home.path());
+            assert_eq!(read.len(), 1);
+            assert_eq!(read[0].owner, owner);
+        }
+
+        #[test]
+        fn a_planned_release_is_rechecked_against_the_whole_shared_condition() {
+            let world = documents();
+            let check = |world: &Documents,
+                         resource: &TerminalRef,
+                         owner: DaemonGeneration,
+                         observation: ProcessObservation| {
+                recheck_release(
+                    &world.allocator,
+                    &world.shards,
+                    Some(&world.registry),
+                    &mut |_| observation.clone(),
+                    &resource.terminal_id.as_str(),
+                    &owner.as_str(),
+                )
+            };
+            assert_eq!(
+                check(
+                    &world,
+                    &world.leaked,
+                    world.unlisted,
+                    ProcessObservation::Gone
+                ),
+                ReleaseCheck::Release(world.leaked.clone())
+            );
+            // The retired owner turned out to be running after all.
+            assert_eq!(
+                check(
+                    &world,
+                    &world.retired_leak,
+                    world.retired,
+                    ProcessObservation::Unknown
+                ),
+                ReleaseCheck::NoLongerProvable
+            );
+            // Sealed ambiguous, or backed by a shard entry, since the plan.
+            for kept in [&world.ambiguous, &world.backed] {
+                assert_eq!(
+                    check(&world, kept, world.unlisted, ProcessObservation::Gone),
+                    ReleaseCheck::NoLongerProvable
+                );
+            }
+            // Released in the meantime, or planned for a different owner.
+            assert_eq!(
+                check(
+                    &world,
+                    &world.released,
+                    world.unlisted,
+                    ProcessObservation::Gone
+                ),
+                ReleaseCheck::AlreadyReleased
+            );
+            assert_eq!(
+                check(
+                    &world,
+                    &world.leaked,
+                    world.retired,
+                    ProcessObservation::Gone
+                ),
+                ReleaseCheck::AlreadyReleased
+            );
+            // The registry became unreadable: nothing is provable any more.
+            assert_eq!(
+                recheck_release(
+                    &world.allocator,
+                    &world.shards,
+                    None,
+                    &mut |_| ProcessObservation::Gone,
+                    &world.leaked.terminal_id.as_str(),
+                    &world.unlisted.as_str(),
+                ),
+                ReleaseCheck::NoLongerProvable
+            );
+        }
     }
 
     #[test]
@@ -1386,6 +1674,13 @@ not a process line
                 resource_id: "terminal-9".into(),
                 owner: "generation-3".into(),
                 pool: "agent".into(),
+                reason: ReleaseReason::OwnerUnlisted,
+            },
+            CleanCandidate::Capacity {
+                resource_id: "terminal-8".into(),
+                owner: "generation-2".into(),
+                pool: "terminal".into(),
+                reason: ReleaseReason::OwnerRetired,
             },
         ]
         .map(|candidate| describe(&candidate));
@@ -1422,10 +1717,64 @@ not a process line
             rendered[7],
             "bootstrap broker pid 4243 from the vanished build /gone/target/debug/usagi"
         );
+        // The wording separates an owner the registry forgot from one it still
+        // lists as retired: they are different proofs of the same conclusion.
         assert_eq!(
             rendered[8],
-            "agent capacity claim terminal-9 held by the retired generation generation-3"
+            "agent capacity claim terminal-9 held by generation generation-3, \
+             which the generation registry no longer lists"
         );
+        assert_eq!(
+            rendered[9],
+            "terminal capacity claim terminal-8 held by generation generation-2, \
+             which is retired and whose process is gone"
+        );
+    }
+
+    /// A kept claim holds a slot nothing will release, so the plan has to say
+    /// that it saw it and why it will not touch it.
+    #[test]
+    fn kept_capacity_claims_are_reported_with_their_reason() {
+        use usagi_core::usecase::capacity_claim::KeepReason;
+        use usagi_core::usecase::clean::KeptCapacityClaim;
+
+        let kept = |reason: KeepReason| KeptCapacityClaim {
+            resource_id: "terminal-7".into(),
+            owner: "generation-1".into(),
+            pool: "agent".into(),
+            reason,
+        };
+        let mut silent = Vec::new();
+        super::report_kept_claims(&mut silent, &[]).unwrap();
+        assert_eq!(silent, Vec::<u8>::new());
+
+        let mut out = Vec::new();
+        super::report_kept_claims(
+            &mut out,
+            &[
+                kept(KeepReason::AmbiguousOutcome),
+                kept(KeepReason::OwnerProcessUnproven),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "clean: 2 capacity claim(s) kept (never released by `usagi clean`)\n  \
+             agent capacity claim terminal-7 held by generation generation-1: \
+             its launch outcome is ambiguous, so its child may still be running\n  \
+             agent capacity claim terminal-7 held by generation generation-1: \
+             its retired owner's process is not proved gone, so a launch may still be finishing\n"
+        );
+        for (reason, why) in [
+            (KeepReason::Backed, "an owner shard still accounts for it"),
+            (KeepReason::OwnerRegistered, "its owner is still registered"),
+            (
+                KeepReason::RegistryUnknown,
+                "the generation registry could not be read",
+            ),
+        ] {
+            assert!(super::describe_kept(&kept(reason)).ends_with(why));
+        }
     }
 
     #[test]

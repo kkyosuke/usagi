@@ -46,13 +46,15 @@ use std::io;
 
 use serde::Serialize;
 use usagi_core::domain::id::{DaemonGeneration, OperationId, TerminalRef};
+use usagi_core::usecase::capacity_claim::{CapacityClaimFacts, ClaimOwnerStanding};
 
 use crate::usecase::generation::{GenerationRole, ProcessIdentity};
 use crate::usecase::generic_terminal::{
     DurableTerminalRecord, TerminalStore, TerminalStoreSnapshot,
 };
 use crate::usecase::resources::allocator::{
-    AllocatorDocument, CapacityPolicy, LaunchFailure, ResourceAllocator, ResourceKind,
+    AllocatorDocument, CapacityPolicy, ClaimOwners, ClaimState, LaunchFailure, ResourceAllocator,
+    ResourceKind,
 };
 use crate::usecase::resources::drain::ActiveConsumer;
 use crate::usecase::resources::identity::{ChildIdentity, ChildObservation};
@@ -331,11 +333,11 @@ pub trait ShardArchive {
 pub struct ShardedRuntimeState {
     owner: DaemonGeneration,
     role: GenerationRole,
-    /// Generations the registry still lists, when the caller could read it.
-    /// `None` means "unknown", which disables claim reclamation entirely: a
-    /// generation that might still be running must never have its capacity
-    /// released out from under it.
-    registered: Option<BTreeSet<DaemonGeneration>>,
+    /// What the registry proves about each generation, when the caller could
+    /// read it. `None` means "unknown", which disables claim reclamation
+    /// entirely: a generation that might still be running must never have its
+    /// capacity released out from under it.
+    claim_owners: Option<ClaimOwners>,
     shard: OwnerShard,
     allocator: ResourceAllocator,
     archive: Box<dyn ShardArchive + Send>,
@@ -365,7 +367,7 @@ impl ShardedRuntimeState {
         Ok(Self {
             owner,
             role,
-            registered: None,
+            claim_owners: None,
             shard,
             allocator,
             archive,
@@ -375,16 +377,16 @@ impl ShardedRuntimeState {
         })
     }
 
-    /// Name the generations the registry still lists, which is what makes leaked
-    /// capacity claims reclaimable at hydrate.
+    /// Say what the registry proves about each generation, which is what makes
+    /// leaked capacity claims reclaimable at hydrate.
     ///
     /// Without this the reclaim fails closed and releases nothing. It is a
     /// separate step from [`Self::new`] because the registry is a different
     /// document with its own reader, and a state bound before it can be read is
     /// still perfectly usable for everything else.
     #[must_use]
-    pub fn with_registered_generations(mut self, registered: BTreeSet<DaemonGeneration>) -> Self {
-        self.registered = Some(registered);
+    pub fn with_claim_owners(mut self, owners: ClaimOwners) -> Self {
+        self.claim_owners = Some(owners);
         self
     }
 
@@ -703,40 +705,36 @@ impl ShardedRuntimeState {
         Ok(report.applied)
     }
 
-    /// Release every claim neither an owner shard nor the generation registry
-    /// accounts for.
+    /// Release every claim the shared release condition says nothing can ever
+    /// account for ([`assess_claims`]).
     ///
     /// This is the one release path that is not driven by a record, because the
-    /// leak it repairs is the *absence* of one: a retired generation whose shard
-    /// entry is gone while its claim still holds a pool slot can never publish an
-    /// exit, and nothing else will ever look at that claim again. Once enough of
-    /// them accumulate the pool is exhausted and no session can launch an Agent.
+    /// leak it repairs is the *absence* of one: a generation that can never act
+    /// again, whose shard entry is gone while its claim still holds a pool slot,
+    /// can never publish an exit, and nothing else will ever look at that claim
+    /// again. Once enough of them accumulate the pool is exhausted and no session
+    /// can launch an Agent.
     ///
-    /// Being unbacked is not on its own proof of a leak. A claim is durable one
-    /// CAS before its owner's shard entry, so a generation that is still running
-    /// has unbacked claims for the width of that window — and during a rollover a
-    /// draining predecessor is running for the whole of it. The registry is what
-    /// separates the two: a generation it does not list cannot act again. When the
-    /// registry is unknown this releases nothing ([`Self::with_registered_generations`]).
+    /// When the registry is unknown this releases nothing
+    /// ([`Self::with_claim_owners`]).
     fn reclaim_unbacked(&self, shards: &[ShardDocument]) -> Result<usize, ResourceFailure> {
-        let Some(registered) = self.registered.as_ref() else {
+        let Some(owners) = self.claim_owners.as_ref() else {
             return Ok(0);
         };
         if self.role != GenerationRole::Active {
             return Ok(0);
         }
-        let backed = shards
-            .iter()
-            .flat_map(|document| &document.resources)
-            .map(|entry| entry.resource.clone())
-            .collect::<BTreeSet<_>>();
         let owner = self.owner;
         let (released, _) = self.allocator.update(|document| {
-            let unbacked = document.unbacked(registered, &backed);
+            let reclaimable: Vec<TerminalRef> = assess_claims(document, shards, Some(owners))
+                .into_iter()
+                .filter(|claim| claim.facts.release_reason().is_some())
+                .map(|claim| claim.resource)
+                .collect();
             Ok(release_each(
                 document,
                 owner,
-                &unbacked.iter().collect::<Vec<_>>(),
+                &reclaimable.iter().collect::<Vec<_>>(),
             ))
         })?;
         Ok(released)
@@ -842,6 +840,62 @@ impl ShardedRuntimeState {
     fn archive(&self) -> &(dyn ShardArchive + Send) {
         self.archive.as_ref()
     }
+}
+
+/// One capacity-holding claim with the facts the shared release condition
+/// judges it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssessedClaim {
+    pub resource: TerminalRef,
+    pub owner: DaemonGeneration,
+    pub kind: ResourceKind,
+    pub facts: CapacityClaimFacts,
+}
+
+/// Describe every claim that still holds capacity, from the three documents
+/// alone: the allocator, the retained owner shards, and what the generation
+/// registry proves about each owner.
+///
+/// This is the only place those documents are turned into
+/// [`CapacityClaimFacts`], and the verdict itself lives in
+/// [`CapacityClaimFacts::disposition`]. The daemon's hydrate and `usagi clean`
+/// both call this, so the two can never disagree about which claim is a leak.
+///
+/// * **backed** — a retained shard mentions the resource id. A claim becomes
+///   durable one CAS *before* its owner's shard entry, so being unbacked is not
+///   on its own proof of a leak: a running generation legitimately has an
+///   unbacked claim for the width of that window.
+/// * **owner** — what separates that window from a leak. `owners` is `None`
+///   when the registry could not be read, which keeps every claim.
+/// * **ambiguous** — a child may exist and the platform cannot say.
+#[must_use]
+pub fn assess_claims(
+    allocator: &AllocatorDocument,
+    shards: &[ShardDocument],
+    owners: Option<&ClaimOwners>,
+) -> Vec<AssessedClaim> {
+    let backed = shards
+        .iter()
+        .flat_map(|document| &document.resources)
+        .map(|entry| entry.resource.terminal_id.as_str())
+        .collect::<BTreeSet<_>>();
+    allocator
+        .claims
+        .iter()
+        .filter(|claim| claim.state != ClaimState::Released)
+        .map(|claim| AssessedClaim {
+            resource: claim.resource.clone(),
+            owner: claim.owner,
+            kind: claim.kind,
+            facts: CapacityClaimFacts {
+                backed: backed.contains(&claim.resource.terminal_id.as_str()),
+                ambiguous: allocator.outcome_is_ambiguous(claim),
+                owner: owners.map_or(ClaimOwnerStanding::Unknown, |owners| {
+                    owners.standing(claim.owner)
+                }),
+            },
+        })
+        .collect()
 }
 
 /// Everything a fresh process needs to hydrate its coordinators.

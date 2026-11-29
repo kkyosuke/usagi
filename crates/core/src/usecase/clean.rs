@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::domain::workspace_layout::{SESSIONS_DIR, STATE_DIR};
+use crate::usecase::capacity_claim::{
+    CapacityClaimFacts, ClaimDisposition, KeepReason, ReleaseReason,
+};
 
 /// One registered workspace entry and whether its path still exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,12 +46,21 @@ pub struct ObservedCapacityClaim {
     pub owner: String,
     /// The pool this claim holds a slot in, for rendering.
     pub pool: String,
-    /// Whether any owner shard still accounts for the resource. A backed claim
-    /// is ordinary durable state and is never a candidate.
-    pub backed: bool,
-    /// Whether the generation registry still lists the owner. A listed owner may
-    /// be running and mid-launch, so its claims are never a candidate.
-    pub owner_registered: bool,
+    /// The facts the shared release condition judges this claim by. The plan
+    /// never decides on its own: it asks
+    /// [`CapacityClaimFacts::disposition`], which is the same answer the
+    /// daemon's hydrate acts on.
+    pub facts: CapacityClaimFacts,
+}
+
+/// A capacity claim that holds a slot nothing will release on its own, yet
+/// which cannot be proved safe to release. It is reported, never removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptCapacityClaim {
+    pub resource_id: String,
+    pub owner: String,
+    pub pool: String,
+    pub reason: KeepReason,
 }
 
 /// One worktree reported by Git.
@@ -184,12 +196,14 @@ pub enum CleanCandidate {
         name: String,
         requires_force: bool,
     },
-    /// A capacity claim whose owning generation is gone and which no owner shard
-    /// accounts for. Releasing it gives a pool slot back.
+    /// A capacity claim whose owning generation can never act again and which
+    /// no owner shard accounts for. Releasing it gives a pool slot back.
     Capacity {
         resource_id: String,
         owner: String,
         pool: String,
+        /// What proved the owner can never act again.
+        reason: ReleaseReason,
     },
     /// A `usagi` helper process left behind by a build that no longer exists.
     Process {
@@ -282,6 +296,42 @@ pub fn managed_session_name<'a>(
         .flatten()
 }
 
+/// Every observed claim in the plan's stable order: by owner, then resource id.
+fn ordered_claims(inventory: &CleanInventory) -> Vec<&ObservedCapacityClaim> {
+    let mut claims = inventory.claims.iter().collect::<Vec<_>>();
+    claims.sort_by(|left, right| {
+        left.owner
+            .cmp(&right.owner)
+            .then_with(|| left.resource_id.cmp(&right.resource_id))
+    });
+    claims
+}
+
+/// The capacity claims the plan deliberately leaves alone although nothing will
+/// ever release them on its own.
+///
+/// A claim explained by ordinary state — an owner shard, a registered owner, an
+/// unreadable registry — is not listed: it has a live release path. What is
+/// listed is the residue the shared condition refuses to guess about, so an
+/// operator can see why a pool slot stays held.
+#[must_use]
+pub fn kept_claims(inventory: &CleanInventory) -> Vec<KeptCapacityClaim> {
+    ordered_claims(inventory)
+        .into_iter()
+        .filter_map(|claim| match claim.facts.disposition() {
+            ClaimDisposition::Keep(reason) if reason.is_unresolved_leftover() => {
+                Some(KeptCapacityClaim {
+                    resource_id: claim.resource_id.clone(),
+                    owner: claim.owner.clone(),
+                    pool: claim.pool.clone(),
+                    reason,
+                })
+            }
+            ClaimDisposition::Keep(_) | ClaimDisposition::Release(_) => None,
+        })
+        .collect()
+}
+
 /// Build a stable cleanup plan from observations.
 #[must_use]
 pub fn plan(inventory: &CleanInventory) -> Vec<CleanCandidate> {
@@ -310,20 +360,16 @@ pub fn plan(inventory: &CleanInventory) -> Vec<CleanCandidate> {
     // Capacity comes right after processes and before any Git work: releasing a
     // leaked pool slot is what lets the next launch succeed, and it touches only
     // the allocator document.
-    let mut claims = inventory
-        .claims
-        .iter()
-        .filter(|claim| !claim.backed && !claim.owner_registered)
-        .collect::<Vec<_>>();
-    claims.sort_by(|left, right| {
-        left.owner
-            .cmp(&right.owner)
-            .then_with(|| left.resource_id.cmp(&right.resource_id))
-    });
-    candidates.extend(claims.into_iter().map(|claim| CleanCandidate::Capacity {
-        resource_id: claim.resource_id.clone(),
-        owner: claim.owner.clone(),
-        pool: claim.pool.clone(),
+    candidates.extend(ordered_claims(inventory).into_iter().filter_map(|claim| {
+        claim
+            .facts
+            .release_reason()
+            .map(|reason| CleanCandidate::Capacity {
+                resource_id: claim.resource_id.clone(),
+                owner: claim.owner.clone(),
+                pool: claim.pool.clone(),
+                reason,
+            })
     }));
 
     let lifecycle = inventory
@@ -490,6 +536,7 @@ mod tests {
     use crate::infrastructure::git::observe_workspace;
     use crate::infrastructure::git::testkit::{FakeGitRunner, fail, ok};
     use crate::infrastructure::git::{GitOutput, GitRunner};
+    use crate::usecase::capacity_claim::ClaimOwnerStanding;
     use std::cell::Cell;
 
     struct BrokenBranchInventory {
@@ -783,36 +830,67 @@ mod tests {
     /// to do with the worktrees on disk (a workspace the daemon released, a
     /// document written before the sessions were recorded), so it must not be
     /// read as "none of these worktrees is linked".
-    /// A capacity claim is only a candidate when both of its release paths are
-    /// impossible. Either fact alone describes ordinary state: a running owner
-    /// writes its claim just before its shard entry, and a listed generation may
-    /// be in exactly that window.
+    /// The plan adds no condition of its own: a claim is a candidate exactly
+    /// when the shared release condition says so, and the residue that condition
+    /// refuses to guess about is reported instead of removed.
     #[test]
-    fn only_a_claim_that_is_both_unbacked_and_unregistered_is_swept() {
-        let claim = |owner: &str, resource: &str, backed: bool, owner_registered: bool| {
-            ObservedCapacityClaim {
+    fn capacity_claims_follow_the_shared_release_condition() {
+        let claim =
+            |owner: &str, resource: &str, facts: CapacityClaimFacts| ObservedCapacityClaim {
                 resource_id: resource.to_owned(),
                 owner: owner.to_owned(),
                 pool: "agent".to_owned(),
-                backed,
-                owner_registered,
-            }
+                facts,
+            };
+        let facts = |backed: bool, ambiguous: bool, owner: ClaimOwnerStanding| CapacityClaimFacts {
+            backed,
+            ambiguous,
+            owner,
         };
-        let capacity = |owner: &str, resource: &str| CleanCandidate::Capacity {
-            resource_id: resource.to_owned(),
-            owner: owner.to_owned(),
-            pool: "agent".to_owned(),
-        };
+        let capacity =
+            |owner: &str, resource: &str, reason: ReleaseReason| CleanCandidate::Capacity {
+                resource_id: resource.to_owned(),
+                owner: owner.to_owned(),
+                pool: "agent".to_owned(),
+                reason,
+            };
+        let leaked = facts(false, false, ClaimOwnerStanding::Unlisted);
         // Deliberately out of order, and with two leaks sharing an owner, so the
         // plan has to order by owner first and break the tie on resource id.
         let inventory = CleanInventory {
             claims: vec![
-                claim("gen-2", "leaked-c", false, false),
-                claim("gen-1", "leaked-b", false, false),
-                claim("gen-1", "leaked-a", false, false),
-                claim("gen-1", "backed", true, false),
-                claim("gen-1", "registered", false, true),
-                claim("gen-1", "ordinary", true, true),
+                claim(
+                    "gen-2",
+                    "leaked-c",
+                    facts(false, false, ClaimOwnerStanding::RetiredGone),
+                ),
+                claim("gen-1", "leaked-b", leaked),
+                claim("gen-1", "leaked-a", leaked),
+                claim(
+                    "gen-1",
+                    "backed",
+                    facts(true, false, ClaimOwnerStanding::Unlisted),
+                ),
+                claim(
+                    "gen-3",
+                    "registered",
+                    facts(false, false, ClaimOwnerStanding::Registered),
+                ),
+                claim(
+                    "gen-3",
+                    "blind",
+                    facts(false, false, ClaimOwnerStanding::Unknown),
+                ),
+                claim(
+                    "gen-4",
+                    "still-running",
+                    facts(false, false, ClaimOwnerStanding::RetiredUnproven),
+                ),
+                claim(
+                    "gen-1",
+                    "ambiguous",
+                    facts(false, true, ClaimOwnerStanding::Unlisted),
+                ),
             ],
             processes: Vec::new(),
             registered: Vec::new(),
@@ -823,13 +901,28 @@ mod tests {
         assert_eq!(
             plan(&inventory),
             vec![
-                capacity("gen-1", "leaked-a"),
-                capacity("gen-1", "leaked-b"),
-                capacity("gen-2", "leaked-c"),
+                capacity("gen-1", "leaked-a", ReleaseReason::OwnerUnlisted),
+                capacity("gen-1", "leaked-b", ReleaseReason::OwnerUnlisted),
+                capacity("gen-2", "leaked-c", ReleaseReason::OwnerRetired),
             ]
         );
         // Releasing a provably dead claim discards nothing a user can lose.
         assert!(plan(&inventory).iter().all(|c| !c.requires_force()));
+
+        // Ordinary state is not reported; only the residue nothing will release.
+        let kept = |owner: &str, resource: &str, reason: KeepReason| KeptCapacityClaim {
+            resource_id: resource.to_owned(),
+            owner: owner.to_owned(),
+            pool: "agent".to_owned(),
+            reason,
+        };
+        assert_eq!(
+            kept_claims(&inventory),
+            vec![
+                kept("gen-1", "ambiguous", KeepReason::AmbiguousOutcome),
+                kept("gen-4", "still-running", KeepReason::OwnerProcessUnproven),
+            ]
+        );
     }
 
     #[test]

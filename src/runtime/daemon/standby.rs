@@ -25,26 +25,28 @@ use super::{
     signal_exact_process, spawn_ipc_server,
 };
 
-/// The generations `generations.json` still lists, plus this one.
+/// What `generations.json` proves about each generation, with this one pinned
+/// as registered.
 ///
 /// This process is registering itself as it starts, so its own entry may not be
-/// durable yet; including it keeps the reclaim from ever considering the
+/// durable yet; pinning it keeps the reclaim from ever considering the
 /// hydrating generation's own claims. An absent registry is a daemon that has
-/// never rolled over, which is a readable answer, not an unknown one.
+/// never rolled over, which is a readable answer, not an unknown one. A retired
+/// entry is settled only when the OS proves its exact recorded process gone
+/// (`RegistryDocument::claim_owners`).
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=restart_hydrates_file_snapshot_before_dispatch_admission_and_preserves_ledger
-pub(super) fn registered_generations(
+pub(super) fn claim_owners(
     data_dir: &Path,
     generation: usagi_core::domain::id::DaemonGeneration,
-) -> Option<std::collections::BTreeSet<usagi_core::domain::id::DaemonGeneration>> {
-    let document = read_registry_document(data_dir).ok()?;
-    let mut registered = std::collections::BTreeSet::from([generation]);
-    registered.extend(
-        document
-            .into_iter()
-            .flat_map(|document| document.generations)
-            .map(|entry| entry.generation),
-    );
-    Some(registered)
+) -> Option<usagi_daemon::usecase::resources::allocator::ClaimOwners> {
+    let owners = match read_registry_document(data_dir).ok()? {
+        Some(document) => document.claim_owners(&mut observe_generation_process),
+        None => usagi_daemon::usecase::resources::allocator::ClaimOwners::new(),
+    };
+    Some(owners.with(
+        generation,
+        usagi_core::usecase::capacity_claim::ClaimOwnerStanding::Registered,
+    ))
 }
 
 /// Exact process control for all non-retired generations in this data home.
@@ -1117,7 +1119,7 @@ pub(super) fn promote_standby_generation(
 /// live, so nothing about the recorded owner has been proved either way. Only an
 /// absent process is `Gone`, and only `Gone` lets recovery retire an authority.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=a_generation_process_is_only_verified_by_its_exact_recorded_identity
-pub(super) fn observe_generation_process(process: &ProcessIdentity) -> ProcessObservation {
+pub(crate) fn observe_generation_process(process: &ProcessIdentity) -> ProcessObservation {
     if process.start_identity.is_empty() {
         return ProcessObservation::Unknown;
     }

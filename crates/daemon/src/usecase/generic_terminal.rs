@@ -1319,7 +1319,7 @@ mod tests {
         assert_eq!(store.0.len(), 2);
         assert_eq!(store.0[0].records[0].terminal, terminal);
         assert_eq!(store.0[0].records[0].state, TerminalRuntimeState::Reclaimed);
-        assert!(store.0[1].records.is_empty());
+        assert_eq!(store.0[1].records, Vec::new());
     }
 
     #[test]

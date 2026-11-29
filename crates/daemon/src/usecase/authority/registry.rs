@@ -20,7 +20,10 @@ use usagi_core::infrastructure::ipc::{
     BuildArtifactDecision, BuildIdentity, OperationId, build_artifact_decision,
 };
 
-use crate::usecase::generation::{GenerationRole, ProcessIdentity};
+use usagi_core::usecase::capacity_claim::ClaimOwnerStanding;
+
+use crate::usecase::generation::{GenerationRole, ProcessIdentity, ProcessObservation};
+use crate::usecase::resources::allocator::ClaimOwners;
 
 /// The only registry schema this build understands. An unknown value fails
 /// closed rather than being migrated by guesswork.
@@ -461,6 +464,35 @@ impl RegistryDocument {
             .iter()
             .filter(|entry| entry.role != GenerationRole::Retired)
             .count()
+    }
+
+    /// What this registry proves about every generation it lists, for the
+    /// shared capacity-claim release condition
+    /// ([`usagi_core::usecase::capacity_claim`]).
+    ///
+    /// A `retired` role alone does not prove its process is gone: recovery and
+    /// the activation reclaim retire an entry from *another* process, on any
+    /// observation short of verified-alive, so the retired owner may still be
+    /// finishing a launch. Only a retired entry whose exact recorded process the
+    /// OS reports absent is settled. `observe` is asked about retired entries
+    /// only — every other role keeps its claims whatever the answer.
+    #[must_use]
+    pub fn claim_owners(
+        &self,
+        observe: &mut dyn FnMut(&ProcessIdentity) -> ProcessObservation,
+    ) -> ClaimOwners {
+        let mut owners = ClaimOwners::new();
+        for entry in &self.generations {
+            let standing = if entry.role != GenerationRole::Retired {
+                ClaimOwnerStanding::Registered
+            } else if observe(&entry.process) == ProcessObservation::Gone {
+                ClaimOwnerStanding::RetiredGone
+            } else {
+                ClaimOwnerStanding::RetiredUnproven
+            };
+            owners = owners.with(entry.generation, standing);
+        }
+        owners
     }
 
     /// Admit a private standby for an exact expected artifact.

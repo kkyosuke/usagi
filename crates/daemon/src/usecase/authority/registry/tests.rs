@@ -534,3 +534,52 @@ mod first_activation {
         assert_eq!(document, retired);
     }
 }
+
+/// A retired role is only "can never act again" once the OS proves the exact
+/// recorded process absent: another process retires entries on any observation
+/// short of verified-alive, so the role alone says nothing about liveness.
+#[test]
+fn claim_owners_settle_a_retired_generation_only_when_its_process_is_gone() {
+    use usagi_core::usecase::capacity_claim::ClaimOwnerStanding;
+
+    use crate::usecase::generation::ProcessObservation;
+
+    let standby = DaemonGeneration::new();
+    let active = DaemonGeneration::new();
+    let draining = DaemonGeneration::new();
+    let retired = DaemonGeneration::new();
+    let unlisted = DaemonGeneration::new();
+    let document = RegistryDocument {
+        generations: vec![
+            entry(standby, GenerationRole::Standby),
+            entry(active, GenerationRole::Active),
+            entry(draining, GenerationRole::Draining),
+            entry(retired, GenerationRole::Retired),
+        ],
+        ..RegistryDocument::default()
+    };
+
+    let mut observed = 0;
+    let gone = document.claim_owners(&mut |_| {
+        observed += 1;
+        ProcessObservation::Gone
+    });
+    // Only the retired entry's liveness is ever consulted.
+    assert_eq!(observed, 1);
+    for registered in [standby, active, draining] {
+        assert_eq!(gone.standing(registered), ClaimOwnerStanding::Registered);
+    }
+    assert_eq!(gone.standing(retired), ClaimOwnerStanding::RetiredGone);
+    assert_eq!(gone.standing(unlisted), ClaimOwnerStanding::Unlisted);
+
+    for unproven in [
+        ProcessObservation::Unknown,
+        ProcessObservation::VerifiedAlive(process(11)),
+    ] {
+        let owners = document.claim_owners(&mut |_| unproven.clone());
+        assert_eq!(
+            owners.standing(retired),
+            ClaimOwnerStanding::RetiredUnproven
+        );
+    }
+}
