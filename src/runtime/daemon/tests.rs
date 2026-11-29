@@ -5188,6 +5188,110 @@ fn the_idle_sleep_pass_follows_the_global_threshold_and_reports_only_effects() {
 }
 
 #[test]
+fn the_idle_close_pass_follows_its_own_global_threshold_and_logs_each_close() {
+    use usagi_core::domain::id::{TerminalId, TerminalRef, WorktreeId};
+    use usagi_core::domain::settings::{Settings, TerminalIdleCloseHours};
+    use usagi_daemon::usecase::generic_terminal::{IdleTerminalClose, IdleTerminalCloseReport};
+
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let data = temporary.path().join("data");
+    let root = temporary.path().join("workspace");
+    let daemon_dir = data.join("daemon");
+    std::fs::create_dir_all(&root).unwrap();
+    ensure_private_dir_all(&daemon_dir).unwrap();
+    let generation = DaemonGeneration::new();
+    let tenants = Arc::new(TenantRegistry::new(
+        daemon_dir,
+        FileWorkspaceFences {
+            pid: std::process::id(),
+        },
+        SystemTenantOpener {
+            data_home: data.clone(),
+            generation,
+        },
+        DEFAULT_TENANT_LIMIT,
+    ));
+    let children = Arc::new(SpawnedChildren::default());
+    let terminal = new_terminal_runtime(
+        &data,
+        generation,
+        root,
+        DaemonPty::new(
+            Arc::new(TerminalPipelineMetrics::default()),
+            Arc::clone(&children),
+            Arc::new(ShutdownRequest::new()),
+        )
+        .0,
+        tenants as Workspaces,
+        Arc::new(UserEnvironment::new(data.clone(), OpCli)),
+        usagi_daemon::usecase::terminal_retention_ipc::SharedTerminalRetention::new(),
+        &children,
+        false,
+        GENERIC_TERMINAL_LIMIT,
+    )
+    .unwrap();
+
+    // The default threshold runs a pass; with no terminal it has nothing to log.
+    assert_eq!(
+        workers::close_idle_terminals(&data, &terminal),
+        Some(Vec::new())
+    );
+
+    // Disabling the Terminal threshold leaves the Agent one alone, and stops
+    // the pass before it reaches the owner.
+    Storage::new(&data)
+        .save_settings(&Settings {
+            terminal_idle_close_hours: TerminalIdleCloseHours::new(0).unwrap(),
+            ..Settings::default()
+        })
+        .unwrap();
+    assert_eq!(workers::close_idle_terminals(&data, &terminal), None);
+
+    // A document that cannot be read may hide a disabled threshold.
+    std::fs::write(data.join("settings.json"), b"{").unwrap();
+    assert_eq!(workers::close_idle_terminals(&data, &terminal), None);
+
+    assert_eq!(
+        workers::idle_close_report(24, &IdleTerminalCloseReport::default()),
+        Vec::<String>::new()
+    );
+    let session = SessionId::new();
+    let reference = |session_id| TerminalRef {
+        daemon_generation: generation,
+        terminal_id: TerminalId::new(),
+        workspace_id: WorkspaceId::new(),
+        session_id,
+        worktree_id: WorktreeId::new(),
+    };
+    let in_session = reference(Some(session));
+    let at_root = reference(None);
+    let lines = workers::idle_close_report(
+        24,
+        &IdleTerminalCloseReport {
+            closed: vec![
+                IdleTerminalClose {
+                    terminal: in_session.clone(),
+                    idle: Duration::from_mins(25 * 60 + 7),
+                },
+                IdleTerminalClose {
+                    terminal: at_root,
+                    idle: Duration::from_hours(24),
+                },
+            ],
+            deferred: 2,
+        },
+    );
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("closed idle Terminal: "));
+    assert!(lines[0].contains(&format!("session={}", session.as_str())));
+    assert!(lines[0].contains(&format!("terminal={}", in_session.terminal_id.as_str())));
+    assert!(lines[0].ends_with("idle=25h07m threshold=24h"));
+    assert!(lines[1].contains("session=workspace-root"));
+    assert!(lines[1].ends_with("idle=24h00m threshold=24h"));
+    assert!(lines[2].contains("deferred for 2 terminal(s)"));
+}
+
+#[test]
 fn automatic_orphan_cleanup_is_fenced_by_the_active_control_lease() {
     let gate = AdmissionGate::new(DaemonGeneration::new(), GenerationRole::Active);
     let lease = active_cleanup_lease(&gate).expect("active generation admits cleanup");

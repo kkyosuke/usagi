@@ -301,6 +301,19 @@ impl PtyTerminal {
         self.child.lock().ok()?.process_id()
     }
 
+    /// Whether the spawned child itself is the PTY's foreground process group.
+    ///
+    /// The child is the session leader of its PTY, so this is true exactly
+    /// while a shell sits at its prompt: a foreground job runs in a process
+    /// group of its own. `None` means the foreground group or the child's
+    /// process id could not be observed, which callers must not read as idle.
+    #[must_use]
+    pub fn shell_is_foreground(&self) -> Option<bool> {
+        let foreground = self.master.process_group_leader()?;
+        let shell = self.process_id()?;
+        Some(u32::try_from(foreground).ok() == Some(shell))
+    }
+
     /// Applies a terminal size change to the daemon-owned master.
     ///
     /// # Errors
@@ -1171,6 +1184,62 @@ mod tests {
             output.extend_from_slice(&buffer[..read]);
         }
         assert_eq!(terminal.wait().unwrap(), 0);
+    }
+
+    /// Ends a child that is waiting for one line and reaps it. The output is
+    /// drained to its end first: on macOS the child's last terminal close waits
+    /// for unread output, the echoed line included.
+    fn finish_after_one_line(terminal: &mut PtyTerminal, mut reader: Box<dyn Read + Send>) -> i32 {
+        terminal.write_all(b"done\n").unwrap();
+        std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
+        terminal.wait().unwrap()
+    }
+
+    #[test]
+    fn a_shell_waiting_for_input_is_its_ptys_foreground_process_group() {
+        let mut terminal = PtyTerminal::spawn_with(
+            "/bin/sh",
+            &["-c".to_owned(), "read line".to_owned()],
+            &[],
+            std::path::Path::new("/"),
+            Geometry { cols: 80, rows: 24 },
+        )
+        .unwrap();
+        let reader = terminal.reader().unwrap();
+
+        assert_eq!(terminal.shell_is_foreground(), Some(true));
+
+        assert_eq!(finish_after_one_line(&mut terminal, reader), 0);
+    }
+
+    #[test]
+    fn a_foreground_job_takes_the_pty_away_from_the_shell() {
+        // Job control puts the inner command in a process group of its own and
+        // hands it the terminal before it prints, as an interactive shell does.
+        // The trailing command keeps the shell from exec'ing the job in place.
+        let mut terminal = PtyTerminal::spawn_with(
+            "/bin/sh",
+            &[
+                "-c".to_owned(),
+                "set -m; /bin/sh -c 'echo ready; read line'; true".to_owned(),
+            ],
+            &[],
+            std::path::Path::new("/"),
+            Geometry { cols: 80, rows: 24 },
+        )
+        .unwrap();
+        let mut reader = terminal.reader().unwrap();
+        let mut output = Vec::new();
+        let mut buffer = [0; 256];
+        while !String::from_utf8_lossy(&output).contains("ready") {
+            let read = reader.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "output ended before the job started");
+            output.extend_from_slice(&buffer[..read]);
+        }
+
+        assert_eq!(terminal.shell_is_foreground(), Some(false));
+
+        assert_eq!(finish_after_one_line(&mut terminal, reader), 0);
     }
 
     #[test]

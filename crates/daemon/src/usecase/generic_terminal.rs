@@ -15,6 +15,7 @@
 )] // Injected daemon ports make these boundary signatures part of the contract.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -147,6 +148,31 @@ pub trait GenericPtySpawner {
     fn terminate_reap(&mut self, _terminal: &TerminalRef) -> Result<(), GenericTerminateReapError> {
         Err(GenericTerminateReapError)
     }
+
+    /// Whether the shell itself is the PTY's foreground process group, that is,
+    /// it sits at its prompt with no foreground job.
+    ///
+    /// `None` means the adapter cannot tell. The idle pass reads that as a
+    /// running job, so an unknown terminal is never closed.
+    fn shell_is_foreground(&mut self, _terminal: &TerminalRef) -> Option<bool> {
+        None
+    }
+}
+
+/// One generic terminal the idle pass closed, and how long it had been idle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleTerminalClose {
+    pub terminal: TerminalRef,
+    pub idle: Duration,
+}
+
+/// The effects of one idle pass over the generic terminals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdleTerminalCloseReport {
+    /// Terminals terminated, reaped, and forgotten by this pass.
+    pub closed: Vec<IdleTerminalClose>,
+    /// Idle terminals left running because their child could not be reaped.
+    pub deferred: usize,
 }
 
 /// Exact generic-terminal termination or reaping could not be completed.
@@ -184,6 +210,12 @@ pub struct GenericTerminalCoordinator {
     records: BTreeMap<String, DurableTerminalRecord>,
     terminals: TerminalRegistry,
     retention: SharedTerminalRetention,
+    /// When this daemon last observed activity on a running terminal: its
+    /// launch, a client attach, input written to it, or output it produced. It
+    /// is the idle clock of the automatic close and in-memory only. A terminal
+    /// the idle pass meets without an entry starts counting at that pass, so an
+    /// unknown history is never read as a long idle time.
+    last_activity_ms: BTreeMap<String, u64>,
 }
 impl GenericTerminalCoordinator {
     #[must_use]
@@ -209,6 +241,7 @@ impl GenericTerminalCoordinator {
             records: BTreeMap::new(),
             terminals: TerminalRegistry::new(journal_limit, input_cache_limit),
             retention,
+            last_activity_ms: BTreeMap::new(),
         }
     }
     pub fn from_snapshot(
@@ -270,6 +303,7 @@ impl GenericTerminalCoordinator {
             records,
             terminals: TerminalRegistry::new(journal_limit, input_cache_limit),
             retention,
+            last_activity_ms: BTreeMap::new(),
         })
     }
     pub fn launch(
@@ -385,6 +419,7 @@ impl GenericTerminalCoordinator {
                         TerminalReconcileState::PersistAfterSpawn,
                     ));
                 }
+                self.note_activity(&terminal);
                 Ok(())
             }
             Err(SpawnFailure::Definite) => {
@@ -462,6 +497,7 @@ impl GenericTerminalCoordinator {
         connection: ConnectionId,
     ) -> Result<Attached, GenericTerminalError> {
         self.running(terminal)?;
+        self.note_activity(terminal);
         self.terminals
             .attach(terminal, connection)
             .map_err(GenericTerminalError::Terminal)
@@ -476,6 +512,8 @@ impl GenericTerminalCoordinator {
         writer: &mut dyn PtyWriter,
     ) -> Result<Attached, GenericTerminalError> {
         self.running(terminal)?;
+        // A person opening the pane is using this shell.
+        self.note_activity(terminal);
         self.terminals
             .attach_for_client(terminal, connection, client, viewport, writer)
             .map_err(GenericTerminalError::Terminal)
@@ -516,6 +554,8 @@ impl GenericTerminalCoordinator {
         bytes: Vec<u8>,
     ) -> Result<(Output, Vec<u8>), GenericTerminalError> {
         self.running(terminal)?;
+        // A job that is still printing is not forgotten, whoever is watching.
+        self.note_activity(terminal);
         self.terminals
             .append_output_with_replies(terminal, bytes)
             .map_err(GenericTerminalError::Terminal)
@@ -548,6 +588,7 @@ impl GenericTerminalCoordinator {
         // already recorded operation is the read-only `input_outcome` path, which
         // is deliberately not gated this way.
         self.running(terminal)?;
+        self.note_activity(terminal);
         let ack = self
             .terminals
             .write_input(terminal, input, bytes, self.retention.now_ms(), writer)
@@ -591,6 +632,7 @@ impl GenericTerminalCoordinator {
         store: &mut dyn TerminalStore,
     ) -> Result<(), GenericTerminalError> {
         self.running(terminal)?;
+        self.last_activity_ms.remove(&terminal.terminal_id.as_str());
         self.terminals
             .exited(terminal, status)
             .map_err(GenericTerminalError::Terminal)?;
@@ -791,12 +833,84 @@ impl GenericTerminalCoordinator {
             self.persist(store)?;
         }
         for record in &targets {
-            self.records.remove(&record.terminal.terminal_id.as_str());
+            let key = record.terminal.terminal_id.as_str();
+            self.records.remove(&key);
+            self.last_activity_ms.remove(&key);
             self.terminals.forget(&record.terminal);
             self.retention.forget(&record.terminal);
         }
         self.persist(store)?;
         Ok(targets.len())
+    }
+
+    /// Closes every running generic terminal that stayed idle for at least
+    /// `threshold`, through the same path a session close takes.
+    ///
+    /// A shell cannot be resumed, so the selection is deliberately narrow. A
+    /// terminal is closed only when all of these hold:
+    ///
+    /// - no input was written to it and it produced no output for `threshold`;
+    /// - no client is attached to it — a pane open on screen is not forgotten,
+    ///   and the time it stays open does not count as idle time;
+    /// - the shell is the PTY's foreground process group, so no foreground job
+    ///   is running. An adapter that cannot tell is read as a running job.
+    ///
+    /// Each terminal is closed on its own: one child that cannot be reaped
+    /// stays running and is retried by the next pass without holding back the
+    /// others.
+    pub fn close_idle_terminals(
+        &mut self,
+        threshold: Duration,
+        store: &mut dyn TerminalStore,
+        spawner: &mut dyn GenericPtySpawner,
+    ) -> IdleTerminalCloseReport {
+        let now = self.retention.now_ms();
+        let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
+        let running = self
+            .records
+            .values()
+            .filter(|record| record.state == TerminalRuntimeState::Running)
+            .map(|record| record.terminal.clone())
+            .collect::<Vec<_>>();
+        let live = running
+            .iter()
+            .map(|terminal| terminal.terminal_id.as_str())
+            .collect::<BTreeSet<_>>();
+        self.last_activity_ms.retain(|key, _| live.contains(key));
+        let mut report = IdleTerminalCloseReport::default();
+        for terminal in running {
+            let key = terminal.terminal_id.as_str();
+            if self.terminals.is_attached(&terminal) {
+                self.last_activity_ms.insert(key, now);
+                continue;
+            }
+            let since = *self.last_activity_ms.entry(key.clone()).or_insert(now);
+            let idle_ms = now.saturating_sub(since);
+            if idle_ms < threshold_ms || spawner.shell_is_foreground(&terminal) != Some(true) {
+                continue;
+            }
+            // The record decides the outcome, not the store result: a child that
+            // could not be reaped keeps its record, while a failed save after
+            // the close converges on the next one and must not be reported as a
+            // terminal that is still running.
+            let _ = self.close_matching(|record| record.terminal == terminal, store, spawner);
+            if self.records.contains_key(&key) {
+                report.deferred += 1;
+            } else {
+                report.closed.push(IdleTerminalClose {
+                    terminal,
+                    idle: Duration::from_millis(idle_ms),
+                });
+            }
+        }
+        report
+    }
+
+    /// Restarts the idle clock of a terminal this owner is running.
+    fn note_activity(&mut self, terminal: &TerminalRef) {
+        let now = self.retention.now_ms();
+        self.last_activity_ms
+            .insert(terminal.terminal_id.as_str(), now);
     }
 
     /// Lists only terminals in the exact requested durable scope. Each entry is
@@ -960,6 +1074,8 @@ impl GenericTerminalCoordinator {
 
 #[cfg(test)]
 mod tests {
+    mod idle_close;
+
     use super::*;
     use std::{collections::BTreeMap, fmt::Write as _, path::PathBuf};
     use usagi_core::domain::{
