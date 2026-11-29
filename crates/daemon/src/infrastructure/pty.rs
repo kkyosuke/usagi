@@ -423,13 +423,24 @@ impl PtyWriter for PtyTerminal {
 /// daemon names it by absolute path instead of trusting its `PATH`.
 const PS_PROGRAMS: &[&str] = &["/bin/ps", "/usr/bin/ps"];
 
+/// Longest time [`processes_on_tty`] waits for `ps(1)`.
+///
+/// The listing is taken under daemon-wide runtime locks, and `ps` walks every
+/// process of the machine: one it cannot read promptly must not park every
+/// terminal request behind it. A healthy `ps` answers in tens of milliseconds.
+const PS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often [`output_within`] re-checks a program that is still running.
+const PS_POLL: Duration = Duration::from_millis(5);
+
 /// Lists the process ids whose controlling terminal is `tty`, one per line, by
 /// asking the first of `programs` that exists.
 ///
 /// `ps -t` is the one interface macOS and Linux share for this question; the
 /// native ones (`proc_listpids`, `/proc/<pid>/stat`) differ per platform.
-/// `None` means no program exists, it could not run, or it reported a failure
-/// (for example because no process is attached to `tty` any more).
+/// `None` means no program exists, it could not run, it did not answer within
+/// [`PS_TIMEOUT`], or it reported a failure (for example because no process is
+/// attached to `tty` any more).
 fn processes_on_tty(programs: &[&str], tty: &Path) -> Option<String> {
     let program = programs
         .iter()
@@ -437,13 +448,36 @@ fn processes_on_tty(programs: &[&str], tty: &Path) -> Option<String> {
     // Both implementations accept the name relative to `/dev` (`ttys003`,
     // `pts/3`).
     let name = tty.strip_prefix("/dev").unwrap_or(tty);
-    let output = std::process::Command::new(program)
-        .args(["-o", "pid=", "-t"])
-        .arg(name)
+    let mut command = std::process::Command::new(program);
+    command.args(["-o", "pid=", "-t"]).arg(name);
+    output_within(&mut command, PS_TIMEOUT)
+}
+
+/// Runs `command` and returns what it printed, provided it exits successfully
+/// within `limit`. A program that is still running by then is killed and
+/// reaped, so a stuck one leaves neither a process nor a descriptor behind.
+///
+/// The output is read after the exit, so it must fit the pipe's buffer: a
+/// program that prints more blocks, runs into `limit`, and yields `None`.
+fn output_within(command: &mut std::process::Command, limit: Duration) -> Option<String> {
+    let mut child = command
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
+    let exited = poll_exit_within(
+        &mut || child.try_wait().map(|status| status.is_some()),
+        PS_POLL,
+        limit,
+        &mut std::thread::sleep,
+    );
+    if !matches!(exited, Ok(ReapOutcome::Reaped)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let output = child.wait_with_output().ok()?;
     output
         .status
         .success()
@@ -562,8 +596,8 @@ fn io_error_with_context(context: &str, error: impl std::fmt::Display) -> std::i
 mod tests {
     use super::{
         PS_PROGRAMS, PollReadiness, PtyTerminal, Readiness, ReadinessReader, ReapOutcome,
-        StallBoundedWriter, fcntl_outcome, only_process, poll_exit_within, poll_outcome,
-        processes_on_tty, reap_in_background, set_nonblocking, wait_for_exit,
+        StallBoundedWriter, fcntl_outcome, only_process, output_within, poll_exit_within,
+        poll_outcome, processes_on_tty, reap_in_background, set_nonblocking, wait_for_exit,
     };
     use crate::usecase::terminal::{Geometry, InputAck, InputRequest, PtyWriter, TerminalRegistry};
     use std::collections::VecDeque;
@@ -1381,6 +1415,27 @@ mod tests {
             processes_on_tty(PS_PROGRAMS, std::path::Path::new("usagi-no-such-terminal")),
             None
         );
+    }
+
+    #[test]
+    fn a_program_is_given_a_bounded_time_to_print_its_answer() {
+        let run = |program: &str, arguments: &[&str], limit| {
+            let mut command = std::process::Command::new(program);
+            command.args(arguments);
+            output_within(&mut command, limit)
+        };
+        let generous = Duration::from_secs(30);
+        assert_eq!(
+            run("/bin/sh", &["-c", "echo 4242"], generous).as_deref(),
+            Some("4242\n")
+        );
+        assert_eq!(run("/bin/sh", &["-c", "echo 4242; exit 1"], generous), None);
+        assert_eq!(run("/usagi-no-such-directory/ps", &[], generous), None);
+
+        // A program that does not answer is killed and reaped, not waited for.
+        let started = std::time::Instant::now();
+        assert_eq!(run("/bin/sleep", &["300"], Duration::from_millis(20)), None);
+        assert!(started.elapsed() < generous);
     }
 
     #[test]

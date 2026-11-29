@@ -1802,8 +1802,8 @@ PTY を制御端末として保持するため、残っている間は閉じな�
 | job control を持たない shell の job | `set +m` の shell が実行中の command |
 | shell が常駐させる helper | prompt が terminal に残す常駐 process。この shell は自動では閉じない |
 
-`ps` を実行できない、失敗した、出力を解釈できない、出力に shell 自身が載っていない場合は、他の process があるものとして
-扱う。
+`ps` を実行できない、2 秒以内に応答しない、失敗した、出力を解釈できない、出力に shell 自身が載っていない場合は、
+他の process があるものとして扱う。応答しない `ps` は daemon が終了させる。
 
 次の場合は shell と区別できない。入出力が無く attach もされないまましきい値ぶんの idle 時間が数えられると、
 閉じる対象になる。
@@ -1814,7 +1814,16 @@ PTY を制御端末として保持するため、残っている間は閉じな�
 | shell が builtin だけで待っている | 子 process を持たずに `read` で入力を待つ script |
 
 こうした使い方で出力しない process を長時間動かす場合は、しきい値を延ばすか `0` で自動 close を無効にする。
-`setsid` などで terminal を手放した process は列挙に載らないが、shell を閉じても hangup されない。
+列挙に載る process と、shell を閉じたときに失われる process は一致しない。close は shell へ SIGHUP を送り、終了しなければ
+SIGKILL したうえで PTY を閉じる。
+
+| process | 列挙に載る（残っている間は閉じない） | shell を閉じたとき |
+|---|---|---|
+| `&` で回した job、suspend した job | 載る | shell と kernel の hangup で終了する |
+| `nohup` や `disown` した process | 載る | 残る |
+| `setsid` や daemon 化で terminal を手放した process（`tmux` / `screen` の server など） | 載らない | 残る |
+
+terminal を手放した process は保護の対象にならないが、close の影響も受けない。失われるのは shell 自身の状態である。
 
 #### 設定と効果
 
