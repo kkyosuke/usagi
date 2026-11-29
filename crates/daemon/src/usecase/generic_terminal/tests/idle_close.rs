@@ -538,9 +538,10 @@ fn a_close_that_cannot_be_saved_is_reported_once_and_saved_by_a_later_pass() {
 fn a_pass_without_a_threshold_counts_nothing_and_closes_nothing() {
     let mut fixture = Fixture::new();
     let terminal = fixture.launch();
-    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
+    assert_eq!(fixture.steps(DAY_STEPS - 1), Vec::new());
 
-    // The terminal is one pass away from its threshold, and stays there.
+    // The terminal is 20 minutes short of its threshold, and stays there
+    // however long the automatic close is disabled.
     for _ in 0..DAY_STEPS {
         fixture.advance_minutes(STEP_MINUTES);
         assert_eq!(
@@ -554,7 +555,10 @@ fn a_pass_without_a_threshold_counts_nothing_and_closes_nothing() {
     );
     assert_eq!(fixture.pty.terminations, 0);
 
-    // Once enabled again, the disabled time counts as one capped step.
+    // Once enabled again, the whole disabled time counts as one capped step
+    // of 15 minutes, which still leaves the terminal short of the threshold.
+    // A disabled pass that had counted would close it here.
+    assert_eq!(fixture.steps(1), Vec::new());
     assert_eq!(fixture.steps(1), vec![terminal]);
 }
 
