@@ -635,6 +635,23 @@ fn a_session_close_that_cannot_be_saved_is_finished_by_a_pass_without_a_threshol
 }
 
 #[test]
+fn a_close_that_is_saved_leaves_nothing_for_the_retry() {
+    let mut fixture = Fixture::new();
+    let terminal = fixture.launch();
+    assert_eq!(
+        fixture.coordinator.close_session(
+            terminal.session_id.unwrap(),
+            &mut fixture.store,
+            &mut fixture.pty
+        ),
+        Ok(1)
+    );
+    // No pass has to run to clear it: a draining generation runs none.
+    assert_eq!(fixture.coordinator.unsaved_closes, BTreeSet::new());
+    assert!(!fixture.coordinator.unsaved_forget);
+}
+
+#[test]
 fn a_close_that_reaped_only_some_children_forgets_those_and_keeps_the_rest() {
     let mut fixture = Fixture::new();
     let request = request();

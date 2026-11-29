@@ -875,7 +875,12 @@ impl GenericTerminalCoordinator {
             self.persist(store)?;
         }
         for record in &targets {
-            self.records.remove(&record.terminal.terminal_id.as_str());
+            let key = record.terminal.terminal_id.as_str();
+            self.records.remove(&key);
+            // Forgotten here, so the retry has nothing left to finish for it.
+            // A generation that runs no cleanup pass would otherwise keep one
+            // key per closed terminal.
+            self.unsaved_closes.remove(&key);
             self.terminals.forget(&record.terminal);
             self.retention.forget(&record.terminal);
         }
