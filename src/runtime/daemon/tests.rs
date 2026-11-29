@@ -6179,6 +6179,42 @@ fn only_an_exact_merged_pr_head_authorizes_squash_branch_deletion() {
 }
 
 #[test]
+fn each_repository_head_of_a_multi_repo_session_is_proven_on_its_own() {
+    use usagi_core::domain::pr_inventory::{PrInventory, PrState, canonicalize};
+    use usagi_core::domain::session_lifecycle::join_merged_heads;
+
+    let session = SessionId::new();
+    let (merged, open, unknown) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let mut inventory = PrInventory::default();
+    for (url, state, head) in [
+        ("https://github.com/o/core/pull/1", PrState::Merged, &merged),
+        ("https://github.com/o/infra/pull/2", PrState::Open, &open),
+    ] {
+        let identity = canonicalize(url).unwrap();
+        inventory.discover([identity.clone()]);
+        let entry = inventory.entries.get_mut(&identity).unwrap();
+        entry.state = state;
+        entry.head_oid = Some(head.clone());
+    }
+    let snapshot = usagi_core::infrastructure::ipc::PrSnapshot::from((session, inventory));
+    // Only the merged repository's head survives: the others keep `branch -d`.
+    assert_eq!(
+        exact_merged_pr_head(
+            Some(snapshot.clone()),
+            join_merged_heads([open.as_str(), merged.as_str(), unknown.as_str()])
+        ),
+        Some(merged)
+    );
+    assert_eq!(
+        exact_merged_pr_head(
+            Some(snapshot),
+            join_merged_heads([open.as_str(), unknown.as_str()])
+        ),
+        None
+    );
+}
+
+#[test]
 fn unavailable_pr_inventory_falls_back_to_safe_branch_deletion() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("pr-inventory.json"), "not json").unwrap();
@@ -13009,4 +13045,301 @@ fn broker_socket_endpoint_requires_an_owned_0600_unix_socket() {
 
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
     broker::verify_broker_socket_endpoint(&sock).unwrap();
+}
+
+#[test]
+fn sandbox_tmpdir_ignores_system_temp_and_missing_directories() {
+    use std::ffi::OsStr;
+
+    assert_eq!(secure_path::resolve_sandbox_tmpdir(None), None);
+    for ignored in ["/tmp", "/var/tmp", "/definitely/missing/tmpdir"] {
+        assert_eq!(
+            secure_path::resolve_sandbox_tmpdir(Some(OsStr::new(ignored))),
+            None,
+            "{ignored} must not become a sandbox writable root"
+        );
+    }
+    // A directory another user owns is never a private temp directory. Root
+    // owns `/usr` as well, so the claim only holds for an unprivileged run.
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(
+            secure_path::resolve_sandbox_tmpdir(Some(OsStr::new("/usr"))),
+            None
+        );
+    }
+    std::fs::create_dir_all("target").unwrap();
+    let owned = tempfile::tempdir_in("target").unwrap();
+    assert_eq!(
+        secure_path::resolve_sandbox_tmpdir(Some(owned.path().as_os_str())),
+        Some(owned.path().canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn root_git_common_dir_policy_covers_every_repository_of_a_multi_repo_workspace() {
+    std::fs::create_dir_all("target").unwrap();
+    // A workspace that holds no repository has no Git authority to protect.
+    let plain = tempfile::tempdir_in("target").unwrap();
+    assert_eq!(
+        agent_provisioning::root_git_common_dirs(plain.path()),
+        Ok(Vec::new())
+    );
+    assert!(
+        validate_root_git_common_dir_policy(plain.path(), DefaultModel::Claude, None, None, None)
+            .is_ok()
+    );
+    // A root that is not a directory is refused, never treated as "no Git".
+    let file = tempfile::NamedTempFile::new_in("target").unwrap();
+    assert_eq!(
+        agent_provisioning::root_git_common_dirs(file.path()),
+        Err(())
+    );
+    assert_eq!(
+        agent_provisioning::root_git_common_dirs(&plain.path().join("missing")),
+        Err(())
+    );
+
+    // Every child repository of a Multi-Repo workspace is protected: one whose
+    // Git common directory sits in a writable area refuses the whole launch.
+    let workspace = tempfile::tempdir_in("target").unwrap();
+    let external = tempfile::tempdir_in("target").unwrap();
+    std::fs::create_dir_all(workspace.path().join("core/.git")).unwrap();
+    let linked_admin = external.path().join("worktrees/infra");
+    std::fs::create_dir_all(&linked_admin).unwrap();
+    std::fs::write(linked_admin.join("commondir"), "../..\n").unwrap();
+    std::fs::create_dir_all(workspace.path().join("group/infra")).unwrap();
+    std::fs::write(
+        workspace.path().join("group/infra/.git"),
+        format!("gitdir: {}\n", linked_admin.display()),
+    )
+    .unwrap();
+    // The backlink makes `group/infra` a valid linked worktree. Session effects
+    // skip it, but its common directory is the one outside the workspace.
+    let infra_marker = workspace
+        .path()
+        .join("group/infra/.git")
+        .canonicalize()
+        .unwrap();
+    std::fs::write(
+        linked_admin.join("gitdir"),
+        format!("{}\n", infra_marker.display()),
+    )
+    .unwrap();
+    assert!(usagi_core::infrastructure::git::is_linked_worktree(
+        &workspace.path().join("group/infra")
+    ));
+    let core = workspace.path().join("core/.git").canonicalize().unwrap();
+    let infra = external.path().canonicalize().unwrap();
+    assert_eq!(
+        agent_provisioning::root_git_common_dirs(workspace.path()),
+        Ok(vec![core, infra.clone()])
+    );
+    assert!(
+        validate_root_git_common_dir_policy(
+            workspace.path(),
+            DefaultModel::Claude,
+            None,
+            None,
+            None
+        )
+        .is_ok()
+    );
+    for tmpdir in [workspace.path().canonicalize().unwrap(), infra] {
+        assert!(
+            validate_root_git_common_dir_policy(
+                workspace.path(),
+                DefaultModel::Claude,
+                Some(&tmpdir),
+                None,
+                None,
+            )
+            .is_err(),
+            "a writable {tmpdir:?} covers a child repository's Git common directory"
+        );
+    }
+    // The `$HOME` state root and the global config family are checked against
+    // every child repository as well.
+    let home = tempfile::tempdir_in("target").unwrap();
+    let home_path = home.path().canonicalize().unwrap();
+    std::fs::create_dir_all(home_path.join(".claude/repo/.git")).unwrap();
+    assert!(
+        validate_root_git_common_dir_policy(
+            &home_path.join(".claude"),
+            DefaultModel::Claude,
+            None,
+            Some(&home_path),
+            None,
+        )
+        .is_err()
+    );
+    std::fs::create_dir_all(home_path.join(".claude.json.d/repo/.git")).unwrap();
+    assert!(
+        validate_root_git_common_dir_policy(
+            &home_path.join(".claude.json.d"),
+            DefaultModel::Claude,
+            None,
+            Some(&home_path),
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn doctor_repair_recovers_inaccessible_dirs_and_corrupt_records() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::TempDir::new_in("/tmp").unwrap();
+    let data_dir = temp.path().join("data");
+    let daemon_dir = data_dir.join("daemon");
+    let generations_dir = daemon_dir.join("generations");
+    let gen_dir = generations_dir.join("gen-stale");
+    std::fs::create_dir_all(&gen_dir).unwrap();
+    let sock_path = gen_dir.join("sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    drop(listener);
+    std::fs::set_permissions(&generations_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&gen_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let settings_path = data_dir.join("settings.json");
+    let current_path = daemon_dir.join("current.json");
+    let record_path = daemon_dir.join("daemon.json");
+    std::fs::write(&settings_path, b"{}").unwrap();
+    std::fs::write(&current_path, b"not-valid-json").unwrap();
+    std::fs::write(&record_path, b"not-valid-json").unwrap();
+
+    // Make settings.json 0000 and daemon_dir 0300 so OpenOptions::read fails with PermissionDenied.
+    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&current_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&daemon_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+    repair_non_lifecycle_doctor_state(&data_dir);
+
+    assert_eq!(
+        std::fs::metadata(&daemon_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&settings_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(!current_path.exists());
+    assert!(!record_path.exists());
+    assert!(!sock_path.exists());
+}
+
+#[test]
+fn doctor_repair_keeps_a_live_owner_record_and_skips_symlinked_nodes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::TempDir::new_in("/tmp").unwrap();
+    let data = temp.path().join("data");
+    let daemon = data.join("daemon");
+    std::fs::create_dir_all(&daemon).unwrap();
+    for dir in [&data, &daemon] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = DaemonRecordStore::new(FsRecordFile {
+        path: daemon.join("daemon.json"),
+    });
+    // The record names this very process with its exact start identity, so the
+    // owner is provably alive: repair must neither clear it nor sweep around it.
+    let identity = ExactProcessControl
+        .process_start_identity(std::process::id())
+        .unwrap();
+    let record = DaemonRecord::identified(std::process::id(), identity);
+    store.save(&record).unwrap();
+
+    // A symlinked settings file is never followed: its target keeps its mode.
+    let target = temp.path().join("settings-target.json");
+    std::fs::write(&target, b"{}").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(&target, data.join("settings.json")).unwrap();
+
+    repair_non_lifecycle_doctor_state(&data);
+
+    assert_eq!(store.load().unwrap(), Some(record));
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[test]
+fn doctor_repair_retires_a_stale_record_and_a_locator_whose_endpoint_is_gone() {
+    use std::mem::ManuallyDrop;
+
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let data = directory.path();
+    let daemon = data.join("daemon");
+    let mut listener = ManuallyDrop::new(SecureUnixListener::bind(data, ipc_generation()).unwrap());
+    let socket = daemon.join(&listener.locator().endpoint);
+    let current = daemon.join("current.json");
+    std::fs::remove_file(&socket).unwrap();
+    // The locator itself is intact; only its endpoint is unreachable.
+    assert!(read_locator(&daemon).is_ok());
+    // The record names a process that no longer exists.
+    let record = daemon.join("daemon.json");
+    DaemonRecordStore::new(FsRecordFile {
+        path: record.clone(),
+    })
+    .save(&DaemonRecord::identified(2_000_000_000, "not-present"))
+    .unwrap();
+
+    repair_non_lifecycle_doctor_state(data);
+
+    assert!(!current.exists());
+    assert!(!record.exists());
+    // SAFETY: the listener was not moved or dropped; cleanup is idempotent.
+    unsafe { ManuallyDrop::drop(&mut listener) };
+}
+
+#[test]
+fn doctor_repair_reclaims_an_unobservable_record_under_the_instance_lock() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::TempDir::new_in("/tmp").unwrap();
+    let data = temp.path().join("data");
+    let daemon = data.join("daemon");
+    std::fs::create_dir_all(&daemon).unwrap();
+    for dir in [&data, &daemon] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = DaemonRecordStore::new(FsRecordFile {
+        path: daemon.join("daemon.json"),
+    });
+    // A legacy record carries no process start identity, so its pid cannot be
+    // tied to a process even though this one is running. No signal is sent; the
+    // instance lock repair holds is what proves no active daemon owns it.
+    store.save(&DaemonRecord::new(std::process::id())).unwrap();
+
+    repair_non_lifecycle_doctor_state(&data);
+
+    assert_eq!(store.load().unwrap(), None);
+}
+
+#[test]
+fn doctor_repair_retires_an_intact_locator_that_no_record_owns() {
+    use std::mem::ManuallyDrop;
+
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let data = directory.path();
+    let daemon = data.join("daemon");
+    let mut listener = ManuallyDrop::new(SecureUnixListener::bind(data, ipc_generation()).unwrap());
+    let socket = daemon.join(&listener.locator().endpoint);
+    // No daemon record exists, so stale recovery has no owner to reclaim. The
+    // readable locator is retired socket-first rather than removed on its own.
+    assert!(read_locator(&daemon).is_ok());
+    assert!(!daemon.join("daemon.json").exists());
+
+    repair_non_lifecycle_doctor_state(data);
+
+    assert!(!socket.exists());
+    assert!(!daemon.join("current.json").exists());
+    // SAFETY: the listener was not moved or dropped; cleanup is idempotent.
+    unsafe { ManuallyDrop::drop(&mut listener) };
 }

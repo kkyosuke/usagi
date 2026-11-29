@@ -1022,6 +1022,14 @@ Claude の live な起動経路は、常に次の 3 層を同時に配線する�
   したがって sibling session の作業ファイル、root の tracked source、daemon durable state は path の表記や
   symlink alias にかかわらず read-only である。root coordinator には起動固有 writable root を
   渡さず、project root・workspace の `.usagi`・Git common dir・usagi state を read-only に保つ。
+  mirror 構成の workspace では、root の policy gate が nested repository と nested linked worktree ごとの
+  Git common dir を検査し、いずれかが writable 領域と重なるか解決できなければ起動を拒否する。linked worktree は
+  session の Git 操作の対象ではないが、Git common dir を workspace の外に持つため検査対象に含める。
+  repository も linked worktree も持たない workspace には検査する Git common dir がない。
+  列挙は見つけた checkout の内側へ降りないため、各 checkout が受ける検査は workspace root 自体が repository である
+  場合と同じであり、checkout の内側に置かれた別の checkout の Git common dir は解決しない（submodule の Git directory は
+  検査済みの superproject の Git common dir 配下にある）。symlink の directory、workspace の `.usagi`、実行ユーザーが
+  読めない directory も列挙しない。
 - **普遍領域**: launcher は、repository と重ならない普遍領域（`$TMPDIR` / `/tmp` / `/var/tmp`・
   [起動する agent CLI 自身の state](#agent-state-の-writable-root)と
   [global config](#agent-global-config-の-writable-prefix)・macOS の Keychain と
@@ -1075,7 +1083,11 @@ Claude の live な起動経路は、常に次の 3 層を同時に配線する�
   AGY 1.2.0 は追加 workspace 内の plugin directory を読み込まないため `.agents/` 直下へ配置する。
 - **`TMPDIR` 伝播**: agent child は公開 terminal 環境の `TMPDIR` を継承し、launcher が同じ値を writable
   root に足す。この policy path は daemon bootstrap が trusted environment から独立に確定・検証し、両 mode へ
-  同じように渡す（agent child の環境変数は policy 解決に使わない）。
+  同じように渡す（agent child の環境変数は policy 解決に使わない）。bootstrap は `/tmp`・`/var/tmp`（macOS では
+  `/private` 配下の実体）と、実行ユーザーが所有しない directory を追加の writable root にしない。前者は普遍領域として
+  既に許可されており、どちらも所有者検査を通らないため、追加 root として渡すと全 launch が policy gate で拒否される。
+  agent child が継承する `TMPDIR` の値は変えないため、実行ユーザーが所有しない directory を指す `TMPDIR` は、
+  普遍領域の内側にない限り child から書き込めない。
 - **テスト専用 seam**: `usagi_core::usecase::claude_sandbox::passthrough_requested` は、環境変数
   `USAGI_CLAUDE_SANDBOX_PASSTHROUGH=1` を見たときだけ launcher が拘束を省いて product をそのまま exec する
   ことを許す。`bwrap` を持たない Linux CI でも live 配線（launcher・`--settings`・PTY ライフサイクル）を
@@ -1151,9 +1163,10 @@ MCP 承認**を `~/.claude` の中ではなく隣の `~/.claude.json` に置き�
   entry 列挙に失敗した場合や直下 path でない結果は無保護に続行せず fail closed にする。mount policy は起動後に
   作られる別名の直下 entry を config temp と区別できないため、Linux では新規 `$HOME` 直下 entry の作成も許可されるが、
   起動時点に存在する entry の内容と subtree は上記の再 bind で保護する。
-- 判定は state root と同じく launcher が exec する program の basename だけを根拠にし、値の正本は
+- 判定は state root と同じく daemon が明示的に渡す `--agent <selector>`（`DefaultModel`）を正本とし、
+  `--agent` が省略された直起動経路でだけ launcher が exec する program の basename へ fallback する。値の正本は
   `usagi-core` の `domain::settings::DefaultModel::global_config_prefix` である。daemon 側の policy gate も
-  同じ program から prefix を決め、保護対象 workspace・Git common dir と重なる構成を拒否する。
+  同じ `DefaultModel` から prefix を決め、保護対象 workspace・Git common dir と重なる構成を拒否する。
 
 #### macOS の MDS cache
 

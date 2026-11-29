@@ -231,8 +231,33 @@ pub struct DeletePlan {
     pub force_delete_branch: bool,
     /// Exact PR head GitHub reported as merged. The teardown may force-delete
     /// a squash-merged branch only when its final HEAD still equals this OID.
+    ///
+    /// A Multi-Repo session has one branch per repository, so this holds every
+    /// proven head ([`join_merged_heads`]); a repository's branch qualifies when
+    /// its HEAD is one of them ([`merged_heads`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_head_oid: Option<String>,
+}
+
+/// Separates the per-repository OIDs of [`DeletePlan::merged_head_oid`]. A
+/// comma cannot occur in an object ID, and a plan holding one OID reads the
+/// same as it did before plans could hold several.
+const MERGED_HEAD_SEPARATOR: char = ',';
+
+/// Encodes the branch heads of a session's repositories as one
+/// [`DeletePlan::merged_head_oid`] value. No head is no value.
+#[must_use]
+pub fn join_merged_heads<'a>(heads: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let joined = heads
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(&MERGED_HEAD_SEPARATOR.to_string());
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// The OIDs encoded by [`join_merged_heads`].
+pub fn merged_heads(value: &str) -> impl Iterator<Item = &str> {
+    value.split(MERGED_HEAD_SEPARATOR)
 }
 /// A safe failure classification, not raw worker output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -943,6 +968,18 @@ fn fail(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merged_heads_round_trip_one_oid_per_repository() {
+        assert_eq!(super::join_merged_heads([]), None);
+        assert_eq!(super::join_merged_heads(["abc"]).as_deref(), Some("abc"));
+        let joined = super::join_merged_heads(["abc", "def"]).unwrap();
+        assert_eq!(joined, "abc,def");
+        assert_eq!(
+            super::merged_heads(&joined).collect::<Vec<_>>(),
+            ["abc", "def"]
+        );
+    }
+
     use super::*;
     use chrono::TimeZone;
 

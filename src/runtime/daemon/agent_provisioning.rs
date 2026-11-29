@@ -17,6 +17,8 @@ use super::{
     launch_system_prompt, paths, scoped_settings_json, user_env,
 };
 
+use usagi_core::infrastructure::git::{join_repository, workspace_checkouts};
+
 mod agy;
 mod session_git;
 pub(super) use agy::RootAgyProvisioner;
@@ -670,15 +672,20 @@ pub(super) fn validate_root_git_common_dir_policy(
     home: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> Result<(), ()> {
-    let common = git_common_dir(workspace_root)?;
+    let commons = root_git_common_dirs(workspace_root)?;
+    if commons.is_empty() {
+        return Ok(());
+    }
     let mut writable = vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
     writable.extend(tmpdir.map(Path::to_path_buf));
     if let Some(home) = home {
         writable.push(home.join(agent.state_directory()));
-        if agent
-            .global_config_prefix()
-            .is_some_and(|prefix| lexical_prefix_overlaps_path(&home.join(prefix), &common))
-        {
+        if agent.global_config_prefix().is_some_and(|prefix| {
+            let prefix = home.join(prefix);
+            commons
+                .iter()
+                .any(|common| lexical_prefix_overlaps_path(&prefix, common))
+        }) {
             return Err(());
         }
         if cfg!(target_os = "macos") {
@@ -694,9 +701,45 @@ pub(super) fn validate_root_git_common_dir_policy(
     }
     let overlaps = writable.into_iter().any(|root| {
         let root = root.canonicalize().unwrap_or(root);
-        common.starts_with(&root) || root.starts_with(&common)
+        commons
+            .iter()
+            .any(|common| common.starts_with(&root) || root.starts_with(common))
     });
     (!overlaps).then_some(()).ok_or(())
+}
+
+/// Every Git common directory a root launch must keep out of its writable
+/// areas: the workspace's own, or one per checkout of a Multi-Repo workspace.
+///
+/// The checkout set is the shared workspace enumeration widened by the linked
+/// worktrees it skips for session effects. A linked worktree is the one checkout
+/// whose common directory lives outside the read-only workspace, so leaving it
+/// out would let a writable area hold the refs of a checkout this gate claims
+/// to protect. A workspace that holds no checkout has no Git authority to
+/// protect and yields nothing; a root that is not a directory is refused, and so
+/// is a checkout whose common directory cannot be resolved.
+///
+/// The walk stops at each checkout it finds, so every contained checkout gets
+/// the check a repository workspace root gets, and no more: a checkout nested
+/// inside another one is not resolved, exactly as it is not below a root that
+/// is itself a repository. A submodule keeps its Git directory under the
+/// superproject's common directory, which is checked. The walk also leaves out
+/// what is not workspace content a root Agent can reach as such: a symlinked
+/// directory (a target inside the workspace is walked under its own path, and
+/// one outside is not part of the read-only workspace tree), usagi's
+/// state directory (session worktrees there share the common directories
+/// already collected), and a directory this user cannot read (the Agent runs
+/// as the same user and cannot read it either).
+pub(super) fn root_git_common_dirs(workspace_root: &Path) -> Result<Vec<PathBuf>, ()> {
+    if !workspace_root.is_dir() {
+        return Err(());
+    }
+    let mut commons = Vec::new();
+    for relative in workspace_checkouts(workspace_root).or(Err(()))? {
+        let checkout = join_repository(workspace_root, &relative);
+        commons.extend(session_git_common_dir(&checkout)?);
+    }
+    Ok(commons)
 }
 
 /// Whether the lexical file family beginning at `prefix` intersects `path`'s

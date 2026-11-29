@@ -27,7 +27,8 @@ pub use diff::{DiffStatus, diff_status};
 pub use environment::confined_git_command;
 pub use runner::{GitOutput, GitRunner};
 pub use workspace_repositories::{
-    is_linked_worktree, is_repo_root, is_unmirrored_entry, join_repository, workspace_repositories,
+    is_linked_worktree, is_repo_root, is_unmirrored_entry, join_repository, workspace_checkouts,
+    workspace_repositories,
 };
 pub use worktree::{
     WorktreeInfo, add_worktree, delete_branch, list_worktrees, remove_locked_worktree,
