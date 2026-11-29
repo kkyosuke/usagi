@@ -373,6 +373,7 @@ pub fn plan(inventory: &CleanInventory) -> Vec<CleanCandidate> {
         // still authorises removal, because a workspace whose sessions really
         // are all gone can leak worktrees, but only as a deliberate act.
         let unproven = sessions.is_empty();
+        let elsewhere = registered_elsewhere(&lifecycle, repository);
         let mut worktrees = repository.worktrees.iter().collect::<Vec<_>>();
         worktrees.sort_by(|left, right| left.path.cmp(&right.path));
         for worktree in worktrees {
@@ -396,6 +397,7 @@ pub fn plan(inventory: &CleanInventory) -> Vec<CleanCandidate> {
                 continue;
             };
             if !sessions.contains(name)
+                && !elsewhere.contains(name)
                 && let Some(candidate) = branch_candidate(repository, branch, &candidates, unproven)
             {
                 candidates.push(candidate);
@@ -403,6 +405,23 @@ pub fn plan(inventory: &CleanInventory) -> Vec<CleanCandidate> {
         }
     }
     candidates
+}
+
+/// The sessions other workspaces register for `repository`.
+///
+/// A repository can be shared: a mirror workspace and a workspace opened on one
+/// of the repositories it contains both keep their sessions' `usagi/<name>`
+/// branches in that repository. A branch is only an orphan when none of the
+/// workspaces that reach the repository registers it.
+fn registered_elsewhere<'a>(
+    lifecycle: &BTreeMap<&PathBuf, &'a BTreeSet<String>>,
+    repository: &RepositoryInventory,
+) -> BTreeSet<&'a str> {
+    lifecycle
+        .iter()
+        .filter(|(root, _)| **root != &repository.workspace && repository.root.starts_with(root))
+        .flat_map(|(_, sessions)| sessions.iter().map(String::as_str))
+        .collect()
 }
 
 fn branch_candidate(
@@ -568,7 +587,7 @@ mod tests {
         assert_eq!(
             git.calls.borrow().as_slice(),
             &[
-                vec!["rev-parse", "--is-inside-work-tree"],
+                vec!["rev-parse", "--is-inside-work-tree", "--show-cdup"],
                 vec!["worktree", "list", "--porcelain"],
                 vec!["status", "--porcelain"],
                 vec!["status", "--porcelain"],
@@ -606,7 +625,9 @@ mod tests {
             ok(""),
             ok("usagi/stale\n"),
             ok(""),
-            fail("not a repository"),
+            // `group/beta/.git` is not a repository Git accepts, so Git answers
+            // for a repository two levels up, outside this workspace.
+            ok("true\n../../\n"),
         ]);
 
         assert_eq!(
@@ -1232,6 +1253,66 @@ mod tests {
             [Some("leaked"), Some("stale"), Some("leaked"), Some("stale")]
         );
         assert!(candidates.iter().all(|item| !item.removes_session_tree()));
+    }
+
+    /// A mirror workspace and a workspace opened on one of its repositories
+    /// keep their session branches in the same repository. Neither may reclaim
+    /// a branch the other still registers, in either direction.
+    #[test]
+    fn a_branch_registered_by_another_workspace_of_the_repository_is_not_an_orphan() {
+        let mut inventory = mirror_inventory();
+        inventory.daemon_data.extend([
+            DaemonWorkspaceData {
+                root: "/ws/alpha".into(),
+                dir: "/data/alpha".into(),
+                root_exists: true,
+                sessions: Some(set(&["leaked", "own"])),
+            },
+            // Unrelated to either repository: it does not contain them.
+            DaemonWorkspaceData {
+                root: "/ws/group/other".into(),
+                dir: "/data/other".into(),
+                root_exists: true,
+                sessions: Some(set(&["stale"])),
+            },
+        ]);
+        inventory.repositories.push(RepositoryInventory {
+            root: "/ws/alpha".into(),
+            workspace: "/ws/alpha".into(),
+            worktrees: Vec::new(),
+            branches: vec![
+                ObservedBranch {
+                    name: "usagi/gone".into(),
+                    merged: true,
+                },
+                ObservedBranch {
+                    name: "usagi/live".into(),
+                    merged: true,
+                },
+            ],
+        });
+        let branches = plan(&inventory)
+            .into_iter()
+            .filter_map(|candidate| match candidate {
+                CleanCandidate::Branch {
+                    root,
+                    workspace,
+                    name,
+                    ..
+                } => Some((root, workspace, name)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            branches,
+            [
+                // `usagi/leaked` in alpha belongs to a session of `/ws/alpha`,
+                // and `usagi/live` to a session of the mirror workspace.
+                ("/ws/alpha".into(), "/ws/alpha".into(), "usagi/gone".into()),
+                ("/ws/group/beta".into(), "/ws".into(), "usagi/leaked".into()),
+                ("/ws/group/beta".into(), "/ws".into(), "usagi/stale".into()),
+            ] as [(PathBuf, PathBuf, String); 3]
+        );
     }
 
     /// The branch name alone selects every repository that holds it; the

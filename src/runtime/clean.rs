@@ -305,14 +305,29 @@ fn apply_selected_resource(
     force: bool,
 ) -> io::Result<()> {
     use usagi_core::infrastructure::ipc::{DaemonReply, DaemonRequest, SessionAction};
+    use usagi_core::usecase::clean::CleanTarget;
 
     let selected = serde_json::to_value(target).map_err(io::Error::other)?;
+    // A daemon that predates nested-repository cleanup rejects the selector's
+    // `repository` as an invalid request, which says nothing about the cause.
+    let hint = if matches!(
+        target,
+        CleanTarget::Branch {
+            repository: Some(_),
+            ..
+        }
+    ) {
+        "; a daemon older than this CLI cannot select a branch in a nested repository, \
+         so update/restart it and retry"
+    } else {
+        ""
+    };
     for apply in [false, true] {
         let reply = client.request(DaemonRequest::Session {
             action: SessionAction::Clean,
             operation_id: usagi_core::domain::id::OperationId::new().to_string(),
             payload: serde_json::json!({"apply": apply, "force": apply && force, "target": selected}),
-        }).map_err(|error| io::Error::other(format!("daemon cleanup failed: {error}")))?;
+        }).map_err(|error| io::Error::other(format!("daemon cleanup failed: {error}{hint}")))?;
         let body = match reply {
             DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
         };
@@ -1164,6 +1179,22 @@ not a process line
                     "{request:?}"
                 );
             }
+        }
+        // Only a selector an older daemon cannot parse earns the upgrade hint.
+        for (repository, hinted) in [(None, false), (Some("/ws/alpha".into()), true)] {
+            let mut client = Client {
+                replies: VecDeque::from([Err(ClientError::Unavailable("refused".into()))]),
+                requests: Vec::new(),
+            };
+            let nested = CleanTarget::Branch {
+                name: "usagi/orphan".into(),
+                repository,
+            };
+            let error = super::apply_selected_resource(&mut client, &nested, false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("refused"), "{error}");
+            assert_eq!(error.contains("older than this CLI"), hinted, "{error}");
         }
         for replies in [
             vec![Ok(DaemonReply::Ok(serde_json::json!({"removed": 0})))],

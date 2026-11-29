@@ -1243,6 +1243,49 @@ fn clean_reclaims_orphan_resources_in_the_nested_repositories_of_a_mirror_worksp
     );
     drop(client);
     daemon_fixture::reap(home.path());
+    daemon.child.wait().unwrap();
+
+    // With no daemon holding the workspace fence the CLI removes the resources
+    // itself, in the nested repository each one belongs to.
+    let offline = root.join(".usagi/sessions/offline/group/beta");
+    git(
+        &beta,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "usagi/offline",
+            offline.to_str().unwrap(),
+        ],
+    );
+    git(&alpha, &["branch", "usagi/offline", "HEAD"]);
+    let applied = run(&["clean", "--apply"]);
+    let output = String::from_utf8_lossy(&applied.stdout);
+    assert!(
+        applied.status.success(),
+        "{output}\n{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(
+        output.contains("removed 3, protected 0, failed 0"),
+        "{output}"
+    );
+    assert!(!offline.exists());
+    for repo in [&alpha, &beta] {
+        let refs = Command::new("git")
+            .current_dir(repo)
+            .args([
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "refs/heads/usagi/",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&refs.stdout), "usagi/agent-e2e\n");
+    }
+    // The CLI worked without a daemon and started none.
+    daemon_fixture::reap(home.path());
 }
 
 #[test]

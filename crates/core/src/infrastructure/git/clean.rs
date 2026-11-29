@@ -41,8 +41,17 @@ fn observe_repository(
     workspace: &Path,
     root: &Path,
 ) -> Result<Option<RepositoryInventory>> {
-    let probe = git.run(root, &["rev-parse", "--is-inside-work-tree"])?;
-    if !probe.success || probe.stdout.trim() != "true" {
+    let probe = git.run(root, &["rev-parse", "--is-inside-work-tree", "--show-cdup"])?;
+    let mut answers = probe.stdout.lines().map(str::trim);
+    if !probe.success || answers.next() != Some("true") {
+        return Ok(None);
+    }
+    // A nested directory is enumerated because it carries a `.git` entry, but
+    // Git does not have to agree that the entry is a repository: for a broken
+    // one it keeps looking upwards and answers for whichever repository
+    // encloses the workspace. That repository is not part of this workspace,
+    // so its branches are never judged against this workspace's sessions.
+    if root != workspace && answers.next().is_some_and(|cdup| !cdup.is_empty()) {
         return Ok(None);
     }
     let mut worktrees = Vec::new();

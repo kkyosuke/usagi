@@ -2993,6 +2993,19 @@ repository に残した branch を回収する。lifecycle は workspace 単位�
 worktree はどの nested repository でも候補にしない。merged の判定はその nested repository の `HEAD` に対して行う。
 候補は repository の path とともに報告する。
 
+列挙した nested directory を Git が repository の top-level と認めない場合（`.git` が壊れていて、Git が workspace の
+外側にある上位 repository を答える場合）は、その directory を棚卸ししない。上位 repository は workspace の一部ではない。
+
+1 つの repository を複数の workspace が使うことがある（mirror workspace と、その nested repository 自体を開いた
+workspace）。`usagi clean` は読み取れた全 workspace の lifecycle を照合し、repository を含むどれかの workspace が
+登録している session の branch を候補にしない。daemon の周期処理は自身が保持する workspace の lifecycle だけを照合する。
+どちらの経路でも、削除対象外の worktree が checkout 中の branch は候補にならない。
+
+CLI が daemon へ nested repository の branch を依頼するときは、selector に branch 名と repository の path を載せる。
+daemon は自身の棚卸しが作った候補と完全一致する selector だけを受け付けるため、列挙外の repository は選べない。
+workspace root が repository である場合の selector は branch 名だけで、従来と同一である。selector の repository を
+解釈できない旧 daemon は依頼を拒否し、CLI は daemon の更新・再起動を案内する。
+
 nested repository の worktree は mirror した session tree の一部であり、その除去は session tree の artifact を
 削除しない。そのため artifact の archive は、worktree が session tree そのものである場合だけ行う。
 
