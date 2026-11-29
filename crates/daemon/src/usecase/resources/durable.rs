@@ -459,12 +459,7 @@ impl ShardedRuntimeState {
                         | crate::usecase::resources::shard::ResourceState::OwnershipUnknown
                 )
             })
-            .filter(|entry| {
-                entry
-                    .process
-                    .as_ref()
-                    .is_some_and(|identity| self.identity.observe(identity).is_definitely_gone())
-            })
+            .filter(|entry| child_is_gone(entry, self.identity()))
             .map(|entry| entry.resource.clone())
             .collect::<BTreeSet<_>>();
         if !gone.is_empty() {
@@ -571,12 +566,7 @@ impl ShardedRuntimeState {
                         | crate::usecase::resources::shard::ResourceState::OwnershipUnknown
                 )
             })
-            .filter(|entry| {
-                entry
-                    .process
-                    .as_ref()
-                    .is_some_and(|identity| self.identity.observe(identity).is_definitely_gone())
-            })
+            .filter(|entry| child_is_gone(entry, self.identity()))
             .map(|entry| entry.resource.terminal_id)
             .collect::<BTreeSet<_>>();
         if definitely_gone.is_empty() {
@@ -677,12 +667,12 @@ impl ShardedRuntimeState {
         kind: ResourceKind,
         projections: &[&RuntimeProjection],
     ) -> Result<ShardDocument, ResourceFailure> {
+        let identity = self.identity();
         let ((), committed) = self.shard.update(|document| {
             for projection in projections {
                 project_one(document, projection)?;
             }
-            forget_absent(document, kind, projections);
-            Ok(())
+            forget_absent(document, kind, projections, identity)
         })?;
         Ok(committed.to_document())
     }
@@ -1180,33 +1170,58 @@ fn project_one(
 
 /// Drop the shard resources of this kind the owner no longer retains.
 ///
-/// A resource that is still live but has left the owner's truth is not dropped:
-/// forgetting it would hide a child nothing would reap, so it becomes
-/// `OwnershipUnknown` and keeps its capacity instead.
+/// A resource that may still hold a child but has left the owner's truth is not
+/// dropped: forgetting it would hide a child nothing would reap, so it is fenced
+/// as `OwnershipUnknown` and keeps its capacity instead. The fence is not a
+/// one-save delay. A fenced entry stays in the shard, save after save, until an
+/// OS observation proves its recorded child gone; only then is its exit
+/// committed and published, which releases the claim through the outbox like
+/// any other exit and lets the following save forget the entry.
+///
+/// Dropping a fenced entry without that proof would leave a claim no shard
+/// explains, and such a claim is released as soon as its owner can no longer
+/// act ([`assess_claims`]) — without anyone ever having observed the child. An
+/// entry with no recorded child therefore stays fenced for as long as this
+/// shard is retained.
 fn forget_absent(
     document: &mut ShardDocument,
     kind: ResourceKind,
     projections: &[&RuntimeProjection],
-) {
+    identity: &dyn IdentityAuthority,
+) -> Result<(), ResourceError> {
     let present: BTreeSet<String> = projections
         .iter()
         .map(|projection| projection.resource.terminal_id.as_str())
         .collect();
-    let absent: Vec<TerminalRef> = document
+    let absent: Vec<ShardResource> = document
         .resources
         .iter()
         .filter(|entry| {
             entry.kind == kind && !present.contains(&entry.resource.terminal_id.as_str())
         })
-        .map(|entry| entry.resource.clone())
+        .cloned()
         .collect();
-    for resource in absent {
-        if document.forget(&resource).is_err() {
-            // `forget` refuses exactly one case — a live resource — and the safe
-            // answer for it is the unprovable state, never a silent drop.
-            let _ = document.mark_ownership_unknown(&resource);
+    for entry in absent {
+        if document.forget(&entry.resource).is_ok() {
+            continue;
+        }
+        // `forget` refuses exactly the records that may still hold a child, and
+        // the safe answer for them is the unprovable state, never a silent drop.
+        document.mark_ownership_unknown(&entry.resource)?;
+        if child_is_gone(&entry, identity) {
+            document.resolve_gone(&entry.resource)?;
         }
     }
+    Ok(())
+}
+
+/// Whether the OS proves the child this entry recorded is no longer running.
+/// An entry that never recorded a child proves nothing.
+fn child_is_gone(entry: &ShardResource, identity: &dyn IdentityAuthority) -> bool {
+    entry
+        .process
+        .as_ref()
+        .is_some_and(|child| identity.observe(child).is_definitely_gone())
 }
 
 /// Plan the adoption of the legacy whole-snapshot stores.

@@ -49,7 +49,10 @@ pub enum ResourceState {
     /// one.
     Exited { status: Option<i32> },
     /// Ownership cannot be proved. Nothing is spawned, signalled, or released
-    /// for this record.
+    /// for this record, and its owner never forgets it: the entry is what keeps
+    /// its capacity claim accounted for. It leaves this state only when an OS
+    /// observation proves its recorded child gone
+    /// ([`ShardDocument::resolve_gone`]).
     OwnershipUnknown,
 }
 
@@ -341,6 +344,32 @@ impl ShardDocument {
             ResourceState::Running | ResourceState::Reserved => {}
             _ => return Err(ResourceError::WrongState),
         }
+        self.exit(resource, status)
+    }
+
+    /// Commit the exit of a fenced record whose recorded child an OS observation
+    /// proved gone, and publish it exactly once.
+    ///
+    /// This is the only way an [`ResourceState::OwnershipUnknown`] record leaves
+    /// its owner's shard, and the caller's proof is the whole precondition: the
+    /// owner's own record changing state is *not* one, because an operator can
+    /// supersede an unprovable record without anyone having observed its child.
+    /// The exit carries no status — nobody waited for this child.
+    ///
+    /// # Errors
+    /// Returns [`ResourceError::UnknownResource`], or
+    /// [`ResourceError::WrongState`] for a record that is not fenced.
+    pub fn resolve_gone(&mut self, resource: &TerminalRef) -> Result<(), ResourceError> {
+        if self.resource_mut(resource)?.state != ResourceState::OwnershipUnknown {
+            return Err(ResourceError::WrongState);
+        }
+        self.exit(resource, None)
+    }
+
+    /// The one transition into `Exited`: the state, the in-flight commands
+    /// addressed to the child, and the published event move together.
+    fn exit(&mut self, resource: &TerminalRef, status: Option<i32>) -> Result<(), ResourceError> {
+        let entry = self.resource_mut(resource)?;
         entry.state = ResourceState::Exited { status };
         entry.revision += 1;
         self.in_flight
@@ -379,13 +408,16 @@ impl ShardDocument {
     ///
     /// # Errors
     /// Returns [`ResourceError::WrongState`] when the resource still holds a
-    /// child: a live record is never forgotten, because forgetting it would hide
-    /// a child nothing would ever reap.
+    /// child, or may: a live record is never forgotten, because forgetting it
+    /// would hide a child nothing would reap, and neither is a record whose
+    /// ownership is unknown. Such a record is exactly a child nobody proved
+    /// gone, and its entry is all that stops its capacity claim from reading as
+    /// one no shard explains — which is released as soon as its owner is gone.
     pub fn forget(&mut self, resource: &TerminalRef) -> Result<(), ResourceError> {
         let Some(entry) = self.resource(resource) else {
             return Ok(());
         };
-        if entry.state.is_live() {
+        if entry.state.is_live() || entry.state == ResourceState::OwnershipUnknown {
             return Err(ResourceError::WrongState);
         }
         self.resources
