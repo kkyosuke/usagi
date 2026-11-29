@@ -1624,10 +1624,8 @@ package manager が cache へ置く空の `.git` file、Agent が作った clone
 teardown の失敗である。tree の外の repository が session tree の中へ作った管理対象外の linked worktree は、
 撤去を拒否された場合に限り、その repository 側へ登録が残る。
 
-git が repository を解決できない場合を終端状態として扱う副作用として、workspace root が repository でない
-mirror 構成では、nested repository に作られた `usagi/<name>` branch が削除されないまま teardown が成功する。
-teardown が branch を削除するのは `DeletePlan` が持つ workspace root に対してだけだからである。以前は同じ形が
-「session を永久に削除できない」失敗として現れていた。
+workspace root が repository でない mirror 構成では、teardown は workspace root の下にある nested repository を
+列挙し、worktree の登録回収と `usagi/<name>` branch の削除を repository ごとに行う。
 
 ## terminal ownership
 

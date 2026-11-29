@@ -109,6 +109,9 @@ fn init_repository(repository: &Path) {
         vec!["init", "-q", "-b", "main"],
         vec!["config", "user.name", "Nested"],
         vec!["config", "user.email", "nested@example.com"],
+        // A developer's global signing setup must not decide whether the
+        // fixture commit can be made.
+        vec!["config", "commit.gpgsign", "false"],
         vec!["commit", "-q", "--allow-empty", "-m", "root"],
     ] {
         git_ok(repository, &args);
