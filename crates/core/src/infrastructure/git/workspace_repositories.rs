@@ -1,0 +1,250 @@
+//! Enumerates the Git repositories that make up one workspace.
+//!
+//! A workspace root is usually a repository itself. A mirror (Multi-Repo)
+//! workspace is a plain directory that contains repositories instead, and every
+//! session Git effect then happens once per contained repository. Session
+//! create, session teardown and `usagi clean` all have to agree on which
+//! repositories those are, so the walk lives here and nowhere else: a
+//! repository that teardown visits but cleanup does not is exactly how a
+//! `usagi/<name>` branch leaks for good.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use crate::domain::workspace_layout::STATE_DIR;
+
+/// Lists the repositories of `workspace_root` as paths relative to it.
+///
+/// A workspace that is itself a repository yields the single empty path. A
+/// mirror workspace yields each contained repository, in a stable order; the
+/// walk does not descend into a repository once found, and it skips `.git`,
+/// usagi's own state directory and linked worktrees. A directory that holds no
+/// repository at all also yields the single empty path, so callers address the
+/// root and let Git report that it is not a repository.
+///
+/// # Errors
+///
+/// Returns an error when a directory entry cannot be read.
+pub fn workspace_repositories(workspace_root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if is_repo_root(workspace_root) {
+        return Ok(vec![PathBuf::new()]);
+    }
+    let mut repositories = Vec::new();
+    collect(workspace_root, Path::new(""), &mut repositories)?;
+    if repositories.is_empty() {
+        repositories.push(PathBuf::new());
+    }
+    Ok(repositories)
+}
+
+/// Joins a path returned by [`workspace_repositories`] onto its base.
+///
+/// The empty relative path names the base itself; `Path::join` would instead
+/// append a trailing separator, which no longer compares equal to the base.
+#[must_use]
+pub fn join_repository(base: &Path, relative: &Path) -> PathBuf {
+    if relative.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(relative)
+    }
+}
+
+/// Whether `path` is the top of a repository or of a linked worktree.
+#[must_use]
+pub fn is_repo_root(path: &Path) -> bool {
+    path.join(".git").exists()
+}
+
+/// Whether a directory entry is never mirrored into a session tree.
+#[must_use]
+pub fn is_unmirrored_entry(name: &OsStr) -> bool {
+    name == OsStr::new(".git") || name == OsStr::new(STATE_DIR)
+}
+
+/// Whether `path` is a linked worktree whose `.git` file, administrative
+/// directory and backlink all agree.
+///
+/// Anything less — an empty `.git` file, a pointer without `gitdir:`, a pointer
+/// that no repository registers — is not a worktree Git can operate on, and is
+/// treated as ordinary content.
+#[must_use]
+pub fn is_linked_worktree(path: &Path) -> bool {
+    let marker = path.join(".git");
+    let Ok(marker_canonical) = marker.canonicalize() else {
+        return false;
+    };
+    let Some(git_dir) = read_linked_git_pointer(&marker, Some("gitdir:"), path) else {
+        return false;
+    };
+    let Some(common_dir) = read_linked_git_pointer(&git_dir.join("commondir"), None, &git_dir)
+    else {
+        return false;
+    };
+    if git_dir.parent() != common_dir.join("worktrees").canonicalize().ok().as_deref() {
+        return false;
+    }
+    read_linked_git_pointer(&git_dir.join("gitdir"), None, &git_dir)
+        .is_some_and(|backlink| backlink == marker_canonical)
+}
+
+fn collect(
+    directory: &Path,
+    relative_prefix: &Path,
+    repositories: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Ok(());
+    };
+    let mut entries = entries.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry.file_name();
+        if is_unmirrored_entry(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if !entry.file_type()?.is_dir() || is_linked_worktree(&path) {
+            continue;
+        }
+        let relative = relative_prefix.join(&name);
+        if is_repo_root(&path) {
+            repositories.push(relative);
+        } else {
+            collect(&path, &relative, repositories)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_linked_git_pointer(
+    path: &Path,
+    prefix: Option<&str>,
+    relative_to: &Path,
+) -> Option<PathBuf> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > 16 * 1024 {
+        return None;
+    }
+    let contents = std::fs::read_to_string(path).ok()?;
+    let trimmed = contents.trim();
+    let target = match prefix {
+        Some(prefix) => trimmed.strip_prefix(prefix)?.trim(),
+        None => trimmed,
+    };
+    if target.is_empty() {
+        return None;
+    }
+    relative_to.join(target).canonicalize().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_worktree_marker_must_be_a_valid_non_symlink_gitdir_pointer_with_backlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let common = temp.path().join("repo/.git");
+        let git_dir = common.join("worktrees/work");
+        let worktree = temp.path().join("repo/.usagi/sessions/work");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        assert!(!is_linked_worktree(&worktree));
+
+        let marker = worktree.join(".git");
+        std::fs::create_dir(&marker).unwrap();
+        assert!(!is_linked_worktree(&worktree));
+        std::fs::remove_dir(&marker).unwrap();
+
+        std::fs::write(&marker, "not-a-gitdir\n").unwrap();
+        assert!(!is_linked_worktree(&worktree));
+
+        std::fs::write(&marker, "gitdir:   \n").unwrap();
+        assert!(!is_linked_worktree(&worktree));
+
+        std::fs::write(&marker, vec![b'a'; 16 * 1024 + 1]).unwrap();
+        assert!(!is_linked_worktree(&worktree));
+        std::fs::remove_file(&marker).unwrap();
+
+        let target = temp.path().join("real-marker");
+        std::fs::write(&target, format!("gitdir: {}\n", git_dir.display())).unwrap();
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        assert!(!is_linked_worktree(&worktree));
+        std::fs::remove_file(&marker).unwrap();
+
+        std::fs::write(&marker, format!("gitdir: {}\n", git_dir.display())).unwrap();
+        assert!(!is_linked_worktree(&worktree));
+
+        std::fs::write(git_dir.join("commondir"), "..\n").unwrap();
+        assert!(!is_linked_worktree(&worktree));
+
+        std::fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+        assert!(!is_linked_worktree(&worktree));
+
+        std::fs::write(git_dir.join("gitdir"), format!("{}\n", target.display())).unwrap();
+        assert!(!is_linked_worktree(&worktree));
+
+        std::fs::write(git_dir.join("gitdir"), format!("{}\n", marker.display())).unwrap();
+        assert!(is_linked_worktree(&worktree));
+    }
+
+    #[test]
+    fn workspace_repositories_enumerates_single_multi_and_non_git_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let single = temp.path().join("single");
+        std::fs::create_dir_all(single.join(".git")).unwrap();
+        assert_eq!(
+            workspace_repositories(&single).unwrap(),
+            vec![PathBuf::new()]
+        );
+
+        let non_git = temp.path().join("non-git");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert_eq!(
+            workspace_repositories(&non_git).unwrap(),
+            vec![PathBuf::new()]
+        );
+        assert_eq!(
+            workspace_repositories(&temp.path().join("missing")).unwrap(),
+            vec![PathBuf::new()]
+        );
+
+        let multi = temp.path().join("multi");
+        std::fs::create_dir_all(multi.join(".usagi/sessions/ignored/.git")).unwrap();
+        std::fs::create_dir_all(multi.join("group/repo-a/.git")).unwrap();
+        std::fs::create_dir_all(multi.join("repo-b/.git")).unwrap();
+        let linked = multi.join("linked");
+        let linked_git_dir = multi.join("repo-b/.git/worktrees/linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(&linked_git_dir).unwrap();
+        let linked_marker = linked.join(".git");
+        std::fs::write(
+            &linked_marker,
+            format!("gitdir: {}\n", linked_git_dir.display()),
+        )
+        .unwrap();
+        std::fs::write(linked_git_dir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            linked_git_dir.join("gitdir"),
+            format!("{}\n", linked_marker.display()),
+        )
+        .unwrap();
+        std::fs::write(multi.join("note.txt"), "text").unwrap();
+        assert_eq!(
+            workspace_repositories(&multi).unwrap(),
+            vec![PathBuf::from("group/repo-a"), PathBuf::from("repo-b")]
+        );
+    }
+
+    #[test]
+    fn the_empty_relative_path_names_the_base_itself() {
+        let base = Path::new("/workspace");
+        assert_eq!(join_repository(base, Path::new("")), base);
+        assert_eq!(
+            join_repository(base, Path::new("group/repo")),
+            Path::new("/workspace/group/repo")
+        );
+    }
+}

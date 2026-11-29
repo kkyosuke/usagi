@@ -69,6 +69,10 @@ Git resource の workspace fence を取得できる場合は CLI が直接削除
 その daemon へ選択済みの resource だけを依頼する。daemon の停止やロックの無視は行わない。
 接続先が対象を限定する cleanup に対応していなければ、読み取り確認の段階で拒否して daemon の更新・再起動を案内する。
 
+workspace root が Git repository でない mirror 構成では、配下の nested repository ごとに worktree 登録と
+`usagi/<name>` branch を照合し、候補の行に repository の path を表示する。対象 repository の決め方は
+[orphan Git resource の棚卸し](05-daemon.md#orphan-git-resource-の棚卸し)が正本である。
+
 削除対象外の worktree で checkout されている branch は候補に含めない。これには別の場所にある session の
 submodule worktree も含まれる。対象 worktree と branch はこの順に処理し、worktree が残っていれば Git が branch
 削除を拒否する。daemon は削除直前にも lifecycle を再照合し、登録中 session を保護する。

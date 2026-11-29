@@ -100,7 +100,12 @@ pub struct ObservedProcess {
 /// Git resources observed for one repository root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryInventory {
+    /// The repository the observations were taken in.
     pub root: PathBuf,
+    /// The workspace whose lifecycle document owns this repository's sessions.
+    /// It equals `root` for an ordinary workspace. A mirror workspace is not a
+    /// repository itself, and each repository it contains is observed under it.
+    pub workspace: PathBuf,
     pub worktrees: Vec<ObservedWorktree>,
     pub branches: Vec<ObservedBranch>,
 }
@@ -119,8 +124,19 @@ pub struct CleanInventory {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CleanTarget {
-    Worktree { path: PathBuf },
-    Branch { name: String },
+    Worktree {
+        path: PathBuf,
+    },
+    Branch {
+        name: String,
+        /// The repository holding the branch, when it is not the workspace root.
+        /// A mirror workspace gives every contained repository the same
+        /// `usagi/<name>` branch, so the name alone selects several resources.
+        /// It is omitted for an ordinary workspace, which keeps that request
+        /// byte-identical to the one older daemons already accept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repository: Option<PathBuf>,
+    },
 }
 
 impl CleanTarget {
@@ -130,7 +146,12 @@ impl CleanTarget {
             (Self::Worktree { path }, CleanCandidate::Worktree { path: found, .. }) => {
                 path == found
             }
-            (Self::Branch { name }, CleanCandidate::Branch { name: found, .. }) => name == found,
+            (
+                Self::Branch { name, repository },
+                CleanCandidate::Branch {
+                    name: found, root, ..
+                },
+            ) => name == found && repository.as_ref().is_none_or(|selected| selected == root),
             _ => false,
         }
     }
@@ -148,12 +169,18 @@ pub enum CleanCandidate {
         dir: PathBuf,
     },
     Worktree {
+        /// The repository that registers the worktree.
         root: PathBuf,
+        /// The workspace whose lifecycle proves the worktree unlinked.
+        workspace: PathBuf,
         path: PathBuf,
         requires_force: bool,
     },
     Branch {
+        /// The repository that holds the branch.
         root: PathBuf,
+        /// The workspace whose lifecycle proves the branch unlinked.
+        workspace: PathBuf,
         name: String,
         requires_force: bool,
     },
@@ -185,6 +212,74 @@ impl CleanCandidate {
             Self::Workspace { .. } | Self::Data { .. } | Self::Capacity { .. } => false,
         }
     }
+
+    /// The session a Git candidate was left behind by, which is the name its
+    /// removal re-checks against the lifecycle document.
+    #[must_use]
+    pub fn session_name(&self) -> Option<&str> {
+        match self {
+            Self::Worktree {
+                root,
+                workspace,
+                path,
+                ..
+            } => managed_session_name(workspace, root, path),
+            Self::Branch { name, .. } => name.strip_prefix("usagi/"),
+            _ => None,
+        }
+    }
+
+    /// The exact selector that names this Git candidate to the daemon owning
+    /// its workspace.
+    #[must_use]
+    pub fn target(&self) -> Option<CleanTarget> {
+        match self {
+            Self::Worktree { path, .. } => Some(CleanTarget::Worktree { path: path.clone() }),
+            Self::Branch {
+                root,
+                workspace,
+                name,
+                ..
+            } => Some(CleanTarget::Branch {
+                name: name.clone(),
+                repository: (root != workspace).then(|| root.clone()),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether removing this worktree removes the session tree itself, and with
+    /// it the session's artifacts. A worktree nested in a mirrored session tree
+    /// is only one part of that tree; the artifacts beside it stay in place.
+    #[must_use]
+    pub fn removes_session_tree(&self) -> bool {
+        matches!(self, Self::Worktree { root, workspace, .. } if root == workspace)
+    }
+}
+
+/// The session whose tree holds `path` as its checkout of `repository`.
+///
+/// A session tree mirrors its workspace, so the checkout of the repository at
+/// `<workspace>/<relative>` belongs at `<workspace>/.usagi/sessions/<name>/<relative>`.
+/// For an ordinary workspace the relative part is empty and the checkout is the
+/// session tree itself. Any other location is not usagi's to manage.
+#[must_use]
+pub fn managed_session_name<'a>(
+    workspace: &Path,
+    repository: &Path,
+    path: &'a Path,
+) -> Option<&'a str> {
+    let relative = repository.strip_prefix(workspace).ok()?;
+    let inside = path
+        .strip_prefix(workspace.join(STATE_DIR).join(SESSIONS_DIR))
+        .ok()?;
+    let mut components = inside.components();
+    let std::path::Component::Normal(name) = components.next()? else {
+        return None;
+    };
+    (components.as_path() == relative)
+        .then(|| name.to_str())
+        .flatten()
 }
 
 /// Build a stable cleanup plan from observations.
@@ -266,7 +361,7 @@ pub fn plan(inventory: &CleanInventory) -> Vec<CleanCandidate> {
     let mut repositories = inventory.repositories.iter().collect::<Vec<_>>();
     repositories.sort_by(|left, right| left.root.cmp(&right.root));
     for repository in repositories {
-        let Some(sessions) = lifecycle.get(&repository.root) else {
+        let Some(sessions) = lifecycle.get(&repository.workspace) else {
             continue;
         };
         // An empty session list is absence of evidence, not evidence of absence.
@@ -278,16 +373,16 @@ pub fn plan(inventory: &CleanInventory) -> Vec<CleanCandidate> {
         // still authorises removal, because a workspace whose sessions really
         // are all gone can leak worktrees, but only as a deliberate act.
         let unproven = sessions.is_empty();
-        let expected_parent = repository.root.join(STATE_DIR).join(SESSIONS_DIR);
         let mut worktrees = repository.worktrees.iter().collect::<Vec<_>>();
         worktrees.sort_by(|left, right| left.path.cmp(&right.path));
         for worktree in worktrees {
-            let Some(name) = managed_worktree_name(&expected_parent, worktree) else {
+            let Some(name) = managed_worktree_name(repository, worktree) else {
                 continue;
             };
             if !sessions.contains(name) {
                 candidates.push(CleanCandidate::Worktree {
                     root: repository.root.clone(),
+                    workspace: repository.workspace.clone(),
                     path: worktree.path.clone(),
                     requires_force: worktree.dirty || unproven,
                 });
@@ -333,6 +428,7 @@ fn branch_candidate(
     }
     Some(CleanCandidate::Branch {
         root: repository.root.clone(),
+        workspace: repository.workspace.clone(),
         name: branch.name.clone(),
         requires_force,
     })
@@ -354,13 +450,10 @@ fn residue(process: &ObservedProcess) -> bool {
 }
 
 fn managed_worktree_name<'a>(
-    expected_parent: &Path,
+    repository: &RepositoryInventory,
     worktree: &'a ObservedWorktree,
 ) -> Option<&'a str> {
-    if worktree.path.parent()? != expected_parent {
-        return None;
-    }
-    let name = worktree.path.file_name()?.to_str()?;
+    let name = managed_session_name(&repository.workspace, &repository.root, &worktree.path)?;
     match worktree.branch.as_deref() {
         Some(branch) if branch == format!("usagi/{name}") => Some(name),
         // A detached worktree at the exact managed path is still owned by the
@@ -375,7 +468,7 @@ fn managed_worktree_name<'a>(
 mod tests {
     use super::CleanTarget;
     use super::*;
-    use crate::infrastructure::git::observe_repository;
+    use crate::infrastructure::git::observe_workspace;
     use crate::infrastructure::git::testkit::{FakeGitRunner, fail, ok};
     use crate::infrastructure::git::{GitOutput, GitRunner};
     use std::cell::Cell;
@@ -434,9 +527,10 @@ mod tests {
         ]);
 
         assert_eq!(
-            observe_repository(&git, Path::new("/repo")).unwrap(),
-            Some(RepositoryInventory {
+            observe_workspace(&git, Path::new("/repo")).unwrap(),
+            vec![RepositoryInventory {
                 root: "/repo".into(),
+                workspace: "/repo".into(),
                 worktrees: vec![
                     ObservedWorktree {
                         path: "/repo".into(),
@@ -469,7 +563,7 @@ mod tests {
                         merged: false,
                     },
                 ],
-            })
+            }]
         );
         assert_eq!(
             git.calls.borrow().as_slice(),
@@ -489,16 +583,74 @@ mod tests {
         );
     }
 
+    /// The workspace root holds no repository of its own, so the observation
+    /// walks the repositories below it, exactly as session teardown does.
+    #[test]
+    fn a_mirror_workspace_is_observed_one_nested_repository_at_a_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        std::fs::create_dir_all(workspace.join("alpha/.git")).unwrap();
+        std::fs::create_dir_all(workspace.join("group/beta/.git")).unwrap();
+        let alpha = workspace.join("alpha");
+        let session = workspace.join(".usagi/sessions/stale");
+        let git = FakeGitRunner::new(vec![
+            ok("true\n"),
+            ok(&format!(
+                "worktree {}\nHEAD root\nbranch refs/heads/main\n\
+                 \nworktree {}\nHEAD stale\nbranch refs/heads/usagi/stale\n\
+                 \nworktree {}\nHEAD other\nbranch refs/heads/usagi/other\n",
+                alpha.display(),
+                session.join("alpha").display(),
+                session.display(),
+            )),
+            ok(""),
+            ok("usagi/stale\n"),
+            ok(""),
+            fail("not a repository"),
+        ]);
+
+        assert_eq!(
+            observe_workspace(&git, workspace).unwrap(),
+            vec![RepositoryInventory {
+                root: alpha.clone(),
+                workspace: workspace.to_path_buf(),
+                worktrees: vec![
+                    ObservedWorktree {
+                        path: alpha,
+                        dirty: true,
+                        branch: Some("main".into()),
+                    },
+                    ObservedWorktree {
+                        path: session.join("alpha"),
+                        dirty: false,
+                        branch: Some("usagi/stale".into()),
+                    },
+                    // The session tree itself is not this repository's checkout.
+                    ObservedWorktree {
+                        path: session,
+                        dirty: true,
+                        branch: Some("usagi/other".into()),
+                    },
+                ],
+                branches: vec![ObservedBranch {
+                    name: "usagi/stale".into(),
+                    merged: true,
+                }],
+            }]
+        );
+        assert_eq!(git.calls.borrow().len(), 6);
+    }
+
     #[test]
     fn repository_observation_fails_closed_when_git_evidence_is_missing() {
         let outside = FakeGitRunner::new(vec![fail("not a repository")]);
         assert_eq!(
-            observe_repository(&outside, Path::new("/repo")).unwrap(),
-            None
+            observe_workspace(&outside, Path::new("/repo")).unwrap(),
+            Vec::new()
         );
 
         let worktrees_unavailable = FakeGitRunner::new(vec![ok("true"), fail("broken worktrees")]);
-        assert!(observe_repository(&worktrees_unavailable, Path::new("/repo")).is_err());
+        assert!(observe_workspace(&worktrees_unavailable, Path::new("/repo")).is_err());
 
         let branches_unavailable = FakeGitRunner::new(vec![
             ok("true"),
@@ -506,7 +658,7 @@ mod tests {
             fail("broken refs"),
         ]);
         assert!(
-            observe_repository(&branches_unavailable, Path::new("/repo"))
+            observe_workspace(&branches_unavailable, Path::new("/repo"))
                 .unwrap_err()
                 .to_string()
                 .contains("broken refs")
@@ -516,7 +668,7 @@ mod tests {
             calls: Cell::new(0),
         };
         assert!(
-            observe_repository(&branch_transport, Path::new("/repo"))
+            observe_workspace(&branch_transport, Path::new("/repo"))
                 .unwrap_err()
                 .to_string()
                 .contains("branch inventory transport failed")
@@ -673,6 +825,7 @@ mod tests {
             }],
             repositories: vec![RepositoryInventory {
                 root: "/a".into(),
+                workspace: "/a".into(),
                 worktrees: vec![ObservedWorktree {
                     path: "/a/.usagi/sessions/live".into(),
                     branch: Some("usagi/live".into()),
@@ -690,11 +843,13 @@ mod tests {
             vec![
                 CleanCandidate::Worktree {
                     root: "/a".into(),
+                    workspace: "/a".into(),
                     path: "/a/.usagi/sessions/live".into(),
                     requires_force: true,
                 },
                 CleanCandidate::Branch {
                     root: "/a".into(),
+                    workspace: "/a".into(),
                     name: "usagi/live".into(),
                     requires_force: true,
                 },
@@ -734,6 +889,7 @@ mod tests {
             ],
             repositories: vec![RepositoryInventory {
                 root: "/a".into(),
+                workspace: "/a".into(),
                 worktrees: vec![
                     ObservedWorktree {
                         path: "/a/.usagi/sessions/stale".into(),
@@ -777,11 +933,13 @@ mod tests {
                 },
                 CleanCandidate::Worktree {
                     root: "/a".into(),
+                    workspace: "/a".into(),
                     path: "/a/.usagi/sessions/stale".into(),
                     requires_force: true
                 },
                 CleanCandidate::Branch {
                     root: "/a".into(),
+                    workspace: "/a".into(),
                     name: "usagi/stale".into(),
                     requires_force: true
                 },
@@ -802,6 +960,7 @@ mod tests {
             }],
             repositories: vec![RepositoryInventory {
                 root: "/repo".into(),
+                workspace: "/repo".into(),
                 worktrees: vec![ObservedWorktree {
                     path: "/repo/.usagi/sessions/x".into(),
                     branch: Some("usagi/x".into()),
@@ -830,6 +989,7 @@ mod tests {
             }],
             repositories: vec![RepositoryInventory {
                 root: "/repo".into(),
+                workspace: "/repo".into(),
                 worktrees: vec![ObservedWorktree {
                     path: "/repo/.usagi/sessions/x".into(),
                     branch: Some("feature/x".into()),
@@ -846,6 +1006,7 @@ mod tests {
             plan(&inventory),
             vec![CleanCandidate::Branch {
                 root: "/repo".into(),
+                workspace: "/repo".into(),
                 name: "usagi/y".into(),
                 requires_force: true
             }]
@@ -863,6 +1024,7 @@ mod tests {
             }],
             repositories: vec![RepositoryInventory {
                 root: "/repo".into(),
+                workspace: "/repo".into(),
                 worktrees: vec![ObservedWorktree {
                     path: "/parent/.usagi/sessions/remove/submodule".into(),
                     branch: Some("usagi/remove".into()),
@@ -891,6 +1053,7 @@ mod tests {
         };
         let branch = CleanTarget::Branch {
             name: "usagi/remove".into(),
+            repository: None,
         };
         assert!(worktree.matches(&candidates[0]));
         assert!(!worktree.matches(&candidates[1]));
@@ -920,6 +1083,7 @@ mod tests {
             repositories: vec![
                 RepositoryInventory {
                     root: "/b".into(),
+                    workspace: "/b".into(),
                     worktrees: vec![ObservedWorktree {
                         path: "/b/.usagi/sessions/detached".into(),
                         branch: None,
@@ -929,6 +1093,7 @@ mod tests {
                 },
                 RepositoryInventory {
                     root: "/a".into(),
+                    workspace: "/a".into(),
                     worktrees: Vec::new(),
                     branches: Vec::new(),
                 },
@@ -940,6 +1105,7 @@ mod tests {
             plan(&inventory),
             vec![CleanCandidate::Worktree {
                 root: "/b".into(),
+                workspace: "/b".into(),
                 path: "/b/.usagi/sessions/detached".into(),
                 requires_force: true,
             }]
@@ -959,6 +1125,7 @@ mod tests {
         assert!(
             CleanCandidate::Worktree {
                 root: "/x".into(),
+                workspace: "/x".into(),
                 path: "/w".into(),
                 requires_force: true
             }
@@ -967,10 +1134,201 @@ mod tests {
         assert!(
             CleanCandidate::Branch {
                 root: "/x".into(),
+                workspace: "/x".into(),
                 name: "usagi/x".into(),
                 requires_force: true
             }
             .requires_force()
         );
+    }
+
+    /// A mirror workspace is not a repository; its sessions live in the
+    /// repositories it contains. Each of those is judged against the one
+    /// lifecycle document of the workspace, and a session's checkout of the
+    /// repository at `<relative>` is the one at `sessions/<name>/<relative>`.
+    fn mirror_inventory() -> CleanInventory {
+        let worktree = |path: &str, branch: &str, dirty| ObservedWorktree {
+            path: path.into(),
+            branch: Some(branch.into()),
+            dirty,
+        };
+        let branch = |name: &str, merged| ObservedBranch {
+            name: name.into(),
+            merged,
+        };
+        CleanInventory {
+            daemon_data: vec![DaemonWorkspaceData {
+                root: "/ws".into(),
+                dir: "/data/ws".into(),
+                root_exists: true,
+                sessions: Some(set(&["live"])),
+            }],
+            repositories: vec![
+                RepositoryInventory {
+                    root: "/ws/group/beta".into(),
+                    workspace: "/ws".into(),
+                    worktrees: vec![
+                        worktree("/ws/.usagi/sessions/live/group/beta", "usagi/live", false),
+                        worktree("/ws/.usagi/sessions/stale/group/beta", "usagi/stale", false),
+                        // The same session name under another repository's
+                        // relative path is not this repository's checkout.
+                        worktree("/ws/.usagi/sessions/moved/alpha", "usagi/moved", false),
+                    ],
+                    branches: vec![
+                        branch("usagi/leaked", false),
+                        branch("usagi/live", true),
+                        branch("usagi/moved", true),
+                        branch("usagi/stale", true),
+                    ],
+                },
+                RepositoryInventory {
+                    root: "/ws/alpha".into(),
+                    workspace: "/ws".into(),
+                    worktrees: Vec::new(),
+                    branches: vec![branch("usagi/leaked", true), branch("usagi/live", true)],
+                },
+            ],
+            ..CleanInventory::default()
+        }
+    }
+
+    #[test]
+    fn nested_repositories_are_planned_against_their_workspace_lifecycle() {
+        let candidates = plan(&mirror_inventory());
+        assert_eq!(
+            candidates,
+            vec![
+                CleanCandidate::Branch {
+                    root: "/ws/alpha".into(),
+                    workspace: "/ws".into(),
+                    name: "usagi/leaked".into(),
+                    requires_force: false,
+                },
+                CleanCandidate::Worktree {
+                    root: "/ws/group/beta".into(),
+                    workspace: "/ws".into(),
+                    path: "/ws/.usagi/sessions/stale/group/beta".into(),
+                    requires_force: false,
+                },
+                CleanCandidate::Branch {
+                    root: "/ws/group/beta".into(),
+                    workspace: "/ws".into(),
+                    name: "usagi/leaked".into(),
+                    requires_force: true,
+                },
+                CleanCandidate::Branch {
+                    root: "/ws/group/beta".into(),
+                    workspace: "/ws".into(),
+                    name: "usagi/stale".into(),
+                    requires_force: false,
+                },
+            ]
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(CleanCandidate::session_name)
+                .collect::<Vec<_>>(),
+            [Some("leaked"), Some("stale"), Some("leaked"), Some("stale")]
+        );
+        assert!(candidates.iter().all(|item| !item.removes_session_tree()));
+    }
+
+    /// The branch name alone selects every repository that holds it; the
+    /// repository narrows it to one, and a worktree is selected by its path.
+    #[test]
+    fn a_nested_branch_is_selected_together_with_its_repository() {
+        let candidates = plan(&mirror_inventory());
+        let by_name = CleanTarget::Branch {
+            name: "usagi/leaked".into(),
+            repository: None,
+        };
+        assert!(by_name.matches(&candidates[0]) && by_name.matches(&candidates[2]));
+        let targets = candidates
+            .iter()
+            .map(|candidate| candidate.target().unwrap())
+            .collect::<Vec<_>>();
+        for (index, target) in targets.iter().enumerate() {
+            assert_eq!(
+                candidates
+                    .iter()
+                    .map(|candidate| target.matches(candidate))
+                    .collect::<Vec<_>>(),
+                (0..candidates.len())
+                    .map(|other| other == index)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(&targets[0]).unwrap(),
+            serde_json::json!({
+                "kind": "branch",
+                "name": "usagi/leaked",
+                "repository": "/ws/alpha",
+            })
+        );
+    }
+
+    /// An ordinary workspace keeps the wire selector and the artifact handling
+    /// it always had: the branch is named without a repository, and the
+    /// worktree is the session tree.
+    #[test]
+    fn a_single_repository_workspace_keeps_its_selectors_and_session_tree() {
+        let worktree = CleanCandidate::Worktree {
+            root: "/repo".into(),
+            workspace: "/repo".into(),
+            path: "/repo/.usagi/sessions/x".into(),
+            requires_force: false,
+        };
+        let branch = CleanCandidate::Branch {
+            root: "/repo".into(),
+            workspace: "/repo".into(),
+            name: "usagi/x".into(),
+            requires_force: false,
+        };
+        let workspace = CleanCandidate::Workspace { path: "/x".into() };
+        assert!(worktree.removes_session_tree());
+        assert!(!branch.removes_session_tree());
+        assert_eq!(worktree.session_name(), Some("x"));
+        assert_eq!(branch.session_name(), Some("x"));
+        assert_eq!(workspace.session_name(), None);
+        assert_eq!(workspace.target(), None);
+        assert_eq!(
+            serde_json::to_value(branch.target().unwrap()).unwrap(),
+            serde_json::json!({"kind": "branch", "name": "usagi/x"})
+        );
+        assert_eq!(
+            serde_json::from_value::<CleanTarget>(
+                serde_json::json!({"kind": "branch", "name": "usagi/x"})
+            )
+            .unwrap(),
+            branch.target().unwrap()
+        );
+    }
+
+    #[test]
+    fn only_a_checkout_at_the_mirrored_location_names_a_session() {
+        let name = |repository: &str, path: &'static str| {
+            managed_session_name(Path::new("/ws"), Path::new(repository), Path::new(path))
+        };
+        assert_eq!(name("/ws", "/ws/.usagi/sessions/x"), Some("x"));
+        assert_eq!(name("/ws/a/b", "/ws/.usagi/sessions/x/a/b"), Some("x"));
+        assert_eq!(name("/ws/a/b", "/ws/.usagi/sessions/x/a"), None);
+        assert_eq!(name("/ws/a", "/ws/.usagi/sessions/x"), None);
+        assert_eq!(name("/ws", "/ws/.usagi/sessions/x/a"), None);
+        assert_eq!(name("/ws", "/ws/.usagi/sessions"), None);
+        assert_eq!(name("/ws", "/ws/.usagi/sessions/../x"), None);
+        assert_eq!(name("/ws", "/elsewhere/x"), None);
+        assert_eq!(name("/other/repo", "/ws/.usagi/sessions/x"), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let invalid =
+                Path::new("/ws/.usagi/sessions").join(std::ffi::OsStr::from_bytes(&[0xff]));
+            assert_eq!(
+                managed_session_name(Path::new("/ws"), Path::new("/ws"), &invalid),
+                None
+            );
+        }
     }
 }

@@ -1630,6 +1630,7 @@ package manager が cache へ置く空の `.git` file、Agent が作った clone
 
 workspace root が repository でない mirror 構成では、teardown は workspace root の下にある nested repository を
 列挙し、worktree の登録回収（lock された登録の force 回収を含む）と `usagi/<name>` branch の削除を repository ごとに行う。
+この列挙は session create の mirror と [orphan Git resource の棚卸し](#orphan-git-resource-の棚卸し)が共有する。
 
 ## terminal ownership
 
@@ -2974,7 +2975,28 @@ outbox を経由して exactly-once に解放する契約を維持する。回�
 active daemon は 5 分ごとに保持中 workspace の orphan Git resource を再棚卸しし、merged branch と clean
 worktree だけを自動回収する。同じ周期で [idle Agent の自動 sleep](#idle-agent-の自動-sleep) も実行する。draining generation はこの effect を実行しない。dirty worktree、未マージ branch、
 failed Agent reservation など force を要する候補は自動回収せず、`usagi clean --apply --force` の明示を必要とする。
-保持中 workspace が Git repository でない場合は Git inventory を空として扱い、この周期処理自体は成功させる。Git worktree / branch
+
+### orphan Git resource の棚卸し
+
+orphan Git resource の棚卸しは、この周期処理と `usagi clean` が共有する。対象 repository は
+[session teardown](#teardown-が終端状態とみなす形) と同じ列挙で決める。
+
+| workspace root | 棚卸しする repository | session `<name>` の checkout とみなす path |
+|---|---|---|
+| Git repository である | workspace root | `.usagi/sessions/<name>` |
+| Git repository でなく、配下に repository を持つ（mirror 構成） | 配下の各 nested repository | `.usagi/sessions/<name>/<workspace root からの相対 path>` |
+| Git repository でなく、配下にも repository が無い | workspace root（Git の作業ツリー外であれば棚卸ししない） | `.usagi/sessions/<name>` |
+
+mirror 構成では、lifecycle に無い session の `usagi/<name>` branch と worktree 登録を nested repository ごとに
+候補にする。これにより、teardown が branch を回収しなかった時期の session や、途中で失敗した teardown が nested
+repository に残した branch を回収する。lifecycle は workspace 単位の 1 つであり、登録中 session の branch と
+worktree はどの nested repository でも候補にしない。merged の判定はその nested repository の `HEAD` に対して行う。
+候補は repository の path とともに報告する。
+
+nested repository の worktree は mirror した session tree の一部であり、その除去は session tree の artifact を
+削除しない。そのため artifact の archive は、worktree が session tree そのものである場合だけ行う。
+
+Git の作業ツリー外にあり repository を 1 つも持たない workspace は Git inventory を空として扱い、周期処理自体は成功させる。Git worktree / branch
 候補は作らない一方、Git に依存しない durable reservation の検査を妨げない。
 
 ### child identity
