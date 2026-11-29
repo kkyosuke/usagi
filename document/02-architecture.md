@@ -1031,7 +1031,8 @@ Claude の live な起動経路は、常に次の 3 層を同時に配線する�
   `args: [...]` を分けた exec form であり、Claude は shell を介さず hook process を直接 spawn する。
   `PreToolUse` の phase 報告とライフサイクル event
   （`SessionStart` / `UserPromptSubmit` / `PermissionRequest` / `Notification` / `Stop` / `SessionEnd`）→ `usagi agent-phase <phase>`
-  と `guard-workspace` は両 mode に配線する。root の guard は file write と unsafe shell/Git を deny し、OS sandbox
+  と `guard-workspace` は両 mode に配線する。`Notification` は利用者の応答を待つ type だけを matcher で選ぶ
+  （正本は [5. daemon#Agent phase の投影](05-daemon.md#agent-phase-の投影)）。root の guard は file write と unsafe shell/Git を deny し、OS sandbox
   も checkout と Git common dir の書き込みを拒否する。`SessionStart` の同じ phase hook は payload の
   current provider session ID も phase と一緒に報告する。
 - **Codex inline hooks**: daemon が `features.hooks = true` と lifecycle hook のinline TOMLを起動引数へ渡す。

@@ -174,6 +174,14 @@ impl<P: ClaudeProvisioner> AgentAdapter for ClaudeAdapter<P> {
     }
 }
 
+/// `Notification` hook の matcher。利用者の応答を待っている notification type だけを選ぶ。
+///
+/// Claude Code は matcher を notification type に対する `|` 区切りの完全一致として評価する。
+/// 権限確認（`permission_prompt`）と MCP elicitation（`elicitation_dialog` /
+/// `elicitation_url_dialog`）だけが `waiting` を意味し、それ以外の type は phase を変えない。
+pub const WAITING_NOTIFICATION_MATCHER: &str =
+    "permission_prompt|elicitation_dialog|elicitation_url_dialog";
+
 /// Claude Code の `--settings` に渡す hook 配線 JSON を組む。
 ///
 /// ライフサイクル event と phase の対応は core の [`AGENT_PHASE_HOOK_EVENTS`] が正本で、
@@ -184,6 +192,11 @@ impl<P: ClaudeProvisioner> AgentAdapter for ClaudeAdapter<P> {
 /// command hook は `args` を持つ exec form で materialize する。Claude が shell を
 /// 介さず `usagi` を直接 spawn するため、path の quote / tokenization に依存せず、daemon も
 /// hook process を provider の direct child として認証できる。
+///
+/// `Notification` だけは [`WAITING_NOTIFICATION_MATCHER`] で絞る。Claude Code は権限確認や
+/// elicitation のほかに、応答完了から約 60 秒後の `idle_prompt` や `auth_success` も同じ event で
+/// 通知する。matcher なしで配線すると、turn 終了の `Stop`（`ended`）が idle 通知の `waiting` で
+/// 上書きされ、放置された Agent が利用者待ちに見え続ける。
 #[must_use]
 pub fn scoped_settings_json(usagi_command: &str) -> String {
     let mut hooks = serde_json::Map::new();
@@ -200,7 +213,12 @@ pub fn scoped_settings_json(usagi_command: &str) -> String {
                 "args": ["guard-workspace"],
             }));
         }
-        hooks.insert(event.to_owned(), serde_json::json!([{ "hooks": entries }]));
+        let mut group = serde_json::Map::new();
+        if event == "Notification" {
+            group.insert("matcher".to_owned(), WAITING_NOTIFICATION_MATCHER.into());
+        }
+        group.insert("hooks".to_owned(), entries.into());
+        hooks.insert(event.to_owned(), serde_json::json!([group]));
     }
     serde_json::json!({ "hooks": hooks }).to_string()
 }
@@ -610,6 +628,39 @@ mod tests {
             settings["hooks"]["Notification"][0]["hooks"][0]["args"],
             serde_json::json!(["agent-phase", "waiting"])
         );
+    }
+
+    #[test]
+    fn only_notifications_awaiting_the_user_report_waiting() {
+        let json = scoped_settings_json("/usr/bin/usagi");
+        let settings: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // 応答完了後の `idle_prompt` と `auth_success` は matcher に含めない。含めると turn 終了の
+        // `ended` が `waiting` で上書きされ、idle な Agent が自動 sleep の対象から外れ続ける。
+        assert_eq!(
+            settings["hooks"]["Notification"][0]["matcher"],
+            serde_json::json!("permission_prompt|elicitation_dialog|elicitation_url_dialog")
+        );
+        assert_eq!(
+            settings["hooks"]["Notification"].as_array().unwrap().len(),
+            1
+        );
+        let types: Vec<&str> = WAITING_NOTIFICATION_MATCHER.split('|').collect();
+        assert!(!types.contains(&"idle_prompt"));
+        assert!(!types.contains(&"auth_success"));
+        // Claude Code は英数字・`_`・`|` だけの matcher を完全一致の列として評価する。
+        assert!(
+            WAITING_NOTIFICATION_MATCHER
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '|')
+        );
+        // matcher を持つのは `Notification` だけで、他の lifecycle event は全発火を報告する。
+        for (event, _) in AGENT_PHASE_HOOK_EVENTS {
+            assert_eq!(
+                settings["hooks"][event][0].get("matcher").is_some(),
+                event == "Notification",
+                "{event}"
+            );
+        }
     }
 
     #[test]
