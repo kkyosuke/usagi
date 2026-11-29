@@ -439,6 +439,7 @@ fn every_refusal_reads_as_a_safety_outcome() {
 /// [`crate::usecase::authority::activation`]'s.
 mod first_activation {
     use super::*;
+    use crate::usecase::generation::ProcessObservation;
 
     fn claim(
         document: &mut RegistryDocument,
@@ -451,6 +452,7 @@ mod first_activation {
             &format!("generations/{}/sock", generation.as_str()),
             process(11),
             build("next"),
+            &mut |_| ProcessObservation::Gone,
         )
     }
 
@@ -508,6 +510,7 @@ mod first_activation {
                 "generations/self/sock",
                 process(11),
                 unknown_build(),
+                &mut |_| ProcessObservation::Gone,
             )
             .unwrap();
 

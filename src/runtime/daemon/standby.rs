@@ -1115,29 +1115,26 @@ pub(super) fn promote_standby_generation(
 
 /// Whether a recorded generation process is still exactly the process recorded.
 ///
-/// An identity that does not match is `Unknown` rather than `Gone`: the PID is
-/// live, so nothing about the recorded owner has been proved either way. Only an
-/// absent process is `Gone`, and only `Gone` lets recovery retire an authority.
+/// The verdict is [`ProcessIdentity::observed_as`]'s: an absent PID, or a PID
+/// that now carries a different start identity in the same scheme, proves the
+/// recorded process gone. Everything this cannot compare or read is `Unknown`.
+/// No caller signals on `Gone`; recovery and the activation reclaim act on
+/// anything short of `VerifiedAlive`, and only the capacity-claim release
+/// condition and the registry compaction tell `Gone` from `Unknown`.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=a_generation_process_is_only_verified_by_its_exact_recorded_identity
 pub(crate) fn observe_generation_process(process: &ProcessIdentity) -> ProcessObservation {
+    use usagi_daemon::usecase::generation::StartIdentityProbe;
+
     if process.start_identity.is_empty() {
-        return ProcessObservation::Unknown;
+        return process.observed_as(StartIdentityProbe::Unreadable);
     }
-    match process_start_identity(process.pid) {
-        // The PID names a live process: either the recorded owner, or a different
-        // incarnation that reused the PID — which proves nothing about the owner.
-        Ok(identity) => {
-            if identity == process.start_identity {
-                ProcessObservation::VerifiedAlive(process.clone())
-            } else {
-                ProcessObservation::Unknown
-            }
-        }
-        // Only an absent process is proof the owner is gone. An unreadable
-        // process table is uncertainty, and uncertainty never retires anything.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProcessObservation::Gone,
-        Err(_) => ProcessObservation::Unknown,
-    }
+    process.observed_as(match process_start_identity(process.pid) {
+        Ok(identity) => StartIdentityProbe::Running(identity),
+        // An unreadable process table is uncertainty, and uncertainty never
+        // proves an owner gone.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => StartIdentityProbe::Absent,
+        Err(_) => StartIdentityProbe::Unreadable,
+    })
 }
 
 pub(super) struct LaunchedStandby {

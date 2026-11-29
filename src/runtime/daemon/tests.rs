@@ -3441,13 +3441,29 @@ fn a_generation_process_is_only_verified_by_its_exact_recorded_identity() {
         ProcessObservation::VerifiedAlive(live.clone())
     );
 
-    let reused = ProcessIdentity {
+    // A recorded identity this observer could not have produced is not
+    // comparable with the live process's, so it proves nothing.
+    let incomparable = ProcessIdentity {
         start_identity: "another-incarnation".to_owned(),
-        ..live
+        ..live.clone()
     };
     assert_eq!(
-        observe_generation_process(&reused),
+        observe_generation_process(&incomparable),
         ProcessObservation::Unknown
+    );
+
+    // The same scheme with another start: the PID was handed to a later
+    // process, so the recorded one is proved gone.
+    let mut fields = live.start_identity.split(':');
+    let scheme = fields.next().unwrap();
+    let reused = ProcessIdentity {
+        start_identity: fields.fold(scheme.to_owned(), |identity, _| identity + ":0"),
+        ..live.clone()
+    };
+    assert_ne!(reused.start_identity, live.start_identity);
+    assert_eq!(
+        observe_generation_process(&reused),
+        ProcessObservation::Gone
     );
 
     let legacy = ProcessIdentity {
