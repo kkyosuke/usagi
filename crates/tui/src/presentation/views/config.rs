@@ -2322,6 +2322,16 @@ mod tests {
             "24h"
         );
 
+        // The row sits between Terminal PTYs and Environment in both directions.
+        config.next_field();
+        assert_eq!(config.field(), Field::Environment);
+        config.previous_field();
+        assert_eq!(config.field(), Field::AgentIdleSleep);
+        config.previous_field();
+        assert_eq!(config.field(), Field::TerminalLimit);
+        config.next_field();
+        assert_eq!(config.field(), Field::AgentIdleSleep);
+
         assert!(config.cycle_selected(true));
         assert_eq!(config.settings().agent_idle_sleep_hours.get(), 48);
         for _ in 0..5 {

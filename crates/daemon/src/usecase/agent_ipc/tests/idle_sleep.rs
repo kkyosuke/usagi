@@ -9,7 +9,7 @@ use usagi_core::domain::clock::WallClock;
 use usagi_core::domain::terminal_retention::RetentionBudget;
 
 const HOUR_MS: i64 = 3_600_000;
-const DAY: Duration = Duration::from_secs(24 * 3600);
+const DAY: Duration = Duration::from_hours(24);
 
 struct FakeClock(Arc<AtomicI64>);
 

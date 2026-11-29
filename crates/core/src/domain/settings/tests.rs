@@ -163,7 +163,7 @@ fn agent_idle_sleep_hours_default_to_a_day_and_zero_disables() {
     assert_eq!(Settings::default().agent_idle_sleep_hours.get(), 24);
     assert_eq!(
         AgentIdleSleepHours::default().threshold(),
-        Some(Duration::from_secs(24 * 3600))
+        Some(Duration::from_hours(24))
     );
     assert_eq!(AgentIdleSleepHours::new(0).unwrap().threshold(), None);
     assert!(AgentIdleSleepHours::new(721).is_none());

@@ -134,7 +134,7 @@ impl AgentIdleSleepHours {
     /// The idle time that triggers a sleep, or `None` when disabled.
     #[must_use]
     pub fn threshold(self) -> Option<Duration> {
-        (self.0 != 0).then(|| Duration::from_secs(u64::from(self.0) * 3600))
+        (self.0 != 0).then(|| Duration::from_hours(u64::from(self.0)))
     }
 
     /// Move through the Config screen's bounded presets.
