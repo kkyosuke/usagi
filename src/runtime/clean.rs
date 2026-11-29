@@ -1842,18 +1842,6 @@ not a process line
                 start_identity: "identity".into(),
                 requires_force: false,
             },
-            CleanCandidate::Capacity {
-                resource_id: "terminal-9".into(),
-                owner: "generation-3".into(),
-                pool: "agent".into(),
-                reason: ReleaseReason::OwnerUnlisted,
-            },
-            CleanCandidate::Capacity {
-                resource_id: "terminal-8".into(),
-                owner: "generation-2".into(),
-                pool: "terminal".into(),
-                reason: ReleaseReason::OwnerRetired,
-            },
         ]
         .map(|candidate| describe(&candidate));
         assert!(rendered[0].starts_with("workspace "));
@@ -1889,15 +1877,31 @@ not a process line
             rendered[7],
             "bootstrap broker pid 4243 from the vanished build /gone/target/debug/usagi"
         );
-        // The wording separates an owner the registry forgot from one it still
-        // lists as retired: they are different proofs of the same conclusion.
+    }
+
+    /// The wording separates an owner the registry forgot from one it still
+    /// lists as retired: they are different proofs of the same conclusion.
+    #[test]
+    fn capacity_candidates_name_the_proof_of_the_leak() {
+        let unlisted = CleanCandidate::Capacity {
+            resource_id: "terminal-9".into(),
+            owner: "generation-3".into(),
+            pool: "agent".into(),
+            reason: ReleaseReason::OwnerUnlisted,
+        };
         assert_eq!(
-            rendered[8],
+            describe(&unlisted),
             "agent capacity claim terminal-9 held by generation generation-3, \
              which the generation registry no longer lists"
         );
+        let retired = CleanCandidate::Capacity {
+            resource_id: "terminal-8".into(),
+            owner: "generation-2".into(),
+            pool: "terminal".into(),
+            reason: ReleaseReason::OwnerRetired,
+        };
         assert_eq!(
-            rendered[9],
+            describe(&retired),
             "terminal capacity claim terminal-8 held by generation generation-2, \
              which is retired and whose process is gone"
         );
