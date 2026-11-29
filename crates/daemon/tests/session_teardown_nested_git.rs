@@ -1,0 +1,187 @@
+//! What an Agent leaves inside a session tree must not decide whether the
+//! session can be removed.
+//!
+//! The fixture is a multi-repository workspace: the root is a plain directory,
+//! the repository sits one level down, and the session root is a mirror that
+//! holds the managed worktree next to directories Git does not own.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use usagi_core::domain::id::{OperationId, SessionId};
+use usagi_core::domain::session_lifecycle::SessionBranchScope;
+use usagi_core::infrastructure::git::{GitRunner, list_worktrees};
+use usagi_daemon::infrastructure::session_worktree::{SystemGit, SystemSessionWorktreeIo};
+use usagi_daemon::usecase::session_runtime::{SessionWorktreeIo, WorktreeTeardown};
+use usagi_daemon::usecase::session_teardown::{PendingTeardown, TeardownEffect};
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    repository: PathBuf,
+    session: PathBuf,
+    teardown: PendingTeardown,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir(root.join("data")).unwrap();
+        let workspace = root.join("workspace");
+        let repository = workspace.join("app");
+        fs::create_dir_all(&repository).unwrap();
+        init_repository(&repository);
+        let container = workspace.join(".usagi/sessions");
+        let session = container.join("lp");
+        SystemSessionWorktreeIo
+            .build_session_tree(&SystemGit, &workspace, &session, "usagi/lp", None)
+            .unwrap();
+        assert!(session.join("app/.git").is_file());
+        Self {
+            _temp: temp,
+            repository,
+            teardown: PendingTeardown {
+                session_id: SessionId::new(),
+                operation_id: OperationId::new(),
+                name: "lp".into(),
+                repository_root: workspace,
+                data_home: root.join("data"),
+                session_container: container,
+                session_root: session.clone(),
+                force: false,
+                delete_branch: true,
+                branch_scope: SessionBranchScope::IncludeTemporary,
+                branch_name: None,
+                force_delete_branch: false,
+                merged_head_oid: None,
+            },
+            session,
+        }
+    }
+
+    fn tear_down(&self, force: bool) -> Result<(), String> {
+        let teardown = PendingTeardown {
+            force,
+            ..self.teardown.clone()
+        };
+        WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo).tear_down(&teardown)
+    }
+
+    /// The session is gone and the owning repository kept nothing of it.
+    fn assert_removed(&self) {
+        assert!(!self.session.exists());
+        let registered: Vec<PathBuf> = list_worktrees(&SystemGit, &self.repository)
+            .unwrap()
+            .into_iter()
+            .map(|worktree| worktree.path)
+            .collect();
+        assert_eq!(registered, std::slice::from_ref(&self.repository));
+        assert!(
+            !SystemGit
+                .run(
+                    &self.repository,
+                    &["rev-parse", "--verify", "refs/heads/usagi/lp"],
+                )
+                .unwrap()
+                .success
+        );
+    }
+
+    /// A clone an Agent made inside the session, with one linked worktree of
+    /// its own next to it. Returns that worktree.
+    fn nested_clone_with_worktree(&self, lock: bool) -> PathBuf {
+        let clone = self.session.join("scratch/clone");
+        fs::create_dir_all(&clone).unwrap();
+        init_repository(&clone);
+        let worktree = self.session.join("scratch/clone-worktree");
+        let mut args = vec!["worktree", "add", "-q"];
+        if lock {
+            args.push("--lock");
+        }
+        args.extend(["-b", "side", worktree.to_str().unwrap()]);
+        git_ok(&clone, &args);
+        worktree
+    }
+}
+
+fn init_repository(repository: &Path) {
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["config", "user.name", "Nested"],
+        vec!["config", "user.email", "nested@example.com"],
+        vec!["commit", "-q", "--allow-empty", "-m", "root"],
+    ] {
+        git_ok(repository, &args);
+    }
+}
+
+fn git_ok(repository: &Path, args: &[&str]) {
+    let output = SystemGit.run(repository, args).unwrap();
+    assert!(output.success, "git {args:?}: {}", output.stderr);
+}
+
+/// The marker a package manager drops into its cache: a `.git` that is an empty
+/// regular file. Git refuses to work anywhere below it.
+fn write_empty_git_marker(cache: &Path) {
+    fs::create_dir_all(cache.join("package")).unwrap();
+    fs::write(cache.join(".git"), b"").unwrap();
+    fs::write(cache.join("package/source.py"), b"cached").unwrap();
+    for directory in [cache.to_path_buf(), cache.join("package")] {
+        let status = SystemGit.run(&directory, &["status"]).unwrap();
+        assert!(!status.success);
+        assert!(
+            status.stderr.contains("invalid gitfile format"),
+            "{}",
+            status.stderr
+        );
+    }
+}
+
+#[test]
+fn an_empty_git_file_left_in_the_session_tree_does_not_stop_the_removal() {
+    for force in [false, true] {
+        let fixture = Fixture::new();
+        write_empty_git_marker(&fixture.session.join("scratch/uv-cache/sdists-v9"));
+        if force {
+            // Archiving refuses this shape, which only a forced removal may
+            // discard, so the unforced half keeps its artifacts archivable.
+            write_empty_git_marker(&fixture.session.join("artifacts/.qa/uv-cache/sdists-v9"));
+        }
+        fixture.tear_down(force).unwrap();
+        fixture.assert_removed();
+        // A drain that runs again over the removed tree stays a success.
+        fixture.tear_down(force).unwrap();
+    }
+}
+
+#[test]
+fn a_forced_removal_completes_over_a_worktree_git_refuses_to_remove() {
+    let fixture = Fixture::new();
+    let locked = fixture.nested_clone_with_worktree(true);
+    fs::write(locked.join("draft.txt"), b"unsaved").unwrap();
+
+    // Not forced, the refusal is the answer: nothing has been deleted.
+    let refusal = fixture.tear_down(false).unwrap_err();
+    assert!(refusal.contains("git worktree remove failed"), "{refusal}");
+    assert!(locked.join("draft.txt").is_file());
+    assert!(fixture.session.join("app/.git").is_file());
+
+    fixture.tear_down(true).unwrap();
+    fixture.assert_removed();
+}
+
+#[test]
+fn an_unforced_removal_still_refuses_unsaved_work_in_a_nested_worktree() {
+    let fixture = Fixture::new();
+    let worktree = fixture.nested_clone_with_worktree(false);
+    write_empty_git_marker(&fixture.session.join("scratch/uv-cache/sdists-v9"));
+    fs::write(worktree.join("draft.txt"), b"unsaved").unwrap();
+
+    let refusal = fixture.tear_down(false).unwrap_err();
+    assert!(refusal.contains("modified or untracked"), "{refusal}");
+    assert_eq!(fs::read(worktree.join("draft.txt")).unwrap(), b"unsaved");
+    assert!(fixture.session.join("app/.git").is_file());
+
+    fixture.tear_down(true).unwrap();
+    fixture.assert_removed();
+}
