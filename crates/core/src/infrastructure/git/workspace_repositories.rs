@@ -11,7 +11,63 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use super::GitRunner;
 use crate::domain::workspace_layout::STATE_DIR;
+
+/// How Git resolves a directory the walk enumerated as a repository.
+///
+/// The walk only sees that a directory carries a `.git` entry. Git does not have
+/// to agree that the entry is a repository: for a broken one it keeps looking
+/// upwards and answers for whichever repository encloses the directory, which
+/// may lie outside the workspace altogether. Every caller that is about to run
+/// Git in an enumerated nested directory asks this first, so the answer is
+/// probed in one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepositoryResolution {
+    /// The directory is the top level of its own work tree.
+    TopLevel,
+    /// Git answers for a work tree whose top level is above the directory.
+    Enclosed,
+    /// Git finds no work tree here at all.
+    Unresolved,
+}
+
+impl RepositoryResolution {
+    /// Why Git must not act for a workspace in a nested directory that resolved
+    /// this way, or `None` when the directory is a repository of its own.
+    #[must_use]
+    pub const fn nested_refusal(self) -> Option<&'static str> {
+        match self {
+            Self::TopLevel => None,
+            Self::Enclosed => Some("Git resolves it to an enclosing repository"),
+            Self::Unresolved => Some("Git does not resolve it to a repository"),
+        }
+    }
+}
+
+/// Asks Git how it resolves `directory` ([`RepositoryResolution`]).
+///
+/// # Errors
+///
+/// Returns an error when the `git` process cannot be run. A Git that runs and
+/// refuses is an answer, not an error.
+pub fn resolve_repository(
+    git: &dyn GitRunner,
+    directory: &Path,
+) -> anyhow::Result<RepositoryResolution> {
+    let probe = git.run(
+        directory,
+        &["rev-parse", "--is-inside-work-tree", "--show-cdup"],
+    )?;
+    let mut answers = probe.stdout.lines().map(str::trim);
+    if !probe.success || answers.next() != Some("true") {
+        return Ok(RepositoryResolution::Unresolved);
+    }
+    if answers.next().is_some_and(|cdup| !cdup.is_empty()) {
+        return Ok(RepositoryResolution::Enclosed);
+    }
+    Ok(RepositoryResolution::TopLevel)
+}
 
 /// Lists the repositories of `workspace_root` as paths relative to it.
 ///
@@ -274,6 +330,46 @@ mod tests {
         for same in [&single, &non_git] {
             assert_eq!(workspace_checkouts(same).unwrap(), vec![PathBuf::new()]);
         }
+    }
+
+    struct Unrunnable;
+
+    impl GitRunner for Unrunnable {
+        fn run(&self, _repo: &Path, _args: &[&str]) -> anyhow::Result<super::super::GitOutput> {
+            anyhow::bail!("git could not be started")
+        }
+    }
+
+    #[test]
+    fn git_decides_whether_an_enumerated_directory_is_its_own_repository() {
+        use crate::infrastructure::git::testkit::{FakeGitRunner, fail, ok};
+
+        let resolve = |output| {
+            let git = FakeGitRunner::new(vec![output]);
+            let resolution = resolve_repository(&git, Path::new("/ws/alpha")).unwrap();
+            assert_eq!(
+                git.calls.borrow().as_slice(),
+                [["rev-parse", "--is-inside-work-tree", "--show-cdup"]]
+            );
+            resolution
+        };
+        assert_eq!(resolve(ok("true\n\n")), RepositoryResolution::TopLevel);
+        assert_eq!(resolve(ok("true")), RepositoryResolution::TopLevel);
+        assert_eq!(resolve(ok("true\n../\n")), RepositoryResolution::Enclosed);
+        assert_eq!(resolve(ok("false\n")), RepositoryResolution::Unresolved);
+        assert_eq!(
+            resolve(fail("fatal: not a git repository")),
+            RepositoryResolution::Unresolved
+        );
+        assert!(resolve_repository(&Unrunnable, Path::new("/ws/alpha")).is_err());
+
+        assert_eq!(RepositoryResolution::TopLevel.nested_refusal(), None);
+        assert!(
+            RepositoryResolution::Enclosed
+                .nested_refusal()
+                .is_some_and(|reason| reason.contains("enclosing"))
+        );
+        assert!(RepositoryResolution::Unresolved.nested_refusal().is_some());
     }
 
     #[test]

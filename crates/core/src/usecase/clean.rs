@@ -332,10 +332,37 @@ pub fn kept_claims(inventory: &CleanInventory) -> Vec<KeptCapacityClaim> {
         .collect()
 }
 
+/// A cleanup plan together with what it deliberately held back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanPlan {
+    pub candidates: Vec<CleanCandidate>,
+    /// Branches that look unlinked but stay because a workspace reaching their
+    /// repository could not say which sessions it registers.
+    pub withheld: Vec<WithheldBranch>,
+}
+
+/// A branch kept because the evidence that would prove it unlinked is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithheldBranch {
+    /// The repository that holds the branch.
+    pub root: PathBuf,
+    pub name: String,
+    /// The workspace whose lifecycle document is missing or unreadable.
+    pub unreadable: PathBuf,
+}
+
 /// Build a stable cleanup plan from observations.
 #[must_use]
 pub fn plan(inventory: &CleanInventory) -> Vec<CleanCandidate> {
-    let mut candidates = Vec::new();
+    plan_with_withheld(inventory).candidates
+}
+
+/// Build the plan of [`plan`], and also say which branches it kept only because
+/// a workspace sharing their repository has no readable lifecycle document.
+#[must_use]
+pub fn plan_with_withheld(inventory: &CleanInventory) -> CleanPlan {
+    let mut plan = CleanPlan::default();
+    let candidates = &mut plan.candidates;
 
     // Processes come first. A leaked daemon holds the worktree it was started
     // in, so reaping it is what lets the Git steps below succeed rather than
@@ -410,47 +437,152 @@ pub fn plan(inventory: &CleanInventory) -> Vec<CleanCandidate> {
         let Some(sessions) = lifecycle.get(&repository.workspace) else {
             continue;
         };
-        // An empty session list is absence of evidence, not evidence of absence.
-        // It makes *every* managed worktree and branch of the workspace look
-        // unlinked at once, which is the one shape of this plan that can remove
-        // a whole workspace's work in a single run — and the states that produce
-        // it (a workspace the daemon released, a document written before its
-        // sessions were recorded) say nothing about the worktrees on disk. It
-        // still authorises removal, because a workspace whose sessions really
-        // are all gone can leak worktrees, but only as a deliberate act.
-        let unproven = sessions.is_empty();
         let elsewhere = registered_elsewhere(&lifecycle, repository);
-        let mut worktrees = repository.worktrees.iter().collect::<Vec<_>>();
-        worktrees.sort_by(|left, right| left.path.cmp(&right.path));
-        for worktree in worktrees {
-            let Some(name) = managed_worktree_name(repository, worktree) else {
-                continue;
-            };
-            if !sessions.contains(name) {
-                candidates.push(CleanCandidate::Worktree {
-                    root: repository.root.clone(),
-                    workspace: repository.workspace.clone(),
-                    path: worktree.path.clone(),
-                    requires_force: worktree.dirty || unproven,
-                });
-            }
-        }
+        plan_repository(
+            &inventory.daemon_data,
+            repository,
+            sessions,
+            &elsewhere,
+            &mut plan,
+        );
+    }
+    plan
+}
 
-        let mut branches = repository.branches.iter().collect::<Vec<_>>();
-        branches.sort_by(|left, right| left.name.cmp(&right.name));
-        for branch in branches {
-            let Some(name) = branch.name.strip_prefix("usagi/") else {
-                continue;
-            };
-            if !sessions.contains(name)
-                && !elsewhere.contains(name)
-                && let Some(candidate) = branch_candidate(repository, branch, &candidates, unproven)
-            {
-                candidates.push(candidate);
-            }
+/// Plan the managed worktrees and branches of one repository whose own
+/// workspace registers `sessions`, and other workspaces `elsewhere`.
+fn plan_repository(
+    daemon_data: &[DaemonWorkspaceData],
+    repository: &RepositoryInventory,
+    sessions: &BTreeSet<String>,
+    elsewhere: &BTreeSet<&str>,
+    plan: &mut CleanPlan,
+) {
+    let CleanPlan {
+        candidates,
+        withheld,
+    } = plan;
+    // An empty session list is absence of evidence, not evidence of absence.
+    // It makes *every* managed worktree and branch of the workspace look
+    // unlinked at once, which is the one shape of this plan that can remove
+    // a whole workspace's work in a single run — and the states that produce
+    // it (a workspace the daemon released, a document written before its
+    // sessions were recorded) say nothing about the worktrees on disk. It
+    // still authorises removal, because a workspace whose sessions really
+    // are all gone can leak worktrees, but only as a deliberate act.
+    let unproven = sessions.is_empty();
+    let unreadable = unreadable_elsewhere(daemon_data, repository);
+    let mut worktrees = repository.worktrees.iter().collect::<Vec<_>>();
+    worktrees.sort_by(|left, right| left.path.cmp(&right.path));
+    for worktree in worktrees {
+        let Some(name) = managed_worktree_name(repository, worktree) else {
+            continue;
+        };
+        if !sessions.contains(name) {
+            candidates.push(CleanCandidate::Worktree {
+                root: repository.root.clone(),
+                workspace: repository.workspace.clone(),
+                path: worktree.path.clone(),
+                requires_force: worktree.dirty || unproven,
+            });
         }
     }
-    candidates
+
+    let mut branches = repository.branches.iter().collect::<Vec<_>>();
+    branches.sort_by(|left, right| left.name.cmp(&right.name));
+    for branch in branches {
+        let Some(name) = branch.name.strip_prefix("usagi/") else {
+            continue;
+        };
+        if sessions.contains(name) || elsewhere.contains(name) {
+            continue;
+        }
+        let Some(candidate) = branch_candidate(repository, branch, candidates, unproven) else {
+            continue;
+        };
+        match unreadable {
+            // Another workspace keeps its sessions' branches in this
+            // repository, and nothing says which names those are. The
+            // branch may belong to one of them, so it stays.
+            Some(workspace) => withheld.push(WithheldBranch {
+                root: repository.root.clone(),
+                name: branch.name.clone(),
+                unreadable: workspace.clone(),
+            }),
+            None => candidates.push(candidate),
+        }
+    }
+}
+
+/// Whether the workspace at `workspace` keeps session branches in the
+/// repository at `repository`.
+///
+/// It does when it contains the repository — a mirror workspace, or the
+/// repository opened as a workspace itself — and also when it lies inside it: a
+/// workspace root that is not a repository of its own makes Git answer for the
+/// repository that encloses it.
+fn reaches(workspace: &Path, repository: &Path) -> bool {
+    repository.starts_with(workspace) || workspace.starts_with(repository)
+}
+
+/// Whether a workspace other than `workspace` may own the `usagi/<session>`
+/// branch in `repository`: it reaches the repository and either registers the
+/// session or cannot say which sessions it registers.
+///
+/// This is the plan's own rule, for a caller that re-reads the lifecycle
+/// documents immediately before deleting a planned branch.
+#[must_use]
+pub fn claimed_elsewhere(
+    daemon_data: &[DaemonWorkspaceData],
+    workspace: &Path,
+    repository: &Path,
+    session: &str,
+) -> bool {
+    daemon_data
+        .iter()
+        .filter(|data| data.root != workspace && reaches(&data.root, repository))
+        .any(|data| {
+            data.sessions
+                .as_ref()
+                .is_none_or(|sessions| sessions.contains(session))
+        })
+}
+
+/// One line per repository and unreadable workspace, saying how many branches
+/// the plan kept for want of that workspace's lifecycle document.
+#[must_use]
+pub fn describe_withheld(withheld: &[WithheldBranch]) -> Vec<String> {
+    let mut kept = BTreeMap::<(&Path, &Path), usize>::new();
+    for branch in withheld {
+        *kept.entry((&branch.root, &branch.unreadable)).or_default() += 1;
+    }
+    kept.into_iter()
+        .map(|((root, unreadable), count)| {
+            format!(
+                "orphan cleanup keeps {count} usagi/* branch(es) in {}: the lifecycle of \
+                 workspace {}, which shares the repository, could not be read",
+                root.display(),
+                unreadable.display()
+            )
+        })
+        .collect()
+}
+
+/// The first workspace, other than the repository's own, that reaches
+/// `repository` without a readable lifecycle document.
+///
+/// Such a workspace may register any session name, so its presence withholds
+/// every branch of the repository rather than contributing no protection.
+fn unreadable_elsewhere<'a>(
+    daemon_data: &'a [DaemonWorkspaceData],
+    repository: &RepositoryInventory,
+) -> Option<&'a PathBuf> {
+    daemon_data
+        .iter()
+        .filter(|data| data.sessions.is_none() && data.root != repository.workspace)
+        .map(|data| &data.root)
+        .filter(|root| reaches(root, &repository.root))
+        .min()
 }
 
 /// The sessions other workspaces register for `repository`.
@@ -458,14 +590,14 @@ pub fn plan(inventory: &CleanInventory) -> Vec<CleanCandidate> {
 /// A repository can be shared: a mirror workspace and a workspace opened on one
 /// of the repositories it contains both keep their sessions' `usagi/<name>`
 /// branches in that repository. A branch is only an orphan when none of the
-/// workspaces that reach the repository registers it.
+/// workspaces that reach the repository ([`reaches`]) registers it.
 fn registered_elsewhere<'a>(
     lifecycle: &BTreeMap<&PathBuf, &'a BTreeSet<String>>,
     repository: &RepositoryInventory,
 ) -> BTreeSet<&'a str> {
     lifecycle
         .iter()
-        .filter(|(root, _)| **root != &repository.workspace && repository.root.starts_with(root))
+        .filter(|(root, _)| **root != &repository.workspace && reaches(root, &repository.root))
         .flat_map(|(_, sessions)| sessions.iter().map(String::as_str))
         .collect()
 }
@@ -1406,6 +1538,137 @@ mod tests {
                 ("/ws/group/beta".into(), "/ws".into(), "usagi/stale".into()),
             ] as [(PathBuf, PathBuf, String); 3]
         );
+    }
+
+    /// A workspace that reaches the repository but cannot say which sessions it
+    /// registers may own any of the repository's branches, so none of them is
+    /// planned. Worktrees are judged by their own workspace alone and stay
+    /// candidates, and a repository the unreadable workspace does not reach is
+    /// planned as before.
+    #[test]
+    fn an_unreadable_lifecycle_that_reaches_the_repository_withholds_its_branches() {
+        let mut inventory = mirror_inventory();
+        inventory.daemon_data.extend([
+            DaemonWorkspaceData {
+                root: "/ws/group/beta".into(),
+                dir: "/data/beta".into(),
+                root_exists: true,
+                sessions: None,
+            },
+            // The later of two unreadable workspaces is not the one reported.
+            DaemonWorkspaceData {
+                root: "/ws/group/beta/sub".into(),
+                dir: "/data/beta-sub".into(),
+                root_exists: true,
+                sessions: None,
+            },
+            // A relative root reaches nothing.
+            DaemonWorkspaceData {
+                root: "ws".into(),
+                dir: "/data/relative".into(),
+                root_exists: true,
+                sessions: None,
+            },
+        ]);
+        let plan = plan_with_withheld(&inventory);
+        assert_eq!(plan.candidates, super::plan(&inventory));
+        assert_eq!(
+            plan.candidates,
+            [
+                CleanCandidate::Branch {
+                    root: "/ws/alpha".into(),
+                    workspace: "/ws".into(),
+                    name: "usagi/leaked".into(),
+                    requires_force: false,
+                },
+                CleanCandidate::Worktree {
+                    root: "/ws/group/beta".into(),
+                    workspace: "/ws".into(),
+                    path: "/ws/.usagi/sessions/stale/group/beta".into(),
+                    requires_force: false,
+                },
+            ]
+        );
+        assert_eq!(
+            plan.withheld,
+            ["usagi/leaked", "usagi/stale"].map(|name| WithheldBranch {
+                root: "/ws/group/beta".into(),
+                name: name.into(),
+                unreadable: "/ws/group/beta".into(),
+            })
+        );
+        // `usagi/live` is registered and `usagi/moved` is checked out by a
+        // worktree that stays: neither was a candidate, so neither is reported.
+    }
+
+    /// A workspace root inside a repository, with no repository of its own,
+    /// makes Git answer for the enclosing one: its sessions keep their branches
+    /// there, so the workspace opened on that repository must not reclaim them.
+    #[test]
+    fn a_workspace_inside_the_repository_protects_its_session_branches() {
+        let repository = RepositoryInventory {
+            root: "/repo".into(),
+            workspace: "/repo".into(),
+            worktrees: Vec::new(),
+            branches: ["usagi/gone", "usagi/nested"]
+                .map(|name| ObservedBranch {
+                    name: name.into(),
+                    merged: true,
+                })
+                .into(),
+        };
+        let data = |root: &str, sessions: Option<&[&str]>| DaemonWorkspaceData {
+            root: root.into(),
+            dir: PathBuf::new(),
+            root_exists: true,
+            sessions: sessions.map(set),
+        };
+        let mut inventory = CleanInventory {
+            daemon_data: vec![
+                data("/repo", Some(&["live"])),
+                data("/repo/sub", Some(&["nested"])),
+                // A sibling path is not inside the repository.
+                data("/repo-2", Some(&["gone"])),
+            ],
+            repositories: vec![repository],
+            ..CleanInventory::default()
+        };
+        let names = |inventory: &CleanInventory| {
+            plan_with_withheld(inventory)
+                .candidates
+                .iter()
+                .filter_map(CleanCandidate::session_name)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&inventory), ["gone"]);
+
+        let claimed = |inventory: &CleanInventory, session| {
+            claimed_elsewhere(
+                &inventory.daemon_data,
+                Path::new("/repo"),
+                Path::new("/repo"),
+                session,
+            )
+        };
+        // The repository's own workspace and a sibling path claim nothing.
+        assert!(claimed(&inventory, "nested"));
+        assert!(!claimed(&inventory, "gone") && !claimed(&inventory, "live"));
+
+        inventory.daemon_data[1].sessions = None;
+        let plan = plan_with_withheld(&inventory);
+        assert_eq!(plan.candidates, [] as [CleanCandidate; 0]);
+        assert_eq!(plan.withheld.len(), 2);
+        assert_eq!(plan.withheld[0].unreadable, Path::new("/repo/sub"));
+        assert!(claimed(&inventory, "gone"));
+        assert_eq!(
+            describe_withheld(&plan.withheld),
+            [
+                "orphan cleanup keeps 2 usagi/* branch(es) in /repo: the lifecycle of \
+                 workspace /repo/sub, which shares the repository, could not be read"
+            ]
+        );
+        assert_eq!(describe_withheld(&[]), [] as [String; 0]);
     }
 
     /// The branch name alone selects every repository that holds it; the

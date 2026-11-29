@@ -143,8 +143,31 @@ pub fn resolve(daemon_dir: &Path, workspace_root: &Path) -> Result<WorkspaceStat
 ///
 /// Returns an error when the container or one of its subtrees cannot be read.
 pub fn adopted(daemon_dir: &Path) -> Result<Vec<WorkspaceState>> {
-    let container = daemon_dir.join(paths::WORKSPACE_STATE_DIR);
-    let entries = match std::fs::read_dir(&container) {
+    adopted_in(&daemon_dir.join(paths::WORKSPACE_STATE_DIR))
+}
+
+/// Every other workspace adopted beside the one whose state subtree is
+/// `state_dir`, ordered by root.
+///
+/// A daemon serving one workspace uses this to learn which other workspaces
+/// exist on the machine, whether or not it holds them itself: their state
+/// subtrees share one container with its own.
+///
+/// # Errors
+///
+/// Returns an error when `state_dir` has no containing directory, or when the
+/// container or one of its subtrees cannot be read.
+pub fn siblings(state_dir: &Path) -> Result<Vec<WorkspaceState>> {
+    let container = state_dir
+        .parent()
+        .with_context(|| format!("{} has no containing directory", state_dir.display()))?;
+    let mut siblings = adopted_in(container)?;
+    siblings.retain(|state| state.dir != state_dir);
+    Ok(siblings)
+}
+
+fn adopted_in(container: &Path) -> Result<Vec<WorkspaceState>> {
+    let entries = match std::fs::read_dir(container) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
@@ -431,6 +454,21 @@ mod tests {
                 PathBuf::from("/workspace/two")
             ]
         );
+    }
+
+    #[test]
+    fn siblings_are_the_other_workspaces_adopted_in_the_same_container() {
+        let daemon = daemon_dir();
+        let own = resolve(daemon.path(), Path::new("/workspace/own")).unwrap();
+        assert_eq!(siblings(own.dir()).unwrap(), [] as [WorkspaceState; 0]);
+
+        let two = resolve(daemon.path(), Path::new("/workspace/two")).unwrap();
+        let one = resolve(daemon.path(), Path::new("/workspace/one")).unwrap();
+        assert_eq!(siblings(own.dir()).unwrap(), [one, two]);
+
+        // A state directory without a container names no neighbourhood at all.
+        let error = siblings(Path::new("/")).unwrap_err();
+        assert!(format!("{error:#}").contains("no containing directory"));
     }
 
     #[test]
