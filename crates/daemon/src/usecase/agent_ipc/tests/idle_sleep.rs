@@ -358,3 +358,20 @@ fn a_clock_that_moved_backwards_reads_as_no_idle_time() {
     assert_eq!(fixture.agent.sleep_idle_agents(DAY), Ok(0));
     assert_eq!(fixture.state(&terminal), RuntimeState::Running);
 }
+
+#[test]
+fn a_prompt_for_a_terminal_without_a_runtime_records_no_activity() {
+    let mut fixture = Fixture::reaping();
+    let foreign = TerminalRef {
+        daemon_generation: DaemonGeneration::new(),
+        terminal_id: TerminalId::new(),
+        workspace_id: WorkspaceId::new(),
+        session_id: Some(SessionId::new()),
+        worktree_id: WorktreeId::new(),
+    };
+
+    // The write is the PTY's to accept or refuse; no idle clock starts for a
+    // terminal this daemon runs no Agent on.
+    let _ = fixture.agent.submit_live_prompt(&foreign, "hello");
+    assert!(fixture.agent.last_activity_ms.is_empty());
+}
