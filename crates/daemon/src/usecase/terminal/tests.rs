@@ -606,6 +606,165 @@ fn registration_reclaims_history_before_refusing_a_grid() {
     assert_eq!(held(&registry, &live), 16);
 }
 
+fn numbered_lines(count: usize) -> Vec<u8> {
+    (0..count)
+        .flat_map(|line| format!("{line}\r\n").into_bytes())
+        .collect()
+}
+
+#[test]
+fn history_never_occupies_the_grid_reserve() {
+    // History took whatever the ceiling left, so the grid of a later launch
+    // had nowhere to go. Reclaiming could not help when the history belonged
+    // to another registry under the same ceiling; the reserve does not depend
+    // on who holds it.
+    let grid = Geometry { cols: 4, rows: 4 };
+    let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)
+        .with_screen_cell_budgets(usize::MAX, 96)
+        .with_screen_grid_reserve(32);
+    let busy = reference();
+    registry.register(busy.clone(), grid).unwrap();
+    registry.append_output(&busy, numbered_lines(40)).unwrap();
+    // Its grid plus the whole history allowance, and no more.
+    let held = registry.entries[&key(&busy)].screen_cells;
+    assert_eq!(held, 16 + 64);
+
+    // The reserve admits a grid without taking anything back.
+    let second = reference();
+    registry.register(second.clone(), grid).unwrap();
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, held);
+
+    // The allowance is shared: a second busy screen gets what the first left.
+    registry.append_output(&second, numbered_lines(40)).unwrap();
+    assert_eq!(registry.entries[&key(&second)].screen_cells, 16);
+    assert_eq!(registry.retained_screen_cells(), 96);
+}
+
+#[test]
+fn a_larger_grid_reclaims_history_from_the_other_screens() {
+    // A pane launched at its initial grid could not grow to its window while
+    // other screens' history filled the ceiling: the resize was refused and
+    // the attach kept the small grid without saying so.
+    let grid = Geometry { cols: 4, rows: 4 };
+    let wider = Geometry { cols: 8, rows: 4 };
+    let widest = Geometry { cols: 12, rows: 4 };
+    let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)
+        .with_screen_cell_budgets(usize::MAX, 96);
+    let busy = reference();
+    let pane = reference();
+    registry.register(busy.clone(), grid).unwrap();
+    registry.register(pane.clone(), grid).unwrap();
+    registry.append_output(&busy, numbered_lines(40)).unwrap();
+    assert_eq!(registry.retained_screen_cells(), 96);
+
+    let mut writer = Writer::default();
+    let resized = registry.resize(&pane, wider, None, &mut writer).unwrap();
+    assert_eq!(resized.geometry, wider);
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 64);
+
+    let attached = registry
+        .attach_for_client(
+            &pane,
+            ConnectionId::new(),
+            ClientId::new(),
+            Some(widest),
+            &mut writer,
+        )
+        .unwrap();
+    assert_eq!(attached.snapshot.geometry, widest);
+    assert_eq!(writer.resized, [wider, widest]);
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 48);
+    assert_eq!(registry.entries[&key(&pane)].screen_cells, 48);
+
+    // Visible grids are never reclaimed, so a grid they leave no room for is
+    // still refused.
+    assert_eq!(
+        registry
+            .resize(&busy, Geometry { cols: 16, rows: 4 }, None, &mut writer)
+            .unwrap_err(),
+        RegistryError::ScreenBudgetExceeded
+    );
+}
+
+#[test]
+fn a_grid_no_terminal_can_take_reclaims_nothing() {
+    // The request is refused or ignored either way, so trimming the other
+    // screens for it would only lose their history.
+    let grid = Geometry { cols: 4, rows: 4 };
+    let wider = Geometry { cols: 8, rows: 4 };
+    let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)
+        .with_screen_cell_budgets(usize::MAX, 96);
+    let busy = reference();
+    let pane = reference();
+    registry.register(busy.clone(), grid).unwrap();
+    registry.register(pane.clone(), grid).unwrap();
+    registry.append_output(&busy, numbered_lines(40)).unwrap();
+    registry.exited(&pane, 0).unwrap();
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 80);
+
+    let mut writer = Writer::default();
+    assert_eq!(
+        registry
+            .resize(&pane, wider, None, &mut writer)
+            .unwrap_err(),
+        RegistryError::Exited
+    );
+    let attached = registry
+        .attach_for_client(
+            &pane,
+            ConnectionId::new(),
+            ClientId::new(),
+            Some(wider),
+            &mut writer,
+        )
+        .unwrap();
+    assert_eq!(attached.snapshot.geometry, grid);
+    assert_eq!(
+        registry
+            .resize(&reference(), wider, None, &mut writer)
+            .unwrap_err(),
+        RegistryError::StaleTarget
+    );
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 80);
+    assert_eq!(writer.resized, [] as [Geometry; 0]);
+}
+
+#[test]
+fn a_screen_nobody_is_attached_to_pays_before_one_in_view() {
+    let grid = Geometry { cols: 4, rows: 4 };
+    let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)
+        .with_screen_cell_budgets(usize::MAX, 96);
+    let background = reference();
+    let watched = reference();
+    registry.register(background.clone(), grid).unwrap();
+    registry.register(watched.clone(), grid).unwrap();
+    registry
+        .append_output(&background, numbered_lines(6))
+        .unwrap();
+    // The watched screen is the larger one: size alone would make it pay.
+    registry
+        .append_output(&watched, numbered_lines(40))
+        .unwrap();
+    registry.attach(&watched, ConnectionId::new()).unwrap();
+    let held = |registry: &TerminalRegistry, terminal: &TerminalRef| {
+        registry.entries[&key(terminal)].screen_cells
+    };
+    let (background_before, watched_before) =
+        (held(&registry, &background), held(&registry, &watched));
+    assert!(background_before > 16 && background_before - 16 < 16);
+    assert!(watched_before > background_before);
+    assert_eq!(registry.retained_screen_cells(), 96);
+
+    registry.register(reference(), grid).unwrap();
+    // The background screen gives up all of its history first, and the
+    // watched one only what was still missing.
+    assert_eq!(held(&registry, &background), 16);
+    assert_eq!(
+        held(&registry, &watched),
+        watched_before - (16 - (background_before - 16))
+    );
+}
+
 #[test]
 fn retention_reads_what_a_terminal_holds_and_forgets_it_exactly_once() {
     let r = reference();
