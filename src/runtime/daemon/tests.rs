@@ -5003,6 +5003,7 @@ fn production_teardown_worker_drains_an_admitted_removal_and_honors_shutdown() {
             session_root: PathBuf::from("/repo/.usagi/sessions/one"),
             force: false,
             delete_branch: false,
+            branch_scope: usagi_core::domain::session_lifecycle::SessionBranchScope::SessionOnly,
             branch_name: None,
             force_delete_branch: false,
             merged_head_oid: None,
@@ -5083,6 +5084,7 @@ fn production_teardown_worker_retries_a_failed_finalization_on_the_tick() {
             session_root: PathBuf::from("/repo/.usagi/sessions/one"),
             force: false,
             delete_branch: false,
+            branch_scope: usagi_core::domain::session_lifecycle::SessionBranchScope::SessionOnly,
             branch_name: None,
             force_delete_branch: false,
             merged_head_oid: None,
@@ -5388,7 +5390,14 @@ fn decision_maintenance_never_writes_when_nothing_is_due_and_honors_shutdown() {
     let shutdown = Arc::new(ShutdownRequest::new());
     let stopper = Arc::clone(&shutdown);
 
-    let handle = spawn_decision_maintenance(decisions, shutdown, Duration::from_millis(1)).unwrap();
+    let handle = spawn_decision_maintenance(
+        decisions,
+        empty_agent_runtime(DispatchStore::new(&daemon)),
+        AdmissionGate::new(DaemonGeneration::new(), GenerationRole::Active),
+        shutdown,
+        Duration::from_millis(1),
+    )
+    .unwrap();
     // Let several ticks run, then stop: the worker must observe the request
     // rather than needing its tick to be short.
     std::thread::sleep(Duration::from_millis(30));
@@ -5417,7 +5426,9 @@ fn decision_maintenance_stops_at_an_already_requested_shutdown() {
     let shutdown = Arc::new(ShutdownRequest::new());
     shutdown.request();
     spawn_decision_maintenance(
-        Arc::new(UserDecisionStore::new(daemon)),
+        Arc::new(UserDecisionStore::new(&daemon)),
+        empty_agent_runtime(DispatchStore::new(&daemon)),
+        AdmissionGate::new(DaemonGeneration::new(), GenerationRole::Active),
         shutdown,
         Duration::from_secs(30),
     )
@@ -8278,6 +8289,14 @@ fn session_git_policy_anchors_authority_to_the_registered_worktree() {
             common.join("objects").canonicalize().unwrap(),
             common.join("refs/heads/usagi").canonicalize().unwrap(),
             common.join("logs/refs/heads/usagi").canonicalize().unwrap(),
+            common
+                .join("refs/heads/usagi-tmp/session")
+                .canonicalize()
+                .unwrap(),
+            common
+                .join("logs/refs/heads/usagi-tmp/session")
+                .canonicalize()
+                .unwrap(),
         ]
     );
     assert_eq!(
@@ -8306,6 +8325,13 @@ fn session_git_policy_anchors_authority_to_the_registered_worktree() {
         .unwrap()
         .unwrap();
     assert_eq!(recreated_policy.writable_roots, policy.writable_roots);
+    let prefix = common.join("refs/heads/usagi-tmp/session");
+    std::fs::remove_dir(&prefix).unwrap();
+    std::fs::write(&prefix, "occupied").unwrap();
+    let occupied = session_git_policy(&fixture.path().join("repo"), &worktree)
+        .unwrap()
+        .unwrap();
+    assert_eq!(occupied.writable_roots, policy.writable_roots[..4]);
 
     let standalone = tempfile::tempdir_in("target").unwrap();
     std::fs::create_dir(standalone.path().join(".git")).unwrap();
@@ -8441,6 +8467,14 @@ fn session_git_policy_grants_every_child_repository_of_a_multi_repo_session() {
             common.join("objects").canonicalize().unwrap(),
             common.join("refs/heads/usagi").canonicalize().unwrap(),
             common.join("logs/refs/heads/usagi").canonicalize().unwrap(),
+            common
+                .join("refs/heads/usagi-tmp/session")
+                .canonicalize()
+                .unwrap(),
+            common
+                .join("logs/refs/heads/usagi-tmp/session")
+                .canonicalize()
+                .unwrap(),
         ]
     };
     assert_eq!(
@@ -12236,6 +12270,21 @@ fn workspace_attention_is_read_only_and_rejects_agent_credentials_and_unknown_te
             ..
         }
     ));
+    let artifacts = root.join(".usagi/sessions/observed/artifacts");
+    std::fs::create_dir_all(&artifacts).unwrap();
+    std::fs::write(artifacts.join("report.md"), "answer").unwrap();
+    std::fs::write(artifacts.join(".index.json"), r#"["report.md"]"#).unwrap();
+    let reply = call(workspace, &serde_json::json!({"include_results":true}));
+    let EnvelopeKind::Response { body, .. } = reply.kind else {
+        panic!("response expected")
+    };
+    let snapshot: WorkspaceAttention = serde_json::from_value(body).unwrap();
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .any(|row| row.reason == "report.md" && !row.kind.needs_action())
+    );
     assert_eq!(sessions.lock().unwrap().snapshot().unwrap(), created);
     for raw in [
         serde_json::json!({"caller_context":{}}),

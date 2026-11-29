@@ -24,7 +24,6 @@ use usagi_core::domain::AppInfo;
 use usagi_core::domain::agent::ProviderResumeProjection;
 use usagi_core::domain::id::{RequestId, SessionId, UserDecisionId, WorkspaceId};
 use usagi_core::domain::note::Scratchpad;
-use usagi_core::domain::recent::Recent;
 use usagi_core::domain::session::{SessionOrigin, SessionRecord};
 use usagi_core::domain::session_lifecycle::{ManagedSession, SessionLifecycleProjection};
 use usagi_core::domain::settings::{
@@ -110,7 +109,7 @@ use usagi_tui::usecase::application::terminal_session::{
     TerminalAttach, TerminalChunk, TerminalError, TerminalInputOutcome, TerminalInputResolution,
     TerminalSubscription,
 };
-use usagi_tui::usecase::application::{self, EntryScreen, Key, Terminal};
+use usagi_tui::usecase::application::{self, EntryProjects, EntryScreen, Key, Terminal};
 use usagi_tui::usecase::application::{
     WorkspaceCreateCompletion, WorkspaceCreateEffect, WorkspaceLoader, WorkspaceSnapshot,
 };
@@ -415,8 +414,12 @@ impl EnvironmentStorePort for SettingsEnvironmentStore {
 
 #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=repo_environment_store_persistence_contract
 impl BackendTargetStorePort for RepoEnvironmentStore {
-    fn load_session_favorites(&mut self, completions: Completions) {
+    fn load_session_preferences(&mut self, completions: Completions) {
         self.favorites.dispatch(None, completions);
+    }
+
+    fn save_session_order(&mut self, order: Vec<SessionId>, completions: Completions) {
+        self.favorites.save_order(order, completions);
     }
 
     fn toggle_session_favorite(
@@ -717,13 +720,14 @@ impl ProductionOverlayPort {
             result,
         } = completion;
         let event = match result {
-            Ok((files, changed, lines)) => BackendEvent::PreviewLoaded {
+            Ok((files, changed, lines, purposes)) => BackendEvent::PreviewLoaded {
                 target,
                 request_id,
                 path,
                 filter,
                 files,
                 changed,
+                purposes,
                 lines,
             },
             Err(error) => BackendEvent::PreviewError {
@@ -1338,7 +1342,8 @@ impl ControllerBackendFactory for ProductionBackendFactory {
             },
             clipboard: PlatformClipboard,
         }));
-        backend.dispatch(usagi_tui::usecase::application::controller::Effect::LoadSessionFavorites);
+        backend
+            .dispatch(usagi_tui::usecase::application::controller::Effect::LoadSessionPreferences);
         let (restore_connection, restore_publisher) =
             DaemonRestoreConnectionPort::channel(data_dir.clone());
         ControllerBackendComposition {
@@ -2251,7 +2256,10 @@ impl usagi_tui::usecase::application::runtime_ports::GardenInventoryPort
         .map_err(|_| "Workspace attention is unavailable".to_owned())?;
         let reply = client
             .request(
-                usagi_core::infrastructure::ipc::DaemonRequest::WorkspaceAttention { workspace },
+                usagi_core::infrastructure::ipc::DaemonRequest::WorkspaceAttention {
+                    workspace,
+                    include_results: true,
+                },
             )
             .map_err(|_| "Workspace attention is unavailable".to_owned())?;
         let (DaemonReply::Accepted { body, .. } | DaemonReply::Ok(body)) = reply;
@@ -3979,9 +3987,30 @@ fn classify_workspace_directory(
 ) -> std::io::Result<bool> {
     match metadata {
         Ok(metadata) => Ok(!metadata.is_dir()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(true)
+        }
         Err(error) => Err(error),
     }
+}
+
+/// Filter the picker snapshot without mutating registrations. An inconclusive
+/// metadata error leaves the project selectable so opening it can report why.
+fn visible_workspaces(storage: &Storage) -> std::io::Result<Vec<Workspace>> {
+    Ok(classify_registrations(storage)?.0)
+}
+
+fn classify_registrations(storage: &Storage) -> std::io::Result<(Vec<Workspace>, Vec<Workspace>)> {
+    Ok(storage
+        .load_workspaces()
+        .map_err(io_error)?
+        .into_iter()
+        .partition(|workspace| !workspace_directory_missing(&workspace.path).unwrap_or(false)))
 }
 
 /// Classify what currently exists at `path` for New-project pre-validation.
@@ -4181,8 +4210,8 @@ impl WorkspaceLoader for FsWorkspaceLoader {
         &mut self,
     ) -> std::io::Result<Option<usagi_core::domain::recent::LastProjectSet>> {
         let mut projects = self.storage.load_last_projects().map_err(io_error)?;
-        let registered = self.storage.load_workspaces().map_err(io_error)?;
         if let Some(last) = projects.as_mut() {
+            let registered = visible_workspaces(&self.storage)?;
             last.retain_paths(|path| registered.iter().any(|workspace| workspace.path == path));
         }
         Ok(projects)
@@ -4195,8 +4224,8 @@ impl WorkspaceLoader for FsWorkspaceLoader {
         self.storage.save_last_projects(projects).map_err(io_error)
     }
 
-    fn recent_projects(&mut self) -> std::io::Result<Vec<Recent>> {
-        workspace_usecase::recent(&self.storage).map_err(io_error)
+    fn entry_projects(&mut self) -> std::io::Result<EntryProjects> {
+        load_welcome_screen_data(&self.storage)
     }
 
     fn record_unite(&mut self, paths: &[PathBuf]) -> std::io::Result<()> {
@@ -4212,9 +4241,7 @@ impl WorkspaceLoader for FsWorkspaceLoader {
         thread::Builder::new()
             .name("workspace-registry-refresh".to_owned())
             .spawn(move || {
-                let result = Storage::new(storage_dir)
-                    .load_workspaces()
-                    .map_err(io_error);
+                let result = visible_workspaces(&Storage::new(storage_dir));
                 let _ = completion_tx.send(result);
             })
             .map_err(io_error)?;
@@ -4254,21 +4281,9 @@ impl WorkspaceLoader for FsWorkspaceLoader {
             .collect()
     }
 
-    fn cleanup_missing(&mut self, workspaces: &[Workspace]) -> std::io::Result<Vec<PathBuf>> {
-        // Re-check at effect time. A directory may have been restored while the
-        // confirmation modal was open; unreadable paths do not authorize a
-        // registry mutation.
-        let missing = self.missing_paths(
-            &workspaces
-                .iter()
-                .map(|workspace| workspace.path.clone())
-                .collect::<Vec<_>>(),
-        )?;
-        Ok(workspace_usecase::remove(&self.storage, &missing)
-            .map_err(io_error)?
-            .into_iter()
-            .map(|workspace| workspace.path)
-            .collect())
+    fn cleanup_missing(&mut self, paths: Option<&[PathBuf]>) -> std::io::Result<Vec<PathBuf>> {
+        workspace_usecase::forget_missing(&self.storage, paths, workspace_directory_missing)
+            .map_err(io_error)
     }
 
     fn unregister(&mut self, paths: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
@@ -4376,25 +4391,22 @@ impl WorkspaceLoader for FsWorkspaceLoader {
 }
 
 #[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=welcome_start_loads_or_projects_storage_errors
-fn load_screen_graph_data(
-    storage: &Storage,
-    start: Start,
-) -> std::io::Result<(Vec<Workspace>, Vec<Recent>)> {
+fn load_screen_graph_data(storage: &Storage, start: Start) -> std::io::Result<EntryProjects> {
     match start {
         Start::Welcome => load_welcome_screen_data(storage),
-        Start::Config => Ok((
-            storage.load_workspaces().unwrap_or_default(),
-            workspace_usecase::recent(storage).unwrap_or_default(),
-        )),
+        Start::Config => Ok(load_welcome_screen_data(storage).unwrap_or_default()),
     }
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=welcome_start_loads_or_projects_storage_errors
-fn load_welcome_screen_data(storage: &Storage) -> std::io::Result<(Vec<Workspace>, Vec<Recent>)> {
-    Ok((
-        storage.load_workspaces().map_err(io_error)?,
-        workspace_usecase::recent(storage).map_err(io_error)?,
-    ))
+fn load_welcome_screen_data(storage: &Storage) -> std::io::Result<EntryProjects> {
+    let (available, missing) = classify_registrations(storage)?;
+    let recent = workspace_usecase::recent_for_workspaces(storage, available.clone());
+    Ok(EntryProjects {
+        available,
+        missing,
+        recent,
+    })
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=real_pty_entry_resize_quit_and_reattach_restore_terminal
@@ -4496,7 +4508,7 @@ fn launch_screen_graph(
     let now = Utc::now();
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         let storage = Storage::open_default().map_err(io_error)?;
-        let (workspaces, recent) = load_screen_graph_data(&storage, start)?;
+        let projects = load_screen_graph_data(&storage, start)?;
         let mut loader = FsWorkspaceLoader::new(storage);
         let mut settings = PersistentSettingsPort::open()?;
         // Capture once before raw mode and retain it across Config reopens and
@@ -4517,8 +4529,7 @@ fn launch_screen_graph(
             presentation::run_screen_graph(
                 terminal,
                 presentation::ScreenGraphRun::new(
-                    workspaces,
-                    recent,
+                    projects,
                     now,
                     start,
                     &mut loader,
@@ -4536,7 +4547,7 @@ fn launch_screen_graph(
                 welcome::render(
                     0,
                     0,
-                    &Welcome::new(workspace_usecase::recent(&storage).map_err(io_error)?),
+                    &Welcome::new(load_welcome_screen_data(&storage)?.recent),
                     now,
                 )
             }
@@ -4762,13 +4773,11 @@ fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     if error.kind() == std::io::ErrorKind::Interrupted {
-                        let (workspaces, recent) =
-                            load_screen_graph_data(&loader.storage, Start::Welcome)?;
+                        let projects = load_screen_graph_data(&loader.storage, Start::Welcome)?;
                         return presentation::run_screen_graph(
                             terminal,
                             presentation::ScreenGraphRun::new(
-                                workspaces,
-                                recent,
+                                projects,
                                 Utc::now(),
                                 Start::Welcome,
                                 &mut loader,
@@ -4782,13 +4791,11 @@ fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
                     let Some(notice) = application::open_failure_notice(&error) else {
                         return Err(error);
                     };
-                    let (workspaces, recent) =
-                        load_screen_graph_data(&loader.storage, Start::Welcome)?;
+                    let projects = load_screen_graph_data(&loader.storage, Start::Welcome)?;
                     return presentation::run_screen_graph(
                         terminal,
                         presentation::ScreenGraphRun::new(
-                            workspaces,
-                            recent,
+                            projects,
                             Utc::now(),
                             Start::Welcome,
                             &mut loader,
@@ -4802,7 +4809,7 @@ fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
             };
             // `open` may register a directly addressed workspace, so read the
             // deck registry only after that operation has committed.
-            let registry = loader.storage.load_workspaces().map_err(io_error)?;
+            let registry = visible_workspaces(&loader.storage)?;
             // A direct workspace entry has no Welcome behind it, so leaving
             // continues into the entry screens in this same process rather
             // than ending it: `usagi open <path>` switches workspaces too (#556).
@@ -4824,13 +4831,11 @@ fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
                 Exit::Welcome => {
                     // Read Recent now, not at launch: the workspace that was
                     // just left is the most recent one and belongs at the top.
-                    let (workspaces, recent) =
-                        load_screen_graph_data(&loader.storage, Start::Welcome)?;
+                    let projects = load_screen_graph_data(&loader.storage, Start::Welcome)?;
                     presentation::run_screen_graph(
                         terminal,
                         presentation::ScreenGraphRun::new(
-                            workspaces,
-                            recent,
+                            projects,
                             Utc::now(),
                             Start::Welcome,
                             &mut loader,
@@ -8496,24 +8501,89 @@ mod tests {
     #[test]
     fn welcome_start_loads_or_projects_storage_errors() {
         let healthy = tempfile::tempdir().unwrap();
-        let (workspaces, recent) =
+        let projects =
             load_screen_graph_data(&Storage::new(healthy.path()), Start::Welcome).unwrap();
         assert_eq!(
-            workspaces,
+            projects.available,
             [] as [usagi_core::domain::workspace::Workspace; 0]
         );
-        assert_eq!(recent, [] as [usagi_core::domain::recent::Recent; 0]);
+        assert_eq!(
+            projects.recent,
+            [] as [usagi_core::domain::recent::Recent; 0]
+        );
 
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("workspaces.json"), "{ broken").unwrap();
         let storage = Storage::new(home.path());
-        let (workspaces, recent) = load_screen_graph_data(&storage, Start::Config).unwrap();
+        let projects = load_screen_graph_data(&storage, Start::Config).unwrap();
         assert_eq!(
-            workspaces,
+            projects.available,
             [] as [usagi_core::domain::workspace::Workspace; 0]
         );
-        assert_eq!(recent, [] as [usagi_core::domain::recent::Recent; 0]);
+        assert_eq!(
+            projects.recent,
+            [] as [usagi_core::domain::recent::Recent; 0]
+        );
         assert!(load_screen_graph_data(&storage, Start::Welcome).is_err());
+    }
+
+    #[test]
+    fn missing_projects_stay_hidden_until_restored_or_explicitly_cleaned() {
+        use usagi_core::domain::recent::{Recent, Unite};
+        let temporary = tempfile::tempdir().unwrap();
+        let mut loader = FsWorkspaceLoader::new(Storage::new(temporary.path()));
+        let keep = Workspace::new("keep", temporary.path().join("keep"));
+        let gone = Workspace::new("gone", temporary.path().join("gone"));
+        std::fs::create_dir(&keep.path).unwrap();
+        let registered = vec![keep.clone(), gone.clone()];
+        loader.storage.save_workspaces(&registered).unwrap();
+        let group = Unite::new(
+            vec![gone.path.clone(), keep.path.clone()],
+            chrono::Utc::now(),
+        );
+        loader.storage.save_unites(&[group]).unwrap();
+
+        let projects = loader.entry_projects().unwrap();
+        assert_eq!(projects.missing, vec![gone.clone()]);
+        assert_eq!(projects.available, vec![keep.clone()]);
+        assert_eq!(projects.recent.len(), 2);
+        for item in projects.recent {
+            match item {
+                Recent::Workspace(single) => assert_eq!(single.workspace, keep),
+                Recent::Unite(group) => {
+                    assert_eq!(group.members().len(), 1);
+                    assert_eq!(group.members()[0].workspace, keep);
+                }
+            }
+        }
+        assert_eq!(loader.storage.load_workspaces().unwrap(), registered);
+        std::fs::create_dir(&gone.path).unwrap();
+        assert_eq!(loader.entry_projects().unwrap().available, registered);
+        assert_eq!(
+            loader
+                .cleanup_missing(Some(std::slice::from_ref(&gone.path)))
+                .unwrap(),
+            Vec::<std::path::PathBuf>::new()
+        );
+        std::fs::remove_dir(&gone.path).unwrap();
+        assert_eq!(loader.cleanup_missing(None).unwrap(), vec![gone.path]);
+        // A later cleanup may have no matching group at all.
+        let outside = Workspace::new("outside", temporary.path().join("outside"));
+        loader
+            .storage
+            .save_workspaces(&[keep.clone(), outside.clone()])
+            .unwrap();
+        assert_eq!(
+            loader
+                .cleanup_missing(Some(std::slice::from_ref(&outside.path)))
+                .unwrap(),
+            vec![outside.path]
+        );
+        assert_eq!(
+            loader.storage.load_unites().unwrap()[0].paths,
+            vec![keep.path.clone()]
+        );
+        assert_eq!(loader.storage.load_workspaces().unwrap(), vec![keep]);
     }
 
     #[test]
@@ -8536,6 +8606,7 @@ mod tests {
         let replacement_file = temporary.path().join("replacement");
         std::fs::write(&replacement_file, "not a directory").unwrap();
         assert!(workspace_directory_missing(&replacement_file).unwrap());
+        assert!(workspace_directory_missing(&replacement_file.join("child")).unwrap());
         assert_eq!(
             classify_workspace_directory(Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -8551,7 +8622,8 @@ mod tests {
     fn workspace_registry_refresh_observes_an_external_store_update() {
         let temporary = tempfile::tempdir().unwrap();
         let storage = Storage::new(temporary.path());
-        let alpha = Workspace::new("alpha", "/alpha");
+        let alpha = Workspace::new("alpha", temporary.path().join("alpha"));
+        std::fs::create_dir(&alpha.path).unwrap();
         storage
             .save_workspaces(std::slice::from_ref(&alpha))
             .unwrap();
@@ -8569,7 +8641,9 @@ mod tests {
         };
         assert_eq!(first, vec![alpha.clone()]);
 
-        let beta = Workspace::new("beta", "/beta");
+        let beta = Workspace::new("beta", temporary.path().join("beta"));
+        std::fs::create_dir(&beta.path).unwrap();
+        std::fs::remove_dir(&alpha.path).unwrap();
         storage
             .save_workspaces(&[alpha.clone(), beta.clone()])
             .unwrap();
@@ -8582,28 +8656,34 @@ mod tests {
             assert!(Instant::now() < deadline, "registry refresh did not finish");
             std::thread::yield_now();
         };
-        assert_eq!(second, vec![alpha, beta]);
+        assert_eq!(second, vec![beta]);
     }
 
     #[test]
     fn saved_project_loader_prunes_unregistered_members_without_rewriting_the_deck() {
-        use std::path::PathBuf;
         use usagi_core::domain::recent::LastProjectSet;
         let temporary = tempfile::tempdir().unwrap();
         let mut loader = FsWorkspaceLoader::new(Storage::new(temporary.path()));
         assert!(loader.last_projects().unwrap().is_none());
+        let alpha = Workspace::new("alpha", temporary.path().join("alpha"));
+        let deleted = Workspace::new("deleted", temporary.path().join("deleted"));
+        std::fs::create_dir(&alpha.path).unwrap();
         let saved = LastProjectSet {
-            paths: vec!["/alpha".into(), "/beta".into()],
-            active: "/beta".into(),
+            paths: vec![
+                deleted.path.clone(),
+                alpha.path.clone(),
+                temporary.path().join("unregistered"),
+            ],
+            active: deleted.path.clone(),
         };
         loader.record_last_projects(&saved).unwrap();
         loader
             .storage
-            .save_workspaces(&[Workspace::new("alpha", "/alpha")])
+            .save_workspaces(&[alpha.clone(), deleted])
             .unwrap();
         let retained = loader.last_projects().unwrap().unwrap();
-        assert_eq!(retained.paths, vec![PathBuf::from("/alpha")]);
-        assert_eq!(retained.active, PathBuf::from("/alpha"));
+        assert_eq!(retained.paths, vec![alpha.path.clone()]);
+        assert_eq!(retained.active, alpha.path);
         assert_eq!(loader.storage.load_last_projects().unwrap(), Some(saved));
         loader.storage.save_workspaces(&[]).unwrap();
         assert_eq!(
@@ -8873,7 +8953,7 @@ mod tests {
             data.path().to_path_buf(),
         );
         let (completions, receiver) = Completions::channel();
-        BackendTargetStorePort::load_session_favorites(&mut store, completions);
+        BackendTargetStorePort::load_session_preferences(&mut store, completions);
         assert_eq!(
             receiver.recv().unwrap(),
             AppEvent::Backend(BackendEvent::SessionFavorites(
@@ -8889,7 +8969,7 @@ mod tests {
         ));
         assert_eq!(receiver.recv().unwrap(), expected);
         let (completions, receiver) = Completions::channel();
-        BackendTargetStorePort::load_session_favorites(&mut store, completions);
+        BackendTargetStorePort::load_session_preferences(&mut store, completions);
         assert_eq!(receiver.recv().unwrap(), expected);
         let path = usagi_core::infrastructure::paths::project_data_dir(workspace.path())
             .join("session-favorites.json");
@@ -8901,11 +8981,81 @@ mod tests {
             AppEvent::Backend(BackendEvent::Notice(_))
         ));
         let (completions, receiver) = Completions::channel();
-        BackendTargetStorePort::load_session_favorites(&mut store, completions);
+        BackendTargetStorePort::load_session_preferences(&mut store, completions);
         assert!(matches!(
             receiver.recv().unwrap(),
             AppEvent::Backend(BackendEvent::Notice(_))
         ));
+    }
+
+    #[test]
+    fn manual_session_order_survives_immediate_close_and_reopen() {
+        use usagi_tui::usecase::application::controller::{AppKey, AppState, Effect, update};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let open = || {
+            RepoEnvironmentStore::new(
+                workspace.path(),
+                SettingsEnvironmentStore::new(data.path().to_owned(), workspace.path()),
+                data.path().to_owned(),
+            )
+        };
+        let workspace_id = WorkspaceId::new();
+        let [a, b, c, new] = std::array::from_fn(|_| SessionId::new());
+        let mut state = AppState::home(workspace_id, vec![a, b, c]);
+        let mut store = open();
+        for _ in 0..2 {
+            let effects = update(&mut state, AppEvent::Key(AppKey::Char('N')));
+            let [Effect::SaveSessionOrder(order)] = effects.as_slice() else {
+                panic!("an effective move must request persistence");
+            };
+            let (sink, _) = Completions::channel();
+            store.save_session_order(order.clone(), sink);
+        }
+        drop(store);
+
+        let mut store = open();
+        let mut reopened = AppState::home(workspace_id, vec![new, a, c]);
+        let (sink, events) = Completions::channel();
+        store.load_session_preferences(sink);
+        for event in events {
+            assert_eq!(update(&mut reopened, event), [] as [Effect; 0]);
+        }
+        assert_eq!(reopened.sessions(), &[c, a, new]);
+        // A delayed startup read cannot undo a subsequent manual move.
+        let _ = update(&mut reopened, AppEvent::Key(AppKey::Char('P')));
+        let after_move = reopened.sessions().to_vec();
+        let _ = update(
+            &mut reopened,
+            AppEvent::RestoreSessionOrder(vec![a, c, new]),
+        );
+        assert_eq!(reopened.sessions(), after_move);
+    }
+
+    #[test]
+    fn unreadable_session_order_reports_load_and_save_failures_without_replacing_it() {
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = usagi_core::infrastructure::paths::project_data_dir(workspace.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session-order.json");
+        std::fs::write(&path, "broken").unwrap();
+        let worker = super::favorites::SessionFavoritesWorker::new(workspace.path());
+        let (sink, events) = Completions::channel();
+        worker.dispatch(None, sink);
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            AppEvent::Backend(BackendEvent::SessionFavorites(_))
+        ));
+        let (sink, write_events) = Completions::channel();
+        worker.save_order(vec![SessionId::new()], sink);
+        for events in [events, write_events] {
+            assert!(matches!(
+                events.recv_timeout(Duration::from_secs(5)).unwrap(),
+                AppEvent::Backend(BackendEvent::Notice(_))
+            ));
+        }
+        assert_eq!(std::fs::read(path).unwrap(), b"broken");
     }
 
     #[test]

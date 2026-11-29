@@ -210,6 +210,45 @@ pub(super) fn dispatch_agent_tool(
                 "agent caller does not belong to this workspace",
             ));
         }
+        if action == DispatchToolAction::ArtifactPublish {
+            let scope = authenticated.terminal_scope;
+            drop(runtime);
+            let session_id = scope.session_id.ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::PermissionDenied,
+                    "artifact publishing requires a session",
+                )
+            })?;
+            let sessions = bound.sessions().lock().map_err(|_| {
+                ProtocolError::new(ErrorCode::Unavailable, "session owner unavailable")
+            })?;
+            let current = sessions
+                .resolve_scope(workspace, session_id, scope.worktree_id)
+                .map_err(|_| {
+                    ProtocolError::new(
+                        ErrorCode::OwnershipUnknown,
+                        "artifact session is unavailable",
+                    )
+                })?;
+            let spec = serde_json::from_value(payload).map_err(|_| {
+                ProtocolError::new(
+                    ErrorCode::InvalidArgument,
+                    "invalid artifact_publish payload",
+                )
+            })?;
+            let path = usagi_core::infrastructure::artifacts::publish(
+                bound.tenant.root(),
+                &current.path,
+                spec,
+            )
+            .map_err(|error| {
+                ProtocolError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("could not publish artifact: {error}"),
+                )
+            })?;
+            return Ok((ResponseOutcome::Ok, serde_json::json!({"path":path})));
+        }
         let parent_dispatch_run = authenticated.run_id;
         let creator_continuation = authenticated.continuation;
         if matches!(
@@ -699,6 +738,19 @@ pub(super) fn dispatch_agent_tool(
                 let input = serde_json::from_value::<ReportPayload>(payload).map_err(|_| {
                     ProtocolError::new(ErrorCode::InvalidArgument, "invalid agent report payload")
                 })?;
+                if input
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.artifact.as_deref())
+                    .is_some_and(|p| {
+                        !usagi_core::domain::attention::PrimaryResult::valid_artifact(p)
+                    })
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::InvalidArgument,
+                        "invalid primary artifact path",
+                    ));
+                }
                 if input.summary.trim().is_empty() {
                     return Err(ProtocolError::new(
                         ErrorCode::InvalidArgument,

@@ -147,6 +147,14 @@ impl WorkspaceSnapshot {
     }
 }
 
+/// One registry read for the entry screens. Missing folders remain manageable in Projects.
+#[derive(Default)]
+pub struct EntryProjects {
+    pub available: Vec<Workspace>,
+    pub missing: Vec<Workspace>,
+    pub recent: Vec<usagi_core::domain::recent::Recent>,
+}
+
 /// Workspace を開く application port。
 ///
 /// path の検証・登録・最終利用時刻の更新・state 読み込みは実 IO を持つ合成側が実装する。
@@ -210,11 +218,11 @@ pub trait WorkspaceLoader: Send {
     /// Returns an error if the optional resume store cannot be read.
     fn last_projects(&mut self) -> io::Result<Option<usagi_core::domain::recent::LastProjectSet>>;
 
-    /// Reload the committed single-project and group history after leaving a deck.
+    /// Reload selectable registrations and their single-project and group history together.
     ///
     /// # Errors
     /// Returns an error if the history projection cannot be read.
-    fn recent_projects(&mut self) -> io::Result<Vec<usagi_core::domain::recent::Recent>>;
+    fn entry_projects(&mut self) -> io::Result<EntryProjects>;
 
     /// Save tab order and the active project after a successful deck change.
     ///
@@ -253,12 +261,13 @@ pub trait WorkspaceLoader: Send {
 
     /// Remove entries that no longer point at directories and return the paths
     /// removed from the core-owned workspace registry. The caller has already
-    /// obtained explicit user confirmation before invoking this operation.
+    /// obtained explicit user confirmation for the selected paths or, for
+    /// bulk cleanup (`None`), all registrations including hidden ones.
     ///
     /// # Errors
     ///
     /// Returns an error when checking or mutating the registry fails.
-    fn cleanup_missing(&mut self, workspaces: &[Workspace]) -> io::Result<Vec<PathBuf>>;
+    fn cleanup_missing(&mut self, paths: Option<&[PathBuf]>) -> io::Result<Vec<PathBuf>>;
 
     /// Remove exactly the confirmed paths from the global workspace registry.
     /// This never removes directories or workspace-local data.

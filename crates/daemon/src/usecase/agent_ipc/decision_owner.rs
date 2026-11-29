@@ -1,5 +1,11 @@
 //! Conversation-scoped decision authority, independent of retained run history.
 
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+use usagi_core::domain::id::{OperationId, UserDecisionId};
+
 use super::{
     AgentRuntime, BTreeSet, DispatchBinding, ErrorCode, ProtocolError, RunStatus,
     UserDecisionOwner, dispatch_binding_unavailable, map_dispatch_storage_error,
@@ -80,6 +86,61 @@ impl AgentRuntime {
             )
         }?;
         Ok(authority.into_owners())
+    }
+
+    /// Submit one reminder per live conversation for newly available answers.
+    /// A PTY write can succeed before the provider consumes it. Retry unread
+    /// answers after a grace period, or immediately in a new exact-resume run.
+    pub fn notify_decision_answers(
+        &mut self,
+        unread: &BTreeMap<UserDecisionId, UserDecisionOwner>,
+        notified: &mut BTreeMap<UserDecisionId, (OperationId, Instant)>,
+        now: Instant,
+    ) {
+        const RETRY_AFTER: Duration = Duration::from_secs(300);
+        const NOTICE: &str = "usagi: 質問への回答が届きました。user_decision_list で未受信の回答を確認し、回答を読み取ってから user_decision_ack で受信確認して作業を続けてください。";
+
+        notified.retain(|id, (_, last)| {
+            unread.contains_key(id) && now.duration_since(*last) < RETRY_AFTER
+        });
+        let mut deliveries = Vec::new();
+        for (credential, caller) in &self.mcp_callers {
+            let Ok(record) = self.coordinator.record_for(&caller.runtime) else {
+                continue;
+            };
+            if record.state != crate::usecase::runtime::RuntimeState::Running {
+                continue;
+            }
+            let candidates = unread.iter().filter(|(id, owner)| {
+                notified
+                    .get(id)
+                    .is_none_or(|(run, _)| *run != caller.operation)
+                    && owner.workspace_id == caller.runtime.terminal.workspace_id
+                    && owner.session_id == caller.runtime.session_id
+                    && record.user_decision_owner.as_ref().is_none_or(|anchor| {
+                        anchor == *owner || record.user_decision_owner_aliases.contains(owner)
+                    })
+            });
+            let mut candidates = candidates.peekable();
+            if candidates.peek().is_none() {
+                continue;
+            }
+            let Ok(owners) = self.mcp_user_decision_owners(credential) else {
+                continue;
+            };
+            let ids: Vec<_> = candidates
+                .filter(|(_, owner)| owners.contains(owner))
+                .map(|(id, _)| *id)
+                .collect();
+            if !ids.is_empty() {
+                deliveries.push((caller.operation, ids));
+            }
+        }
+        for (run, ids) in deliveries {
+            if self.prompt_run(run, NOTICE).is_ok() {
+                notified.extend(ids.into_iter().map(|id| (id, (run, now))));
+            }
+        }
     }
 
     /// Legacy records have no anchor. Follow only the retained, fully fenced

@@ -105,10 +105,40 @@ fn daemon_provisioned_mcp_attaches_without_taking_the_bootstrap_lock() {
 }
 
 #[test]
+fn production_artifact_publish_uses_the_authenticated_session_and_returns_an_openable_path() {
+    let mut mcp = McpHarness::start();
+    let request = json!({"source":".work/spec.md","purpose":"Check the interface"});
+    assert!(
+        mcp.tool("artifact_publish", &request)
+            .get("error")
+            .is_some()
+    );
+    let credential = mcp.launch_caller();
+    mcp.restart_with_credential(&credential);
+    let session = mcp.workspace().join(".usagi/sessions/mcp-caller");
+    fs::write(session.join(".work/spec.md"), "proposal").unwrap();
+    let result = tool_text(&mcp.tool("artifact_publish", &request));
+    let path = std::path::Path::new(result["path"].as_str().unwrap());
+    assert!(
+        path.starts_with(session.join("artifacts").canonicalize().unwrap()),
+        "{path:?} in {session:?}"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "proposal");
+    assert!(
+        mcp.tool(
+            "artifact_publish",
+            &json!({"source":"../outside","purpose":"test"})
+        )
+        .get("error")
+        .is_some()
+    );
+}
+
+#[test]
 fn production_tools_list_fixes_the_tool_schema_contract() {
     let mut mcp = McpHarness::start();
     let tools = mcp.tools();
-    assert_eq!(tools.len(), 44);
+    assert_eq!(tools.len(), 45);
     let mut names = std::collections::HashSet::new();
     for tool in &tools {
         assert!(names.insert(tool["name"].as_str().unwrap()));
@@ -155,7 +185,7 @@ fn production_settings_do_not_pass_disabled_tool_families_to_mcp() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect::<Vec<_>>();
 
-    assert_eq!(names.len(), 40);
+    assert_eq!(names.len(), 41);
     assert!(names.iter().all(|name| !name.starts_with("memory_")));
     assert!(names.contains(&"session_list"));
     assert!(names.contains(&"terminal_list"));
@@ -2497,6 +2527,9 @@ fi
   printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/initialized"}}'
   printf '%s\n' '{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"user_decision_request","arguments":{request_args}}}}}'
   printf '%s\n' '{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"user_decision_list","arguments":{{}}}}}}'
+  IFS= read -r notice || exit 1
+  printf 'decision-notice:%s\n' "$notice" >> "$USAGI_MCP_FIXTURE_LOG"
+  printf '%s\n' '{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"user_decision_list","arguments":{{}}}}}}'
 }} | env -i PATH="$PATH" USAGI_HOME="$USAGI_HOME" USAGI_RUNTIME_MODE="$USAGI_RUNTIME_MODE" USAGI_WORKSPACE_ROOT="$USAGI_WORKSPACE_ROOT" "{executable_placeholder}" mcp >> "$USAGI_MCP_FIXTURE_LOG" 2>&1
 "#,
         ),
@@ -2665,8 +2698,11 @@ fi
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let output = fs::read_to_string(mcp.fixture_log()).unwrap_or_default();
-        if output.contains("\"id\":2")
+        if output.contains("decision-notice:usagi: 質問への回答が届きました")
+            && output.contains("\"id\":2")
             && output.contains("\"id\":3")
+            && output.contains("\"id\":4")
+            && output.contains("\\\"status\\\":\\\"resolved\\\"")
             && output.contains("\\\"status\\\":\\\"pending\\\"")
             && !output.contains("OwnershipUnknown")
         {
@@ -2674,7 +2710,7 @@ fi
         }
         assert!(
             Instant::now() < deadline,
-            "decision fixture did not complete both calls:\n{output}"
+            "decision fixture did not observe the submitted chat instruction and resolved answer:\n{output}"
         );
         thread::sleep(Duration::from_millis(50));
     }
@@ -3117,10 +3153,13 @@ fn production_dispatch_worker_complete_reaches_the_caller_inbox() {
         "codex",
         r#"#!/bin/sh
 if [ "$1" = login ] && [ "$2" = status ]; then exit 0; fi
+mkdir -p artifacts
+printf '%s\n' 'fixture green' > artifacts/verification.txt
+printf '%s\n' '["verification.txt"]' > artifacts/.index.json
 printf '%s\n%s\n%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"fixture-worker","version":"1"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"fixture completed","result":{"verification":"fixture green"}}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"fixture completed","result":{"artifact":"verification.txt","verification":"fixture green"}}}}' \
   | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
 "#,
     );
@@ -3204,6 +3243,15 @@ printf '%s\n%s\n%s\n' \
     assert_eq!(message["result"]["commits"], json!([]));
     assert_eq!(message["result"]["changed_files"], json!([]));
     assert_eq!(message["result"]["verification"], "fixture green");
+    assert_eq!(message["result"]["artifact"], "verification.txt");
+    assert_eq!(
+        std::fs::read_to_string(
+            mcp.workspace()
+                .join(".usagi/sessions/mcp-worker/artifacts/verification.txt")
+        )
+        .unwrap(),
+        "fixture green\n"
+    );
     let page = tool_text(&mcp.tool("agent_inbox", &json!({"unread_only":true,"limit":1})));
     let next_cursor = page["next_cursor"].as_u64().unwrap();
     let ack = mcp.tool("agent_inbox_ack", &json!({"cursor":next_cursor}));

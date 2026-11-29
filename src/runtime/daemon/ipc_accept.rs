@@ -336,6 +336,8 @@ pub(super) fn spawn_ipc_server(
     let decisions = Arc::new(UserDecisionStore::new(data_dir.join("daemon")));
     background_workers.push(start_decision_maintenance(
         Arc::clone(&decisions),
+        Arc::clone(&agent),
+        fence.gate.clone(),
         Arc::clone(&shutdown),
     )?);
     background_workers.push(start_pr_refresh_worker(
@@ -1021,7 +1023,7 @@ pub(super) fn start_ipc_accept_loop(
                                             | DaemonRequest::PrBatch { .. }
                                             | DaemonRequest::PrDismiss { .. } => dispatch_pr_snapshot(&pr_inventory, request_id, request, hello),
                                             DaemonRequest::DispatchTool { .. } => dispatch_dispatch_tool(&DispatchToolContext { agent: &agent_launch, terminal: &terminal, bound: &bound, pr_inventory: &pr_inventory, decisions: &decisions, launch_client: Some(&launch_client) }, request_id, request, &body, hello),
-                                            DaemonRequest::WorkspaceAttention { workspace } => super::attention::dispatch(&agent_launch, &bound, &decisions, *workspace, request_id, &body, hello),
+                                            DaemonRequest::WorkspaceAttention { workspace, .. } => super::attention::dispatch(&agent_launch, &bound, &decisions, *workspace, request_id, &body, hello),
                                             DaemonRequest::SearchTerminalOutput { workspace, query, session } => super::terminal_search::dispatch(&agent_launch, &terminal, &bound, *workspace, query, *session, request_id, &body, hello),
                                             DaemonRequest::UserDecision { .. } => dispatch_user_decision(&agent_launch, &bound, &decisions, request_id, request, &body, hello),
                                             DaemonRequest::Terminal { .. } => usagi_daemon::presentation::ipc::reject_unhandled_request(request_id, body, hello),

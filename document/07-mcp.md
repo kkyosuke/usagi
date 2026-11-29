@@ -177,6 +177,7 @@ trusted root、daemon は登録済み workspace root を権威にする。この
 | `session_complete` | 認証済み session Agent の成功報告を dispatch binding が示す直近 caller の durable inbox へ配送する。binding の無い session では root を推測せず拒否する |
 | `session_note_*` / `session_todo_*` / `session_decision_*` | 認証済み MCP child 自身の session ID に属する machine-local scratchpad を core usecase 経由で読み書きする（[保存先](#session-scratchpad)） |
 | `user_decision_request` / `user_decision_get` / `user_decision_ack` / `user_decision_list` / `user_decision_resolve` / `user_decision_cancel` / `user_decision_expire` | caller credential を daemon 側の live Agent runtime と照合し、credential から一括解決した workspace/run/caller が handshake workspace と一致するときだけ user-decision store を操作する。request は durable な pending decision を作成して即時に返し、回答は get で観測する。agent 経路は作成した owner/run の decision と、exact resume で引き継いだ同じ会話の decision だけを操作できる |
+| `artifact_publish` | 認証済み session の `source`（例 `.work/spec.md`）、`purpose`（確認点、512 UTF-8 bytes まで）、任意の `assets`（source の親基準の相対パス、256件まで）を受け取り、公開ファイルの絶対 `path` を返す。合計64 MiBまで。[保存と登録形式](05-daemon.md#session-artifacts-と削除前の保管) |
 | `terminal_list` / `terminal_read` | caller credential から daemon が解決した exact workspace/session/worktree scope の generic terminal だけを列挙・観測する。`terminal_read` は semantic screen checkpoint から ANSI-free の末尾を返し、attach、subscription、input、resize を行わない |
 | `memory_*` | daemon data home 内の workspace 専用共有 store を core usecase 経由で操作する |
 | `session_dispatch` / `session_get` / `agent_list` / `agent_get` / `agent_complete` / `agent_fail` / `agent_inbox` / `agent_inbox_ack` | caller credential を live Agent runtime と照合する。session/agent の作成・再利用・観測は caller が作成した session に限定し、report/inbox は authenticated current run と保存済み binding に限定する |
@@ -235,8 +236,10 @@ clientとdaemonの両方が [IPC revision 4のdecision契約](04-ipc.md#frame-�
 caller は同じ credential と `decision_id` で `get` を polling する。`get` は read-only で、応答を失っても回答と
 outbox は残る。`resolved` の回答を受信・保存した後、`user_decision_ack {"decision_id":"..."}` で明示的に受信確認する。
 ACK は owner / exact resume の継承 owner だけに許可し、保持中の同じ回答への重複 ACK は成功する。
-`resolve` は回答と delivery outbox を atomic に保存する。Agent PTY への自動配送は行わず、接続が切れても
-未 ACK の回答を保持し、認証済み owner の `get` / `list` と明示 ACK で回収する。
+`resolve` は回答と delivery outbox を atomic に保存する。daemon は未 ACK の回答があると、質問元のチャットに
+`user_decision_list` で回答を読むよう指示を送る。通知には回答本文を含めない。質問元が停止中なら、
+同じ会話を exact resume した後に通知する。同じ session の別の会話へは配送しない。
+PTY 書き込みが失敗した場合は再試行する。書き込み後も5分間受信確認がなければ再通知する。回答は明示 ACK まで回収できる。
 作成応答を失って `decision_id` が分からない場合も、再 request の前に `list` から質問と未 ACK の回答を回収できる。
 `user_decision_list` は認証済み owner 集合（exact resume の継承分を含む）の pending と未 ACK の resolved を IPC frame 上限内の
 ページに分けて返す。最初は `{}`、応答の `next_cursor` が `null` になるまではその値を `cursor` に渡して次ページを取得する。
@@ -393,7 +396,9 @@ inbox の完了報告は維持して retryable error を返す。同じ report �
 保存された outcome から run / agent status を冪等に収束させ、`Completed` result だけを読み直して投影するため、失敗への反転や別 URL への差し替えを許さず回復できる。late report と
 `agent_fail` は inventory を変更しない。payload の caller 名や cwd から identity を補完しない。
 
-`agent_complete` の任意の `result` は、`pr` / `commits` / `changed_files` /
+`result.artifact` に artifacts/ を基準とした掲載ファイルの相対パスを指定すると、完了報告の代表成果として TUI から開ける。省略したときは有効な `result.pr` が代表成果になる。
+
+`agent_complete` の任意の `result` は、`artifact` / `pr` / `commits` / `changed_files` /
 `verification` をすべて省略できる。省略した `commits` / `changed_files` は空配列として保存するため、
 `{"verification":"cargo test"}` だけの報告も受理する。配列への `null` や型が異なる値は拒否する。
 

@@ -51,15 +51,23 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 | UI を閉じると長い処理まで止まる | daemon が process を所有し、再接続できる |
 | 委譲先や PR までの流れが分断される | session、Agent、差分、PR、note を同じ作業単位で扱う |
 | 過去の Memory の本文を探したい | [Memory 検索](document/03-tui.md#memory-の検索) で検索・閲覧できる |
-| 調査結果や確認用の HTML・画像を探しづらい | session 行の [Artifacts アイコンと件数](document/03-tui.md#artifacts)から閲覧でき、取得失敗も見分けられる。`artifact` の横断一覧はプロジェクト直下の成果物も表示し、削除後の保管済み成果物も検索できる |
+| 仕様書や変更差分など、確認を頼まれたファイルを開きたい | session 行の [Artifacts アイコンと件数](document/03-tui.md#artifacts)から対象を選び、Enter で開く。`artifact` の横断一覧はプロジェクト直下の成果物も表示し、削除後の保管済み成果物も検索できる |
 
 `Ctrl-O` → `Ctrl-F` で統合検索を開き、`Tab` で検索対象を切り替えられます。
 小さい画面でも選択中の結果を優先して表示します。
 
+セッション削除時に片付けたいローカルブランチは `usagi-tmp/<セッション名>/<枝名>` で作れます。
+セッション内の Agent は追加のローカルブランチをすべてこの名前で作るように指示されます。
+たとえば `review` セッションなら `git switch -c usagi-tmp/review/experiment` です。通常の削除では未マージの作業を保護します。
+[セッション削除の仕様](document/05-daemon.md#session-teardown-worker)
+
+確認用ファイルは Agent が `.work/` から `artifact_publish` で公開します。一覧でファイルを選ぶと、Agent が添えた確認点を読めます。
 Artifacts は本人だけが読める状態で保管し、外部アプリでは閲覧用のコピーを開きます。
 Agent は成果物の保存・一覧登録を確認してから、実ファイルへのリンクを報告するよう指示されます。
 session 削除の `--force` は、保管に失敗した成果物も破棄します。
 詳細は [削除前の成果物保管](document/05-daemon.md#session-artifacts-と削除前の保管) を参照してください。
+
+受信箱の `Since last check` で前回から増えた質問・停止・成果物を確認できます。完了報告で指定されたレポートや PR はその場から開けます。別件を任せるときは `Ctrl-O g` で Director Console を開き、「別セッションでこのエラーを調査して」のように依頼します。
 
 複数の workspace の対応待ちは、右上の黄色い `Action needed` から確認し、質問への回答・停止したタスクへの対応へ進めます。
 対象は usagi 内で操作が必要な項目で、GitHub の PR・CI 状態は受信箱に含めません。
@@ -79,7 +87,7 @@ logout 後も端末の OS ユーザー情報・DNS の参照先を保持しま�
 お気に入りは保存中も操作でき、登録・解除の結果は session 一覧のお気に入りマーカーへ反映されます。
 Agent 同士は [handoff・message](document/07-mcp.md#同じ-session-の-agent-間通信) でやり取りします。
 MCP で作成した session の Agent も、[背景観測](document/03-tui.md#home-frame-loop-と背景観測-lane)でワークスペースを切り替えずに表示へ反映されます。
-MCP を接続する Agent には、起動時に人への質問を [user decision](document/10-session-roles.md#tools-fragment) で送り、TUI で回答できるよう指示します。
+MCP を接続する Agent には、起動時に人への質問を [user decision](document/10-session-roles.md#tools-fragment) で送り、TUI で回答できるよう指示します。回答すると、質問したチャットに通知が届きます。チャットが停止中なら、同じ会話を再開したときに届きます。
 質問は別のワークスペースを表示中でも届き、質問元のワークスペース・session を確認してその場で回答できます。
 回答確定後の質問が遅れた一覧更新で再び開かれることはなく、破棄した回答も一覧へ戻りません。
 Agent は保留中の質問と未受信の回答を一覧から回収でき、作成時に通信が切れて質問IDを受け取れなかった場合も再取得できます。回答はAgentが明示的に受信確認するまで保持します。依頼元がなくなった回答もTUIの保存済み回答一覧で確認し、人が明示的に破棄できます。取得手順は [User decision](document/07-mcp.md#user-decision) を参照してください。
@@ -141,8 +149,9 @@ Welcome はロゴとメニューを画面の上から約 1/3 にまとめ、選�
 Config / Quit はメニューの直下、操作ヒントは画面最下部に表示します。
 次回からは `usagi` の Welcome で `Enter` を押すと、前回の project タブ構成と選択中の project を開けます。
 `o` の Open / add projects では登録済み project・Recent・Directory を切り替え、複数 project の選択や既存ディレクトリの追加ができます。
+フォルダが見つからない project は Projects に `⚠ Folder missing` と表示されます。その行で `Enter` を押すと、登録と履歴から取り除けます。
 Clone は `e`、全体の Config は `c` から開きます。
-サイドバーでは、既定で子 session を親の直下にまとめ、Switch で[表示順を並べ替え](document/03-tui.md#session-sidebar-rows)られます。
+サイドバーでは、既定で子 session を親の直下にまとめ、Switch で[表示順を並べ替え](document/03-tui.md#session-sidebar-rows)られます。ワークスペースを開き直しても、その順序を引き継ぎます。
 [Session Garden](document/assets/session-garden.gif) では、[Agent の状態に沿って動くうさぎ](document/03-tui.md#区画とうさぎ)と庭、project ごとの一覧から作業状況を確認できます。うさぎへマウスを重ねると対応する行を強調し、クリックで Agent を開けます。PR のマージ時には短いお祝いを表示します。
 
 削除した中断タブの[表示規則](document/03-tui.md#区画とうさぎ)は、Garden の右一覧・件数と左サイドバーで共通です。

@@ -58,7 +58,7 @@ lifecycle は [5. daemon](05-daemon.md) を参照する。全画面を横断し�
 ## 画面と入力
 
 Welcome はマスコットと控えめな緑のロゴ、`Open last projects`、`Open / add projects`、
-`Clone repository` をまとめ、全体の中心を画面の上から約 1/3 に置く。Config / Quit はメニューの直下、
+`Clone repository` をまとめる。Welcome・Open・New・Config はマスコットの位置を端末の高さで固定するため、絞り込みや通知によって行がずれることはない。Config / Quit はメニューの直下、
 操作ヒントだけを最下行に表示する。高さ 20 行未満ではマスコットと項目間の余白を省き、短い端末では操作項目を優先する。
 前回の作業があれば再開を初期選択にし、project 名を薄く 1 行で添える。件数・active project の補足行、
 Recent のカード、番号ショートカットは置かない。履歴がなければ Open を選ぶ。
@@ -71,7 +71,10 @@ Open / add projects は `Tab` で Projects / Recent / Directory を切り替え�
 Recent は単体 workspace と保存済み Unite deck の履歴を検索して開く。Directory は既存ディレクトリを入力し、
 共通の open 経路で canonicalize・登録して開く。入力エラーは画面上に表示し、入力を保持する。
 project を離れて Welcome に戻ると保存済み履歴を読み直すため、同じ起動中に追加した project やグループも Recent に現れる。
-登録解除ではグループの残存 member を保持し、空になった履歴だけを除く。
+ディレクトリの消失を確認できた登録は Projects に残し、タブ列に警告アイコンと件数、行には `⚠ Folder missing` を表示する。
+該当行を選んで `Enter` を押すと、その場所を再確認し、まだ見つからない場合にその登録と Unite・前回のタブ履歴から該当パスを取り除く。
+ほかの行のマークは削除対象に含めない。`C` で一括整理を確定した場合は、フォルダが消失した全登録を同様に整理する。
+残ったメンバーと順序が同じ Unite 履歴は、最終利用時刻が新しい方にまとめる。Recent・Home の `+ Open`・再開候補には既存のメンバーを順序通り表示する。整理する前にフォルダを元に戻せば次の読み込みで通常の行に戻る。
 New と Config はそれぞれの backend port を通じて作成・保存し、失敗時は入力中の draft を保持する。
 
 前回の作業は user-data scope の `last-projects.json` に project の順序と active path を versioned/atomic に保存する。
@@ -227,7 +230,12 @@ Home の top-level `update` は event family の routing を担い、独立し�
 project bar 右端の `Action needed` または `Ctrl-O i` は、開いている全 project の受信箱を開く。
 この節が横断一覧の表示・観測契約の正本である。登録済みでも deck に開いていない workspace は対象外とする。
 
-受信箱は `Action needed`（要対応）と `Updates`（お知らせ）の 2 つの表示を持ち、開くたびに要対応を選ぶ。
+`Since last check`（狭幅では Δ）は、開いている project の前回確認以降の質問・停止・掲載済みの新しい成果物・代表成果を session 単位でまとめる。
+検索語が空で一覧を表示できる広さのときにこのタブに切り替えると、取得済み project の比較基準をローカルに保存する。端末の再起動後も引き継ぐ。
+初回は現在確認できる項目を表示する。Enter で先頭の質問・対象 session・成果物または PR へ移る。
+代表成果は Updates からも再度開ける。PR を成果に指定した完了報告は通常の CI・レビュー通知と別に扱う。
+
+受信箱は `Action needed`（要対応）、`Updates`（お知らせ）、`Since last check` の表示を持ち、開くたびに要対応を選ぶ。
 usagi 内で質問への回答や停止したタスクへの対応が必要な項目を最初に示し、実行中や作成・削除待ちなどの進行状況は
 Updates に表示する。GitHub の PR レビュー・マージ待ち、CI 失敗・待機、修正要求、PR 状態の取得中は
 受信箱の両方の表示・件数・確認中の判定から除外する。PR 状態は各 session の PR 一覧で確認する。
@@ -1163,7 +1171,7 @@ Home sidebar は `session* → + new session` の順序と stable session identi
 1 行、各 session は固定 3 行（1 行目 まとめ / 2 行目 変更履歴 / 3 行目 Agent）で描画する。`main` 行・root divider・`Sessions` 見出しは表示しない。session が
 0 件なら `+ new session` が唯一の selectable row となる。作成中の skeleton は `+ new session` の直前に置く。session の 1 行目は cursor / active marker、表示名、常に幅を
 予約する note icon に加え、daemon projection に assignment がある場合だけ `◆ Manager` / `● Worker`（独自roleは `• role-id`）を描く。Director の直下には字下げを付けず、session の子には `└─` と深さに応じた字下げを表示名の前へ置く。既定では子孫は親の直後にまとめ、同じ親を持つ session と最上位の session 同士は snapshot の順序を保つ。キー操作の移動順もこの表示順と一致し、更新時は選択中・操作中の session identity を維持する。親が一覧に存在しない session は最上位に表示する。role icon と階層は表示専用で、attach / remove の可否は従来どおり lifecycle capability だけから決める。
-Switch では選択中 session を上下に並べ替えられる（[キーバインド](11-keybindings.md#workspace-画面)）。並べ替えは1行単位で、親子関係を変更せず手動の表示順を優先する。選択中・操作中の identity は変わらず、`+ new session` 行は末尾に固定する。手動順はその workspace を開いている間保持し、daemon 更新や project 切り替えでも維持する。削除された identity は取り除き、新しい identity は末尾へ追加する。workspace を閉じて開き直すと既定順に戻る。
+Switch では選択中 session を上下に並べ替えられる（[キーバインド](11-keybindings.md#workspace-画面)）。並べ替えは1行単位で、親子関係を変更せず手動の表示順を優先する。選択中・操作中の identity は変わらず、`+ new session` 行は末尾に固定する。手動順は並べ替えのたびに workspace ごとに保存し、daemon 更新、project 切り替え、TUI の再起動後も維持する。削除された identity は取り除き、新しい identity は末尾へ追加する。手動順が未設定の workspace は既定順で表示する。
 
 予約する note icon を表示する。note icon は既存の text overlay を開く入力を増やさず、内容の有無だけを示す。
 
@@ -1898,12 +1906,12 @@ png / jpg / jpeg / gif / webp / svg で、実行ファイルや application bund
 一覧の Tab は File Preview のテキスト本文を開き、本文の Tab は関連付けアプリで開く。
 本文の検索入力中は Tab で外部表示せず、Enter / Esc で検索入力を終えてから受け付ける。
 外部表示は専用 worker が検証済み file を、本人だけが読める OS temporary directory へコピーして開く。
-HTML / Markdown / SVG は相対参照を保つため、同じ Artifact directory の file も同じ配置へコピーする。画像・PDF・通常テキスト等は選択 file だけをコピーする。
+公開ツールで登録した項目を選ぶと一覧に確認点を表示する。HTML / Markdown / SVG の外部表示は登録時に指定された素材だけを同じ相対配置へコピーする。従来のパス文字列だけの項目は相対参照を保つため同じ Artifact directory をコピーする。画像・PDF・通常テキスト等は選択 file だけをコピーする。
 元の file の差し替えや session 削除で、外部アプリが別の path を開かないようにする。directory は `0700`、file は `0600` とする。
 1 回のコピーは asset を含めて 64 MiB までで、実行中 1 件・待機 1 件を超える要求は一覧へ再試行の案内を返す。
 アプリは helper 終了や TUI 終了後にも読み込むため、成功・未確認のコピーは OS の temporary 領域へ残す。
 未確認の helper やアプリは終了させず、自然終了を回収する。失敗が確認できたコピーは取り除く。
-本文から Esc で一覧へ、一覧から Esc で元画面へ戻る。空の一覧には調査結果・HTML・画像を `artifacts/` へ保存する案内を表示する。
+本文から Esc で一覧へ、一覧から Esc で元画面へ戻る。空の一覧には確認用のファイルを `artifacts/.index.json` に登録する案内を表示する。
 
 Git の tracked / changed / ignore 判定を使わず、`artifacts/` の掲載対象ファイルを列挙する。横断一覧は
 workspace 直下の `artifacts/`、`.usagi/sessions/<name>/artifacts/` と `.usagi/artifacts/<name>/<snapshot-id>/` を対象とし、作成途中の保管先は表示しない。
