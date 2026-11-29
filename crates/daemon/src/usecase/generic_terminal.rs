@@ -241,6 +241,9 @@ pub struct GenericTerminalCoordinator {
     idle_ms: BTreeMap<String, u64>,
     /// Wall-clock time of the last idle pass, or of this owner's creation.
     last_idle_pass_ms: u64,
+    /// Terminals an idle pass terminated and reaped, but whose close could not
+    /// be saved. Their records are terminal and wait for a pass that can save.
+    unsaved_idle_closes: BTreeSet<String>,
 }
 impl GenericTerminalCoordinator {
     #[must_use]
@@ -268,6 +271,7 @@ impl GenericTerminalCoordinator {
             last_idle_pass_ms: retention.now_ms(),
             retention,
             idle_ms: BTreeMap::new(),
+            unsaved_idle_closes: BTreeSet::new(),
         }
     }
     pub fn from_snapshot(
@@ -331,6 +335,7 @@ impl GenericTerminalCoordinator {
             last_idle_pass_ms: retention.now_ms(),
             retention,
             idle_ms: BTreeMap::new(),
+            unsaved_idle_closes: BTreeSet::new(),
         })
     }
     pub fn launch(
@@ -890,6 +895,11 @@ impl GenericTerminalCoordinator {
     /// one terminal and leaves the others to the following passes. A child that
     /// cannot be reaped stays running, is retried by the next pass, and does
     /// not hold back the others.
+    ///
+    /// A close whose child was reaped but whose state could not be saved is
+    /// reported as closed, since the shell is gone. Its record stays behind in a
+    /// terminal state, and every following pass retries the save until the
+    /// record is forgotten.
     pub fn close_idle_terminals(
         &mut self,
         threshold: Duration,
@@ -898,6 +908,7 @@ impl GenericTerminalCoordinator {
     ) -> IdleTerminalCloseReport {
         let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
         let mut report = IdleTerminalCloseReport::default();
+        self.finish_unsaved_idle_closes(store, spawner);
         for (terminal, idle_ms) in self.count_idle_time() {
             if idle_ms < threshold_ms {
                 continue;
@@ -908,14 +919,22 @@ impl GenericTerminalCoordinator {
                 self.note_activity(&terminal);
                 continue;
             }
-            // The record decides the outcome, not the store result: a child that
-            // could not be reaped keeps its record, while a failed save after
-            // the close converges on the next one and must not be reported as a
-            // terminal that is still running.
+            // The record decides the outcome, not the store result. A child that
+            // could not be reaped keeps a record that still requires
+            // termination. A reaped child whose close could not be saved keeps
+            // a terminal record, or none: that shell is closed and must not be
+            // reported as a terminal that is still running.
             let _ = self.close_matching(|record| record.terminal == terminal, store, spawner);
-            if self.records.contains_key(&terminal.terminal_id.as_str()) {
-                report.deferred += 1;
-                continue;
+            let key = terminal.terminal_id.as_str();
+            match self.records.get(&key).map(|record| record.state) {
+                Some(state) if state.requires_termination() => {
+                    report.deferred += 1;
+                    continue;
+                }
+                Some(_) => {
+                    self.unsaved_idle_closes.insert(key);
+                }
+                None => {}
             }
             report.closed.push(IdleTerminalClose {
                 terminal,
@@ -924,6 +943,31 @@ impl GenericTerminalCoordinator {
             break;
         }
         report
+    }
+
+    /// Retries the save of every close an earlier idle pass could not save.
+    ///
+    /// The child of such a terminal is already reaped, so this signals nothing
+    /// and waits for nothing: the close path only publishes the terminal state
+    /// and forgets the record.
+    fn finish_unsaved_idle_closes(
+        &mut self,
+        store: &mut dyn TerminalStore,
+        spawner: &mut dyn GenericPtySpawner,
+    ) {
+        for key in std::mem::take(&mut self.unsaved_idle_closes) {
+            let _ = self.close_matching(
+                |record| {
+                    record.terminal.terminal_id.as_str() == key
+                        && !record.state.requires_termination()
+                },
+                store,
+                spawner,
+            );
+            if self.records.contains_key(&key) {
+                self.unsaved_idle_closes.insert(key);
+            }
+        }
     }
 
     /// Adds the time since the last idle pass to every running terminal that

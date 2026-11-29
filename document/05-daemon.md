@@ -1841,6 +1841,8 @@ terminal を手放した process は保護の対象にならないが、close �
 shell の状態は復元できない。閉じた terminal は live runtime に数えられなくなる。閉じた terminal ごとに workspace、
 session、terminal ID、idle だった時間、しきい値を daemon の日次 log に 1 行で残す。terminate / reap に失敗した terminal は
 `running` のまま残して次の周期に再試行し、同じ周期処理は続けて他の terminal を閉じる。失敗した件数は同じ log に残す。
+child を reap できたが close を保存できなかった terminal は、shell が終了しているため閉じたものとして log に残す。record は
+`reclaimed` のまま残り、後続の周期処理が child へ何も送らずに保存をやり直して破棄する。
 
 ## terminal launch environment
 

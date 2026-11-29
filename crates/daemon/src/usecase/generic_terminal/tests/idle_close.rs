@@ -191,7 +191,18 @@ fn a_forgotten_shell_is_closed_once_the_threshold_passes_and_releases_everything
         fixture.coordinator.retention().lookup(&terminal),
         FinalLookup::Unknown
     );
-    assert_eq!(fixture.store.0.last().unwrap().records, Vec::new());
+    // The store is shown the terminal as terminated before it disappears,
+    // which is what releases its capacity claim.
+    let saves = &fixture.store.0;
+    assert_eq!(saves.last().unwrap().records, Vec::new());
+    assert_eq!(
+        saves[saves.len() - 2]
+            .records
+            .iter()
+            .map(|record| (record.terminal.clone(), record.state))
+            .collect::<Vec<_>>(),
+        vec![(terminal.clone(), TerminalRuntimeState::Reclaimed)]
+    );
 
     // Nothing is left for a later pass to act on, its idle time included.
     assert_eq!(fixture.pass(), IdleTerminalCloseReport::default());
@@ -452,17 +463,56 @@ fn only_running_terminals_are_candidates_and_an_exit_drops_its_idle_time() {
 }
 
 #[test]
-fn a_failed_save_after_the_close_still_reports_the_terminal_as_closed() {
+fn a_close_that_cannot_be_saved_is_reported_once_and_saved_by_a_later_pass() {
     let mut fixture = Fixture::new();
     let terminal = fixture.launch();
     assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
     fixture.advance_minutes(STEP_MINUTES);
 
+    // The shell is gone, so the pass reports it as closed, not as deferred. Its
+    // record stays behind in a terminal state that blocks nothing.
     let report = fixture
         .coordinator
         .close_idle_terminals(DAY, &mut FailingStore, &mut fixture.pty);
     assert_eq!(report.deferred, 0);
     assert_eq!(report.closed.len(), 1);
+    assert_eq!(report.closed[0].terminal, terminal);
+    assert_eq!(fixture.pty.reaped, vec![terminal.clone()]);
+    assert_eq!(
+        fixture.state(&terminal),
+        Some(TerminalRuntimeState::Reclaimed)
+    );
+    assert_eq!(
+        fixture
+            .coordinator
+            .retirement_blocker_count_in_workspace(terminal.workspace_id),
+        0
+    );
+
+    // While the store keeps failing, a pass neither signals the child again
+    // nor reports the terminal again.
+    fixture.advance_minutes(STEP_MINUTES);
+    let report = fixture
+        .coordinator
+        .close_idle_terminals(DAY, &mut FailingStore, &mut fixture.pty);
+    assert_eq!(report, IdleTerminalCloseReport::default());
+    assert_eq!(
+        fixture.state(&terminal),
+        Some(TerminalRuntimeState::Reclaimed)
+    );
+
+    // The first pass that can save publishes the terminal state, then forgets
+    // the record.
+    assert_eq!(fixture.steps(1), Vec::new());
     assert_eq!(fixture.pty.reaped, vec![terminal.clone()]);
     assert_eq!(fixture.state(&terminal), None);
+    assert_eq!(fixture.coordinator.occupied_slots(), 0);
+    let saves = &fixture.store.0;
+    assert_eq!(saves.last().unwrap().records, Vec::new());
+    assert_eq!(
+        saves[saves.len() - 2].records[0].state,
+        TerminalRuntimeState::Reclaimed
+    );
+    assert_eq!(fixture.coordinator.unsaved_idle_closes, BTreeSet::new());
+    assert_eq!(fixture.pass(), IdleTerminalCloseReport::default());
 }
