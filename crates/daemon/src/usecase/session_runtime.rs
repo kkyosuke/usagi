@@ -25,7 +25,7 @@ use usagi_core::domain::session_lifecycle::{
 use usagi_core::domain::workspace_layout::session_temporary_branch_directory;
 use usagi_core::infrastructure::git::worktree::repository_unresolved;
 use usagi_core::infrastructure::git::{
-    GitRunner, delete_branch, remove_locked_worktree, remove_worktree,
+    GitRunner, delete_branch, remove_locked_worktree, remove_worktree, resolve_repository,
 };
 use usagi_core::infrastructure::gitignore::migrate_usagi_ignore_rules;
 use usagi_core::infrastructure::ipc::ErrorCode;
@@ -801,9 +801,8 @@ fn resolve_removal_branch_head(
     name: &str,
 ) -> Result<(SessionId, Option<String>), SessionRuntimeError> {
     let branch = session_branch_ref(name);
-    let repositories = io
-        .workspace_repositories(repo_root)
-        .or(Err(SessionRuntimeError::Storage))?;
+    let repositories =
+        owned_workspace_repositories(git, io, repo_root).or(Err(SessionRuntimeError::Storage))?;
     let mut heads = Vec::new();
     for relative in repositories {
         let repo = join_relative(repo_root, &relative);
@@ -945,6 +944,51 @@ impl<G: GitRunner, I: SessionWorktreeIo> TeardownEffect for WorktreeTeardown<G, 
     }
 }
 
+/// The workspace repositories a teardown or an orphan inspection may run Git in.
+///
+/// See [`retain_owned_repositories`] for what is left out and why.
+fn owned_workspace_repositories(
+    git: &dyn GitRunner,
+    io: &dyn SessionWorktreeIo,
+    workspace_root: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let enumerated = io.workspace_repositories(workspace_root)?;
+    retain_owned_repositories(git, io, workspace_root, enumerated)
+}
+
+/// Drops every nested directory that Git does not resolve to a repository of
+/// its own.
+///
+/// The enumeration only sees a `.git` entry. For a broken one Git keeps looking
+/// upwards, so a command run there acts on whichever repository encloses the
+/// workspace — deleting *its* `usagi/<name>` branch, or releasing *its*
+/// worktree registration. Such a directory holds nothing of this session, so
+/// it is skipped and the reason recorded in the error log. The workspace root
+/// itself (the empty relative path) is addressed exactly as before.
+fn retain_owned_repositories(
+    git: &dyn GitRunner,
+    io: &dyn SessionWorktreeIo,
+    workspace_root: &Path,
+    enumerated: Vec<PathBuf>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut owned = Vec::with_capacity(enumerated.len());
+    for relative in enumerated {
+        if relative.as_os_str().is_empty() {
+            owned.push(relative);
+            continue;
+        }
+        let repository = workspace_root.join(&relative);
+        match resolve_repository(git, &repository)?.nested_refusal() {
+            None => owned.push(relative),
+            Some(reason) => io.report_forced_removal(&format!(
+                "session Git effects skip the nested repository {}: {reason}",
+                repository.display()
+            )),
+        }
+    }
+    Ok(owned)
+}
+
 fn join_relative(base: &Path, relative: &Path) -> PathBuf {
     if relative.as_os_str().is_empty() {
         base.to_path_buf()
@@ -970,8 +1014,7 @@ fn remove_teardown_tree(
     io.remove_session_tree(git, &teardown.session_root, teardown.force)
         .map_err(|error| error.to_string())?;
     validate_teardown_target(io, teardown)?;
-    let repositories = io
-        .workspace_repositories(&teardown.repository_root)
+    let repositories = owned_workspace_repositories(git, io, &teardown.repository_root)
         .map_err(|error| error.to_string())?;
     for relative in repositories {
         let repo = join_relative(&teardown.repository_root, &relative);
@@ -1007,8 +1050,7 @@ fn delete_teardown_branch(
     if !branches.contains(&conventional) {
         branches.push(conventional);
     }
-    let repositories = io
-        .workspace_repositories(&teardown.repository_root)
+    let repositories = owned_workspace_repositories(git, io, &teardown.repository_root)
         .map_err(|error| error.to_string())?;
     for relative in repositories {
         let repo = join_relative(&teardown.repository_root, &relative);
@@ -2599,12 +2641,21 @@ fn inspect_orphan_with(
     // A Multi-Repo session is a plain directory holding one linked worktree per
     // workspace repository. It is recoverable only when every one of them is
     // present; a single-repository workspace is the one-element case.
-    let repositories = io.workspace_repositories(repo_root).unwrap_or_default();
-    let linked = !repositories.is_empty()
-        && repositories
+    let enumerated = io.workspace_repositories(repo_root).unwrap_or_default();
+    let linked = !enumerated.is_empty()
+        && enumerated
             .iter()
             .all(|relative| io.is_linked_worktree(&join_relative(&path, relative)));
-    if !linked {
+    // A nested directory Git resolves to some other repository cannot be
+    // diagnosed: its answers would describe a repository outside the workspace.
+    // The session is then reported like any entry that is not fully linked.
+    let expected = enumerated.len();
+    let repositories = if linked {
+        retain_owned_repositories(git, io, repo_root, enumerated).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if repositories.len() != expected || !linked {
         return OrphanDiagnosis {
             branch: None,
             dirty: None,

@@ -12,7 +12,7 @@ use usagi_core::infrastructure::bounded_process::{
 };
 use usagi_core::infrastructure::git::{
     GitOutput, GitRunner, add_worktree, confined_git_command, delete_branch, is_linked_worktree,
-    is_repo_root, is_unmirrored_entry, remove_worktree, workspace_repositories,
+    is_repo_root, is_unmirrored_entry, remove_worktree, resolve_repository, workspace_repositories,
 };
 
 use crate::usecase::session_runtime::SessionWorktreeIo;
@@ -338,6 +338,16 @@ fn mirror_directory(
                 continue;
             }
             if io.is_repo_root(&source) {
+                // A `.git` entry Git does not accept makes it answer for a
+                // repository above the workspace; the session must not check
+                // that one out. Teardown skips such a directory for the same
+                // reason, so nothing may be created through it either.
+                if let Some(reason) = resolve_repository(git, &source)?.nested_refusal() {
+                    anyhow::bail!(
+                        "nested repository {} is unusable: {reason}",
+                        source.display()
+                    );
+                }
                 add_worktree(git, &source, &target, branch, base_ref)?;
                 created.push((source, target));
             } else {

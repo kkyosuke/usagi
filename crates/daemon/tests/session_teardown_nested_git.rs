@@ -279,3 +279,76 @@ fn a_forced_removal_reclaims_a_locked_registration_whose_tree_is_gone_in_a_mirro
 fn a_forced_removal_reclaims_a_locked_registration_whose_tree_is_gone_in_a_single_repository() {
     forced_removal_reclaims_a_locked_registration_whose_tree_is_gone(&Fixture::single_repository());
 }
+
+/// A nested directory whose `.git` is not a repository makes Git answer for
+/// whichever repository encloses the workspace. That repository is not part of
+/// the workspace, so tearing a session down must leave its branches alone —
+/// including one that happens to carry the session's name.
+#[test]
+fn a_broken_nested_git_directory_does_not_reach_the_enclosing_repository() {
+    let fixture = Fixture::new();
+    let workspace = &fixture.teardown.repository_root;
+    let enclosing = workspace.parent().unwrap();
+    init_repository(enclosing);
+    for branch in ["usagi/lp", "usagi-tmp/lp/scratch"] {
+        git_ok(enclosing, &["branch", branch]);
+    }
+    let broken = workspace.join("broken");
+    fs::create_dir_all(broken.join(".git")).unwrap();
+    // The premise: Git, run in the broken directory, answers for the enclosing
+    // repository rather than failing.
+    let top = SystemGit
+        .run(&broken, &["rev-parse", "--show-toplevel"])
+        .unwrap();
+    assert_eq!(Path::new(top.stdout.trim()), enclosing, "{}", top.stderr);
+
+    for force in [false, true] {
+        fixture.tear_down(force).unwrap();
+        fixture.assert_removed();
+        let branches = SystemGit
+            .run(
+                enclosing,
+                &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+            )
+            .unwrap();
+        assert_eq!(
+            branches.stdout.lines().collect::<Vec<_>>(),
+            ["main", "usagi-tmp/lp/scratch", "usagi/lp"]
+        );
+    }
+}
+
+/// Creating a session must not check the enclosing repository out either: a
+/// teardown would then have nothing it is allowed to reclaim there.
+#[test]
+fn a_broken_nested_git_directory_stops_the_session_from_being_built() {
+    let fixture = Fixture::new();
+    let workspace = &fixture.teardown.repository_root;
+    let enclosing = workspace.parent().unwrap();
+    init_repository(enclosing);
+    fs::create_dir_all(workspace.join("broken/.git")).unwrap();
+
+    let session = fixture.teardown.session_container.join("next");
+    let error = SystemSessionWorktreeIo
+        .build_session_tree(&SystemGit, workspace, &session, "usagi/next", None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("is unusable: Git resolves it to an enclosing repository"),
+        "{error}"
+    );
+    // The half-built tree is compensated in the repository that is usable, and
+    // the enclosing repository was never touched.
+    assert!(!session.exists());
+    for repository in [enclosing, fixture.repository.as_path()] {
+        let created = SystemGit
+            .run(
+                repository,
+                &["rev-parse", "--verify", "refs/heads/usagi/next"],
+            )
+            .unwrap();
+        assert!(!created.success, "{}", repository.display());
+    }
+    let registered = list_worktrees(&SystemGit, enclosing).unwrap();
+    assert_eq!(registered.len(), 1);
+}
