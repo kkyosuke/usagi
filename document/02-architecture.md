@@ -715,6 +715,13 @@ slot を解放する。generic Terminal Launch は producer `OperationId` を wi
 `usecase::resources`（owner shard と global allocator）が持ち、契約は
 [5. daemon](05-daemon.md#owner-generation-runtime-shard-と-global-resource-allocator) を正本とする。
 
+`GenericPtySpawner` port は spawn と exact terminate / reap に加えて、PTY の foreground process group が shell 自身か
+どうかと、その PTY を制御端末とする process が shell だけかどうかを答える。`GenericTerminalCoordinator` は周期処理ごとに
+数える in-memory の idle 時間、attachment、この 2 つの観測から
+[idle Terminal の自動 close](05-daemon.md#idle-terminal-の自動-close) の対象を選び、session teardown と同じ close 経路で
+閉じる。`tcgetpgrp` と `ps` の実行を行うのは `infrastructure::pty` だけで、観測できない adapter は「不明」を返して
+close 対象から外れる。
+
 ### Agent orchestration の fence
 
 `usecase::orchestration::AdapterRegistry` は Antigravity、Claude、Codex を同じ typed orchestration port に登録する。

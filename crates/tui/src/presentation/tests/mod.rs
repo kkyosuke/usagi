@@ -3001,9 +3001,10 @@ impl SettingsPort for RecordingSettingsPort {
 
 // Focus the dirty Save row from Global Config: cycle the theme, then step down to
 // Save (Theme → Icons → Modal mode → Terminal PTYs → Agent idle sleep →
-// Environment → Agent model → Team → Memory → PR → Save).
-const CONFIG_SAVE_KEYS: [Key; 12] = [
+// Terminal idle close → Environment → Agent model → Team → Memory → PR → Save).
+const CONFIG_SAVE_KEYS: [Key; 13] = [
     Key::Right,
+    Key::Down,
     Key::Down,
     Key::Down,
     Key::Down,

@@ -669,6 +669,12 @@ impl OrphanCleanupPass for AutomaticOrphanCleanup {
         if let Some(report) = sleep_idle_agents(&self.data_dir, &self.agent) {
             ErrorLog::record(&report);
         }
+        for line in close_idle_terminals(&self.data_dir, &self.terminal)
+            .into_iter()
+            .flatten()
+        {
+            ErrorLog::record(&line);
+        }
         for tenant in self.workspaces.all() {
             let Some(_lease) = active_cleanup_lease(&self.gate) else {
                 break;
@@ -743,6 +749,60 @@ pub(super) fn idle_sleep_report(
         )),
         Err(error) => Some(format!("idle Agent sleep deferred: {}", error.message)),
     }
+}
+
+/// One idle-close pass over every generic terminal this daemon owns, and the
+/// lines to log for what it closed or could not reap.
+///
+/// Like the Agent pass, the threshold is read on each pass and an unreadable
+/// settings document closes nothing. A shell cannot be resumed, so keeping it
+/// running is the only recoverable side.
+pub(super) fn close_idle_terminals(
+    data_dir: &std::path::Path,
+    terminal: &SharedTerminalRuntime,
+) -> Option<Vec<String>> {
+    let hours = super::Storage::new(data_dir)
+        .load_settings()
+        .ok()?
+        .terminal_idle_close_hours;
+    let threshold = hours.threshold()?;
+    let report = terminal.lock().ok()?.close_idle_terminals(threshold);
+    Some(idle_close_report(hours.get(), &report))
+}
+
+/// The log lines for one idle-close pass: one per closed terminal, naming its
+/// session, its terminal, and how long it had been idle, and one for the
+/// terminals whose child could not be reaped.
+pub(super) fn idle_close_report(
+    hours: u16,
+    report: &usagi_daemon::usecase::generic_terminal::IdleTerminalCloseReport,
+) -> Vec<String> {
+    let mut lines = report
+        .closed
+        .iter()
+        .map(|closed| {
+            let session = closed
+                .terminal
+                .session_id
+                .as_ref()
+                .map_or_else(|| "workspace-root".to_owned(), usagi_core::domain::id::SessionId::as_str);
+            let idle_minutes = closed.idle.as_secs() / 60;
+            format!(
+                "closed idle Terminal: workspace={} session={session} terminal={} idle={}h{:02}m threshold={hours}h",
+                closed.terminal.workspace_id.as_str(),
+                closed.terminal.terminal_id.as_str(),
+                idle_minutes / 60,
+                idle_minutes % 60,
+            )
+        })
+        .collect::<Vec<_>>();
+    if report.deferred != 0 {
+        lines.push(format!(
+            "idle Terminal close deferred for {} terminal(s): the shell could not be terminated and reaped",
+            report.deferred
+        ));
+    }
+    lines
 }
 
 /// The maintenance loop with its effect and cadence injected for deterministic

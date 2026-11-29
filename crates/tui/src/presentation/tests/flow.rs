@@ -1239,7 +1239,7 @@ fn entry_help_resolves_every_entry_surface_and_config_submode() {
     );
 
     let mut team = Config::load(&mut settings);
-    for _ in 0..7 {
+    for _ in 0..8 {
         let _ = step_config(&mut team, Key::Down, &mut settings);
     }
     let _ = step_config(&mut team, Key::Enter, &mut settings);
@@ -1249,7 +1249,7 @@ fn entry_help_resolves_every_entry_surface_and_config_submode() {
     );
 
     let mut environment = Config::load(&mut settings);
-    for _ in 0..5 {
+    for _ in 0..6 {
         let _ = step_config(&mut environment, Key::Down, &mut settings);
     }
     let _ = step_config(&mut environment, Key::Enter, &mut settings);
@@ -1377,7 +1377,7 @@ fn step_config_opens_applies_and_cancels_the_team_picker() {
 
     let mut settings = DefaultSettingsPort;
     let mut config = Config::load(&mut settings);
-    for _ in 0..7 {
+    for _ in 0..8 {
         step_config(&mut config, Key::Down, &mut settings);
     }
     assert_eq!(config.field(), ConfigField::TeamTemplate);
@@ -1411,6 +1411,7 @@ fn step_config_routes_input_to_the_global_environment_editor() {
 
     let mut settings = DefaultSettingsPort;
     let mut config = Config::load(&mut settings);
+    step_config(&mut config, Key::Down, &mut settings);
     step_config(&mut config, Key::Down, &mut settings);
     step_config(&mut config, Key::Down, &mut settings);
     step_config(&mut config, Key::Down, &mut settings);
@@ -1485,6 +1486,7 @@ fn step_config_saves_only_from_the_dirty_save_row() {
         ConfigStep::Stay
     ));
     step_config(&mut config, Key::Right, &mut settings);
+    step_config(&mut config, Key::Down, &mut settings);
     step_config(&mut config, Key::Down, &mut settings);
     step_config(&mut config, Key::Down, &mut settings);
     step_config(&mut config, Key::Down, &mut settings);
@@ -1635,7 +1637,7 @@ fn production_config_and_source_writes_use_the_responsive_worker_path() {
     };
     let mut config = Config::load(&mut settings);
     let _ = step_config(&mut config, Key::Right, &mut settings);
-    for _ in 0..10 {
+    for _ in 0..11 {
         let _ = step_config(&mut config, Key::Down, &mut settings);
     }
     assert!(matches!(
@@ -1713,6 +1715,7 @@ fn background_environment_shortcut_reaches_both_config_surfaces() {
     let _ = step_config(&mut config, Key::Down, &mut settings);
     let _ = step_config(&mut config, Key::Down, &mut settings);
     let _ = step_config(&mut config, Key::Down, &mut settings);
+    let _ = step_config(&mut config, Key::Down, &mut settings);
     let _ = step_config(&mut config, Key::Enter, &mut settings);
     let save = Key::Management {
         action: AppKey::SaveRoles,
@@ -1765,6 +1768,7 @@ fn full_config_dispatches_background_environment_save() {
     let mut loader = FakeLoader::default();
     let mut sessions = UnavailableSessionCommandPortFactory;
     let mut term = FakeTerminal::with_keys(&[
+        Key::Down,
         Key::Down,
         Key::Down,
         Key::Down,

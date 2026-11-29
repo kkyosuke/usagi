@@ -174,6 +174,85 @@ impl<'de> Deserialize<'de> for AgentIdleSleepHours {
     }
 }
 
+/// Default hours a generic Terminal may stay idle before the daemon closes it.
+pub const DEFAULT_TERMINAL_IDLE_CLOSE_HOURS: u16 = 24;
+/// Longest idle threshold accepted from settings (30 days).
+pub const TERMINAL_IDLE_CLOSE_HOURS_MAX: u16 = 720;
+/// Values offered by the Config screen; `0` disables idle close. Hand-edited
+/// settings may use any value in the supported range.
+pub const TERMINAL_IDLE_CLOSE_HOURS_PRESETS: [u16; 8] = [0, 1, 6, 12, 24, 48, 72, 168];
+
+/// Global threshold after which the daemon closes a forgotten generic Terminal.
+/// `0` disables the automatic close.
+///
+/// Unlike a slept Agent, a closed shell cannot be resumed, so this key is
+/// separate from [`AgentIdleSleepHours`] and can be disabled on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct TerminalIdleCloseHours(u16);
+
+impl TerminalIdleCloseHours {
+    /// Build a supported threshold.
+    #[must_use]
+    pub const fn new(value: u16) -> Option<Self> {
+        if value <= TERMINAL_IDLE_CLOSE_HOURS_MAX {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// Return the configured hours; `0` means disabled.
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+
+    /// The idle time that triggers a close, or `None` when disabled.
+    #[must_use]
+    pub fn threshold(self) -> Option<Duration> {
+        (self.0 != 0).then(|| Duration::from_hours(u64::from(self.0)))
+    }
+
+    /// Move through the Config screen's bounded presets.
+    #[must_use]
+    pub fn cycle(self, forward: bool) -> Self {
+        let current = self.0;
+        let next = if forward {
+            TERMINAL_IDLE_CLOSE_HOURS_PRESETS
+                .into_iter()
+                .find(|candidate| *candidate > current)
+                .unwrap_or(TERMINAL_IDLE_CLOSE_HOURS_PRESETS[0])
+        } else {
+            TERMINAL_IDLE_CLOSE_HOURS_PRESETS
+                .into_iter()
+                .rev()
+                .find(|candidate| *candidate < current)
+                .unwrap_or(
+                    TERMINAL_IDLE_CLOSE_HOURS_PRESETS[TERMINAL_IDLE_CLOSE_HOURS_PRESETS.len() - 1],
+                )
+        };
+        Self(next)
+    }
+}
+
+impl Default for TerminalIdleCloseHours {
+    fn default() -> Self {
+        Self(DEFAULT_TERMINAL_IDLE_CLOSE_HOURS)
+    }
+}
+
+impl<'de> Deserialize<'de> for TerminalIdleCloseHours {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = u16::deserialize(deserializer)?;
+        Self::new(value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "terminal_idle_close_hours must be between 0 and {TERMINAL_IDLE_CLOSE_HOURS_MAX}"
+            ))
+        })
+    }
+}
+
 /// UI color theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -620,6 +699,9 @@ pub struct Settings {
     pub terminal_max_concurrent: TerminalConcurrencyLimit,
     /// Hours an Agent may stay idle before the daemon sleeps it; `0` disables.
     pub agent_idle_sleep_hours: AgentIdleSleepHours,
+    /// Hours a generic Terminal may stay idle before the daemon closes it; `0`
+    /// disables.
+    pub terminal_idle_close_hours: TerminalIdleCloseHours,
     /// The provider used for Agent panes when no profile is selected explicitly.
     pub default_model: DefaultModel,
     /// Fully-qualified Git ref selected by default when creating a session.
@@ -646,6 +728,7 @@ impl Default for Settings {
             pr_auto_open: PrAutoOpen::default(),
             terminal_max_concurrent: TerminalConcurrencyLimit::default(),
             agent_idle_sleep_hours: AgentIdleSleepHours::default(),
+            terminal_idle_close_hours: TerminalIdleCloseHours::default(),
             default_model: DefaultModel::default(),
             default_branch: None,
             memory_enabled: true,
@@ -672,6 +755,7 @@ impl Settings {
         self.pr_auto_open = settings.pr_auto_open;
         self.terminal_max_concurrent = settings.terminal_max_concurrent;
         self.agent_idle_sleep_hours = settings.agent_idle_sleep_hours;
+        self.terminal_idle_close_hours = settings.terminal_idle_close_hours;
         self.default_model = settings.default_model;
         self.memory_enabled = settings.memory_enabled;
         self.team_template = settings.team_template;

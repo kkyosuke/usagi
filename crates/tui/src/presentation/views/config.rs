@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use usagi_core::domain::settings::{
     AgentIdleSleepHours, DefaultModel, EnvBindings, IconMode, ModalSelectionMode, PrAutoOpen,
-    Settings, TeamTemplate, Theme, format_env_bindings,
+    Settings, TeamTemplate, TerminalIdleCloseHours, Theme, format_env_bindings,
 };
 use usagi_core::usecase::settings::{SettingsPort, SettingsScope};
 
@@ -127,6 +127,7 @@ pub enum Field {
     ModalSelectionMode,
     TerminalLimit,
     AgentIdleSleep,
+    TerminalIdleClose,
     PrAutoOpen,
     Environment,
     SessionSetup,
@@ -286,7 +287,8 @@ impl Config {
                 Field::Icons => Field::ModalSelectionMode,
                 Field::ModalSelectionMode => Field::TerminalLimit,
                 Field::TerminalLimit => Field::AgentIdleSleep,
-                Field::AgentIdleSleep => Field::Environment,
+                Field::AgentIdleSleep => Field::TerminalIdleClose,
+                Field::TerminalIdleClose => Field::Environment,
                 Field::Environment => Field::DefaultModel,
                 Field::DefaultModel | Field::DefaultBranch | Field::SessionSetup => {
                     Field::TeamTemplate
@@ -309,6 +311,7 @@ impl Config {
                 | Field::ModalSelectionMode
                 | Field::TerminalLimit
                 | Field::AgentIdleSleep
+                | Field::TerminalIdleClose
                 | Field::PrAutoOpen => Field::DefaultModel,
             },
         };
@@ -330,7 +333,8 @@ impl Config {
                 Field::ModalSelectionMode => Field::Icons,
                 Field::TerminalLimit => Field::ModalSelectionMode,
                 Field::AgentIdleSleep => Field::TerminalLimit,
-                Field::Environment => Field::AgentIdleSleep,
+                Field::TerminalIdleClose => Field::AgentIdleSleep,
+                Field::Environment => Field::TerminalIdleClose,
                 Field::DefaultModel | Field::DefaultBranch | Field::SessionSetup => {
                     Field::Environment
                 }
@@ -352,6 +356,7 @@ impl Config {
                 | Field::ModalSelectionMode
                 | Field::TerminalLimit
                 | Field::AgentIdleSleep
+                | Field::TerminalIdleClose
                 | Field::PrAutoOpen => Field::Save,
             },
         };
@@ -424,6 +429,13 @@ impl Config {
     /// Cycle how long an Agent may stay idle before the daemon sleeps it.
     pub fn cycle_agent_idle_sleep(&mut self, forward: bool) {
         let hours = &mut self.current_mut().draft.agent_idle_sleep_hours;
+        *hours = hours.cycle(forward);
+        self.notice = None;
+    }
+
+    /// Cycle how long a generic Terminal may stay idle before the daemon closes it.
+    pub fn cycle_terminal_idle_close(&mut self, forward: bool) {
+        let hours = &mut self.current_mut().draft.terminal_idle_close_hours;
         *hours = hours.cycle(forward);
         self.notice = None;
     }
@@ -535,6 +547,7 @@ impl Config {
             Field::ModalSelectionMode => self.cycle_modal_selection_mode(),
             Field::TerminalLimit => self.cycle_terminal_limit(forward),
             Field::AgentIdleSleep => self.cycle_agent_idle_sleep(forward),
+            Field::TerminalIdleClose => self.cycle_terminal_idle_close(forward),
             Field::PrAutoOpen => self.cycle_pr_auto_open(forward),
             Field::DefaultModel => self.cycle_default_model(),
             Field::DefaultBranch => self.cycle_default_branch(forward),
@@ -1095,6 +1108,14 @@ fn agent_idle_sleep_name(hours: AgentIdleSleepHours) -> String {
     }
 }
 
+/// `off` for the disabled threshold, otherwise the idle hours before a close.
+fn terminal_idle_close_name(hours: TerminalIdleCloseHours) -> String {
+    match hours.get() {
+        0 => "off".to_owned(),
+        hours => format!("{hours}h"),
+    }
+}
+
 fn global_rows(config: &Config) -> Vec<String> {
     let mut lines = vec![
         section_heading("Global"),
@@ -1129,6 +1150,13 @@ fn global_rows(config: &Config) -> Vec<String> {
             config.field() == Field::AgentIdleSleep,
             config.settings().agent_idle_sleep_hours
                 != config.current().saved.agent_idle_sleep_hours,
+        ),
+        select::render(
+            "Terminal idle close",
+            &terminal_idle_close_name(config.settings().terminal_idle_close_hours),
+            config.field() == Field::TerminalIdleClose,
+            config.settings().terminal_idle_close_hours
+                != config.current().saved.terminal_idle_close_hours,
         ),
     ];
     lines.push(environment_row(config));
@@ -2322,9 +2350,10 @@ mod tests {
             "24h"
         );
 
-        // The row sits between Terminal PTYs and Environment in both directions.
+        // The row sits between Terminal PTYs and Terminal idle close in both
+        // directions.
         config.next_field();
-        assert_eq!(config.field(), Field::Environment);
+        assert_eq!(config.field(), Field::TerminalIdleClose);
         config.previous_field();
         assert_eq!(config.field(), Field::AgentIdleSleep);
         config.previous_field();
@@ -2352,6 +2381,58 @@ mod tests {
             !render(24, 80, &workspace)
                 .join("\n")
                 .contains("Agent idle sleep")
+        );
+    }
+
+    #[test]
+    fn terminal_idle_close_cycles_through_off_and_is_saved_only_by_global_config() {
+        let mut port = FakeSettingsPort::default();
+        let mut config = Config::load(&mut port);
+        move_to_field(&mut config, Field::TerminalIdleClose);
+        assert_eq!(config.settings().terminal_idle_close_hours.get(), 24);
+        assert!(
+            render(24, 80, &config)
+                .join("\n")
+                .contains("Terminal idle close")
+        );
+        assert_eq!(
+            super::terminal_idle_close_name(config.settings().terminal_idle_close_hours),
+            "24h"
+        );
+
+        // The row sits between Agent idle sleep and Environment in both directions.
+        config.next_field();
+        assert_eq!(config.field(), Field::Environment);
+        config.previous_field();
+        assert_eq!(config.field(), Field::TerminalIdleClose);
+        config.previous_field();
+        assert_eq!(config.field(), Field::AgentIdleSleep);
+        config.next_field();
+        assert_eq!(config.field(), Field::TerminalIdleClose);
+
+        assert!(config.cycle_selected(true));
+        assert_eq!(config.settings().terminal_idle_close_hours.get(), 48);
+        for _ in 0..5 {
+            assert!(config.cycle_selected(false));
+        }
+        assert_eq!(
+            super::terminal_idle_close_name(config.settings().terminal_idle_close_hours),
+            "off"
+        );
+        // Closing shells is switched off without touching the Agent threshold.
+        assert_eq!(config.settings().agent_idle_sleep_hours.get(), 24);
+        move_to_field(&mut config, Field::Save);
+        assert!(config.begin_save());
+        assert!(config.commit_save(&mut port));
+        assert_eq!(port.global.terminal_idle_close_hours.get(), 0);
+        assert_eq!(port.global.agent_idle_sleep_hours.get(), 24);
+
+        let workspace =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        assert!(
+            !render(24, 80, &workspace)
+                .join("\n")
+                .contains("Terminal idle close")
         );
     }
 
@@ -2400,6 +2481,8 @@ mod tests {
         config.previous_field();
         assert_eq!(config.field(), Field::Environment);
         config.previous_field();
+        assert_eq!(config.field(), Field::TerminalIdleClose);
+        config.previous_field();
         assert_eq!(config.field(), Field::AgentIdleSleep);
         config.previous_field();
         assert_eq!(config.field(), Field::TerminalLimit);
@@ -2409,7 +2492,7 @@ mod tests {
         assert_eq!(config.field(), Field::Icons);
         config.previous_field();
         assert_eq!(config.field(), Field::Theme);
-        for _ in 0..11 {
+        for _ in 0..12 {
             config.next_field();
         }
         assert_eq!(config.field(), Field::Theme);

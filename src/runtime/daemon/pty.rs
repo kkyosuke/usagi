@@ -631,6 +631,26 @@ impl GenericPtySpawner for DaemonPty {
         release_owned_pty(&mut self.terminals, &mut self.selected, terminal);
         Ok(())
     }
+
+    fn shell_is_foreground(&mut self, terminal: &TerminalRef) -> Option<bool> {
+        self.terminals
+            .get(&terminal.terminal_id.as_str())
+            .filter(|entry| entry.terminal.fences(terminal))?
+            .pty
+            .lock()
+            .ok()?
+            .shell_is_foreground()
+    }
+
+    fn shell_is_alone(&mut self, terminal: &TerminalRef) -> Option<bool> {
+        self.terminals
+            .get(&terminal.terminal_id.as_str())
+            .filter(|entry| entry.terminal.fences(terminal))?
+            .pty
+            .lock()
+            .ok()?
+            .shell_is_alone()
+    }
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=real_pty_generic_terminal_survives_normal_quit_and_tui_sigkill_without_respawn

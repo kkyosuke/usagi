@@ -1,7 +1,7 @@
 use super::{
     AgentIdleSleepHours, AgentReadinessCommand, AvailableModels, DefaultModel, EnvBindings,
     IconMode, LocalSettings, ModalSelectionMode, PrAutoOpen, Settings, TeamTemplate,
-    TerminalConcurrencyLimit, Theme,
+    TerminalConcurrencyLimit, TerminalIdleCloseHours, Theme,
 };
 use std::time::Duration;
 
@@ -107,6 +107,7 @@ fn settings_round_trip_through_json() {
         pr_auto_open: PrAutoOpen::Always,
         terminal_max_concurrent: TerminalConcurrencyLimit::new(128).unwrap(),
         agent_idle_sleep_hours: AgentIdleSleepHours::default(),
+        terminal_idle_close_hours: TerminalIdleCloseHours::default(),
         default_model: DefaultModel::Claude,
         default_branch: Some("refs/heads/main".to_owned()),
         memory_enabled: false,
@@ -194,6 +195,59 @@ fn agent_idle_sleep_hours_default_to_a_day_and_zero_disables() {
         Settings::default()
             .with_config(&draft)
             .agent_idle_sleep_hours
+            .get(),
+        6
+    );
+}
+
+#[test]
+fn terminal_idle_close_hours_default_to_a_day_and_zero_disables() {
+    assert_eq!(Settings::default().terminal_idle_close_hours.get(), 24);
+    assert_eq!(
+        TerminalIdleCloseHours::default().threshold(),
+        Some(Duration::from_hours(24))
+    );
+    assert_eq!(TerminalIdleCloseHours::new(0).unwrap().threshold(), None);
+    assert!(TerminalIdleCloseHours::new(721).is_none());
+    assert_eq!(TerminalIdleCloseHours::new(720).unwrap().get(), 720);
+
+    let custom = TerminalIdleCloseHours::new(30).unwrap();
+    assert_eq!(custom.cycle(true).get(), 48);
+    assert_eq!(custom.cycle(false).get(), 24);
+    assert_eq!(
+        TerminalIdleCloseHours::new(0).unwrap().cycle(false).get(),
+        168
+    );
+    assert_eq!(
+        TerminalIdleCloseHours::new(168).unwrap().cycle(true).get(),
+        0
+    );
+    assert_eq!(
+        TerminalIdleCloseHours::new(720).unwrap().cycle(true).get(),
+        0
+    );
+
+    // The key is independent of the Agent threshold.
+    let stored: Settings = serde_json::from_str("{\"terminal_idle_close_hours\":0}").unwrap();
+    assert_eq!(stored.terminal_idle_close_hours.threshold(), None);
+    assert_eq!(stored.agent_idle_sleep_hours.get(), 24);
+    assert!(
+        serde_json::to_string(&stored)
+            .unwrap()
+            .contains("\"terminal_idle_close_hours\":0")
+    );
+    let error =
+        serde_json::from_str::<Settings>("{\"terminal_idle_close_hours\":721}").unwrap_err();
+    assert!(error.to_string().contains("terminal_idle_close_hours"));
+
+    let draft = Settings {
+        terminal_idle_close_hours: TerminalIdleCloseHours::new(6).unwrap(),
+        ..Settings::default()
+    };
+    assert_eq!(
+        Settings::default()
+            .with_config(&draft)
+            .terminal_idle_close_hours
             .get(),
         6
     );
@@ -483,6 +537,7 @@ fn local_settings_overlay_only_workspace_owned_fields() {
         pr_auto_open: PrAutoOpen::SwitchOnly,
         terminal_max_concurrent: TerminalConcurrencyLimit::default(),
         agent_idle_sleep_hours: AgentIdleSleepHours::default(),
+        terminal_idle_close_hours: TerminalIdleCloseHours::default(),
         default_model: DefaultModel::Claude,
         default_branch: None,
         memory_enabled: false,
@@ -508,6 +563,7 @@ fn local_settings_overlay_only_workspace_owned_fields() {
             pr_auto_open: PrAutoOpen::SwitchOnly,
             terminal_max_concurrent: TerminalConcurrencyLimit::default(),
             agent_idle_sleep_hours: AgentIdleSleepHours::default(),
+            terminal_idle_close_hours: TerminalIdleCloseHours::default(),
             default_model: DefaultModel::OpenAi,
             default_branch: Some("refs/remotes/origin/main".to_owned()),
             memory_enabled: false,
@@ -686,6 +742,7 @@ fn full_settings_convert_to_workspace_owned_values_only() {
         pr_auto_open: PrAutoOpen::NotifyOnly,
         terminal_max_concurrent: TerminalConcurrencyLimit::new(128).unwrap(),
         agent_idle_sleep_hours: AgentIdleSleepHours::default(),
+        terminal_idle_close_hours: TerminalIdleCloseHours::default(),
         default_model: DefaultModel::Claude,
         default_branch: Some("refs/heads/main".to_owned()),
         memory_enabled: true,
@@ -702,6 +759,7 @@ fn full_settings_convert_to_workspace_owned_values_only() {
             pr_auto_open: PrAutoOpen::SwitchOnly,
             terminal_max_concurrent: TerminalConcurrencyLimit::default(),
             agent_idle_sleep_hours: AgentIdleSleepHours::default(),
+            terminal_idle_close_hours: TerminalIdleCloseHours::default(),
             default_model: DefaultModel::Claude,
             default_branch: Some("refs/heads/main".to_owned()),
             memory_enabled: true,
