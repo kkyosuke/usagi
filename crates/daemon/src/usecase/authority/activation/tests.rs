@@ -210,10 +210,10 @@ fn retired_leftovers_are_discarded_so_the_document_stays_bounded() {
 fn a_retired_generation_not_proved_gone_survives_the_compaction() {
     let world = world();
     let gone = DaemonGeneration::new();
-    let reused = DaemonGeneration::new();
+    let unproven = DaemonGeneration::new();
     let alive = DaemonGeneration::new();
     let mut seeded = RegistryDocument::default();
-    for (generation, pid) in [(gone, 1), (reused, 2), (alive, 3)] {
+    for (generation, pid) in [(gone, 1), (unproven, 2), (alive, 3)] {
         let mut entry = active_entry(generation, pid);
         entry.role = GenerationRole::Retired;
         seeded.generations.push(entry);
@@ -230,7 +230,7 @@ fn a_retired_generation_not_proved_gone_survives_the_compaction() {
     let document = world.document();
     assert_eq!(document.current, Some(world.generation));
     assert_eq!(document.entry(gone), None);
-    for kept in [reused, alive] {
+    for kept in [unproven, alive] {
         assert_eq!(document.role(kept), Some(GenerationRole::Retired));
     }
     assert_eq!(document.generations.len(), 3);
