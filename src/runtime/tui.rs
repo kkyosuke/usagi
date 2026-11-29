@@ -9752,6 +9752,7 @@ mod tests {
             pr_auto_open: usagi_core::domain::settings::PrAutoOpen::Always,
             terminal_max_concurrent:
                 usagi_core::domain::settings::TerminalConcurrencyLimit::default(),
+            agent_idle_sleep_hours: usagi_core::domain::settings::AgentIdleSleepHours::default(),
             default_model: usagi_core::domain::settings::DefaultModel::Claude,
             default_branch: Some("refs/heads/main".to_owned()),
             memory_enabled: false,

@@ -96,6 +96,84 @@ impl<'de> Deserialize<'de> for TerminalConcurrencyLimit {
     }
 }
 
+/// Default hours an Agent may stay idle before the daemon sleeps it.
+pub const DEFAULT_AGENT_IDLE_SLEEP_HOURS: u16 = 24;
+/// Longest idle threshold accepted from settings (30 days).
+pub const AGENT_IDLE_SLEEP_HOURS_MAX: u16 = 720;
+/// Values offered by the Config screen; `0` disables idle sleep. Hand-edited
+/// settings may use any value in the supported range.
+pub const AGENT_IDLE_SLEEP_HOURS_PRESETS: [u16; 8] = [0, 1, 6, 12, 24, 48, 72, 168];
+
+/// Global threshold after which the daemon sleeps an idle, exactly resumable
+/// Agent. `0` disables the automatic sleep.
+///
+/// A sleeping Agent keeps its session, worktree, and provider conversation, so
+/// this trades a live process, an Agent slot, and terminal screen history for
+/// an explicit resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct AgentIdleSleepHours(u16);
+
+impl AgentIdleSleepHours {
+    /// Build a supported threshold.
+    #[must_use]
+    pub const fn new(value: u16) -> Option<Self> {
+        if value <= AGENT_IDLE_SLEEP_HOURS_MAX {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// Return the configured hours; `0` means disabled.
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+
+    /// The idle time that triggers a sleep, or `None` when disabled.
+    #[must_use]
+    pub fn threshold(self) -> Option<Duration> {
+        (self.0 != 0).then(|| Duration::from_hours(u64::from(self.0)))
+    }
+
+    /// Move through the Config screen's bounded presets.
+    #[must_use]
+    pub fn cycle(self, forward: bool) -> Self {
+        let current = self.0;
+        let next = if forward {
+            AGENT_IDLE_SLEEP_HOURS_PRESETS
+                .into_iter()
+                .find(|candidate| *candidate > current)
+                .unwrap_or(AGENT_IDLE_SLEEP_HOURS_PRESETS[0])
+        } else {
+            AGENT_IDLE_SLEEP_HOURS_PRESETS
+                .into_iter()
+                .rev()
+                .find(|candidate| *candidate < current)
+                .unwrap_or(AGENT_IDLE_SLEEP_HOURS_PRESETS[AGENT_IDLE_SLEEP_HOURS_PRESETS.len() - 1])
+        };
+        Self(next)
+    }
+}
+
+impl Default for AgentIdleSleepHours {
+    fn default() -> Self {
+        Self(DEFAULT_AGENT_IDLE_SLEEP_HOURS)
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentIdleSleepHours {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = u16::deserialize(deserializer)?;
+        Self::new(value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "agent_idle_sleep_hours must be between 0 and {AGENT_IDLE_SLEEP_HOURS_MAX}"
+            ))
+        })
+    }
+}
+
 /// UI color theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -540,6 +618,8 @@ pub struct Settings {
     /// Global generic Terminal PTY safety ceiling. Actual screen and journal
     /// memory are bounded independently by their retained usage.
     pub terminal_max_concurrent: TerminalConcurrencyLimit,
+    /// Hours an Agent may stay idle before the daemon sleeps it; `0` disables.
+    pub agent_idle_sleep_hours: AgentIdleSleepHours,
     /// The provider used for Agent panes when no profile is selected explicitly.
     pub default_model: DefaultModel,
     /// Fully-qualified Git ref selected by default when creating a session.
@@ -565,6 +645,7 @@ impl Default for Settings {
             modal_selection_mode: ModalSelectionMode::default(),
             pr_auto_open: PrAutoOpen::default(),
             terminal_max_concurrent: TerminalConcurrencyLimit::default(),
+            agent_idle_sleep_hours: AgentIdleSleepHours::default(),
             default_model: DefaultModel::default(),
             default_branch: None,
             memory_enabled: true,
@@ -590,6 +671,7 @@ impl Settings {
         self.modal_selection_mode = settings.modal_selection_mode;
         self.pr_auto_open = settings.pr_auto_open;
         self.terminal_max_concurrent = settings.terminal_max_concurrent;
+        self.agent_idle_sleep_hours = settings.agent_idle_sleep_hours;
         self.default_model = settings.default_model;
         self.memory_enabled = settings.memory_enabled;
         self.team_template = settings.team_template;

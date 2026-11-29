@@ -157,6 +157,8 @@ Clone は `e`、全体の Config は `c` から開きます。
 削除した中断タブの[表示規則](document/03-tui.md#区画とうさぎ)は、Garden の右一覧・件数と左サイドバーで共通です。
 中断 Agent の Closeup でも、Ctrl+C は[終了確認](document/03-tui.md)を通します。
 Agent タブと daemon の状態画面では、手動・MCP・daemon の作成元を表示します。
+24 時間使われていない Agent は、会話を保持したまま自動で sleep し、あとから同じ会話を再開できます。待ち時間と無効化は Config の `Agent idle sleep` で設定します（[idle Agent の自動 sleep](document/05-daemon.md#idle-agent-の自動-sleep)）。
+sleep は Agent の process を止めるため、その Agent が起動した dev server や長い build も一緒に終了します。長時間動かす process を Agent に任せる場合は、待ち時間を延ばすか `off` にしてください。
 同じ session に複数の Agent がある場合は `usagi session agents` で、各 runtime の作成時刻・起動操作・呼び出し元を調べられます。
 記録の読み方と過去データの扱いは [Agent の作成元と起動記録](document/05-daemon.md#agent-の作成元と起動記録)を参照してください。
 画面の詳細は [TUI](document/03-tui.md)、全キーボード操作は

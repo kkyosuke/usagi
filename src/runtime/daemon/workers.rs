@@ -666,6 +666,9 @@ impl OrphanCleanupPass for AutomaticOrphanCleanup {
         if !self.schedule.due(self.clock.now_ms()) {
             return;
         }
+        if let Some(report) = sleep_idle_agents(&self.data_dir, &self.agent) {
+            ErrorLog::record(&report);
+        }
         for tenant in self.workspaces.all() {
             let Some(_lease) = active_cleanup_lease(&self.gate) else {
                 break;
@@ -705,6 +708,40 @@ impl OrphanCleanupPass for AutomaticOrphanCleanup {
                 )),
             }
         }
+    }
+}
+
+/// One idle-sleep pass over every Agent this daemon owns, and the line to log
+/// when it did or failed something.
+///
+/// The threshold is read on each pass, so a Config change applies to the next
+/// one without a daemon restart. An unreadable settings document sleeps nothing:
+/// it may be hiding a disabled threshold, and leaving an Agent running is the
+/// recoverable side.
+pub(super) fn sleep_idle_agents(
+    data_dir: &std::path::Path,
+    agent: &SharedAgentRuntime,
+) -> Option<String> {
+    let hours = super::Storage::new(data_dir)
+        .load_settings()
+        .ok()?
+        .agent_idle_sleep_hours;
+    let threshold = hours.threshold()?;
+    let result = agent.lock().ok()?.sleep_idle_agents(threshold);
+    idle_sleep_report(hours.get(), result)
+}
+
+/// The log line for one idle-sleep pass, or `None` when nothing was idle.
+pub(super) fn idle_sleep_report(
+    hours: u16,
+    result: Result<usize, usagi_core::infrastructure::ipc::ProtocolError>,
+) -> Option<String> {
+    match result {
+        Ok(0) => None,
+        Ok(slept) => Some(format!(
+            "slept {slept} Agent runtime(s) idle for at least {hours}h; resume them from the session"
+        )),
+        Err(error) => Some(format!("idle Agent sleep deferred: {}", error.message)),
     }
 }
 

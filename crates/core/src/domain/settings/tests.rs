@@ -1,6 +1,7 @@
 use super::{
-    AgentReadinessCommand, AvailableModels, DefaultModel, EnvBindings, IconMode, LocalSettings,
-    ModalSelectionMode, PrAutoOpen, Settings, TeamTemplate, TerminalConcurrencyLimit, Theme,
+    AgentIdleSleepHours, AgentReadinessCommand, AvailableModels, DefaultModel, EnvBindings,
+    IconMode, LocalSettings, ModalSelectionMode, PrAutoOpen, Settings, TeamTemplate,
+    TerminalConcurrencyLimit, Theme,
 };
 use std::time::Duration;
 
@@ -105,6 +106,7 @@ fn settings_round_trip_through_json() {
         modal_selection_mode: ModalSelectionMode::Prompt,
         pr_auto_open: PrAutoOpen::Always,
         terminal_max_concurrent: TerminalConcurrencyLimit::new(128).unwrap(),
+        agent_idle_sleep_hours: AgentIdleSleepHours::default(),
         default_model: DefaultModel::Claude,
         default_branch: Some("refs/heads/main".to_owned()),
         memory_enabled: false,
@@ -153,6 +155,47 @@ fn terminal_concurrency_limit_is_bounded_and_cycles_config_presets() {
             .cycle(false)
             .get(),
         256
+    );
+}
+
+#[test]
+fn agent_idle_sleep_hours_default_to_a_day_and_zero_disables() {
+    assert_eq!(Settings::default().agent_idle_sleep_hours.get(), 24);
+    assert_eq!(
+        AgentIdleSleepHours::default().threshold(),
+        Some(Duration::from_hours(24))
+    );
+    assert_eq!(AgentIdleSleepHours::new(0).unwrap().threshold(), None);
+    assert!(AgentIdleSleepHours::new(721).is_none());
+    assert_eq!(AgentIdleSleepHours::new(720).unwrap().get(), 720);
+
+    let custom = AgentIdleSleepHours::new(30).unwrap();
+    assert_eq!(custom.cycle(true).get(), 48);
+    assert_eq!(custom.cycle(false).get(), 24);
+    assert_eq!(AgentIdleSleepHours::new(0).unwrap().cycle(false).get(), 168);
+    assert_eq!(AgentIdleSleepHours::new(168).unwrap().cycle(true).get(), 0);
+    assert_eq!(AgentIdleSleepHours::new(720).unwrap().cycle(true).get(), 0);
+
+    let stored: Settings = serde_json::from_str("{\"agent_idle_sleep_hours\":0}").unwrap();
+    assert_eq!(stored.agent_idle_sleep_hours.threshold(), None);
+    assert!(
+        serde_json::to_string(&stored)
+            .unwrap()
+            .contains("\"agent_idle_sleep_hours\":0")
+    );
+    let error = serde_json::from_str::<Settings>("{\"agent_idle_sleep_hours\":721}").unwrap_err();
+    assert!(error.to_string().contains("agent_idle_sleep_hours"));
+
+    let draft = Settings {
+        agent_idle_sleep_hours: AgentIdleSleepHours::new(6).unwrap(),
+        ..Settings::default()
+    };
+    assert_eq!(
+        Settings::default()
+            .with_config(&draft)
+            .agent_idle_sleep_hours
+            .get(),
+        6
     );
 }
 
@@ -439,6 +482,7 @@ fn local_settings_overlay_only_workspace_owned_fields() {
         modal_selection_mode: ModalSelectionMode::Action,
         pr_auto_open: PrAutoOpen::SwitchOnly,
         terminal_max_concurrent: TerminalConcurrencyLimit::default(),
+        agent_idle_sleep_hours: AgentIdleSleepHours::default(),
         default_model: DefaultModel::Claude,
         default_branch: None,
         memory_enabled: false,
@@ -463,6 +507,7 @@ fn local_settings_overlay_only_workspace_owned_fields() {
             modal_selection_mode: ModalSelectionMode::Action,
             pr_auto_open: PrAutoOpen::SwitchOnly,
             terminal_max_concurrent: TerminalConcurrencyLimit::default(),
+            agent_idle_sleep_hours: AgentIdleSleepHours::default(),
             default_model: DefaultModel::OpenAi,
             default_branch: Some("refs/remotes/origin/main".to_owned()),
             memory_enabled: false,
@@ -640,6 +685,7 @@ fn full_settings_convert_to_workspace_owned_values_only() {
         modal_selection_mode: ModalSelectionMode::Prompt,
         pr_auto_open: PrAutoOpen::NotifyOnly,
         terminal_max_concurrent: TerminalConcurrencyLimit::new(128).unwrap(),
+        agent_idle_sleep_hours: AgentIdleSleepHours::default(),
         default_model: DefaultModel::Claude,
         default_branch: Some("refs/heads/main".to_owned()),
         memory_enabled: true,
@@ -655,6 +701,7 @@ fn full_settings_convert_to_workspace_owned_values_only() {
             modal_selection_mode: ModalSelectionMode::Action,
             pr_auto_open: PrAutoOpen::SwitchOnly,
             terminal_max_concurrent: TerminalConcurrencyLimit::default(),
+            agent_idle_sleep_hours: AgentIdleSleepHours::default(),
             default_model: DefaultModel::Claude,
             default_branch: Some("refs/heads/main".to_owned()),
             memory_enabled: true,

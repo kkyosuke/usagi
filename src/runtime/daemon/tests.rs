@@ -5155,6 +5155,39 @@ fn automatic_orphan_cleanup_ticks_until_shutdown() {
 }
 
 #[test]
+fn the_idle_sleep_pass_follows_the_global_threshold_and_reports_only_effects() {
+    use usagi_core::domain::settings::{AgentIdleSleepHours, Settings};
+    use usagi_core::infrastructure::ipc::{ErrorCode, ProtocolError};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let agent = empty_agent_runtime(DispatchStore::new(temporary.path()));
+    // The default threshold runs a pass; with no idle Agent it stays silent.
+    assert_eq!(workers::sleep_idle_agents(temporary.path(), &agent), None);
+
+    Storage::new(temporary.path())
+        .save_settings(&Settings {
+            agent_idle_sleep_hours: AgentIdleSleepHours::new(0).unwrap(),
+            ..Settings::default()
+        })
+        .unwrap();
+    assert_eq!(workers::sleep_idle_agents(temporary.path(), &agent), None);
+
+    // A document that cannot be read may hide a disabled threshold.
+    std::fs::write(temporary.path().join("settings.json"), b"{").unwrap();
+    assert_eq!(workers::sleep_idle_agents(temporary.path(), &agent), None);
+
+    assert_eq!(workers::idle_sleep_report(24, Ok(0)), None);
+    let slept = workers::idle_sleep_report(24, Ok(2)).unwrap();
+    assert!(slept.contains("slept 2") && slept.contains("24h"));
+    let deferred = workers::idle_sleep_report(
+        24,
+        Err(ProtocolError::new(ErrorCode::Unavailable, "reap failed")),
+    )
+    .unwrap();
+    assert!(deferred.contains("deferred") && deferred.contains("reap failed"));
+}
+
+#[test]
 fn automatic_orphan_cleanup_is_fenced_by_the_active_control_lease() {
     let gate = AdmissionGate::new(DaemonGeneration::new(), GenerationRole::Active);
     let lease = active_cleanup_lease(&gate).expect("active generation admits cleanup");

@@ -1449,6 +1449,7 @@ tick の長さに依存しない。
 | session teardown | 1 s | finalization に失敗している間だけ teardown を再試行する間隔。受理は即座に worker を起こす（[session teardown worker](#session-teardown-worker)） |
 | decision maintenance | 250 ms | 期限切れの decision が `Pending` として読める残り時間 |
 | retention GC | 30 s | idle 時に age budget と最小可視 TTL を反映するまでの遅れ（[final retention と aggregate GC](#final-retention-と-aggregate-gc)） |
+| orphan cleanup | 1 s | 依頼された [session 成果物の回収](#session-成果物の自動回収)を始めるまでの遅れ。orphan resource の再棚卸しと [idle Agent の自動 sleep](#idle-agent-の自動-sleep) は同じ worker が 5 分ごとに間引いて実行する |
 
 IPC accept は tick を持たない。listener の readiness descriptor と、shutdown 要求を写した descriptor を
 `poll(2)` で同時に待つため、接続が来るまで wakeup は発生しない。lifecycle owner も同じく park し、
@@ -2239,7 +2240,14 @@ projection の closed vocabulary は `none` / `ready` / `running` / `waiting` / 
 process identity で報告元 runtime に束縛される。Claude の command hook は exec form なので provider の direct child として
 照合でき、Codex / Antigravity の command hook を含む inherited process group も受理する。各 provider は同じ phase 語彙を使う。
 Claude の `PermissionRequest` / `Notification` と Codex の `PostToolUse` は `waiting` を報告する。Codex は
-`approval_policy = "never"` で起動するため `PermissionRequest` を配線しない。反映は次の規則に従う。
+`approval_policy = "never"` で起動するため `PermissionRequest` を配線しない。
+
+Claude の `Notification` は、利用者の応答を待つ notification type（`permission_prompt` / `worker_permission_prompt` /
+`agent_needs_input` / `elicitation_dialog` / `elicitation_url_dialog`）だけを matcher で選んで配線する。応答完了から約 60 秒後に届く `idle_prompt` や
+`auth_success` などの type は phase を変えないため、turn を終えた Agent は `ended` のまま残る。配線は Agent の
+起動引数で渡すので、matcher は起動または再開のたびに適用され、起動済みの Agent は起動時の配線を使い続ける。
+
+反映は次の規則に従う。
 
 | 報告 phase | projection | 集約重み | durable `ProviderResumePhase` |
 |---|---|---|---|
@@ -2271,6 +2279,53 @@ Claude の `PermissionRequest` / `Notification` と Codex の `PostToolUse` は 
 `ready` / `ended` / `exited` の報告、live でない runtime、別 workspace、root scope はこの昇格を行わない。
 completion MCP の受理は provider の turn 終了を確定しないため、活動 phase を変更しない。受理後も lifecycle hook が
 `ended` を報告するまでは実行中の活動を保ち、completion の再送も後続 prompt の活動を上書きしない。
+
+### idle Agent の自動 sleep
+
+active daemon は、長時間使われていない Agent を再開可能な形で自動的に sleep へ移す。本節がその条件と設定の正本である。
+放置された Agent は child process、[Agent concurrency](#agent-concurrency-projection) の slot、capacity claim、
+[terminal screen](#terminal-ownership) の scrollback を保持し続け、新しい Agent の起動を妨げるためである。
+
+対象は runtime 単位で選ぶ。次のすべてを満たす runtime だけを止める。
+
+| 条件 | 内容 |
+|---|---|
+| live | durable state が `running` |
+| idle な報告 | その runtime 自身が最後に報告した phase が `ready` または `ended`（[Agent phase の投影](#agent-phase-の投影)） |
+| 経過時間 | 最後の活動からしきい値以上が経過している |
+| 再開可能 | exact provider resume metadata を持ち、現在の profile が resume に対応する |
+
+`running` / `waiting` を報告中の runtime、phase を一度も報告していない runtime、再開情報を持たない runtime は止めない。
+session 単位の一致は要求しないため、同じ session の busy な Agent は動かしたまま idle な Agent だけを sleep へ移す。
+root Agent も同じ条件で対象になる。
+
+活動として数えるのは phase の報告、client の attach、terminal への入力、live prompt の配送である。いずれも idle の
+起点を現在時刻へ戻す。開いたままの pane が行う output の polling は活動に数えない。起点は報告 phase と同じく
+in-memory で、daemon restart で失効する。起点を知らない runtime は、周期処理が最初に観測した時刻から数えるため、
+再起動直後にまとめて sleep することはない。経過時間は wall clock で測り、時計が戻った場合は経過 0 として扱う。
+
+しきい値は Global Config の `Agent idle sleep`（保存 field `agent_idle_sleep_hours`）で、既定は 24 時間である。Config は
+`off` / 1 / 6 / 12 / 24 / 48 / 72 / 168 時間を選択でき、field を直接編集する場合は 0〜720 を受け付ける。`0` は自動 sleep を
+無効にする。daemon は [orphan cleanup](#説明されない-claim-の回収) と同じ 5 分ごとの周期処理でこの値を読み直すため、変更は
+daemon を再起動せず次の周期から反映される。settings を読めない間は 1 件も sleep させない。draining generation は
+この処理を実行しない。
+
+効果は `session sleep`、および [concurrency 満杯時の sleep](#agent-concurrency-projection) と同一である。process と PTY
+ownership、concurrency slot、capacity claim を解放し、session、worktree、provider conversation、resume source を保持する。
+runtime は inventory と `usagi session agents` に `sleeping` として現れ、他の sleep と同じ exact resume で再開する。
+sleep へ移した件数は daemon の日次 log に 1 行で残す。terminate / reap に失敗した runtime は、他の sleep と同じく
+`sleeping` にせず `ReconcileRequired(orphan_running)` として残し、その周期の残りの対象は次の周期へ見送って、理由を同じ log に残す。
+
+sleep は Agent の process を止めるため、その Agent が起動して動かし続けている process（dev server、長い build など）も
+利用者の操作なしに一緒に終了する。Agent が turn を終えると報告 phase は `ended` になり、以後の活動がなければ
+background の process が動いていても idle として数えるためである。daemon が止めるのは Agent process だけで、
+process group 全体へは signal を送らないので、Agent が別の session へ切り離した process や hangup を無視する
+process は残ることがある。長時間動かす process を Agent に任せる場合は、しきい値を延ばすか `0` で自動 sleep を
+無効にする。
+
+どの経路の sleep も、その terminal の scrollback を screen budget へ返す。sleeping の runtime は attach できず出力も
+増えないためである。可視 grid は record が回収されるまで保持するので、最後の画面は inspect できる。sleep 前の
+scrollback は [ターミナル出力の横断検索](03-tui.md#ターミナル出力の横断検索)の対象から外れる。
 
 ### fixture による手動確認
 
@@ -2440,7 +2495,9 @@ running、reconcile 待ちの Agent runtime record を数え、sleeping / exited
 上限は 16 である。`in_use == limit` で新しい launch を受けた場合、daemon は `ended` と報告済みで exact resume
 metadata を持つ live runtime のうち、operation identity が最古の 1 件を sleep へ移してから admission を再試行する。
 running / waiting / ready は自動選択せず、安全な候補がなければ従来どおり concurrency exhausted で拒否する。
-sleep は process と PTY ownership だけを解放し、session、worktree、provider conversation、resume source を削除しない。
+sleep は process と PTY ownership、および terminal の scrollback を解放し、session、worktree、provider conversation、
+resume source を削除しない。満杯でなくても長時間 idle な runtime を sleep へ移す周期処理は
+[idle Agent の自動 sleep](#idle-agent-の自動-sleep) を参照する。
 
 publish は権威側から行う。Agent runtime は record を変更する durable mutation の choke point で、自分の
 使用中 slot 数と上限を lock-free な gauge へ書き、broker はそれを読むだけである。この方向にする理由は
@@ -2912,7 +2969,7 @@ outbox を経由して exactly-once に解放する契約を維持する。回�
 （[1. プロジェクト概要](01-overview.md#現在の実装状態)）。
 
 active daemon は 5 分ごとに保持中 workspace の orphan Git resource を再棚卸しし、merged branch と clean
-worktree だけを自動回収する。draining generation はこの effect を実行しない。dirty worktree、未マージ branch、
+worktree だけを自動回収する。同じ周期で [idle Agent の自動 sleep](#idle-agent-の自動-sleep) も実行する。draining generation はこの effect を実行しない。dirty worktree、未マージ branch、
 failed Agent reservation など force を要する候補は自動回収せず、`usagi clean --apply --force` の明示を必要とする。
 保持中 workspace が Git repository でない場合は Git inventory を空として扱い、この周期処理自体は成功させる。Git worktree / branch
 候補は作らない一方、Git に依存しない durable reservation の検査を妨げない。

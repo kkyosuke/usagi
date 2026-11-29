@@ -1469,6 +1469,25 @@ impl TerminalRegistry {
         self.entries.remove(&key(reference)).is_some()
     }
 
+    /// Drops a terminal's scrollback while keeping its visible grids, and
+    /// returns the cells handed back to the screen budget.
+    ///
+    /// A slept Agent has no process left to extend its history and no client
+    /// can attach to it, yet its screen would otherwise keep that history
+    /// charged against the process ceiling until the record is collected. The
+    /// grids stay so the last screen remains inspectable. An unknown or stale
+    /// terminal releases nothing.
+    pub fn release_history(&mut self, reference: &TerminalRef) -> usize {
+        let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
+        let Ok(entry) = self.entry_mut(reference) else {
+            return 0;
+        };
+        let before = entry.screen_cells;
+        let dropped = entry.screen.trim_to_cells(0);
+        SCREEN_TRIMMED_ROWS.fetch_add(counted(dropped), Ordering::Relaxed);
+        before.saturating_sub(account_screen(entry))
+    }
+
     /// Cells this registry is holding, independent of the process aggregate.
     ///
     /// A test that asserts "this operation allocated nothing" has to read the
