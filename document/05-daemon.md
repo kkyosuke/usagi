@@ -1610,15 +1610,22 @@ teardown の冪等性は physical tree と Git の登録の両方を対象にす
 | session の `.git` file または checkout directory が消え、owner repository の登録が残っている | branch 削除が `used by worktree` で拒否される | tree 除去後に owner repository から exact session path の `git worktree remove` を再実行して登録を回収し、その成功後だけ branch 削除へ進む |
 | worktree の administrative directory（`.git/worktrees/<name>`）が消え、tree だけ残っている | `git worktree remove` が `fatal: not a git repository: <admin dir>` | worktree の登録は既に無いため no-op として進み、tree の除去へ移る |
 | workspace root が repository でなくなっている | `git branch -d` / `-D` が `fatal: not a git repository (or any of the parent directories): .git` | 削除すべき branch を持つ repository が無いため no-op として進む |
+| session tree の中に、linked worktree として読めない `.git`（空の file、`gitdir:` を持たない file、登録と対応しない pointer）がある | その directory 以下で実行した Git が `fatal: invalid gitfile format: <path>` | linked worktree として数えず、そこでは Git を実行しない。tree の除去でそのまま削除する |
+| session tree の中の linked worktree の撤去を Git が拒否する | `git worktree remove` が失敗する（未保存の変更、lock など） | force でない remove は tree を消す前に失敗として止まる。force remove は拒否を error log に記録して tree の除去へ進む |
 | session tree に owner の write を拒否する directory が含まれる | `remove_dir_all` が `PermissionDenied`（directory は自分の子の unlink を拒否する） | owner の read/write/traverse を tree 全体へ回復してから、除去をその attempt で一度だけ再試行する。mode を実際に変えられなかった場合は元の error をそのまま返す。走査は symlink を辿らず link 自体で止まる |
 
 owner の write を拒否する形は session の tree 配下で動いた process が残す。該当 directory が 1 つ残るだけで、
 その session は自分で自分を削除できなくなる。teardown は原因を診断せず、除去できる状態へ戻してから進む。
 
-git が repository を解決できない場合を終端状態として扱う副作用として、workspace root が repository でない
-mirror 構成では、nested repository に作られた `usagi/<name>` branch が削除されないまま teardown が成功する。
-teardown が branch を削除するのは `DeletePlan` が持つ workspace root に対してだけだからである。以前は同じ形が
-「session を永久に削除できない」失敗として現れていた。
+session tree の中身は Agent や build tool が自由に置くため、その内容が force remove を止めることはない。
+package manager が cache へ置く空の `.git` file、Agent が作った clone、その clone の linked worktree は、
+いずれも tree と一緒に削除する。force remove が Git の拒否を越えて進むのは tree の中の撤去だけであり、
+管理対象の worktree の登録は tree の除去後に owner repository から回収する。その回収の失敗は force でも
+teardown の失敗である。tree の外の repository が session tree の中へ作った管理対象外の linked worktree は、
+撤去を拒否された場合に限り、その repository 側へ登録が残る。
+
+workspace root が repository でない mirror 構成では、teardown は workspace root の下にある nested repository を
+列挙し、worktree の登録回収と `usagi/<name>` branch の削除を repository ごとに行う。
 
 ## terminal ownership
 
