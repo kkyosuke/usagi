@@ -9753,6 +9753,8 @@ mod tests {
             terminal_max_concurrent:
                 usagi_core::domain::settings::TerminalConcurrencyLimit::default(),
             agent_idle_sleep_hours: usagi_core::domain::settings::AgentIdleSleepHours::default(),
+            terminal_idle_close_hours:
+                usagi_core::domain::settings::TerminalIdleCloseHours::default(),
             default_model: usagi_core::domain::settings::DefaultModel::Claude,
             default_branch: Some("refs/heads/main".to_owned()),
             memory_enabled: false,
