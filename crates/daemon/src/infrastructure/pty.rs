@@ -559,6 +559,10 @@ impl MonotonicClock for PollClock {
 /// is left of the limit. `exited` is asked once more after the limit, so a
 /// child that exited during the last sleep is still reaped.
 ///
+/// The sleeps asked for are a second bound: once they add up to `limit` the
+/// wait ends even if `clock` did not advance, so the callers, which hold
+/// daemon-wide locks, never wait on the clock alone.
+///
 /// The callbacks are trait objects so the function has one instantiation:
 /// coverage would otherwise count a per-caller copy whose sleep never runs.
 ///
@@ -574,15 +578,18 @@ pub fn poll_exit_within(
 ) -> std::io::Result<ReapOutcome> {
     let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
     let started = clock.now_ms();
+    let mut asked = Duration::ZERO;
     loop {
         if exited()? {
             return Ok(ReapOutcome::Reaped);
         }
         let elapsed = clock.now_ms().saturating_sub(started);
-        if elapsed >= limit_ms {
+        if elapsed >= limit_ms || asked >= limit {
             return Ok(ReapOutcome::Pending);
         }
-        sleep(poll.min(Duration::from_millis(limit_ms - elapsed)));
+        let wait = poll.min(Duration::from_millis(limit_ms - elapsed));
+        sleep(wait);
+        asked = asked.saturating_add(wait);
     }
 }
 
@@ -1601,6 +1608,27 @@ mod tests {
         );
         assert_eq!(outcome.unwrap(), ReapOutcome::Pending);
         assert_eq!((sleeps, checks), (4, 5));
+    }
+
+    #[test]
+    fn polling_for_exit_ends_at_the_limit_even_when_the_clock_does_not_advance() {
+        struct Frozen;
+        impl MonotonicClock for Frozen {
+            fn now_ms(&self) -> u64 {
+                7_000
+            }
+        }
+        let mut slept = Vec::new();
+        let outcome = poll_exit_within(
+            &mut || Ok(false),
+            Duration::from_millis(80),
+            Duration::from_millis(200),
+            &Frozen,
+            &mut |poll| slept.push(poll),
+        );
+        assert_eq!(outcome.unwrap(), ReapOutcome::Pending);
+        // The clock never uses the limit up, so the sleeps asked for do.
+        assert_eq!(slept, vec![Duration::from_millis(80); 3]);
     }
 
     #[test]
