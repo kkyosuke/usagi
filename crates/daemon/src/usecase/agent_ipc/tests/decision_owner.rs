@@ -390,6 +390,19 @@ fn fresh_conversation_on_the_same_agent_resets_decision_authority() {
         notified.is_empty(),
         "a replacement chat must not receive a late answer"
     );
+    // Pre-anchor records in the same session are potential recipients until
+    // their dispatch lineage is checked. Reusing the Agent still grants no access.
+    let mut legacy = conversation.agent.coordinator.snapshot();
+    for record in &mut legacy.records {
+        record.user_decision_owner = None;
+    }
+    conversation.restore(legacy);
+    pty_mut(&mut conversation.agent).writes.clear();
+    conversation
+        .agent
+        .notify_decision_answers(&unread, &mut notified, now);
+    assert!(notified.is_empty());
+    assert_eq!(pty(&conversation.agent).writes, b"");
     let next = conversation.owner();
     assert_eq!(next.run_id, operation);
     assert_ne!(next, previous);
