@@ -2119,14 +2119,15 @@ pub(super) fn clean_orphan_session_resources(
         Ok((root, names))
     };
     let (root, names) = lifecycle()?;
-    let repositories = usagi_core::infrastructure::git::observe_repository(&SystemGit, &root)
+    // A workspace root that is not a repository mirrors the ones it contains.
+    // Observe the same repositories teardown deletes the session branch in, so a
+    // branch an earlier teardown left behind in one of them is found here.
+    let repositories = usagi_core::infrastructure::git::observe_workspace(&SystemGit, &root)
         .map_err(|error| {
             SessionRuntimeError::DurableFailure(format!(
                 "could not inspect orphan session resources: {error}"
             ))
-        })?
-        .into_iter()
-        .collect();
+        })?;
     let candidates = plan(&CleanInventory {
         daemon_data: vec![DaemonWorkspaceData {
             root: root.clone(),
@@ -2167,22 +2168,26 @@ pub(super) fn clean_orphan_session_resources(
         .iter()
         .map(|candidate| match candidate {
             CleanCandidate::Worktree {
+                root,
                 path,
                 requires_force,
                 ..
             } => serde_json::json!({
                 "kind": "worktree",
-                "name": path.file_name().and_then(|name| name.to_str()),
+                "name": candidate.session_name(),
                 "path": path,
+                "repository": root,
                 "protected": requires_force,
             }),
             CleanCandidate::Branch {
+                root,
                 name,
                 requires_force,
                 ..
             } => serde_json::json!({
                 "kind": "branch",
                 "name": name,
+                "repository": root,
                 "protected": requires_force,
             }),
             _ => unreachable!(),
@@ -2230,16 +2235,9 @@ pub(super) fn clean_orphan_session_resources(
             protected += 1;
             continue;
         }
-        let name = match candidate {
-            CleanCandidate::Worktree { path, .. } => path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or(SessionRuntimeError::InvalidRequest)?,
-            CleanCandidate::Branch { name, .. } => name
-                .strip_prefix("usagi/")
-                .ok_or(SessionRuntimeError::InvalidRequest)?,
-            _ => unreachable!(),
-        };
+        let name = candidate
+            .session_name()
+            .ok_or(SessionRuntimeError::InvalidRequest)?;
         let (_, current) = lifecycle()?;
         if current.contains(name) {
             return Err(SessionRuntimeError::DurableFailure(format!(
@@ -2247,19 +2245,25 @@ pub(super) fn clean_orphan_session_resources(
             )));
         }
         let result = match candidate {
-            CleanCandidate::Worktree { path, .. } => {
-                usagi_core::infrastructure::artifacts::archive_before_removal(
-                    path,
-                    force,
-                    &ErrorLog::record,
-                )
-                .map_err(anyhow::Error::from)
+            CleanCandidate::Worktree { root, path, .. } => {
+                // A worktree nested in a mirrored session tree leaves the
+                // session's artifacts where they are: nothing to archive.
+                if candidate.removes_session_tree() {
+                    usagi_core::infrastructure::artifacts::archive_before_removal(
+                        path,
+                        force,
+                        &ErrorLog::record,
+                    )
+                    .map_err(anyhow::Error::from)
+                } else {
+                    Ok(())
+                }
                 .and_then(|()| {
-                    remove_worktree(&SystemGit, &root, path, candidate.requires_force() && force)
+                    remove_worktree(&SystemGit, root, path, candidate.requires_force() && force)
                 })
             }
-            CleanCandidate::Branch { name, .. } => {
-                delete_branch(&SystemGit, &root, name, candidate.requires_force() && force)
+            CleanCandidate::Branch { root, name, .. } => {
+                delete_branch(&SystemGit, root, name, candidate.requires_force() && force)
             }
             _ => unreachable!(),
         };

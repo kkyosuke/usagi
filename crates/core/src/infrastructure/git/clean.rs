@@ -4,31 +4,61 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::{GitRunner, list_worktrees};
-use crate::domain::workspace_layout::{SESSIONS_DIR, STATE_DIR};
-use crate::usecase::clean::{ObservedBranch, ObservedWorktree, RepositoryInventory};
+use super::{GitRunner, join_repository, list_worktrees, workspace_repositories};
+use crate::usecase::clean::{
+    ObservedBranch, ObservedWorktree, RepositoryInventory, managed_session_name,
+};
 
-/// Observe the managed worktree and branch namespace for one repository.
+/// Observe the managed worktree and branch namespace of every repository that
+/// makes up one workspace.
 ///
 /// Both the standalone CLI and the running daemon use this adapter, so cleanup
 /// classification cannot drift between the offline and daemon-owned surfaces.
+/// The repositories are the ones session teardown visits
+/// ([`workspace_repositories`]): the workspace root itself, or, when the root is
+/// not a repository, each repository it contains. A `usagi/<name>` branch that a
+/// teardown left behind in one of those is therefore always observed here.
 ///
 /// # Errors
 ///
-/// Returns the first Git observation failure. A path outside a Git worktree is
-/// represented as `Ok(None)` rather than an empty, cleanup-authorizing
+/// Returns the first enumeration or Git observation failure. A path outside a
+/// Git worktree contributes nothing rather than an empty, cleanup-authorizing
 /// inventory.
-pub fn observe_repository(git: &dyn GitRunner, root: &Path) -> Result<Option<RepositoryInventory>> {
-    let probe = git.run(root, &["rev-parse", "--is-inside-work-tree"])?;
-    if !probe.success || probe.stdout.trim() != "true" {
+pub fn observe_workspace(
+    git: &dyn GitRunner,
+    workspace: &Path,
+) -> Result<Vec<RepositoryInventory>> {
+    let mut repositories = Vec::new();
+    for relative in workspace_repositories(workspace)? {
+        let root = join_repository(workspace, &relative);
+        repositories.extend(observe_repository(git, workspace, &root)?);
+    }
+    Ok(repositories)
+}
+
+fn observe_repository(
+    git: &dyn GitRunner,
+    workspace: &Path,
+    root: &Path,
+) -> Result<Option<RepositoryInventory>> {
+    let probe = git.run(root, &["rev-parse", "--is-inside-work-tree", "--show-cdup"])?;
+    let mut answers = probe.stdout.lines().map(str::trim);
+    if !probe.success || answers.next() != Some("true") {
         return Ok(None);
     }
-    let expected_parent = root.join(STATE_DIR).join(SESSIONS_DIR);
+    // A nested directory is enumerated because it carries a `.git` entry, but
+    // Git does not have to agree that the entry is a repository: for a broken
+    // one it keeps looking upwards and answers for whichever repository
+    // encloses the workspace. That repository is not part of this workspace,
+    // so its branches are never judged against this workspace's sessions.
+    if root != workspace && answers.next().is_some_and(|cdup| !cdup.is_empty()) {
+        return Ok(None);
+    }
     let mut worktrees = Vec::new();
     for worktree in list_worktrees(git, root)? {
         // Keep every checkout as branch-ownership evidence, without inspecting
         // files outside the managed session directory.
-        let dirty = if worktree.path.parent() == Some(expected_parent.as_path()) {
+        let dirty = if managed_session_name(workspace, root, &worktree.path).is_some() {
             let status = git.run(&worktree.path, &["status", "--porcelain"])?;
             !status.success || !status.stdout.trim().is_empty() || worktree.branch.is_none()
         } else {
@@ -68,6 +98,7 @@ pub fn observe_repository(git: &dyn GitRunner, root: &Path) -> Result<Option<Rep
     }
     Ok(Some(RepositoryInventory {
         root: root.to_path_buf(),
+        workspace: workspace.to_path_buf(),
         worktrees,
         branches,
     }))

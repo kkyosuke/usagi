@@ -183,9 +183,10 @@ fn discover() -> io::Result<Discovery> {
                 state.root().display()
             ));
         } else if trusted_repository {
-            match usagi_core::infrastructure::git::observe_repository(&git, state.root()) {
-                Ok(Some(repository)) => repositories.push(repository),
-                Ok(None) => {}
+            // A workspace root that is not a repository mirrors the ones it
+            // contains, and its sessions leave their branches in each of them.
+            match usagi_core::infrastructure::git::observe_workspace(&git, state.root()) {
+                Ok(observed) => repositories.extend(observed),
                 Err(error) => warnings.push(format!(
                     "{} Git inventory failed: {error}",
                     state.root().display()
@@ -222,39 +223,52 @@ fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -
             ensure_data_unlinked(&daemon_dir, root, dir)?;
             remove_daemon_data(&daemon_dir.join(paths::WORKSPACE_STATE_DIR), dir)
         }
-        CleanCandidate::Worktree { root, path, .. } => {
-            let _fence = match acquire_workspace_fence(root) {
+        CleanCandidate::Worktree {
+            root,
+            workspace,
+            path,
+            ..
+        } => {
+            let _fence = match acquire_workspace_fence(workspace) {
                 Ok(fence) => fence,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return apply_via_daemon(candidate, root, force);
+                    return apply_via_daemon(candidate, workspace, force);
                 }
                 Err(error) => return Err(error),
             };
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
+            let name = candidate
+                .session_name()
                 .ok_or_else(|| io::Error::other("worktree has no canonical session name"))?;
-            ensure_unlinked(root, name)?;
+            ensure_unlinked(workspace, name)?;
             ensure_managed_worktree(&SystemGit, root, path, name)?;
-            usagi_core::infrastructure::artifacts::archive_before_removal(
-                path,
-                force,
-                &ErrorLog::record,
-            )?;
+            // A worktree nested in a mirrored session tree leaves the session's
+            // artifacts where they are, so there is nothing to archive.
+            if candidate.removes_session_tree() {
+                usagi_core::infrastructure::artifacts::archive_before_removal(
+                    path,
+                    force,
+                    &ErrorLog::record,
+                )?;
+            }
             remove_worktree(&SystemGit, root, path, force).map_err(io::Error::other)
         }
-        CleanCandidate::Branch { root, name, .. } => {
-            let _fence = match acquire_workspace_fence(root) {
+        CleanCandidate::Branch {
+            root,
+            workspace,
+            name,
+            ..
+        } => {
+            let _fence = match acquire_workspace_fence(workspace) {
                 Ok(fence) => fence,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return apply_via_daemon(candidate, root, force);
+                    return apply_via_daemon(candidate, workspace, force);
                 }
                 Err(error) => return Err(error),
             };
-            let session = name
-                .strip_prefix("usagi/")
+            let session = candidate
+                .session_name()
                 .ok_or_else(|| io::Error::other("branch is outside the usagi namespace"))?;
-            ensure_unlinked(root, session)?;
+            ensure_unlinked(workspace, session)?;
             delete_branch(&SystemGit, root, name, force).map_err(io::Error::other)
         }
         CleanCandidate::Capacity {
@@ -269,19 +283,16 @@ fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -
 }
 
 #[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=cli_clean_removes_orphan_branches_while_daemon_is_running
-fn apply_via_daemon(candidate: &CleanCandidate, root: &Path, force: bool) -> io::Result<()> {
+fn apply_via_daemon(candidate: &CleanCandidate, workspace: &Path, force: bool) -> io::Result<()> {
     use usagi_core::infrastructure::ipc::ClientWorkspace;
-    use usagi_core::usecase::clean::CleanTarget;
 
-    let target = match candidate {
-        CleanCandidate::Worktree { path, .. } => CleanTarget::Worktree { path: path.clone() },
-        CleanCandidate::Branch { name, .. } => CleanTarget::Branch { name: name.clone() },
-        _ => return Err(io::Error::other("only Git cleanup can be delegated")),
-    };
+    let target = candidate
+        .target()
+        .ok_or_else(|| io::Error::other("only Git cleanup can be delegated"))?;
     let mut client = crate::runtime::daemon::existing_policy_client(
         usagi_core::infrastructure::client::ClientPolicy::cli(),
         ClientWorkspace::Selected {
-            root: paths::wire_workspace_root(root),
+            root: paths::wire_workspace_root(workspace),
         },
     )
     .map_err(|error| io::Error::other(format!("could not attach to cleanup owner: {error}")))?;
@@ -294,14 +305,29 @@ fn apply_selected_resource(
     force: bool,
 ) -> io::Result<()> {
     use usagi_core::infrastructure::ipc::{DaemonReply, DaemonRequest, SessionAction};
+    use usagi_core::usecase::clean::CleanTarget;
 
     let selected = serde_json::to_value(target).map_err(io::Error::other)?;
+    // A daemon that predates nested-repository cleanup rejects the selector's
+    // `repository` as an invalid request, which says nothing about the cause.
+    let hint = if matches!(
+        target,
+        CleanTarget::Branch {
+            repository: Some(_),
+            ..
+        }
+    ) {
+        "; a daemon older than this CLI cannot select a branch in a nested repository, \
+         so update/restart it and retry"
+    } else {
+        ""
+    };
     for apply in [false, true] {
         let reply = client.request(DaemonRequest::Session {
             action: SessionAction::Clean,
             operation_id: usagi_core::domain::id::OperationId::new().to_string(),
             payload: serde_json::json!({"apply": apply, "force": apply && force, "target": selected}),
-        }).map_err(|error| io::Error::other(format!("daemon cleanup failed: {error}")))?;
+        }).map_err(|error| io::Error::other(format!("daemon cleanup failed: {error}{hint}")))?;
         let body = match reply {
             DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
         };
@@ -667,12 +693,20 @@ fn describe(candidate: &CleanCandidate) -> String {
             )
         }
         CleanCandidate::Worktree {
+            root,
+            workspace,
             path,
             requires_force,
-            ..
         } => format!(
-            "worktree {}{}",
+            "worktree {}{}{}",
             path.display(),
+            // A mirror workspace has one checkout per contained repository in
+            // each session tree, so name the repository this one belongs to.
+            if root == workspace {
+                String::new()
+            } else {
+                format!(" in {}", root.display())
+            },
             if *requires_force {
                 " [force required]"
             } else {
@@ -683,6 +717,7 @@ fn describe(candidate: &CleanCandidate) -> String {
             name,
             root,
             requires_force,
+            ..
         } => format!(
             "branch {name} in {}{}",
             root.display(),
@@ -1122,6 +1157,7 @@ not a process line
         }
         let target = CleanTarget::Branch {
             name: "usagi/orphan".into(),
+            repository: None,
         };
         let dry = serde_json::json!({"target": target, "removed": 0});
         let applied = serde_json::json!({"target": target, "removed": 1});
@@ -1143,6 +1179,22 @@ not a process line
                     "{request:?}"
                 );
             }
+        }
+        // Only a selector an older daemon cannot parse earns the upgrade hint.
+        for (repository, hinted) in [(None, false), (Some("/ws/alpha".into()), true)] {
+            let mut client = Client {
+                replies: VecDeque::from([Err(ClientError::Unavailable("refused".into()))]),
+                requests: Vec::new(),
+            };
+            let nested = CleanTarget::Branch {
+                name: "usagi/orphan".into(),
+                repository,
+            };
+            let error = super::apply_selected_resource(&mut client, &nested, false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("refused"), "{error}");
+            assert_eq!(error.contains("older than this CLI"), hinted, "{error}");
         }
         for replies in [
             vec![Ok(DaemonReply::Ok(serde_json::json!({"removed": 0})))],
@@ -1294,21 +1346,25 @@ not a process line
             },
             CleanCandidate::Worktree {
                 root: "/repo".into(),
+                workspace: "/repo".into(),
                 path: "/repo/.usagi/sessions/x".into(),
                 requires_force: true,
             },
             CleanCandidate::Branch {
                 root: "/repo".into(),
+                workspace: "/repo".into(),
                 name: "usagi/x".into(),
                 requires_force: true,
             },
             CleanCandidate::Worktree {
                 root: "/repo".into(),
+                workspace: "/repo".into(),
                 path: "/repo/.usagi/sessions/safe".into(),
                 requires_force: false,
             },
             CleanCandidate::Branch {
                 root: "/repo".into(),
+                workspace: "/repo".into(),
                 name: "usagi/safe".into(),
                 requires_force: false,
             },
@@ -1339,6 +1395,25 @@ not a process line
         assert!(rendered[3].contains("usagi/x"));
         assert_eq!(rendered[4], "worktree /repo/.usagi/sessions/safe");
         assert_eq!(rendered[5], "branch usagi/safe in /repo");
+        // In a mirror workspace both kinds name the nested repository.
+        assert_eq!(
+            describe(&CleanCandidate::Worktree {
+                root: "/ws/group/beta".into(),
+                workspace: "/ws".into(),
+                path: "/ws/.usagi/sessions/x/group/beta".into(),
+                requires_force: true,
+            }),
+            "worktree /ws/.usagi/sessions/x/group/beta in /ws/group/beta [force required]"
+        );
+        assert_eq!(
+            describe(&CleanCandidate::Branch {
+                root: "/ws/group/beta".into(),
+                workspace: "/ws".into(),
+                name: "usagi/x".into(),
+                requires_force: false,
+            }),
+            "branch usagi/x in /ws/group/beta"
+        );
         assert_eq!(
             rendered[6],
             "daemon pid 4242 from the vanished build /gone/target/debug/usagi [force required]"

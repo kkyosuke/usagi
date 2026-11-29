@@ -106,16 +106,19 @@ fn git(repo: &Path, args: &[&str]) {
 
 fn fixture_repo() -> tempfile::TempDir {
     let repo = short_dir("usagi-agent-repo-");
-    git(repo.path(), &["init", "-q"]);
-    git(
-        repo.path(),
-        &["config", "user.email", "agent-e2e@example.test"],
-    );
-    git(repo.path(), &["config", "user.name", "Agent E2E"]);
-    fs::write(repo.path().join("README.md"), "fixture\n").unwrap();
-    git(repo.path(), &["add", "README.md"]);
-    git(repo.path(), &["commit", "-qm", "fixture"]);
+    init_fixture_repo(repo.path());
     repo
+}
+
+/// Turn an existing directory into a repository with one commit.
+fn init_fixture_repo(repo: &Path) {
+    git(repo, &["init", "-q"]);
+    git(repo, &["config", "user.email", "agent-e2e@example.test"]);
+    git(repo, &["config", "user.name", "Agent E2E"]);
+    git(repo, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo.join("README.md"), "fixture\n").unwrap();
+    git(repo, &["add", "README.md"]);
+    git(repo, &["commit", "-qm", "fixture"]);
 }
 
 /// Install a fixture Codex CLI: the `login status` readiness contract, the
@@ -1070,6 +1073,218 @@ fn cli_clean_removes_orphan_branches_while_daemon_is_running() {
     assert!(refs.contains("usagi/agent-e2e"));
     assert!(refs.contains("usagi/foreign"));
     drop(client);
+    daemon_fixture::reap(home.path());
+}
+
+/// A mirror workspace root is not a repository: its sessions live in the
+/// repositories it contains, and every one of them gets the session's
+/// `usagi/<name>` branch. A branch or a worktree registration that a removed
+/// session left behind in one of those is therefore only reachable by
+/// enumerating them, the way session teardown does.
+#[test]
+#[allow(clippy::too_many_lines)] // One daemon owns the mirror workspace through inventory, protected apply, forced apply and the unforced reclaim.
+fn clean_reclaims_orphan_resources_in_the_nested_repositories_of_a_mirror_workspace() {
+    let _serial = serial();
+    let workspace = short_dir("usagi-clm-ws-");
+    let root = workspace.path().canonicalize().unwrap();
+    let alpha = root.join("alpha");
+    let beta = root.join("group/beta");
+    for repo in [&alpha, &beta] {
+        fs::create_dir_all(repo).unwrap();
+        init_fixture_repo(repo);
+    }
+    // A session tree that vanished while one repository still registers its
+    // checkout, as an interrupted teardown leaves it.
+    let stale = root.join(".usagi/sessions/stale/group/beta");
+    git(
+        &beta,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "usagi/stale",
+            stale.to_str().unwrap(),
+        ],
+    );
+    fs::remove_dir_all(root.join(".usagi")).unwrap();
+
+    let home = short_dir("usagi-clm-");
+    let outside = short_dir("usagi-clm-cwd-");
+    let bin = home.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let mut daemon = start_daemon(&root, home.path(), &bin, None);
+    let data_dir = channel_data_dir(home.path());
+    let mut client = client(&data_dir);
+    let _ = available_scope(&mut client);
+    // Keep the orphans unmerged so the automatic non-force pass cannot race them.
+    for repo in [&alpha, &beta] {
+        git(repo, &["checkout", "-qb", "usagi/orphan"]);
+        git(repo, &["commit", "--allow-empty", "-qm", "unmerged orphan"]);
+        git(repo, &["checkout", "-q", "-"]);
+    }
+
+    let DaemonReply::Ok(inventory) = client
+        .request(DaemonRequest::Session {
+            action: SessionAction::Clean,
+            operation_id: OperationId::new().to_string(),
+            payload: serde_json::json!({"apply": false, "force": false}),
+        })
+        .unwrap()
+    else {
+        panic!("clean inventory must be a synchronous observation")
+    };
+    let orphan_repositories = inventory["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "branch" && item["name"] == "usagi/orphan")
+        .map(|item| PathBuf::from(item["repository"].as_str().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(orphan_repositories, [alpha.clone(), beta.clone()]);
+
+    let run = |args: &[&str]| {
+        usagi_command(
+            home.path(),
+            Channel::Local,
+            outside.path(),
+            &args.iter().map(OsStr::new).collect::<Vec<_>>(),
+        )
+        .output()
+        .unwrap()
+    };
+    let dry = run(&["clean", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let output = String::from_utf8_lossy(&dry.stdout);
+    for expected in [
+        format!(
+            "branch usagi/orphan in {} [force required]",
+            alpha.display()
+        ),
+        format!("branch usagi/orphan in {} [force required]", beta.display()),
+        format!(
+            "worktree {} in {} [force required]",
+            stale.display(),
+            beta.display()
+        ),
+        format!("branch usagi/stale in {} [force required]", beta.display()),
+    ] {
+        assert!(output.contains(&expected), "{expected}\n{output}");
+    }
+    assert!(!output.contains("usagi/agent-e2e"), "{output}");
+
+    let protected = run(&["clean", "--apply"]);
+    assert!(
+        protected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&protected.stderr)
+    );
+    let output = String::from_utf8_lossy(&protected.stdout);
+    assert!(output.contains("removed 0, protected 4"), "{output}");
+
+    let applied = run(&["clean", "--apply", "--force"]);
+    let output = String::from_utf8_lossy(&applied.stdout);
+    assert!(
+        applied.status.success(),
+        "{output}\n{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(
+        output.contains("removed 4, protected 0, failed 0"),
+        "{output}"
+    );
+    assert!(
+        daemon.child.try_wait().unwrap().is_none(),
+        "clean must not stop the daemon"
+    );
+    for repo in [&alpha, &beta] {
+        let refs = Command::new("git")
+            .current_dir(repo)
+            .args([
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "refs/heads/usagi/",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&refs.stdout), "usagi/agent-e2e\n");
+        let worktrees = Command::new("git")
+            .current_dir(repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        let worktrees = String::from_utf8_lossy(&worktrees.stdout);
+        assert!(!worktrees.contains("sessions/stale"), "{worktrees}");
+        assert!(worktrees.contains("sessions/agent-e2e"), "{worktrees}");
+    }
+
+    // A merged branch left behind by an earlier teardown needs no force, so the
+    // daemon's own non-force pass reclaims it. The periodic pass may win the
+    // race against this request; either way the branch is gone afterwards.
+    git(&alpha, &["branch", "usagi/leaked", "HEAD"]);
+    client
+        .request(DaemonRequest::Session {
+            action: SessionAction::Clean,
+            operation_id: OperationId::new().to_string(),
+            payload: serde_json::json!({"apply": true, "force": false}),
+        })
+        .unwrap();
+    assert!(
+        !Command::new("git")
+            .current_dir(&alpha)
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/usagi/leaked"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    drop(client);
+    daemon_fixture::reap(home.path());
+    daemon.child.wait().unwrap();
+
+    // With no daemon holding the workspace fence the CLI removes the resources
+    // itself, in the nested repository each one belongs to.
+    let offline = root.join(".usagi/sessions/offline/group/beta");
+    git(
+        &beta,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "usagi/offline",
+            offline.to_str().unwrap(),
+        ],
+    );
+    git(&alpha, &["branch", "usagi/offline", "HEAD"]);
+    let applied = run(&["clean", "--apply"]);
+    let output = String::from_utf8_lossy(&applied.stdout);
+    assert!(
+        applied.status.success(),
+        "{output}\n{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(
+        output.contains("removed 3, protected 0, failed 0"),
+        "{output}"
+    );
+    assert!(!offline.exists());
+    for repo in [&alpha, &beta] {
+        let refs = Command::new("git")
+            .current_dir(repo)
+            .args([
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "refs/heads/usagi/",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&refs.stdout), "usagi/agent-e2e\n");
+    }
+    // The CLI worked without a daemon and started none.
     daemon_fixture::reap(home.path());
 }
 

@@ -18,13 +18,17 @@ pub mod clone;
 pub mod diff;
 pub mod environment;
 pub mod runner;
+pub mod workspace_repositories;
 pub mod worktree;
 
-pub use clean::observe_repository;
+pub use clean::observe_workspace;
 pub use clone::clone;
 pub use diff::{DiffStatus, diff_status};
 pub use environment::confined_git_command;
 pub use runner::{GitOutput, GitRunner};
+pub use workspace_repositories::{
+    is_linked_worktree, is_repo_root, is_unmirrored_entry, join_repository, workspace_repositories,
+};
 pub use worktree::{
     WorktreeInfo, add_worktree, delete_branch, list_worktrees, remove_locked_worktree,
     remove_worktree,
