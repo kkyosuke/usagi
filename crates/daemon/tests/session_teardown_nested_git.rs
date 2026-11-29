@@ -209,45 +209,73 @@ fn an_unforced_removal_still_refuses_unsaved_work_in_a_nested_worktree() {
     fixture.assert_removed();
 }
 
-/// Both layouts own the managed worktree through a different teardown path:
-/// the session root itself, or one repository of a mirrored workspace.
-fn both_layouts() -> [Fixture; 2] {
-    [Fixture::new(), Fixture::single_repository()]
+/// Whether the owning repository still holds the managed worktree locked.
+fn managed_worktree_is_locked(fixture: &Fixture) -> bool {
+    let listing = SystemGit
+        .run(&fixture.repository, &["worktree", "list", "--porcelain"])
+        .unwrap();
+    assert!(listing.success, "{}", listing.stderr);
+    let managed = format!("worktree {}", fixture.managed.display());
+    listing.stdout.split("\n\n").any(|entry| {
+        entry.lines().next() == Some(managed.as_str())
+            && entry.lines().any(|line| line.starts_with("locked"))
+    })
+}
+
+// The two layouts own the managed worktree through a different teardown path:
+// the session root itself, or one repository of a mirrored workspace. Each
+// layout is its own test so a failure in one does not hide the other.
+
+fn forced_removal_completes_over_a_locked_managed_worktree(fixture: &Fixture) {
+    let managed = fixture.managed.to_str().unwrap();
+    git_ok(&fixture.repository, &["worktree", "lock", "--", managed]);
+    fs::write(fixture.managed.join("draft.txt"), b"unsaved").unwrap();
+
+    // Not forced, the lock is the answer and nothing is unlocked or deleted.
+    let refusal = fixture.tear_down(false).unwrap_err();
+    assert!(refusal.contains("locked working tree"), "{refusal}");
+    assert_eq!(
+        fs::read(fixture.managed.join("draft.txt")).unwrap(),
+        b"unsaved"
+    );
+    assert!(managed_worktree_is_locked(fixture));
+
+    fixture.tear_down(true).unwrap();
+    fixture.assert_removed();
+    // A drain that runs again over the removed session stays a success.
+    fixture.tear_down(true).unwrap();
+    fixture.assert_removed();
+}
+
+fn forced_removal_reclaims_a_locked_registration_whose_tree_is_gone(fixture: &Fixture) {
+    let managed = fixture.managed.to_str().unwrap();
+    git_ok(&fixture.repository, &["worktree", "lock", "--", managed]);
+    fs::remove_dir_all(&fixture.session).unwrap();
+
+    let refusal = fixture.tear_down(false).unwrap_err();
+    assert!(refusal.contains("locked working tree"), "{refusal}");
+    assert!(managed_worktree_is_locked(fixture));
+
+    fixture.tear_down(true).unwrap();
+    fixture.assert_removed();
 }
 
 #[test]
-fn a_forced_removal_completes_over_a_locked_managed_worktree() {
-    for fixture in both_layouts() {
-        let managed = fixture.managed.to_str().unwrap();
-        git_ok(&fixture.repository, &["worktree", "lock", "--", managed]);
-        fs::write(fixture.managed.join("draft.txt"), b"unsaved").unwrap();
-
-        // Not forced, the lock is the answer and nothing is unlocked or deleted.
-        let refusal = fixture.tear_down(false).unwrap_err();
-        assert!(refusal.contains("locked working tree"), "{refusal}");
-        assert_eq!(
-            fs::read(fixture.managed.join("draft.txt")).unwrap(),
-            b"unsaved"
-        );
-
-        fixture.tear_down(true).unwrap();
-        fixture.assert_removed();
-        // A drain that runs again over the removed session stays a success.
-        fixture.tear_down(true).unwrap();
-    }
+fn a_forced_removal_completes_over_a_locked_managed_worktree_of_a_mirrored_workspace() {
+    forced_removal_completes_over_a_locked_managed_worktree(&Fixture::new());
 }
 
 #[test]
-fn a_forced_removal_reclaims_a_locked_registration_whose_tree_is_already_gone() {
-    for fixture in both_layouts() {
-        let managed = fixture.managed.to_str().unwrap();
-        git_ok(&fixture.repository, &["worktree", "lock", "--", managed]);
-        fs::remove_dir_all(&fixture.session).unwrap();
+fn a_forced_removal_completes_over_a_locked_managed_worktree_of_a_single_repository() {
+    forced_removal_completes_over_a_locked_managed_worktree(&Fixture::single_repository());
+}
 
-        let refusal = fixture.tear_down(false).unwrap_err();
-        assert!(refusal.contains("locked working tree"), "{refusal}");
+#[test]
+fn a_forced_removal_reclaims_a_locked_registration_whose_tree_is_gone_in_a_mirrored_workspace() {
+    forced_removal_reclaims_a_locked_registration_whose_tree_is_gone(&Fixture::new());
+}
 
-        fixture.tear_down(true).unwrap();
-        fixture.assert_removed();
-    }
+#[test]
+fn a_forced_removal_reclaims_a_locked_registration_whose_tree_is_gone_in_a_single_repository() {
+    forced_removal_reclaims_a_locked_registration_whose_tree_is_gone(&Fixture::single_repository());
 }

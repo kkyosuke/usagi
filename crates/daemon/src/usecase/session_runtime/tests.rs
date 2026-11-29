@@ -5813,16 +5813,17 @@ impl SessionWorktreeIo for MultiRepoIo {
         Ok(())
     }
     fn report_forced_removal(&self, message: &str) {
-        MULTI_REPO_FORCED_REPORTS
-            .lock()
-            .unwrap()
-            .push(message.to_owned());
+        MULTI_REPO_FORCED_REPORTS.with_borrow_mut(|reports| reports.push(message.to_owned()));
     }
 }
 
-/// What [`MultiRepoIo`] was told a forced removal overrode. Only the locked
-/// registration test produces a report, so it owns the contents.
-static MULTI_REPO_FORCED_REPORTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+thread_local! {
+    /// What [`MultiRepoIo`] was told a forced removal overrode. The teardown
+    /// reports on the thread that runs it, so each test reads only its own
+    /// reports however many tests share the fake.
+    static MULTI_REPO_FORCED_REPORTS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Git as it answers for a locked worktree: one `--force` is refused, and the
 /// second one decides.
@@ -5893,7 +5894,7 @@ fn a_forced_teardown_overrides_a_locked_registration() {
         git.removals(),
         [removal("/repo/svc-a", &[], &format!("{session}/svc-a"))]
     );
-    assert!(MULTI_REPO_FORCED_REPORTS.lock().unwrap().is_empty());
+    assert!(MULTI_REPO_FORCED_REPORTS.with_borrow(Vec::is_empty));
 
     // Forced, every repository of the mirror gets the same override.
     teardown.force = true;
@@ -5906,7 +5907,7 @@ fn a_forced_teardown_overrides_a_locked_registration() {
         expected.push(removal(&repo, &["--force", "--force"], &worktree));
     }
     assert_eq!(git.removals(), expected);
-    let reports = std::mem::take(&mut *MULTI_REPO_FORCED_REPORTS.lock().unwrap());
+    let reports = MULTI_REPO_FORCED_REPORTS.take();
     assert_eq!(
         reports,
         ["svc-a", "svc-b"].map(|name| format!(
