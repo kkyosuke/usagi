@@ -112,8 +112,10 @@ impl SystemSessionWorktreeIo {
         Self { report }
     }
 
-    /// Drops the reports. For callers that have no operator to tell: tests and
-    /// fixtures that only need the filesystem effects.
+    /// Drops the reports. Only for callers that cannot reach a forced removal
+    /// (repository enumeration) and for tests and fixtures that need just the
+    /// filesystem effects. A boundary that may remove a session tree must be
+    /// built with [`Self::new`], or the override it performs leaves no record.
     #[must_use]
     pub fn unreported() -> Self {
         Self::new(Arc::new(drop_report))
