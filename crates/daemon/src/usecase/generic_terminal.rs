@@ -241,9 +241,10 @@ pub struct GenericTerminalCoordinator {
     idle_ms: BTreeMap<String, u64>,
     /// Wall-clock time of the last idle pass, or of this owner's creation.
     last_idle_pass_ms: u64,
-    /// Terminals a close terminated and reaped, but did not forget: the save
-    /// that publishes their terminal state failed, or another terminal of the
-    /// same close could not be reaped. Their records are `Reclaimed` and wait
+    /// Terminals a close terminated and reaped, or found already exited
+    /// ([`Self::exit_was_observed`]), but did not forget: the save that
+    /// publishes their terminal state failed, or another terminal of the same
+    /// close could not be reaped. Their records are `Reclaimed` and wait
     /// for [`Self::finish_unsaved_closes`], whichever close they came from.
     unsaved_closes: BTreeSet<String>,
     /// A close forgot its records in memory, but the save that removes them
@@ -839,12 +840,16 @@ impl GenericTerminalCoordinator {
             .collect::<Vec<_>>();
         let mut terminate_failed = false;
         for record in &targets {
-            if !record.state.requires_termination() {
-                continue;
-            }
-            if spawner.terminate_reap(&record.terminal).is_err() {
-                terminate_failed = true;
-                continue;
+            // A child whose exit this process observed is already reaped: its
+            // record needs no signal, only the terminal state published below.
+            if !self.exit_was_observed(record) {
+                if !record.state.requires_termination() {
+                    continue;
+                }
+                if spawner.terminate_reap(&record.terminal).is_err() {
+                    terminate_failed = true;
+                    continue;
+                }
             }
             let retained = self.record_mut(&record.terminal)?;
             retained.state = TerminalRuntimeState::Reclaimed;
@@ -861,12 +866,12 @@ impl GenericTerminalCoordinator {
                 TerminalReconcileState::OrphanRunning,
             ));
         }
-        // Publish every reaped target's terminal state before removing it from
-        // the snapshot, exactly as the Agent close does. The sharded store
-        // releases a capacity claim only against a record it is shown as
+        // Publish every reaped or exited target's terminal state before removing
+        // it from the snapshot, exactly as the Agent close does. The sharded
+        // store releases a capacity claim only against a record it is shown as
         // terminated: a record that just disappears while its shard entry is
         // still `Running` is fenced as `OwnershipUnknown`, publishes no exit, and
-        // keeps its pool slot for as long as this daemon lives.
+        // keeps its pool slot until an OS observation proves its child gone.
         //
         // This save is also the crash fence: a retry after it sees only terminal
         // records and converges on the forgetting save below without signalling
@@ -888,6 +893,24 @@ impl GenericTerminalCoordinator {
         self.persist(store)?;
         self.unsaved_forget = false;
         Ok(targets.len())
+    }
+
+    /// Whether this process itself observed the exit of a record whose exit it
+    /// then failed to save.
+    ///
+    /// [`Self::exit`] leaves such a record `PersistAfterExit` only after the
+    /// terminal registry accepted the exit status, and a restart never restores
+    /// that state — it becomes `IdentityUnknown`. Both are checked, so the
+    /// answer rests on this process's own observation of the child and on
+    /// nothing a durable record merely says. Every other reconcile-required
+    /// record stays unprovable here.
+    fn exit_was_observed(&self, record: &DurableTerminalRecord) -> bool {
+        record.state
+            == TerminalRuntimeState::ReconcileRequired(TerminalReconcileState::PersistAfterExit)
+            && self
+                .terminals
+                .output_window(&record.terminal)
+                .is_ok_and(|window| window.exited.is_some())
     }
 
     /// Runs one cleanup pass. It first retries the save of every close that
@@ -1204,6 +1227,7 @@ impl GenericTerminalCoordinator {
 
 #[cfg(test)]
 mod tests {
+    mod exited_close;
     mod idle_close;
 
     use super::*;
