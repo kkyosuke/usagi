@@ -2716,9 +2716,13 @@ process をもう持たず、locator も active も名指さないため recover
 effect zero に拒否する。回収が live な standby の entry を落とした場合も、その standby 自身の custody が
 `registry entry is gone` を検知して自主終了するので収束する。回収すべき entry が無い registry は書き換えない。
 
-前 incarnation が残した `retired` entry は同じ CAS で捨てる。retired generation は client から見て既に
-addressable でない（[4. IPC の owner generation routing](04-ipc.md#owner-generation-routing)）ため、record を残しても
-新しい事実を述べず、restart 1 回ごとに document を 1 entry 太らせるだけである。
+前 incarnation が残した `retired` entry のうち、記録された exact process の不在を OS が答えたものは同じ CAS で
+捨てる。retired generation は client から見て既に addressable でない
+（[4. IPC の owner generation routing](04-ipc.md#owner-generation-routing)）ため、process が消えた entry は
+新しい事実を述べず、restart 1 回ごとに document を 1 entry 太らせるだけである。process の不在を証明できない
+`retired` entry は捨てない。その entry は、当該 generation の capacity claim の解放に process の証明が要ることを
+示す唯一の durable な証拠だからである（[説明されない claim の回収](#説明されない-claim-の回収)）。残した entry は、
+後の first activation が process の不在を観測した時点で捨てる。
 
 artifact identity が unknown な build も activation できる。`verified_build` は「hello がこの artifact を
 証明した」という意味なので、比較不能な identity は unknown のまま記録する。その generation は serve するが、
@@ -3092,7 +3096,7 @@ owner generation の状態は `generations.json` から次のように読む。�
 |---|---|---|
 | 載っていない | 解放可 | registry から消えた generation はもう publish できない |
 | `retired` で、記録された exact process を OS が不在と観測した | 解放可 | process が無ければ launch を完了させる主体が無い |
-| `retired` だが、process の不在を証明できない | 保持 | 生存、PID 再利用、観測不能のいずれも不在の証明にならない |
+| `retired` だが、process の不在を証明できない | 保持 | 生存、観測不能、比較できない identity のいずれも不在の証明にならない |
 | `standby` / `active` / `draining` | 保持 | 稼働中で、launch の途中かもしれない |
 | registry を読めない（未知の schema、同じ generation の重複を含む） | 保持 | unknown な registry は何も証明しない |
 
@@ -3108,10 +3112,25 @@ commit 1 回分の幅で存在する。とくに rollover 中の draining predec
 `retired` entry は次の first activation まで registry に残るので、rollover だけを繰り返す daemon でも、
 process が消えた `retired` generation の claim はこの条件で回収される。
 
+first activation は process の不在を証明できない `retired` entry を registry に残す
+（[first activation](#first-activation)）。捨てると owner が「載っていない」に変わり、process の証明なしに claim が
+解放されるためである。したがって「載っていない」owner は、registry に一度も載らなかったか、process の不在を
+観測されてから捨てられたかのどちらかである。
+
+記録された exact process について OS の答えを次のように読む。不在と判定した process も signal の宛先にはしない。
+
+| OS の答え | 判定 | 理由 |
+|---|---|---|
+| 記録された PID の process が無い | 不在 | その PID を持つ process が存在しない |
+| 記録された PID を、同じ形式で別の process-start identity を持つ process が占有している | 不在 | PID は同時に 1 process しか指さず、process-start identity は process の生存中変わらない。別の identity が見えるなら、記録された process は終了している |
+| process-start identity が一致する | 生存 | 記録された process そのものである |
+| 記録に process-start identity が無い、形式（platform の接頭辞と field 数）が異なる、または OS が答えない | 証明できない | 比較できない identity と観測不能は何も証明しない |
+
 説明されない claim が生じる経路は 2 つである。launch が L1〜L2 で止まった claim は、shard entry が spawn より先に
 durable になる（L2 が L3 に先行する）ため、child が spawn されたことがない。もう 1 つは、owner が自分の record から
-外した resource の entry が shard から消えた claim で、coordinator は child の terminate/reap を終えた resource
-だけを record から外す。どちらの経路でも、owner がもう行動できず outcome が ambiguous でもなければ、claim を
+外した resource の entry が shard から消えた claim である。owner が shard から entry を消すのは、child を持ち得ない
+state の entry だけである（[owner が retain しなくなった record](#owner-が-retain-しなくなった-record)）。
+どちらの経路でも、owner がもう行動できず outcome が ambiguous でもなければ、claim を
 解放しても生存 child に対する二重 spawn は起きない。
 
 registry を読めなかった場合、この回収は **何も解放しない**（fail closed）。retained shard を 1 つでも読めない場合も
@@ -3129,6 +3148,39 @@ claim の解放を拒否する。
 active daemon は 5 分ごとに保持中 workspace の orphan Git resource を再棚卸しし、merged branch と clean
 worktree だけを自動回収する。同じ周期で [idle Agent の自動 sleep](#idle-agent-の自動-sleep) と [idle Terminal の自動 close](#idle-terminal-の自動-close) も実行する。draining generation はこの effect を実行しない。dirty worktree、未マージ branch、
 failed Agent reservation など force を要する候補は自動回収せず、`usagi clean --apply --force` の明示を必要とする。
+
+### owner が retain しなくなった record
+
+owner の保存は、その kind の record 集合全体を shard へ写す。保存に含まれなくなった resource の entry の扱いは
+entry の state で決まり、この節がその正本である。
+
+| shard entry の state | 保存に含まれなくなったとき |
+|---|---|
+| `Exited` | entry と、その resource の outbox event を消す |
+| `Reserved` / `Running` | 消さない。`OwnershipUnknown` にして capacity を保持する（fence） |
+| `OwnershipUnknown` | 消さない。記録された child の不在を OS が証明した場合だけ exit を commit する |
+
+`Reserved` / `Running` の entry は child を持ち得る。record が終了状態を保存されないまま消えた場合、entry を消すと
+誰も reap しない child を隠すことになるため、fence する。fence は 1 回の保存だけの猶予ではない。fence された entry は、
+記録された child identity を OS が definitely gone（不在、または PID 再利用）と答えるまで、保存を何度重ねても
+shard に残る。entry を証明なしに消すと claim が「説明されない claim」になり、owner が行動できなくなった時点で、
+child を一度も観測しないまま解放されるためである。
+
+owner は保存のたびに fence された entry の child を観測する。不在を証明できた entry は `Exited` にして exit event を
+publish し、claim は通常の exit と同じく outbox 経由で 1 度だけ解放される
+（[exit event の handoff](#exit-event-の-handoff)）。その entry は次の保存で消える。record が消えた保存の時点で
+既に不在を証明できる場合は、同じ保存で exit を commit する。
+
+owner 自身の record が終了状態へ変わっても、`OwnershipUnknown` の entry は `Exited` にならない。identity を証明できない
+record は、child を誰も観測しないまま operator が supersede できるため、record の state は child の不在の証明に
+ならない。child identity を記録していない entry（spawn 前に fence された reservation、identity を取得できなかった
+spawn）は不在を証明する手段が無く、shard が retain されている間 fence されたまま capacity を保持する。owner が
+居なくなった後の扱いは[生きていない generation の shard 回収](#生きていない-generation-の-shard-回収)に従う。
+
+coordinator は child の terminate / reap、または exit の観測を終えた resource について、終了状態を保存してから
+record を除去する。この順序を守る close は fence を経由せず、claim を保存の中で解放する。generic terminal の
+close は、exit を観測したがその保存に失敗した record（`persist_after_exit`）も終了状態として保存する。exit を
+観測したのは close を実行する process 自身であり、child は既に reap されているため、signal は送らない。
 
 ### orphan Git resource の棚卸し
 
@@ -3219,7 +3271,7 @@ live resource が無いことは既に証明済みで、再開は次の 0 観測
 
 drained を確認したら `collect_retired` が gate を `retired` にし、保持した client worker を**全 join してから**
 registry role を `retired` として記録する。その後 endpoint を回収し、process は SIGTERM と同じ graceful path で
-exit する。retired entry 自体は次の first activation が同じ CAS で compaction する
+exit する。retired entry 自体は、次の first activation が process の不在を観測したうえで同じ CAS で compaction する
 （[first activation](#first-activation)）。
 
 回収前に SIGKILL された draining の registry entry は、次の start の activation reclaim が回収する。shard が説明する

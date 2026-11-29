@@ -140,6 +140,7 @@ pub fn claim_authority(
                 claim.endpoint,
                 claim.process.clone(),
                 claim.build.clone(),
+                observe,
             )
         })
         .map_err(ClaimFailure::Registry)?;

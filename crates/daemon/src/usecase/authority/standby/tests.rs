@@ -215,7 +215,14 @@ fn every_readiness_refusal_reads_as_a_safety_outcome() {
 fn active_registry(generation: DaemonGeneration, owner: &ProcessIdentity) -> RegistryDocument {
     let mut document = RegistryDocument::default();
     document
-        .activate_first(2, generation, ENDPOINT, owner.clone(), build("next"))
+        .activate_first(
+            2,
+            generation,
+            ENDPOINT,
+            owner.clone(),
+            build("next"),
+            &mut |_| crate::usecase::generation::ProcessObservation::Gone,
+        )
         .unwrap();
     document
 }

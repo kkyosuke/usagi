@@ -722,6 +722,141 @@ fn a_live_record_that_left_the_owners_truth_is_fenced_instead_of_dropped() {
     );
 }
 
+/// The fence is not a one-save delay. A fenced entry is the only thing that
+/// keeps its claim "backed": dropping it on a later save would leave a live
+/// claim no shard explains, which is released as soon as its owner is gone —
+/// without anyone ever having observed the child.
+#[test]
+fn a_fenced_record_is_kept_until_its_child_is_proved_gone() {
+    let world = World::new();
+    let owner = DaemonGeneration::new();
+    let resource = terminal(owner);
+    let other = terminal(owner);
+    let live = || ObservedChildren::new().with(5, "start-5");
+    let running = terminal_record(
+        &resource,
+        OperationId::new(),
+        TerminalRuntimeState::Running,
+        Some(process(5, "start-5")),
+    );
+    let unrelated = terminal_record(
+        &other,
+        OperationId::new(),
+        TerminalRuntimeState::Exited,
+        None,
+    );
+    let mut store = ShardedTerminalStore::new(world.state(owner, live()));
+    store.save(terminal_snapshot(vec![running])).unwrap();
+
+    // Save after save, the entry stays fenced while nothing proves the child
+    // gone, whatever else the owner saves in between.
+    for snapshot in [
+        TerminalStoreSnapshot::default(),
+        terminal_snapshot(vec![unrelated]),
+        TerminalStoreSnapshot::default(),
+    ] {
+        store.save(snapshot).unwrap();
+        assert_eq!(
+            world.shard(owner).resource(&resource).unwrap().state,
+            ResourceState::OwnershipUnknown
+        );
+        assert_eq!(
+            world.allocator().claim(&resource).unwrap().state,
+            ClaimState::Live
+        );
+    }
+    // The claim is still backed, so a successor's hydrate cannot release it as
+    // an unexplained one even after this owner is gone from the registry.
+    let successor = DaemonGeneration::new();
+    let hydrated = world
+        .state(successor, ObservedChildren::new())
+        .with_claim_owners(listing([successor]))
+        .hydrate()
+        .unwrap();
+    assert_eq!(hydrated.reclaimed, 0);
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Live
+    );
+
+    // Once the OS proves the recorded child gone, the owner's next save commits
+    // the exit through its outbox and the claim is released exactly once.
+    let mut store = ShardedTerminalStore::new(world.state(owner, live().with_gone(5)));
+    store.save(TerminalStoreSnapshot::default()).unwrap();
+    assert_eq!(
+        world.shard(owner).resource(&resource).unwrap().state,
+        ResourceState::Exited { status: None }
+    );
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Released
+    );
+    // The resolved entry is ordinary history now, and the next save forgets it.
+    store.save(TerminalStoreSnapshot::default()).unwrap();
+    assert_eq!(world.shard(owner).resource(&resource), None);
+    assert_eq!(world.shard(owner).unacked_outbox(), 0);
+}
+
+/// A record that vanishes together with the proof that its child is gone needs
+/// no fenced interval at all: the exit is committed by the same save.
+#[test]
+fn a_vanished_record_whose_child_is_already_gone_exits_in_the_same_save() {
+    let world = World::new();
+    let owner = DaemonGeneration::new();
+    let resource = terminal(owner);
+    let children = ObservedChildren::new().with(5, "start-5").with_gone(5);
+    let mut store = ShardedTerminalStore::new(world.state(owner, children));
+    store
+        .save(terminal_snapshot(vec![terminal_record(
+            &resource,
+            OperationId::new(),
+            TerminalRuntimeState::Running,
+            Some(process(5, "start-5")),
+        )]))
+        .unwrap();
+
+    store.save(TerminalStoreSnapshot::default()).unwrap();
+
+    assert_eq!(
+        world.shard(owner).resource(&resource).unwrap().state,
+        ResourceState::Exited { status: None }
+    );
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Released
+    );
+}
+
+/// A reservation that vanished has no recorded child to observe, so nothing can
+/// ever prove it gone: it stays fenced and keeps its slot.
+#[test]
+fn a_fenced_reservation_without_a_recorded_child_is_never_resolved() {
+    let world = World::new();
+    let owner = DaemonGeneration::new();
+    let resource = terminal(owner);
+    let mut store = ShardedTerminalStore::new(world.state(owner, ObservedChildren::new()));
+    store
+        .save(terminal_snapshot(vec![terminal_record(
+            &resource,
+            OperationId::new(),
+            TerminalRuntimeState::Reserved,
+            None,
+        )]))
+        .unwrap();
+
+    for _ in 0..3 {
+        store.save(TerminalStoreSnapshot::default()).unwrap();
+        assert_eq!(
+            world.shard(owner).resource(&resource).unwrap().state,
+            ResourceState::OwnershipUnknown
+        );
+    }
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Reserved
+    );
+}
+
 #[test]
 fn one_kind_never_forgets_the_other_kinds_records() {
     let world = World::new();

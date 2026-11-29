@@ -569,10 +569,18 @@ impl RegistryDocument {
     /// registry that still retains a generation belongs to
     /// [`super::handoff`] instead, and is refused here rather than claimed.
     ///
-    /// The retired entries a previous incarnation left are dropped in the same
-    /// swap. A retired generation is already absent from everything a client may
-    /// address ([`crate::infrastructure::generation_registry`]), so removing the
-    /// record says nothing new — it only keeps the document bounded across an
+    /// The retired entries a previous incarnation left are compacted in the same
+    /// swap, but only those whose exact recorded process `observe` reports
+    /// [`ProcessObservation::Gone`]. A retired generation is already absent from
+    /// everything a client may address
+    /// ([`crate::infrastructure::generation_registry`]), so its record says
+    /// nothing to a client — yet it is the only durable evidence the capacity
+    /// claim release condition has that this owner still needs a process proof
+    /// ([`Self::claim_owners`]). Dropping an entry whose process is not proved
+    /// gone would turn a `RetiredUnproven` owner into an unlisted one, and an
+    /// unlisted owner's unbacked claims are released with no proof at all. Such
+    /// an entry therefore survives until a later first activation observes its
+    /// process gone, which is what keeps the document bounded across an
     /// unbounded number of restarts.
     ///
     /// Repeating the claim for the identical generation is idempotent, so a
@@ -594,6 +602,7 @@ impl RegistryDocument {
         endpoint: &str,
         process: ProcessIdentity,
         build: BuildIdentity,
+        observe: &mut dyn FnMut(&ProcessIdentity) -> ProcessObservation,
     ) -> Result<(), RegistryError> {
         let candidate = GenerationEntry {
             generation,
@@ -621,7 +630,9 @@ impl RegistryDocument {
         if limit == 0 {
             return Err(RegistryError::GenerationLimit);
         }
-        self.generations.clear();
+        // Nothing is retained here, so every remaining entry is retired.
+        self.generations
+            .retain(|entry| observe(&entry.process) != ProcessObservation::Gone);
         self.generations.push(candidate);
         self.current = Some(generation);
         Ok(())

@@ -86,10 +86,69 @@ pub struct TerminalOwnership {
 pub enum ProcessObservation {
     /// The exact recorded process identity is still alive.
     VerifiedAlive(ProcessIdentity),
-    /// The recorded process is known gone.
+    /// The exact recorded process is known gone: its PID is absent, or now
+    /// belongs to a process with a different start identity
+    /// ([`ProcessIdentity::observed_as`]).
     Gone,
-    /// PID reuse, an unreadable registry, or incomplete spawn evidence.
+    /// An unreadable process table, an identity that cannot be compared, or
+    /// incomplete spawn evidence.
     Unknown,
+}
+
+/// What the platform answered when asked for the start identity of a PID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartIdentityProbe {
+    /// A process holds the PID, and this is its start identity.
+    Running(String),
+    /// No process holds the PID.
+    Absent,
+    /// The platform could not answer.
+    Unreadable,
+}
+
+impl ProcessIdentity {
+    /// What a start-identity probe of this identity's PID proves about the
+    /// exact process it recorded.
+    ///
+    /// A PID names at most one process at a time and a process keeps its start
+    /// identity for life, so a PID that now carries a *different* start
+    /// identity proves the recorded process ended: the kernel only hands a PID
+    /// out again after its previous holder is gone. That is
+    /// [`ProcessObservation::Gone`], exactly as an absent PID is — and neither
+    /// is ever a process to signal.
+    ///
+    /// The proof only holds between two identities the same observer produced.
+    /// An empty recorded identity, or one in another scheme (a different
+    /// platform prefix or field count — a legacy record, or a format a future
+    /// build changed), cannot be compared at all, so it stays
+    /// [`ProcessObservation::Unknown`], as an unreadable process table does.
+    #[must_use]
+    pub fn observed_as(&self, probe: StartIdentityProbe) -> ProcessObservation {
+        if self.start_identity.is_empty() {
+            return ProcessObservation::Unknown;
+        }
+        match probe {
+            StartIdentityProbe::Running(actual) if actual == self.start_identity => {
+                ProcessObservation::VerifiedAlive(self.clone())
+            }
+            StartIdentityProbe::Running(actual)
+                if same_identity_scheme(&actual, &self.start_identity) =>
+            {
+                ProcessObservation::Gone
+            }
+            StartIdentityProbe::Running(_) | StartIdentityProbe::Unreadable => {
+                ProcessObservation::Unknown
+            }
+            StartIdentityProbe::Absent => ProcessObservation::Gone,
+        }
+    }
+}
+
+/// Whether two start identities were spelled by the same observer: the same
+/// scheme prefix and the same number of `:`-separated fields.
+fn same_identity_scheme(left: &str, right: &str) -> bool {
+    left.split(':').next() == right.split(':').next()
+        && left.split(':').count() == right.split(':').count()
 }
 
 /// A registry refusal is a safety result, not a reason to fall back to a name,
@@ -455,6 +514,57 @@ mod tests {
             process_group: 7,
         }
     }
+    /// A reused PID proves the recorded process ended, but only between two
+    /// identities the same observer could have produced.
+    #[test]
+    fn a_start_identity_probe_proves_gone_only_for_a_comparable_identity() {
+        let recorded = ProcessIdentity {
+            pid: 7,
+            start_identity: "macos:100:5".to_owned(),
+            process_group: 7,
+        };
+        let running = |identity: &str| StartIdentityProbe::Running(identity.to_owned());
+
+        assert_eq!(
+            recorded.observed_as(running("macos:100:5")),
+            ProcessObservation::VerifiedAlive(recorded.clone())
+        );
+        // The PID was handed to a later process: the recorded one is gone.
+        assert_eq!(
+            recorded.observed_as(running("macos:200:9")),
+            ProcessObservation::Gone
+        );
+        assert_eq!(
+            recorded.observed_as(StartIdentityProbe::Absent),
+            ProcessObservation::Gone
+        );
+        // Another scheme or shape cannot be compared, so it proves nothing.
+        for incomparable in ["linux:200:9", "macos:200", "another-incarnation"] {
+            assert_eq!(
+                recorded.observed_as(running(incomparable)),
+                ProcessObservation::Unknown
+            );
+        }
+        assert_eq!(
+            recorded.observed_as(StartIdentityProbe::Unreadable),
+            ProcessObservation::Unknown
+        );
+
+        // A record without a start identity is never proved either way, even
+        // when its PID is absent.
+        let legacy = ProcessIdentity {
+            start_identity: String::new(),
+            ..recorded
+        };
+        for probe in [
+            running("macos:100:5"),
+            StartIdentityProbe::Absent,
+            StartIdentityProbe::Unreadable,
+        ] {
+            assert_eq!(legacy.observed_as(probe), ProcessObservation::Unknown);
+        }
+    }
+
     #[test]
     fn restored_draining_owner_routes_its_terminal_and_fences_old_control() {
         let (mut registry, old) = coordinator();

@@ -262,6 +262,54 @@ fn a_record_the_owner_stops_retaining_is_dropped_unless_it_holds_a_child() {
     document.validate().unwrap();
 }
 
+/// A fenced record is a child nobody proved gone. Its owner neither forgets it
+/// nor lets its own record's state stand in for that proof; only an OS
+/// observation resolves it, as one ordinary published exit.
+#[test]
+fn a_fenced_record_leaves_only_through_a_proved_exit() {
+    let owner = DaemonGeneration::new();
+    let (mut document, _, resource, _) = running(owner);
+    document.in_flight.push(InFlightCommand {
+        resource: resource.clone(),
+        command: OperationId::new(),
+    });
+
+    // Only a fenced record is resolved this way: a live one has an owner that
+    // waits for its child and commits the exit it observes.
+    assert_eq!(
+        document.resolve_gone(&resource),
+        Err(ResourceError::WrongState)
+    );
+    assert_eq!(
+        document.resolve_gone(&terminal(owner)),
+        Err(ResourceError::UnknownResource)
+    );
+
+    document.mark_ownership_unknown(&resource).unwrap();
+    assert_eq!(document.forget(&resource), Err(ResourceError::WrongState));
+    assert_eq!(
+        document.commit_exit(&resource, None),
+        Err(ResourceError::WrongState)
+    );
+    assert!(document.resource(&resource).is_some());
+
+    document.resolve_gone(&resource).unwrap();
+    assert_eq!(
+        document.resource(&resource).unwrap().state,
+        ResourceState::Exited { status: None }
+    );
+    assert_eq!(document.in_flight, Vec::new());
+    assert_eq!(document.unacked_outbox(), 1);
+    assert_eq!(document.outbox[0].event, OwnerEvent::Exit { status: None });
+    // Resolved history is forgettable like any other exit.
+    assert_eq!(
+        document.resolve_gone(&resource),
+        Err(ResourceError::WrongState)
+    );
+    document.forget(&resource).unwrap();
+    document.validate().unwrap();
+}
+
 #[test]
 fn a_retired_owners_outbox_is_measured_by_what_the_allocator_applied() {
     let owner = DaemonGeneration::new();

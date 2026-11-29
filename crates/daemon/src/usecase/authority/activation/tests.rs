@@ -202,6 +202,55 @@ fn retired_leftovers_are_discarded_so_the_document_stays_bounded() {
     assert_eq!(world.document().generations.len(), 1);
 }
 
+/// A retired entry is the only durable evidence that its generation's unbacked
+/// capacity claims still need a process proof. Dropping it while that process
+/// is not proved gone would turn the owner into an unlisted one, whose claims
+/// are released with no proof at all.
+#[test]
+fn a_retired_generation_not_proved_gone_survives_the_compaction() {
+    let world = world();
+    let gone = DaemonGeneration::new();
+    let unproven = DaemonGeneration::new();
+    let alive = DaemonGeneration::new();
+    let mut seeded = RegistryDocument::default();
+    for (generation, pid) in [(gone, 1), (unproven, 2), (alive, 3)] {
+        let mut entry = active_entry(generation, pid);
+        entry.role = GenerationRole::Retired;
+        seeded.generations.push(entry);
+    }
+    seed(&world.file, &seeded);
+
+    let mut observe = |observed: &ProcessIdentity| match observed.pid {
+        1 => ProcessObservation::Gone,
+        2 => ProcessObservation::Unknown,
+        _ => ProcessObservation::VerifiedAlive(observed.clone()),
+    };
+    claim_with(&world, &mut observe).unwrap();
+
+    let document = world.document();
+    assert_eq!(document.current, Some(world.generation));
+    assert_eq!(document.entry(gone), None);
+    for kept in [unproven, alive] {
+        assert_eq!(document.role(kept), Some(GenerationRole::Retired));
+    }
+    assert_eq!(document.generations.len(), 3);
+
+    // Once the OS proves the remaining processes gone, the next first
+    // activation collects their entries: the document stays bounded.
+    world
+        .store
+        .update(|document| document.retire_self(world.generation))
+        .unwrap();
+    let next = World {
+        store: GenerationRegistry::new(Arc::clone(&world.file), 2),
+        file: Arc::clone(&world.file),
+        locator: world.locator,
+        generation: DaemonGeneration::new(),
+    };
+    claim(&next, Vec::new()).unwrap();
+    assert_eq!(next.document().generations.len(), 1);
+}
+
 #[test]
 fn a_live_active_generation_is_never_displaced_by_a_claim() {
     let world = world();
