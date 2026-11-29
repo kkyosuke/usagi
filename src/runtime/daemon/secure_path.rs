@@ -97,3 +97,22 @@ fn path_has_symlink_component(path: &Path) -> bool {
 fn is_macos_system_firmlink(path: &Path) -> bool {
     cfg!(target_os = "macos") && matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
 }
+
+/// Bootstrap `$TMPDIR` resolution for the outer agent sandbox.
+///
+/// The launcher always grants the system temp directories (`/tmp` and
+/// `/var/tmp`), so a `TMPDIR` naming one of them adds nothing. Such a sticky,
+/// root-owned directory, or any other directory this user does not own, is not
+/// a private per-user temp directory and would fail the owned-root policy gate
+/// for every launch. It is ignored instead: the launch proceeds with the
+/// standard grant and receives no extra writable root.
+pub(super) fn resolve_sandbox_tmpdir(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path = PathBuf::from(raw?).canonicalize().ok()?;
+    if matches!(
+        path.to_str(),
+        Some("/tmp" | "/var/tmp" | "/private/tmp" | "/private/var/tmp")
+    ) {
+        return None;
+    }
+    validate_owned_directory(&path).ok().map(|()| path)
+}

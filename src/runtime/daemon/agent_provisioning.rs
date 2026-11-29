@@ -7,6 +7,8 @@
 use super::secure_path::{
     InvalidOwnedDirectory, tighten_owned_directories, validate_owned_directory, validate_owned_path,
 };
+use usagi_core::infrastructure::git::{join_repository, workspace_repositories};
+
 use super::{
     AGENT_PHASE_HOOK_EVENTS, Arc, BTreeMap, BTreeSet, ClaudeProvision, ClaudeProvisionFailure,
     ClaudeProvisioner, CodexProvision, CodexProvisionFailure, CodexProvisioner, DefaultModel,
@@ -670,15 +672,20 @@ pub(super) fn validate_root_git_common_dir_policy(
     home: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> Result<(), ()> {
-    let common = git_common_dir(workspace_root)?;
+    let commons = root_git_common_dirs(workspace_root)?;
+    if commons.is_empty() {
+        return Ok(());
+    }
     let mut writable = vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
     writable.extend(tmpdir.map(Path::to_path_buf));
     if let Some(home) = home {
         writable.push(home.join(agent.state_directory()));
-        if agent
-            .global_config_prefix()
-            .is_some_and(|prefix| lexical_prefix_overlaps_path(&home.join(prefix), &common))
-        {
+        if agent.global_config_prefix().is_some_and(|prefix| {
+            let prefix = home.join(prefix);
+            commons
+                .iter()
+                .any(|common| lexical_prefix_overlaps_path(&prefix, common))
+        }) {
             return Err(());
         }
         if cfg!(target_os = "macos") {
@@ -694,9 +701,30 @@ pub(super) fn validate_root_git_common_dir_policy(
     }
     let overlaps = writable.into_iter().any(|root| {
         let root = root.canonicalize().unwrap_or(root);
-        common.starts_with(&root) || root.starts_with(&common)
+        commons
+            .iter()
+            .any(|common| common.starts_with(&root) || root.starts_with(common))
     });
     (!overlaps).then_some(()).ok_or(())
+}
+
+/// Every Git common directory a root launch must keep out of its writable
+/// areas: the workspace's own, or one per repository of a Multi-Repo workspace.
+///
+/// The repository set is the shared workspace enumeration, so the root gate
+/// protects exactly the repositories that sessions and teardown address. A
+/// workspace that holds no repository has no Git authority to protect and
+/// yields nothing; a root that is not a directory is refused.
+pub(super) fn root_git_common_dirs(workspace_root: &Path) -> Result<Vec<PathBuf>, ()> {
+    if !workspace_root.is_dir() {
+        return Err(());
+    }
+    let mut commons = Vec::new();
+    for relative in workspace_repositories(workspace_root).or(Err(()))? {
+        let repository = join_repository(workspace_root, &relative);
+        commons.extend(session_git_common_dir(&repository)?);
+    }
+    Ok(commons)
 }
 
 /// Whether the lexical file family beginning at `prefix` intersects `path`'s

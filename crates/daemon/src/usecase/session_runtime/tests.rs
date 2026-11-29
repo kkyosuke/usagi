@@ -6044,6 +6044,197 @@ fn multi_repo_workspace_status_and_teardown_cover_all_nested_repositories() {
     );
 }
 
+/// One scripted answer: the repository or worktree directory name, the Git
+/// subcommand, and its stdout (`None` fails the command).
+type GitRow = (&'static str, &'static str, Option<&'static str>);
+
+/// Answers per repository, so a Multi-Repo fixture can make its repositories
+/// disagree. Commands without a row succeed with no output.
+struct TableGit {
+    rows: Vec<GitRow>,
+    calls: RecordingCalls,
+}
+
+impl TableGit {
+    fn new(rows: Vec<GitRow>) -> Self {
+        Self {
+            rows,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl GitRunner for TableGit {
+    fn run(&self, cwd: &Path, args: &[&str]) -> anyhow::Result<GitOutput> {
+        self.calls.lock().unwrap().push((
+            cwd.into(),
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+        ));
+        let scripted = self
+            .rows
+            .iter()
+            .find(|(repository, command, _)| cwd.ends_with(repository) && args[0] == *command);
+        let stdout = scripted.map_or(Some(""), |(_, _, stdout)| *stdout);
+        Ok(GitOutput {
+            success: stdout.is_some(),
+            stdout: stdout.unwrap_or_default().to_owned(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn multi_repo_removal_identity_carries_the_branch_head_of_every_repository() {
+    let session_id = SessionId::new();
+    let io = MultiRepoIo { fail_repos: false };
+    for (rows, expected) in [
+        (
+            vec![
+                ("svc-a", "rev-parse", Some("aaa\n")),
+                ("svc-b", "rev-parse", Some("bbb\n")),
+            ],
+            Some("aaa,bbb"),
+        ),
+        (
+            vec![
+                ("svc-a", "rev-parse", None),
+                ("svc-b", "rev-parse", Some("bbb\n")),
+            ],
+            Some("bbb"),
+        ),
+        (
+            vec![("svc-a", "rev-parse", None), ("svc-b", "rev-parse", None)],
+            None,
+        ),
+    ] {
+        let git = TableGit::new(rows);
+        assert_eq!(
+            resolve_removal_branch_head(&git, &io, Path::new("/repo"), session_id, "one"),
+            Ok((session_id, expected.map(str::to_owned)))
+        );
+        let calls = git.calls.lock().unwrap();
+        let asked = calls.iter().map(|(repo, _)| repo.as_path());
+        assert_eq!(
+            asked.collect::<Vec<_>>(),
+            [Path::new("/repo/svc-a"), Path::new("/repo/svc-b")]
+        );
+    }
+    assert_eq!(
+        resolve_removal_branch_head(
+            &TableGit::new(Vec::new()),
+            &MultiRepoIo { fail_repos: true },
+            Path::new("/repo"),
+            session_id,
+            "one",
+        ),
+        Err(SessionRuntimeError::Storage)
+    );
+}
+
+#[test]
+fn multi_repo_teardown_force_deletes_only_the_branches_a_merged_head_proves() {
+    let mut teardown = confined_teardown();
+    teardown.delete_branch = true;
+    // The PR inventory proved only `svc-a`'s head; `svc-b` moved past its own.
+    teardown.merged_head_oid = Some("aaa,ccc".to_owned());
+    let git = TableGit::new(vec![
+        ("svc-a", "rev-parse", Some("aaa\n")),
+        ("svc-b", "rev-parse", Some("bbb\n")),
+    ]);
+    delete_teardown_branch(&git, &MultiRepoIo { fail_repos: false }, &teardown).unwrap();
+    let calls = git.calls.lock().unwrap();
+    let deletions = calls
+        .iter()
+        .filter(|(_, args)| args[0] == "branch")
+        .map(|(repo, args)| (repo.to_str().unwrap(), args[1].as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(deletions, [("/repo/svc-a", "-D"), ("/repo/svc-b", "-d")]);
+}
+
+#[test]
+fn orphan_inspection_of_a_multi_repo_session_aggregates_every_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path();
+    let session = workspace.join(STATE_DIR).join(SESSIONS_DIR).join("orphan");
+    for repository in ["svc-a", "svc-b"] {
+        std::fs::create_dir_all(workspace.join(repository).join(".git")).unwrap();
+    }
+    let link = |repository: &str| {
+        std::fs::create_dir_all(session.join(repository)).unwrap();
+        write_linked_worktree_marker(&workspace.join(repository), &session.join(repository));
+    };
+    let inspect = |rows: Vec<GitRow>| {
+        inspect_orphan_with(
+            &TableGit::new(rows),
+            &SystemSessionWorktreeIo,
+            workspace,
+            "orphan",
+        )
+    };
+    let clean = |repository: &'static str| -> Vec<GitRow> {
+        vec![
+            (repository, "symbolic-ref", Some("usagi/orphan\n")),
+            (repository, "status", Some("")),
+            (repository, "rev-parse", Some("base\n")),
+            (repository, "rev-list", Some("0\n")),
+        ]
+    };
+
+    // A session missing the worktree of one repository is not recoverable.
+    link("svc-a");
+    let partial = inspect([clean("svc-a"), clean("svc-b")].concat());
+    assert!(partial.path_present && !partial.linked_worktree);
+    assert!(!partial.safe_to_remove());
+
+    link("svc-b");
+    let recoverable = inspect([clean("svc-a"), clean("svc-b")].concat());
+    assert_eq!(
+        recoverable,
+        OrphanDiagnosis {
+            branch: Some("usagi/orphan".to_owned()),
+            dirty: Some(false),
+            unmerged_commits: Some(0),
+            path_present: true,
+            linked_worktree: true,
+        }
+    );
+    assert!(recoverable.safe_to_remove());
+
+    // Disagreeing branches name nothing; dirtiness and unmerged work add up.
+    let diverged = inspect(vec![
+        ("svc-a", "symbolic-ref", Some("usagi/orphan\n")),
+        ("svc-a", "status", Some("")),
+        ("svc-a", "rev-parse", Some("base\n")),
+        ("svc-a", "rev-list", Some("2\n")),
+        ("svc-b", "symbolic-ref", Some("usagi/other\n")),
+        ("svc-b", "status", Some(" M file\n")),
+        ("svc-b", "rev-parse", Some("base\n")),
+        ("svc-b", "rev-list", Some("3\n")),
+    ]);
+    assert_eq!(
+        (diverged.branch, diverged.dirty, diverged.unmerged_commits),
+        (None, Some(true), Some(5))
+    );
+
+    // One undiagnosable repository leaves the whole answer unknown.
+    let unknown = inspect(
+        [
+            clean("svc-a"),
+            vec![
+                ("svc-b", "symbolic-ref", None),
+                ("svc-b", "status", None),
+                ("svc-b", "rev-parse", None),
+            ],
+        ]
+        .concat(),
+    );
+    assert!(!unknown.safe_to_remove());
+    assert_eq!(
+        (unknown.branch, unknown.dirty, unknown.unmerged_commits),
+        (None, None, None)
+    );
+}
+
 #[test]
 fn temporary_branch_inventory_errors_stop_teardown() {
     for (result, diagnosis) in [

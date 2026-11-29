@@ -1122,6 +1122,23 @@ daemon、client、MCP child で同じ設定を使う。managed Agent の MCP 環
 `daemon install-service` は設定時の値を systemd / launchd 定義へ保存する。
 workspace の env binding から検査境界を上書きすることはできない。
 
+### doctor --fix の修復範囲
+
+`usagi doctor --fix` は daemon / Agent の起動・停止・入替を行わず、data directory の次の項目だけを修復する。
+対象はいずれも実行ユーザーが所有する実体に限り、symlink、他ユーザー所有の node、hardlink された file には触れない。
+
+| 対象 | 修復 |
+|---|---|
+| data directory と `daemon/` | `0700` へ戻す。owner の read / traverse を失った directory（mode `0000` や `0300`）も対象にする |
+| `settings.json` と `daemon/current.json` | `0600` へ戻す。owner の read を失った file も対象にする |
+| 残留した endpoint | 到達できる daemon が無く、`daemon.lock` を取得できた場合に限り、読めない・壊れた `current.json`、endpoint が消えた locator、live generation が所有しない generation socket を回収する |
+| `daemon.json` | 同じ条件で、壊れた record と、記録した process が既に居ないと確認できた record を削除する |
+
+mode を変える前に `lstat` で所有者と種別を確かめ、開いた descriptor が同じ device / inode を指すことを再確認してから
+descriptor 経由で mode を確定する。owner の read を失って開けない node だけは、symlink を辿らない `chmod` で先に mode を
+戻してから開き直し、同じ再確認を行う。`daemon.json` が記録する process が生存している場合と、生存を観測できない場合は、
+record・locator・socket のいずれも変更しない。
+
 ### Agent child の data home
 
 daemon が起動する Agent child には、mode を適用する**前**の base（`$USAGI_HOME`）と選択中の mode の両方を渡す。child は同じ mode を base に再適用するので、daemon が使っている directory そのものに戻る。base と selected directory の対応は下表のとおりで、production は selected directory が base 自体である。
@@ -1496,6 +1513,9 @@ max_bytes = 10737418240
 workspace-root にそのような runtime がある場合は、その workspace の全 session を保持する。
 現 daemon executable を含むディレクトリ、Git 管理下のファイルを含むディレクトリ、symlink を経由する
 ディレクトリも保持する。保護対象があると合計は上限を超えたままになることがある。
+Git 管理下かどうかは、session root が repository ならその index で判定する。mirror 構成の session root は
+repository ではないため、対象 path を含む最も外側の nested repository の index で判定し、どの repository にも
+属さない path は判定できないものとして保持する。
 整理開始時と rename 直前に登録済みの Standby / Draining generation を観測した場合も回収を延期する。
 usagi 外で起動したビルド、対象ディレクトリ内の binary を別 process として起動する操作、登録前の
 Standby binary の準備・起動は観測できない。これらの操作を行う場合は、自動回収を無効にし、
@@ -1506,6 +1526,7 @@ Standby binary の準備・起動は観測できない。これらの操作を�
 設定、Git 追跡、filesystem identity、登録済み generation を確認してから短い rename を行う。
 再帰的な容量計測と時間のかかる削除は lock を解放してから行う。
 中断された削除は session 内の `.usagi/cache-trash/` に残り、次の整理で再試行する。
+repository でない session root の `.usagi/cache-trash/` は Git 管理下のファイルを持たないものとして再試行する。
 Git 管理下のソース、session、branch、会話履歴は保持される。再開時にはビルド・依存インストールが必要になる。
 
 人間向け CLI の `usagi session cache` は容量、保護状態、回収候補を調べる dry-run を背景処理に渡す。
@@ -1570,6 +1591,11 @@ worktree `force` 単独では保護を解除せず、`DeletePlan.force_delete_br
 `usagi session remove <name> --force --purge-orphan`、MCP `session_remove` の
 `force: true, purge_orphan: true`、または TUI で exact integrity row を選択して `Ctrl-X` を押すことで
 exact session target を回収できる。
+
+mirror 構成の orphan は nested repository ごとに診断する。全 repository の linked worktree が session tree に揃い、
+その actual branch が同じ `usagi/` namespace の local branch で、すべて clean、各 repository の `HEAD` に対する
+未統合 commit の合計が 0 件の場合だけ通常の remove を受理する。worktree が欠けた repository が 1 つでもあれば
+linked worktree でない entry として扱う。
 `purge_orphan` は integrity failure 以外へ指定できず、`force` との対が必須である。effect 直前の canonical
 path confinement は通常 remove と同じく再検証し、session container 外や保護 root を削除対象にしない。
 
@@ -1631,6 +1657,10 @@ package manager が cache へ置く空の `.git` file、Agent が作った clone
 workspace root が repository でない mirror 構成では、teardown は workspace root の下にある nested repository を
 列挙し、worktree の登録回収（lock された登録の force 回収を含む）と `usagi/<name>` branch の削除を repository ごとに行う。
 この列挙は session create の mirror と [orphan Git resource の棚卸し](#orphan-git-resource-の棚卸し)が共有する。
+squash merge の証明も repository ごとに行う。remove は各 repository の `refs/heads/usagi/<name>` の HEAD を読み、
+PR inventory の merged PR の `headRefOid` と一致した HEAD だけを `DeletePlan.merged_head_oid` へ `,` 区切りで保存する。
+teardown は自分の HEAD がその中にある repository の branch だけを `git branch -D` で削除し、他の repository は
+安全な `-d` のままにする。
 
 ## terminal ownership
 

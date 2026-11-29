@@ -149,19 +149,51 @@ fn contains_executable(
     Ok(false)
 }
 
+/// The repository whose index decides whether `relative` holds tracked files.
+///
+/// A root that is itself a repository answers for its whole tree, including
+/// nested repositories it tracks as gitlinks. Only a root that is not a
+/// repository (a Multi-Repo session mirrors its workspace as a plain directory)
+/// hands the question to the outermost nested repository containing the path.
+fn resolve_git_target<'a>(
+    io: &impl CacheTreeIo,
+    root: &Path,
+    relative: &'a Path,
+) -> (PathBuf, &'a Path) {
+    if io.node(&root.join(".git")).is_ok() {
+        return (root.to_path_buf(), relative);
+    }
+    let mut prefix = PathBuf::new();
+    let mut components = relative.components();
+    while let Some(component) = components.next() {
+        prefix.push(component);
+        let remainder = components.as_path();
+        if !remainder.as_os_str().is_empty() && io.node(&root.join(&prefix).join(".git")).is_ok() {
+            return (root.join(prefix), remainder);
+        }
+    }
+    (root.to_path_buf(), relative)
+}
+
 fn has_tracked_files(
     io: &impl CacheTreeIo,
     git: &impl GitRunner,
     root: &Path,
     relative: &Path,
 ) -> io::Result<bool> {
+    let (repo_root, repo_relative) = resolve_git_target(io, root, relative);
     // A literal pathspec is still case-sensitive on a case-insensitive filesystem.
     // Compare index spelling with filesystem identity, including tracked gitlinks
     // that are ancestors of the selected directory.
     let result = git
-        .run(root, &["ls-files", "-z", "--"])
+        .run(&repo_root, &["ls-files", "-z", "--"])
         .map_err(io::Error::other)?;
     if !result.success {
+        // A root without a repository tracks nothing, so its own retired
+        // entries stay purgeable. Any other path still fails closed.
+        if relative.starts_with(".usagi/cache-trash") && io.node(&repo_root.join(".git")).is_err() {
+            return Ok(false);
+        }
         return Err(io::Error::other("could not verify cache files against Git"));
     }
     // GitRunner exposes UTF-8 text. Fail closed if its lossy conversion could
@@ -169,17 +201,21 @@ fn has_tracked_files(
     if result.stdout.contains('\u{fffd}') {
         return Err(io::Error::other("could not decode tracked cache paths"));
     }
-    let depth = relative.components().count();
+    let depth = repo_relative.components().count();
     let mut checked = std::collections::BTreeSet::new();
     for tracked in result.stdout.split_terminator('\0').map(Path::new) {
-        if tracked.starts_with(relative) || relative.starts_with(tracked) {
+        if tracked.starts_with(repo_relative) || repo_relative.starts_with(tracked) {
             return Ok(true);
         }
         let shared_depth = depth.min(tracked.components().count());
-        let cache_prefix: PathBuf = relative.components().take(shared_depth).collect();
+        let cache_prefix: PathBuf = repo_relative.components().take(shared_depth).collect();
         let tracked_prefix: PathBuf = tracked.components().take(shared_depth).collect();
         if checked.insert((cache_prefix.clone(), tracked_prefix.clone()))
-            && same_directory(io, &root.join(cache_prefix), &root.join(tracked_prefix))?
+            && same_directory(
+                io,
+                &repo_root.join(cache_prefix),
+                &repo_root.join(tracked_prefix),
+            )?
         {
             return Ok(true);
         }
@@ -856,6 +892,66 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    /// Answers `ls-files` only from the directory the index belongs to.
+    struct RepositoryGit {
+        repository: &'static str,
+        files: &'static str,
+    }
+    impl GitRunner for RepositoryGit {
+        fn run(
+            &self,
+            cwd: &Path,
+            _: &[&str],
+        ) -> anyhow::Result<usagi_core::infrastructure::git::GitOutput> {
+            let success = cwd == Path::new(self.repository);
+            Ok(usagi_core::infrastructure::git::GitOutput {
+                success,
+                stdout: if success { self.files } else { "" }.to_owned(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn session_cache_index_comes_from_the_nested_repository_of_a_multi_repo_session() {
+        // The session root mirrors a Multi-Repo workspace: a plain directory
+        // holding one linked worktree per child repository.
+        let root = Path::new("/fixture");
+        let tree = FakeTree::default();
+        tree.directory("/fixture/repo-a", 10);
+        tree.directory("/fixture/repo-a/.git", 11);
+        tree.directory("/fixture/repo-a/target", 12);
+        tree.directory("/fixture/repo-a/build", 13);
+        let nested = RepositoryGit {
+            repository: "/fixture/repo-a",
+            files: "target/source\0",
+        };
+        assert!(
+            super::has_tracked_files(&tree, &nested, root, Path::new("repo-a/target")).unwrap()
+        );
+        assert!(
+            !super::has_tracked_files(&tree, &nested, root, Path::new("repo-a/build")).unwrap()
+        );
+        // The repository directory itself and a path outside every repository
+        // have no index to consult, so they stay protected.
+        for unresolved in ["repo-a", "loose/target"] {
+            assert!(super::has_tracked_files(&tree, &nested, root, Path::new(unresolved)).is_err());
+        }
+        // Nothing tracks the retired entries of a root that is not a repository.
+        let trash = Path::new(".usagi/cache-trash/item");
+        assert!(!super::has_tracked_files(&tree, &nested, root, trash).unwrap());
+
+        // A root that is a repository keeps answering for nested repositories:
+        // a tracked gitlink protects everything below it.
+        tree.directory("/fixture/.git", 14);
+        let outer = RepositoryGit {
+            repository: "/fixture",
+            files: "repo-a\0",
+        };
+        assert!(super::has_tracked_files(&tree, &outer, root, Path::new("repo-a/target")).unwrap());
+        assert!(super::has_tracked_files(&tree, &nested, root, trash).is_err());
     }
 
     #[test]

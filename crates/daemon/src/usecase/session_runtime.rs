@@ -20,7 +20,7 @@ use usagi_core::domain::role::{EffectiveRoleCatalog, RoleId, RoleScope};
 use usagi_core::domain::session_lifecycle::{
     AgentPhase, DeletePlan, Failure, FailureStage, LifecycleEvent, ManagedSession,
     OperationJournal, OperationStatus, SessionBranchScope, SetupPlan, WorkspaceLifecycleState,
-    validate_session_name,
+    join_merged_heads, merged_heads, validate_session_name,
 };
 use usagi_core::domain::workspace_layout::session_temporary_branch_directory;
 use usagi_core::infrastructure::git::worktree::repository_unresolved;
@@ -774,7 +774,7 @@ pub fn perform_removal_identity(
     git: &dyn GitRunner,
     name: &str,
 ) -> Result<(SessionId, Option<String>), SessionRuntimeError> {
-    let (session_id, repo_root) = {
+    let (session_id, repo_root, io) = {
         let guard = lock_runtime(runtime)?;
         let session_id = guard
             .state()?
@@ -783,24 +783,40 @@ pub fn perform_removal_identity(
             .find(|session| session.name == name)
             .map(|session| session.session_id)
             .ok_or(SessionRuntimeError::UnknownSession)?;
-        (session_id, guard.repo_root.clone())
+        (session_id, guard.repo_root.clone(), Arc::clone(&guard.io))
     };
-    resolve_removal_branch_head(git, &repo_root, session_id, name)
+    resolve_removal_branch_head(git, io.as_ref(), &repo_root, session_id, name)
 }
 
+/// Reads the session branch HEAD of every workspace repository.
+///
+/// A Multi-Repo session has one `usagi/<name>` branch per child repository, so
+/// the answer carries every HEAD that exists ([`join_merged_heads`]). A
+/// single-repository workspace yields its one HEAD unchanged.
 fn resolve_removal_branch_head(
     git: &dyn GitRunner,
+    io: &dyn SessionWorktreeIo,
     repo_root: &Path,
     session_id: SessionId,
     name: &str,
 ) -> Result<(SessionId, Option<String>), SessionRuntimeError> {
     let branch = session_branch_ref(name);
-    let head = git
-        .run(repo_root, &["rev-parse", "--verify", &branch])
-        .map_err(|_| SessionRuntimeError::Storage)?;
+    let repositories = io
+        .workspace_repositories(repo_root)
+        .or(Err(SessionRuntimeError::Storage))?;
+    let mut heads = Vec::new();
+    for relative in repositories {
+        let repo = join_relative(repo_root, &relative);
+        let head = git
+            .run(&repo, &["rev-parse", "--verify", &branch])
+            .or(Err(SessionRuntimeError::Storage))?;
+        if head.success {
+            heads.push(head.stdout.trim().to_owned());
+        }
+    }
     Ok((
         session_id,
-        head.success.then(|| head.stdout.trim().to_owned()),
+        join_merged_heads(heads.iter().map(String::as_str)),
     ))
 }
 
@@ -1001,9 +1017,12 @@ fn delete_teardown_branch(
         }
         for branch in &branches {
             let branch_ref = format!("refs/heads/{branch}");
-            let squash_merged = teardown.merged_head_oid.as_deref().is_some_and(|expected| {
+            let squash_merged = teardown.merged_head_oid.as_deref().is_some_and(|merged| {
                 git.run(&repo, &["rev-parse", "--verify", &branch_ref])
-                    .is_ok_and(|output| output.success && output.stdout.trim() == expected)
+                    .is_ok_and(|output| {
+                        output.success
+                            && merged_heads(merged).any(|oid| oid == output.stdout.trim())
+                    })
             });
             delete_branch(
                 git,
@@ -1550,7 +1569,13 @@ impl SessionRuntime {
             .find(|session| session.name == name)
             .map(|session| session.session_id)
             .ok_or(SessionRuntimeError::UnknownSession)?;
-        resolve_removal_branch_head(&self.git, &self.repo_root, session_id, name)
+        resolve_removal_branch_head(
+            &self.git,
+            self.io.as_ref(),
+            &self.repo_root,
+            session_id,
+            name,
+        )
     }
 
     /// Stable role assignment for a managed session incarnation.
@@ -2571,7 +2596,15 @@ fn inspect_orphan_with(
             linked_worktree: false,
         };
     }
-    if !io.is_linked_worktree(&path) {
+    // A Multi-Repo session is a plain directory holding one linked worktree per
+    // workspace repository. It is recoverable only when every one of them is
+    // present; a single-repository workspace is the one-element case.
+    let repositories = io.workspace_repositories(repo_root).unwrap_or_default();
+    let linked = !repositories.is_empty()
+        && repositories
+            .iter()
+            .all(|relative| io.is_linked_worktree(&join_relative(&path, relative)));
+    if !linked {
         return OrphanDiagnosis {
             branch: None,
             dirty: None,
@@ -2580,28 +2613,25 @@ fn inspect_orphan_with(
             linked_worktree: false,
         };
     }
-    let branch = git
-        .run(&path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .ok()
-        .filter(|output| output.success)
-        .map(|output| output.stdout.trim().to_owned())
-        .filter(|branch| valid_orphan_branch(branch));
-    let dirty = git
-        .run(&path, &["status", "--porcelain"])
-        .ok()
-        .filter(|output| output.success)
-        .map(|output| !output.stdout.trim().is_empty());
-    let base = git
-        .run(repo_root, &["rev-parse", "HEAD"])
-        .ok()
-        .filter(|output| output.success)
-        .map(|output| output.stdout.trim().to_owned());
-    let unmerged_commits = base.and_then(|base| {
-        let range = format!("{base}..HEAD");
-        git.run(&path, &["rev-list", "--count", &range])
-            .ok()
-            .filter(|output| output.success)
-            .and_then(|output| output.stdout.trim().parse().ok())
+    let mut diagnoses = repositories.iter().map(|relative| {
+        inspect_orphan_worktree(
+            git,
+            &join_relative(repo_root, relative),
+            &join_relative(&path, relative),
+        )
+    });
+    let first = diagnoses.next().unwrap_or_default();
+    let (branch, dirty, unmerged_commits) = diagnoses.fold(first, |total, next| {
+        (
+            // Recovery deletes one branch name; worktrees that disagree leave
+            // none it could safely name.
+            total.0.filter(|branch| next.0.as_ref() == Some(branch)),
+            total.1.zip(next.1).map(|(left, right)| left || right),
+            total
+                .2
+                .zip(next.2)
+                .map(|(left, right)| left.saturating_add(right)),
+        )
     });
     OrphanDiagnosis {
         branch,
@@ -2610,6 +2640,39 @@ fn inspect_orphan_with(
         path_present: true,
         linked_worktree: true,
     }
+}
+
+/// Branch, dirtiness and commits not yet in the owning repository's `HEAD` for
+/// one linked worktree of an orphan session. `None` marks an undiagnosable part.
+fn inspect_orphan_worktree(
+    git: &dyn GitRunner,
+    repo: &Path,
+    worktree: &Path,
+) -> (Option<String>, Option<bool>, Option<u64>) {
+    let branch = git
+        .run(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .filter(|output| output.success)
+        .map(|output| output.stdout.trim().to_owned())
+        .filter(|branch| valid_orphan_branch(branch));
+    let dirty = git
+        .run(worktree, &["status", "--porcelain"])
+        .ok()
+        .filter(|output| output.success)
+        .map(|output| !output.stdout.trim().is_empty());
+    let base = git
+        .run(repo, &["rev-parse", "HEAD"])
+        .ok()
+        .filter(|output| output.success)
+        .map(|output| output.stdout.trim().to_owned());
+    let unmerged_commits = base.and_then(|base| {
+        let range = format!("{base}..HEAD");
+        git.run(worktree, &["rev-list", "--count", &range])
+            .ok()
+            .filter(|output| output.success)
+            .and_then(|output| output.stdout.trim().parse().ok())
+    });
+    (branch, dirty, unmerged_commits)
 }
 
 fn orphan_failure_summary(

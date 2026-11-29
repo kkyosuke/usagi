@@ -2050,15 +2050,18 @@ pub(super) fn exact_merged_pr_head(
     inventory: Option<usagi_core::infrastructure::ipc::PrSnapshot>,
     branch_head: Option<String>,
 ) -> Option<String> {
-    inventory.and_then(|inventory| {
-        branch_head.and_then(|head| {
-            inventory.entries.into_iter().find_map(|entry| {
-                (entry.state == usagi_core::domain::pr_inventory::PrState::Merged
-                    && entry.head_oid.as_deref() == Some(head.as_str()))
-                .then_some(head.clone())
-            })
+    use usagi_core::domain::session_lifecycle::{join_merged_heads, merged_heads};
+
+    let inventory = inventory?;
+    let head = branch_head?;
+    // A Multi-Repo session reports one branch head per repository. Each is
+    // proven on its own, so an unmerged repository keeps Git's safe deletion.
+    join_merged_heads(merged_heads(&head).filter(|oid| {
+        inventory.entries.iter().any(|entry| {
+            entry.state == usagi_core::domain::pr_inventory::PrState::Merged
+                && entry.head_oid.as_deref() == Some(*oid)
         })
-    })
+    }))
 }
 
 pub(super) fn best_effort_merged_pr_head(
