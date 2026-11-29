@@ -2400,6 +2400,8 @@ mod tests {
         config.previous_field();
         assert_eq!(config.field(), Field::Environment);
         config.previous_field();
+        assert_eq!(config.field(), Field::AgentIdleSleep);
+        config.previous_field();
         assert_eq!(config.field(), Field::TerminalLimit);
         config.previous_field();
         assert_eq!(config.field(), Field::ModalSelectionMode);
@@ -2407,7 +2409,7 @@ mod tests {
         assert_eq!(config.field(), Field::Icons);
         config.previous_field();
         assert_eq!(config.field(), Field::Theme);
-        for _ in 0..10 {
+        for _ in 0..11 {
             config.next_field();
         }
         assert_eq!(config.field(), Field::Theme);

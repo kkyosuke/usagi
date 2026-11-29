@@ -2559,6 +2559,7 @@ fn responsive_save_helpers_cover_empty_and_inline_environment_requests() {
     let _ = step_config(&mut environment, Key::Down, &mut inline);
     let _ = step_config(&mut environment, Key::Down, &mut inline);
     let _ = step_config(&mut environment, Key::Down, &mut inline);
+    let _ = step_config(&mut environment, Key::Down, &mut inline);
     let _ = step_config(&mut environment, Key::Enter, &mut inline);
     let _ = step_config(
         &mut environment,
