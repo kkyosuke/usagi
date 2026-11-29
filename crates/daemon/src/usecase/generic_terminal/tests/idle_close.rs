@@ -35,6 +35,8 @@ struct IdlePty {
     alone: BTreeMap<String, Option<bool>>,
     unreapable: BTreeSet<String>,
     reaped: Vec<TerminalRef>,
+    /// Every termination asked for, whether or not the child could be reaped.
+    terminations: usize,
 }
 
 impl GenericPtySpawner for IdlePty {
@@ -48,6 +50,7 @@ impl GenericPtySpawner for IdlePty {
     }
 
     fn terminate_reap(&mut self, terminal: &TerminalRef) -> Result<(), GenericTerminateReapError> {
+        self.terminations += 1;
         if self.unreapable.contains(&terminal.terminal_id.as_str()) {
             return Err(GenericTerminateReapError);
         }
@@ -101,11 +104,15 @@ impl Fixture {
     }
 
     fn launch(&mut self) -> TerminalRef {
-        let request = request();
-        let (terminal, fence) = refs(&request);
+        self.launch_in(&request())
+    }
+
+    /// Launches one more terminal in the scope `request` names.
+    fn launch_in(&mut self, request: &TerminalLaunchRequest) -> TerminalRef {
+        let (terminal, fence) = refs(request);
         self.coordinator
             .launch(
-                &request,
+                request,
                 terminal.clone(),
                 fence,
                 Geometry { cols: 80, rows: 24 },
@@ -119,7 +126,14 @@ impl Fixture {
 
     fn pass(&mut self) -> IdleTerminalCloseReport {
         self.coordinator
-            .close_idle_terminals(DAY, &mut self.store, &mut self.pty)
+            .close_idle_terminals(Some(DAY), &mut self.store, &mut self.pty)
+    }
+
+    /// One pass while the automatic close is disabled or its threshold cannot
+    /// be read.
+    fn pass_without_threshold(&mut self) -> IdleTerminalCloseReport {
+        self.coordinator
+            .close_idle_terminals(None, &mut self.store, &mut self.pty)
     }
 
     /// Runs `count` passes [`STEP_MINUTES`] apart and returns what they closed.
@@ -361,9 +375,10 @@ fn an_adapter_that_cannot_observe_the_shell_closes_nothing() {
 
     for _ in 0..3 * DAY_STEPS {
         fixture.advance_minutes(STEP_MINUTES);
-        let report = fixture
-            .coordinator
-            .close_idle_terminals(DAY, &mut fixture.store, &mut pty);
+        let report =
+            fixture
+                .coordinator
+                .close_idle_terminals(Some(DAY), &mut fixture.store, &mut pty);
         assert_eq!(report, IdleTerminalCloseReport::default());
     }
     assert_eq!(pty.0, Vec::new());
@@ -471,9 +486,10 @@ fn a_close_that_cannot_be_saved_is_reported_once_and_saved_by_a_later_pass() {
 
     // The shell is gone, so the pass reports it as closed, not as deferred. Its
     // record stays behind in a terminal state that blocks nothing.
-    let report = fixture
-        .coordinator
-        .close_idle_terminals(DAY, &mut FailingStore, &mut fixture.pty);
+    let report =
+        fixture
+            .coordinator
+            .close_idle_terminals(Some(DAY), &mut FailingStore, &mut fixture.pty);
     assert_eq!(report.deferred, 0);
     assert_eq!(report.closed.len(), 1);
     assert_eq!(report.closed[0].terminal, terminal);
@@ -492,9 +508,10 @@ fn a_close_that_cannot_be_saved_is_reported_once_and_saved_by_a_later_pass() {
     // While the store keeps failing, a pass neither signals the child again
     // nor reports the terminal again.
     fixture.advance_minutes(STEP_MINUTES);
-    let report = fixture
-        .coordinator
-        .close_idle_terminals(DAY, &mut FailingStore, &mut fixture.pty);
+    let report =
+        fixture
+            .coordinator
+            .close_idle_terminals(Some(DAY), &mut FailingStore, &mut fixture.pty);
     assert_eq!(report, IdleTerminalCloseReport::default());
     assert_eq!(
         fixture.state(&terminal),
@@ -513,6 +530,221 @@ fn a_close_that_cannot_be_saved_is_reported_once_and_saved_by_a_later_pass() {
         saves[saves.len() - 2].records[0].state,
         TerminalRuntimeState::Reclaimed
     );
-    assert_eq!(fixture.coordinator.unsaved_idle_closes, BTreeSet::new());
+    assert_eq!(fixture.coordinator.unsaved_closes, BTreeSet::new());
     assert_eq!(fixture.pass(), IdleTerminalCloseReport::default());
+}
+
+#[test]
+fn a_pass_without_a_threshold_counts_nothing_and_closes_nothing() {
+    let mut fixture = Fixture::new();
+    let terminal = fixture.launch();
+    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
+
+    // The terminal is one pass away from its threshold, and stays there.
+    for _ in 0..DAY_STEPS {
+        fixture.advance_minutes(STEP_MINUTES);
+        assert_eq!(
+            fixture.pass_without_threshold(),
+            IdleTerminalCloseReport::default()
+        );
+    }
+    assert_eq!(
+        fixture.state(&terminal),
+        Some(TerminalRuntimeState::Running)
+    );
+    assert_eq!(fixture.pty.terminations, 0);
+
+    // Once enabled again, the disabled time counts as one capped step.
+    assert_eq!(fixture.steps(1), vec![terminal]);
+}
+
+#[test]
+fn a_session_close_that_cannot_be_saved_is_finished_by_a_pass_without_a_threshold() {
+    let mut fixture = Fixture::new();
+    let terminal = fixture.launch();
+    let session = terminal.session_id.unwrap();
+    let scope = usagi_core::domain::terminal_launch::TerminalLaunchScope {
+        workspace_id: terminal.workspace_id,
+        session_id: terminal.session_id,
+        worktree_id: terminal.worktree_id,
+    };
+    assert_eq!(
+        fixture
+            .coordinator
+            .close_session(session, &mut FailingStore, &mut fixture.pty),
+        Err(GenericTerminalError::Store)
+    );
+
+    // The record that stays behind is not a live terminal to any client: the
+    // inventory lists it as not live, it has no final to replay, and it takes
+    // neither input nor a slot.
+    assert_eq!(
+        fixture.state(&terminal),
+        Some(TerminalRuntimeState::Reclaimed)
+    );
+    assert_eq!(
+        fixture.coordinator.inventory(&scope),
+        vec![TerminalInventoryEntry {
+            terminal: terminal.clone(),
+            kind: TerminalKind::Terminal,
+            live: false,
+        }]
+    );
+    assert_eq!(fixture.coordinator.completed_inventory(&scope), Vec::new());
+    assert_eq!(
+        fixture.coordinator.ensure_running(&terminal),
+        Err(GenericTerminalError::Terminal(RegistryError::Exited))
+    );
+    assert_eq!(fixture.coordinator.occupied_slots(), 0);
+
+    // A pass that cannot save keeps it for the next one.
+    let report =
+        fixture
+            .coordinator
+            .close_idle_terminals(None, &mut FailingStore, &mut fixture.pty);
+    assert_eq!(report, IdleTerminalCloseReport::default());
+    assert_eq!(
+        fixture.state(&terminal),
+        Some(TerminalRuntimeState::Reclaimed)
+    );
+
+    // The first pass that can save publishes the terminal state and forgets
+    // the record, without a threshold and without signalling anything.
+    let saves = fixture.store.0.len();
+    assert_eq!(
+        fixture.pass_without_threshold(),
+        IdleTerminalCloseReport::default()
+    );
+    assert_eq!(fixture.state(&terminal), None);
+    assert_eq!(fixture.coordinator.inventory(&scope), Vec::new());
+    assert_eq!(fixture.pty.terminations, 1);
+    assert_eq!(fixture.pty.reaped, vec![terminal]);
+    let saved = &fixture.store.0[saves..];
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].records[0].state, TerminalRuntimeState::Reclaimed);
+    assert_eq!(saved[1].records, Vec::new());
+    assert_eq!(fixture.coordinator.unsaved_closes, BTreeSet::new());
+
+    // Nothing is left to save.
+    let saves = fixture.store.0.len();
+    assert_eq!(
+        fixture.pass_without_threshold(),
+        IdleTerminalCloseReport::default()
+    );
+    assert_eq!(fixture.store.0.len(), saves);
+}
+
+#[test]
+fn a_close_that_reaped_only_some_children_forgets_those_and_keeps_the_rest() {
+    let mut fixture = Fixture::new();
+    let request = request();
+    let launched = sorted(vec![
+        fixture.launch_in(&request),
+        fixture.launch_in(&request),
+    ]);
+    let (reaped, stuck) = (launched[0].clone(), launched[1].clone());
+    fixture.pty.unreapable.insert(stuck.terminal_id.as_str());
+
+    assert_eq!(
+        fixture.coordinator.close_session(
+            request.scope.session_id.unwrap(),
+            &mut fixture.store,
+            &mut fixture.pty
+        ),
+        Err(GenericTerminalError::ReconcileRequired(
+            TerminalReconcileState::OrphanRunning
+        ))
+    );
+    assert_eq!(
+        fixture.state(&reaped),
+        Some(TerminalRuntimeState::Reclaimed)
+    );
+    assert_eq!(fixture.pty.terminations, 2);
+
+    // The pass forgets the terminal whose child is gone. The one that still
+    // runs is left to the close that owns it: the pass does not signal it.
+    assert_eq!(
+        fixture.pass_without_threshold(),
+        IdleTerminalCloseReport::default()
+    );
+    assert_eq!(fixture.state(&reaped), None);
+    assert_eq!(fixture.state(&stuck), Some(TerminalRuntimeState::Running));
+    assert_eq!(fixture.pty.terminations, 2);
+    assert_eq!(fixture.coordinator.unsaved_closes, BTreeSet::new());
+}
+
+#[test]
+fn a_close_whose_forgetting_save_fails_is_saved_by_the_next_pass() {
+    let mut fixture = Fixture::new();
+    let terminal = fixture.launch();
+    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
+    fixture.advance_minutes(STEP_MINUTES);
+
+    // The save that publishes the terminal state succeeds; the one that
+    // removes the record does not. Memory already forgot the terminal.
+    let report =
+        fixture
+            .coordinator
+            .close_idle_terminals(Some(DAY), &mut FailAfter(2), &mut fixture.pty);
+    assert_eq!(report.closed.len(), 1);
+    assert_eq!(fixture.state(&terminal), None);
+
+    // A pass that cannot save keeps the save for the next one.
+    fixture
+        .coordinator
+        .close_idle_terminals(None, &mut FailingStore, &mut fixture.pty);
+    let saves = fixture.store.0.len();
+    assert_eq!(
+        fixture.pass_without_threshold(),
+        IdleTerminalCloseReport::default()
+    );
+    assert_eq!(fixture.store.0.len(), saves + 1);
+    assert_eq!(fixture.store.0.last().unwrap().records, Vec::new());
+
+    // It is saved once.
+    fixture.pass_without_threshold();
+    assert_eq!(fixture.store.0.len(), saves + 1);
+    assert_eq!(fixture.pty.terminations, 1);
+}
+
+#[test]
+fn a_record_that_left_its_closed_state_is_not_forgotten_by_the_retry() {
+    let mut fixture = Fixture::new();
+    let terminal = fixture.launch();
+    let session = terminal.session_id.unwrap();
+    assert_eq!(
+        fixture
+            .coordinator
+            .close_session(session, &mut FailingStore, &mut fixture.pty),
+        Err(GenericTerminalError::Store)
+    );
+    assert_eq!(fixture.coordinator.unsaved_closes.len(), 1);
+
+    // An observation that cannot prove the process is gone fences the record
+    // again. It holds a slot and must stay until its owner resolves it.
+    fixture
+        .coordinator
+        .reconcile(&terminal, ProcessObservation::Unknown, &mut fixture.store)
+        .unwrap();
+    let fenced = TerminalRuntimeState::ReconcileRequired(TerminalReconcileState::IdentityUnknown);
+    assert_eq!(fixture.state(&terminal), Some(fenced));
+
+    assert_eq!(
+        fixture.pass_without_threshold(),
+        IdleTerminalCloseReport::default()
+    );
+    assert_eq!(fixture.state(&terminal), Some(fenced));
+    assert_eq!(fixture.coordinator.occupied_slots(), 1);
+    assert_eq!(fixture.pty.terminations, 1);
+    // The retry no longer answers for it, whatever its state becomes.
+    assert_eq!(fixture.coordinator.unsaved_closes, BTreeSet::new());
+    fixture
+        .coordinator
+        .reconcile(&terminal, ProcessObservation::Gone, &mut fixture.store)
+        .unwrap();
+    fixture.pass_without_threshold();
+    assert_eq!(
+        fixture.state(&terminal),
+        Some(TerminalRuntimeState::Reclaimed)
+    );
 }

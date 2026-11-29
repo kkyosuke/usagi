@@ -751,23 +751,31 @@ pub(super) fn idle_sleep_report(
     }
 }
 
-/// One idle-close pass over every generic terminal this daemon owns, and the
+/// One cleanup pass over every generic terminal this daemon owns, and the
 /// lines to log for what it closed or could not reap.
 ///
 /// Like the Agent pass, the threshold is read on each pass and an unreadable
 /// settings document closes nothing. A shell cannot be resumed, so keeping it
 /// running is the only recoverable side.
+///
+/// The pass reaches the owner even then, and when the automatic close is
+/// disabled: a close whose child is already reaped but whose save failed is
+/// finished by every pass, whatever the threshold says. That part signals no
+/// process.
 pub(super) fn close_idle_terminals(
     data_dir: &std::path::Path,
     terminal: &SharedTerminalRuntime,
 ) -> Option<Vec<String>> {
     let hours = super::Storage::new(data_dir)
         .load_settings()
-        .ok()?
-        .terminal_idle_close_hours;
-    let threshold = hours.threshold()?;
+        .map(|settings| settings.terminal_idle_close_hours)
+        .ok();
+    let threshold = hours.and_then(usagi_core::domain::settings::TerminalIdleCloseHours::threshold);
     let report = terminal.lock().ok()?.close_idle_terminals(threshold);
-    Some(idle_close_report(hours.get(), &report))
+    Some(idle_close_report(
+        hours.map_or(0, usagi_core::domain::settings::TerminalIdleCloseHours::get),
+        &report,
+    ))
 }
 
 /// The log lines for one idle-close pass: one per closed terminal, naming its

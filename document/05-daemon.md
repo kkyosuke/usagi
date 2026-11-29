@@ -1803,7 +1803,8 @@ PTY を制御端末として保持するため、残っている間は閉じな�
 | shell が常駐させる helper | prompt が terminal に残す常駐 process。この shell は自動では閉じない |
 
 `ps` を実行できない、2 秒以内に応答しない、失敗した、出力を解釈できない、出力に shell 自身が載っていない場合は、
-他の process があるものとして扱う。応答しない `ps` は daemon が終了させる。
+他の process があるものとして扱う。応答しない `ps` は daemon が終了させる。2 秒は monotonic clock で測る経過時間であり、
+daemon が待機を要求した時間の合計ではない。したがって負荷で待機が延びても、待つ時間は延びない。
 
 次の場合は shell と区別できない。入出力が無く attach もされないまましきい値ぶんの idle 時間が数えられると、
 閉じる対象になる。
@@ -1831,7 +1832,8 @@ terminal を手放した process は保護の対象にならないが、close �
 [idle Agent の自動 sleep](#idle-agent-の自動-sleep) のしきい値とは独立しており、片方だけを無効にできる。Config は
 `off` / 1 / 6 / 12 / 24 / 48 / 72 / 168 時間を選択でき、field を直接編集する場合は 0〜720 を受け付ける。`0` は自動 close を
 無効にする。daemon は idle Agent の自動 sleep と同じ 5 分ごとの周期処理でこの値を読み直すため、変更は daemon を
-再起動せず次の周期から反映される。settings を読めない間は 1 件も閉じない。draining generation はこの処理を実行しない。
+再起動せず次の周期から反映される。settings を読めない間は 1 件も閉じない。無効にしている間と settings を読めない間も、
+[保存できなかった close の収束](#保存できなかった-close-の収束)は同じ周期で実行する。draining generation はこの処理を実行しない。
 したがって rollover 後に draining generation が保持し続ける shell は、この処理では閉じない。
 
 効果は [session teardown](#session-teardown-worker) が session の generic terminal を閉じるときと同一で、terminal ごとに
@@ -1841,8 +1843,31 @@ terminal を手放した process は保護の対象にならないが、close �
 shell の状態は復元できない。閉じた terminal は live runtime に数えられなくなる。閉じた terminal ごとに workspace、
 session、terminal ID、idle だった時間、しきい値を daemon の日次 log に 1 行で残す。terminate / reap に失敗した terminal は
 `running` のまま残して次の周期に再試行し、同じ周期処理は続けて他の terminal を閉じる。失敗した件数は同じ log に残す。
-child を reap できたが close を保存できなかった terminal は、shell が終了しているため閉じたものとして log に残す。record は
-`reclaimed` のまま残り、後続の周期処理が child へ何も送らずに保存をやり直して破棄する。
+child を reap できたが close を保存できなかった terminal は、shell が終了しているため閉じたものとして log に残す。record の
+扱いは[保存できなかった close の収束](#保存できなかった-close-の収束)に従う。
+
+#### 保存できなかった close の収束
+
+generic terminal の close は、child を reap したあと `reclaimed` を保存し、record を破棄してもう一度保存する。この保存に
+失敗すると、shell は終了しているのに record が残る。5 分ごとの周期処理は、close の出どころを問わず、こうした close を
+やり直す。対象は自動 close、[session teardown](#session-teardown-worker)、workspace の retire のいずれかが child を
+reap した record である。
+
+| 残った状態 | 周期処理の効果 |
+|---|---|
+| `reclaimed` を保存できず、record が `reclaimed` のまま memory に残っている | `reclaimed` を保存し、record を破棄して保存する |
+| 同じ close の別の terminal を reap できず、reap 済みの record が `reclaimed` のまま残っている | 同上。reap できなかった terminal には触れない |
+| record は破棄したが、破棄後の保存に失敗した | 保存をやり直す |
+
+このやり直しは process へ signal を送らず、child の終了も待たない。保存に失敗し続ける間は、record を残して次の周期に
+やり直す。自動 close のしきい値には依存しないため、`0` で無効にしている間と settings を読めない間も実行する。
+
+やり直すのは `reclaimed` のままの record だけである。別の close がすでに破棄した record と、`reclaimed` 以外の状態へ
+移った record は対象から外し、破棄しない。
+
+残っている `reclaimed` の record は live な terminal ではない。inventory には `live: false` で載り、exited tombstone には
+ならず、入力・resize・attach を受け付けず、PTY slot も live runtime の数も占めない。TUI は `live: false` を観測した
+時点でその tab を閉じる。
 
 ## terminal launch environment
 
