@@ -159,7 +159,7 @@ Clone は `e`、全体の Config は `c` から開きます。
 Agent タブと daemon の状態画面では、手動・MCP・daemon の作成元を表示します。
 24 時間使われていない Agent は、会話を保持したまま自動で sleep し、あとから同じ会話を再開できます。待ち時間と無効化は Config の `Agent idle sleep` で設定します（[idle Agent の自動 sleep](document/05-daemon.md#idle-agent-の自動-sleep)）。
 sleep は Agent の process を止めるため、その Agent が起動した dev server や長い build も一緒に終了します。長時間動かす process を Agent に任せる場合は、待ち時間を延ばすか `off` にしてください。
-24 時間入出力が無く、画面に開いておらず、prompt に戻っている Terminal の shell は自動で閉じます。閉じた shell は再開できません。待ち時間と無効化は Config の `Terminal idle close` で設定します（[idle Terminal の自動 close](document/05-daemon.md#idle-terminal-の自動-close)）。
+24 時間入出力が無く、画面に開いておらず、prompt に戻っている Terminal の shell は自動で閉じます。閉じた shell は再開できません。出力しない background の process や suspend した editor が残っていても閉じるため、そうした使い方をする場合は待ち時間を延ばすか `off` にしてください。待ち時間と無効化は Config の `Terminal idle close` で設定します（[idle Terminal の自動 close](document/05-daemon.md#idle-terminal-の自動-close)）。
 同じ session に複数の Agent がある場合は `usagi session agents` で、各 runtime の作成時刻・起動操作・呼び出し元を調べられます。
 記録の読み方と過去データの扱いは [Agent の作成元と起動記録](document/05-daemon.md#agent-の作成元と起動記録)を参照してください。
 画面の詳細は [TUI](document/03-tui.md)、全キーボード操作は

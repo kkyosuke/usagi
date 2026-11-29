@@ -1771,16 +1771,27 @@ shell は Agent と違って再開できないため、対象は保守的に選�
 戻った場合は経過 0 として扱う。
 
 foreground job の有無は、daemon が PTY master へ `tcgetpgrp` を行い、起動した shell の process ID と比べて判定する。
-editor、`ssh`、pager、長い build のように shell が terminal を渡している間は、出力が無くても閉じない。foreground
-process group を観測できない場合も job があるものとして扱い、閉じない。shell の prompt に戻っていれば、`&` で
-background に回した process が残っていても閉じる対象になる。出力しない background process を長時間動かす場合は、
-しきい値を延ばすか `0` で自動 close を無効にする。
+job control を持つ shell が editor、`ssh`、pager、長い build へ terminal を渡している間は、出力が無くても閉じない。
+foreground process group を観測できない場合も job があるものとして扱い、閉じない。
+
+この判定は shell 自身が foreground である場合を job と区別できない。次の場合は、入出力が無く attach もされないまま
+しきい値を超えると閉じる対象になる。
+
+| 場合 | 例 |
+|---|---|
+| background の process だけが残っている | `&` で回した process、`Ctrl-Z` で suspend した editor |
+| shell の process を置き換えた | shell 上で `exec <command>` を実行した |
+| shell が job control を持たない | job control の無い shell、`set +m` |
+| shell が builtin で待っている | `wait`、`read` |
+
+こうした使い方で出力しない process を長時間動かす場合は、しきい値を延ばすか `0` で自動 close を無効にする。
 
 しきい値は Global Config の `Terminal idle close`（保存 field `terminal_idle_close_hours`）で、既定は 24 時間である。
 [idle Agent の自動 sleep](#idle-agent-の自動-sleep) のしきい値とは独立しており、片方だけを無効にできる。Config は
 `off` / 1 / 6 / 12 / 24 / 48 / 72 / 168 時間を選択でき、field を直接編集する場合は 0〜720 を受け付ける。`0` は自動 close を
 無効にする。daemon は idle Agent の自動 sleep と同じ 5 分ごとの周期処理でこの値を読み直すため、変更は daemon を
 再起動せず次の周期から反映される。settings を読めない間は 1 件も閉じない。draining generation はこの処理を実行しない。
+したがって rollover 後に draining generation が保持し続ける shell は、この処理では閉じない。
 
 効果は [session teardown](#session-teardown-worker) が session の generic terminal を閉じるときと同一で、terminal ごとに
 行う。child を terminate して reap し、record、PTY slot、screen と journal、retention の予約を破棄する。exited tombstone は
