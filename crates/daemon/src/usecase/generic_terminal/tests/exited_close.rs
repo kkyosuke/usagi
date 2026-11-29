@@ -169,3 +169,31 @@ fn a_failed_close_of_an_unsaved_exit_converges_on_retry() {
     assert_eq!(fixture.close(&mut store), 1);
     assert_eq!(fixture.claim(), ClaimState::Released);
 }
+
+/// The same failed close is also finished by the cleanup pass, as a close that
+/// reaped its child is: the record is registered for the retry even though
+/// nothing was signalled for it.
+#[test]
+fn a_failed_close_of_an_unsaved_exit_is_finished_by_the_cleanup_pass() {
+    let (mut fixture, mut store) = Fixture::launched();
+    fixture.exit_without_saving();
+    assert_eq!(
+        fixture.coordinator.close_session(
+            fixture.request.scope.session_id.unwrap(),
+            &mut FailingStore,
+            &mut fixture.spawner,
+        ),
+        Err(GenericTerminalError::Store)
+    );
+    assert_eq!(fixture.claim(), ClaimState::Live);
+
+    let report = fixture
+        .coordinator
+        .close_idle_terminals(None, &mut store, &mut fixture.spawner);
+
+    assert_eq!(report, IdleTerminalCloseReport::default());
+    assert_eq!(fixture.coordinator.snapshot().records, Vec::new());
+    assert_eq!(fixture.claim(), ClaimState::Released);
+    assert_eq!(fixture.shard_state(), None);
+    assert_eq!(fixture.spawner.0, Vec::new());
+}
