@@ -1026,6 +1026,10 @@ Claude の live な起動経路は、常に次の 3 層を同時に配線する�
   Git common dir を検査し、いずれかが writable 領域と重なるか解決できなければ起動を拒否する。linked worktree は
   session の Git 操作の対象ではないが、Git common dir を workspace の外に持つため検査対象に含める。
   repository も linked worktree も持たない workspace には検査する Git common dir がない。
+  列挙は見つけた checkout の内側へ降りないため、各 checkout が受ける検査は workspace root 自体が repository である
+  場合と同じであり、checkout の内側に置かれた別の checkout の Git common dir は解決しない（submodule の Git directory は
+  検査済みの superproject の Git common dir 配下にある）。symlink の directory、workspace の `.usagi`、実行ユーザーが
+  読めない directory も列挙しない。
 - **普遍領域**: launcher は、repository と重ならない普遍領域（`$TMPDIR` / `/tmp` / `/var/tmp`・
   [起動する agent CLI 自身の state](#agent-state-の-writable-root)と
   [global config](#agent-global-config-の-writable-prefix)・macOS の Keychain と

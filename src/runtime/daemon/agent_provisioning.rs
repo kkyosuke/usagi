@@ -718,6 +718,18 @@ pub(super) fn validate_root_git_common_dir_policy(
 /// to protect. A workspace that holds no checkout has no Git authority to
 /// protect and yields nothing; a root that is not a directory is refused, and so
 /// is a checkout whose common directory cannot be resolved.
+///
+/// The walk stops at each checkout it finds, so every contained checkout gets
+/// the check a repository workspace root gets, and no more: a checkout nested
+/// inside another one is not resolved, exactly as it is not below a root that
+/// is itself a repository. A submodule keeps its Git directory under the
+/// superproject's common directory, which is checked. The walk also leaves out
+/// what is not workspace content a root Agent can reach as such: a symlinked
+/// directory (a target inside the workspace is walked under its own path, and
+/// one outside is not part of the read-only workspace tree), usagi's
+/// state directory (session worktrees there share the common directories
+/// already collected), and a directory this user cannot read (the Agent runs
+/// as the same user and cannot read it either).
 pub(super) fn root_git_common_dirs(workspace_root: &Path) -> Result<Vec<PathBuf>, ()> {
     if !workspace_root.is_dir() {
         return Err(());
