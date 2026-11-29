@@ -1659,10 +1659,35 @@ package manager が cache へ置く空の `.git` file、Agent が作った clone
 workspace root が repository でない mirror 構成では、teardown は workspace root の下にある nested repository を
 列挙し、worktree の登録回収（lock された登録の force 回収を含む）と `usagi/<name>` branch の削除を repository ごとに行う。
 この列挙は session create の mirror と [orphan Git resource の棚卸し](#orphan-git-resource-の棚卸し)が共有する。
+
 squash merge の証明も repository ごとに行う。remove は各 repository の `refs/heads/usagi/<name>` の HEAD を読み、
 PR inventory の merged PR の `headRefOid` と一致した HEAD だけを `DeletePlan.merged_head_oid` へ `,` 区切りで保存する。
 teardown は自分の HEAD がその中にある repository の branch だけを `git branch -D` で削除し、他の repository は
 安全な `-d` のままにする。
+
+#### nested directory を Git が repository と認めない場合
+
+列挙は directory が `.git` entry を持つことだけを見る。`.git` が壊れている directory では、Git は上位へ探索を続け、
+workspace を囲む別の repository（workspace の外にあり得る）を答える。そこで Git を実行すると、その上位 repository の
+`usagi/<name>` branch や worktree 登録に作用してしまう。そのため、列挙した nested directory で Git を実行する前に
+`git rev-parse --is-inside-work-tree --show-cdup` で解決先を確認する。
+
+| probe の結果 | 扱い |
+|---|---|
+| 作業ツリー内で、top-level がその directory 自身 | その directory で Git を実行する |
+| 作業ツリー内だが、top-level が上位にある | 実行せず skip し、`session Git effects skip the nested repository <path>: <理由>` を error log に記録する |
+| 作業ツリーとして解決できない | 同上 |
+| probe 自体を実行できない | teardown と branch HEAD の読み取りは失敗にする（teardown は次の drain で再試行する）。orphan 診断は診断不能とする |
+
+この確認は、worktree の登録回収、`usagi/<name>` branch と一時 branch の削除、squash merge の証明に使う branch HEAD の
+読み取り、orphan session の診断に適用する。orphan 診断は、skip した directory が 1 つでもあれば全体を診断不能
+（登録済み worktree でない entry と同じ扱い）とし、安全な回収を許可しない。workspace root 自身が repository である
+場合、および workspace root を直接 Git に渡す場合には適用せず、従来どおりである。
+
+session create の mirror も同じ probe を使う。top-level と認められない nested directory が 1 つでもあれば、
+`nested repository <path> is unusable: <理由>` で create を失敗にし、作成済みの worktree・branch と session tree を
+補償処理で取り消す。上位 repository の worktree を session tree に作らないためであり、teardown が回収できない
+resource を create が作らないためでもある。
 
 ## terminal ownership
 
@@ -3233,11 +3258,36 @@ worktree はどの nested repository でも候補にしない。merged の判定
 
 列挙した nested directory を Git が repository の top-level と認めない場合（`.git` が壊れていて、Git が workspace の
 外側にある上位 repository を答える場合）は、その directory を棚卸ししない。上位 repository は workspace の一部ではない。
+判定は [teardown の nested repository の扱い](#nested-directory-を-git-が-repository-と認めない場合)と同じ probe を使う。
 
-1 つの repository を複数の workspace が使うことがある（mirror workspace と、その nested repository 自体を開いた
-workspace）。`usagi clean` は読み取れた全 workspace の lifecycle を照合し、repository を含むどれかの workspace が
-登録している session の branch を候補にしない。daemon の周期処理は自身が保持する workspace の lifecycle だけを照合する。
-どちらの経路でも、削除対象外の worktree が checkout 中の branch は候補にならない。
+1 つの repository を複数の workspace が使うことがある。次のどちらかを満たす workspace は、その repository に
+session の `usagi/<name>` branch を置く。
+
+| workspace root と repository の関係 | 例 |
+|---|---|
+| workspace root が repository と同じか、repository を含む | mirror workspace と、その nested repository 自体を開いた workspace |
+| workspace root が repository の内側にある | repository の subdirectory（自身は repository でない）を開いた workspace。Git は上位の repository を答える |
+
+`usagi clean` と daemon（周期処理・`SessionAction::Clean`）は、どちらも data home が採用済みとして記録する
+workspace のうち上表に該当するものすべての lifecycle を照合し、そのどれかが登録している session の branch を
+候補にしない。daemon は自身が保持していない workspace の lifecycle も、自分の state subtree と同じ container に
+ある lifecycle document から読む。該当する workspace の lifecycle document が存在しない、または読めない場合は、
+その workspace が到達する repository の branch を 1 つも候補にしない（fail closed）。読めない lifecycle は
+「session が無い」ことの証拠にならないためである。このとき daemon は apply の実行ごとに
+`orphan cleanup keeps <件数> usagi/* branch(es) in <repository>: …` を error log に記録し、`usagi clean` は
+incomplete inventory として警告して失敗の exit code を返す。採用済み workspace の列挙自体に失敗した場合、
+daemon の棚卸しは失敗として何も削除しない。
+
+branch の削除直前には、CLI・daemon とも同じ条件を lifecycle document から読み直して再確認し、他の workspace が
+登録した、または読めなくなった場合は削除しない。worktree は自 workspace の `.usagi/sessions/` 配下にあるため、
+自 workspace の lifecycle だけで判定する。どちらの経路でも、削除対象外の worktree が checkout 中の branch は
+候補にならない。
+
+lock された worktree（`git worktree lock`）は、Git が `--force` 1 つでは登録を手放さない。force でない回収
+（周期処理、`usagi clean --apply`）は lock を解除せず、その候補は失敗として残る。`usagi clean --apply --force` は
+Git が拒否した場合に限り `git worktree remove --force --force` で再実行し、
+`forced cleanup overrides git for <path>: <理由>` を error log に記録する。CLI が直接回収する場合と daemon へ
+依頼する場合、workspace root の repository と nested repository のいずれでも同じである。
 
 CLI が daemon へ nested repository の branch を依頼するときは、selector に branch 名と repository の path を載せる。
 daemon は自身の棚卸しが作った候補と完全一致する selector だけを受け付けるため、列挙外の repository は選べない。

@@ -7119,6 +7119,109 @@ fn non_git_tenant_has_no_orphan_git_candidates() {
     }
 }
 
+/// A mirror workspace and a workspace opened on one of its repositories keep
+/// their session branches in the same repository. The daemon serving one of
+/// them reads the other's lifecycle from the state subtree beside its own, so a
+/// branch the other workspace still registers is not reclaimed — and when that
+/// lifecycle cannot be read, no branch of the shared repository is.
+#[test]
+fn orphan_cleanup_keeps_a_branch_another_workspace_of_the_repository_registers() {
+    use usagi_core::domain::session_lifecycle::{
+        LifecycleEvent, OperationJournal, OperationStatus, WorkspaceLifecycleState,
+    };
+    use usagi_core::infrastructure::git::GitRunner as _;
+    use usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().canonicalize().unwrap();
+    let mirror = base.join("ws");
+    let alpha = mirror.join("alpha");
+    std::fs::create_dir_all(&alpha).unwrap();
+    let git = |args: &[&str]| {
+        let output = SystemGit.run(&alpha, args).unwrap();
+        assert!(output.success, "git {args:?}: {}", output.stderr);
+        output.stdout
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Clean"]);
+    git(&["config", "user.email", "clean@example.com"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "root"]);
+    git(&["branch", "usagi/gone"]);
+    // Merged and checked out nowhere: only the lifecycle of the mirror
+    // workspace says that a session still owns it.
+    git(&["branch", "usagi/live"]);
+
+    let tenants = base.join("tenants");
+    let other = usagi_core::infrastructure::workspace_state::resolve(&tenants, &mirror).unwrap();
+    let store = DaemonLifecycleStore::new(other.dir());
+    let now = chrono::Utc::now();
+    store
+        .initialize(
+            &WorkspaceLifecycleState::new(WorkspaceId::new(), now),
+            &mirror,
+        )
+        .unwrap();
+    let generation = DaemonGeneration::new();
+    let reserve = LifecycleEvent::ReserveCreate {
+        name: "live".into(),
+        role_id: None,
+        parent_session_id: None,
+        creator_agent_id: None,
+        creator_continuation: None,
+        operation: OperationJournal {
+            operation_id: usagi_core::domain::id::OperationId::new(),
+            owner_daemon_generation: generation,
+            status: OperationStatus::Accepted,
+            execution_attempt: 1,
+            progress_revision: 0,
+            semantic_key: "create:live".into(),
+        },
+    };
+    store.apply(generation, reserve, now).unwrap();
+
+    let sessions = Arc::new(Mutex::new(
+        SessionRuntime::open(
+            alpha.clone(),
+            &base.join("session-daemon"),
+            DaemonGeneration::new(),
+            AlwaysSuccessfulGit,
+            PermissiveSessionWorktreeIo,
+        )
+        .unwrap(),
+    ));
+    // An empty session list proves nothing and would protect every candidate,
+    // so the workspace registers a session of its own.
+    perform_create(
+        &sessions,
+        &AlwaysSuccessfulGit,
+        &usagi_core::domain::id::OperationId::new().to_string(),
+        &serde_json::json!({"name": "own"}),
+    )
+    .unwrap();
+    let workspace = serde_json::from_value(
+        sessions.lock().unwrap().snapshot().unwrap()["workspace_id"].clone(),
+    )
+    .unwrap();
+    let bound = bound_to(&tenants, &alpha, sessions, workspace);
+    let branches = || git(&["for-each-ref", "--format=%(refname:short)", "refs/heads/"]);
+
+    let applied = clean_orphan_session_resources(&bound, None, true, false, None).unwrap();
+    assert_eq!(applied["removed"], 1, "{applied}");
+    assert_eq!(branches(), "main\nusagi/live\n");
+
+    // Unreadable evidence is not "no sessions": every branch of the shared
+    // repository stays, including one no workspace registers.
+    git(&["branch", "usagi/gone"]);
+    std::fs::write(store.state_path(), "{ not json").unwrap();
+    let inventory = clean_orphan_session_resources(&bound, None, false, false, None).unwrap();
+    assert_eq!(
+        inventory["candidates"].as_array().unwrap().as_slice(),
+        [] as [serde_json::Value; 0]
+    );
+    assert_eq!(branches(), "main\nusagi/gone\nusagi/live\n");
+}
+
 fn provision_context(session: Option<SessionId>) -> ProvisionContext {
     ProvisionContext {
         scope: usagi_core::domain::agent::LaunchScope {

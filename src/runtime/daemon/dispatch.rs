@@ -2094,8 +2094,13 @@ pub(super) fn clean_orphan_session_resources(
     force: bool,
     target: Option<&usagi_core::usecase::clean::CleanTarget>,
 ) -> Result<serde_json::Value, SessionRuntimeError> {
-    use usagi_core::infrastructure::git::{delete_branch, remove_worktree};
-    use usagi_core::usecase::clean::{CleanCandidate, CleanInventory, DaemonWorkspaceData, plan};
+    use usagi_core::infrastructure::git::{
+        delete_branch, related_workspace_lifecycles, remove_orphan_worktree,
+    };
+    use usagi_core::usecase::clean::{
+        CleanCandidate, CleanInventory, DaemonWorkspaceData, claimed_elsewhere, describe_withheld,
+        plan_with_withheld,
+    };
 
     let lifecycle = || -> Result<(PathBuf, BTreeSet<String>), SessionRuntimeError> {
         let sessions = bound
@@ -2131,17 +2136,37 @@ pub(super) fn clean_orphan_session_resources(
                 "could not inspect orphan session resources: {error}"
             ))
         })?;
-    let candidates = plan(&CleanInventory {
-        daemon_data: vec![DaemonWorkspaceData {
-            root: root.clone(),
-            dir: PathBuf::new(),
-            root_exists: true,
-            sessions: Some(names),
-        }],
+    // A repository can be shared with another workspace — a mirror workspace and
+    // a workspace opened on one of its repositories — whose sessions keep their
+    // branches in it too. Their lifecycles are read from the state subtrees
+    // beside this workspace's own, so the protection does not depend on this
+    // daemon holding them.
+    let related = || {
+        related_workspace_lifecycles(bound.tenant.state_dir(), &root).map_err(|error| {
+            SessionRuntimeError::DurableFailure(format!(
+                "could not inspect orphan session resources: {error}"
+            ))
+        })
+    };
+    let mut daemon_data = related()?;
+    daemon_data.push(DaemonWorkspaceData {
+        root: root.clone(),
+        dir: PathBuf::new(),
+        root_exists: true,
+        sessions: Some(names),
+    });
+    let planned = plan_with_withheld(&CleanInventory {
+        daemon_data,
         repositories,
         ..CleanInventory::default()
     });
-    let git_candidates = candidates
+    if apply {
+        for line in describe_withheld(&planned.withheld) {
+            ErrorLog::record(&line);
+        }
+    }
+    let git_candidates = planned
+        .candidates
         .into_iter()
         .filter(|candidate| target.is_none_or(|target| target.matches(candidate)))
         .filter(|candidate| {
@@ -2261,12 +2286,29 @@ pub(super) fn clean_orphan_session_resources(
                 } else {
                     Ok(())
                 }
+                // Git keeps a locked registration through a single `--force`.
+                // Only a forced cleanup overrides it, as a forced teardown does.
                 .and_then(|()| {
-                    remove_worktree(&SystemGit, root, path, candidate.requires_force() && force)
+                    remove_orphan_worktree(&SystemGit, root, path, force, &ErrorLog::record)
                 })
             }
-            CleanCandidate::Branch { root, name, .. } => {
-                delete_branch(&SystemGit, root, name, candidate.requires_force() && force)
+            CleanCandidate::Branch {
+                root: repository,
+                name: branch,
+                ..
+            } => {
+                if claimed_elsewhere(&related()?, &root, repository, name) {
+                    return Err(SessionRuntimeError::DurableFailure(format!(
+                        "orphan cleanup stopped because another workspace may own branch \
+                         \"{branch}\""
+                    )));
+                }
+                delete_branch(
+                    &SystemGit,
+                    repository,
+                    branch,
+                    candidate.requires_force() && force,
+                )
             }
             _ => unreachable!(),
         };

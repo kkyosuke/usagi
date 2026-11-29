@@ -1288,6 +1288,151 @@ fn clean_reclaims_orphan_resources_in_the_nested_repositories_of_a_mirror_worksp
     daemon_fixture::reap(home.path());
 }
 
+/// Git keeps the registration of a locked worktree through a single `--force`,
+/// so an orphan that is locked is only reclaimed by `clean --apply --force`,
+/// which overrides the lock and records that it did. Without `--force` the lock
+/// is the answer and nothing is unlocked. `nested` places the repository below
+/// a mirror workspace root; otherwise the workspace root is the repository.
+#[allow(clippy::too_many_lines)] // One daemon carries the workspace through the delegated half and then the offline half of the same refusal-and-override sequence.
+fn forced_clean_overrides_a_locked_orphan_worktree(nested: bool) {
+    let _serial = serial();
+    let workspace = short_dir("usagi-cll-ws-");
+    let root = workspace.path().canonicalize().unwrap();
+    let relative = if nested { "alpha" } else { "" };
+    let repository = usagi_core::infrastructure::git::join_repository(&root, Path::new(relative));
+    fs::create_dir_all(&repository).unwrap();
+    init_fixture_repo(&repository);
+
+    let home = short_dir("usagi-cll-");
+    let outside = short_dir("usagi-cll-cwd-");
+    let bin = home.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let mut daemon = start_daemon(&root, home.path(), &bin, None);
+    let data_dir = channel_data_dir(home.path());
+    let mut client = Some(client(&data_dir));
+    let _ = available_scope(client.as_mut().unwrap());
+
+    let run = |args: &[&str]| {
+        let output = usagi_command(
+            home.path(),
+            Channel::Local,
+            outside.path(),
+            &args.iter().map(OsStr::new).collect::<Vec<_>>(),
+        )
+        .output()
+        .unwrap();
+        (
+            output.status.success(),
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
+    let orphan = usagi_core::infrastructure::git::join_repository(
+        &root.join(".usagi/sessions/locked"),
+        Path::new(relative),
+    );
+    let registration = || {
+        let listing = Command::new("git")
+            .current_dir(&repository)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout).into_owned();
+        let header = format!("worktree {}", orphan.display());
+        listing
+            .split("\n\n")
+            .find(|entry| entry.lines().next() == Some(header.as_str()))
+            .map(str::to_owned)
+    };
+    let overrides = || {
+        let logs = fs::read_dir(data_dir.join("logs")).map_or_else(
+            |_| String::new(),
+            |entries| {
+                entries
+                    .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+                    .collect()
+            },
+        );
+        logs.matches("forced cleanup overrides git for").count()
+    };
+
+    // First with the daemon holding the workspace, so the CLI delegates each
+    // removal to it; then offline, where the CLI removes the resources itself.
+    for delegated in [true, false] {
+        git(
+            &repository,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--lock",
+                "-b",
+                "usagi/locked",
+                orphan.to_str().unwrap(),
+            ],
+        );
+        let before = overrides();
+
+        // The branch stays too: the worktree that could not be removed still
+        // has it checked out.
+        let (success, output) = run(&["clean", "--apply"]);
+        assert!(!success, "{output}");
+        assert!(
+            output.contains("removed 0, protected 0, failed 2"),
+            "{output}"
+        );
+        let entry = registration().expect("the locked worktree stays registered");
+        assert!(entry.contains("\nlocked"), "{entry}");
+        assert!(orphan.join("README.md").is_file());
+        assert_eq!(overrides(), before);
+
+        let (success, output) = run(&["clean", "--apply", "--force"]);
+        assert!(success, "{output}");
+        assert!(
+            output.contains("removed 2, protected 0, failed 0"),
+            "{output}"
+        );
+        assert_eq!(registration(), None);
+        assert!(!orphan.exists());
+        let refs = Command::new("git")
+            .current_dir(&repository)
+            .args([
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "refs/heads/usagi/",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&refs.stdout), "usagi/agent-e2e\n");
+        assert_eq!(overrides(), before + 1);
+
+        if delegated {
+            assert!(
+                daemon.child.try_wait().unwrap().is_none(),
+                "clean must not stop the daemon"
+            );
+            drop(client.take());
+            daemon_fixture::reap(home.path());
+            daemon.child.wait().unwrap();
+        }
+    }
+    // The offline half worked without a daemon and started none.
+    daemon_fixture::reap(home.path());
+}
+
+#[test]
+fn forced_clean_overrides_a_locked_orphan_worktree_of_a_single_repository() {
+    forced_clean_overrides_a_locked_orphan_worktree(false);
+}
+
+#[test]
+fn forced_clean_overrides_a_locked_orphan_worktree_of_a_mirror_workspace() {
+    forced_clean_overrides_a_locked_orphan_worktree(true);
+}
+
 #[test]
 fn targeted_daemon_cleanup_does_not_expand_to_other_orphans() {
     let _serial = serial();
