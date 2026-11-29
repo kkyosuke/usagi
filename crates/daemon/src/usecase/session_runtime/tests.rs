@@ -2578,11 +2578,11 @@ fn failed_remove_replays_the_same_failure_without_repeating_the_effect() {
             .unwrap_err(),
         SessionRuntimeError::IdempotencyConflict
     );
-    // One effect, two Git calls: the forced removal goes past the refusal
-    // inside the tree and deletes it, and the owning repository then refuses
-    // to release the registration, which is what fails the teardown. Neither
-    // replay runs Git again.
-    assert_eq!(first_calls.load(Ordering::SeqCst), 2);
+    // One effect, three Git calls: the forced removal goes past the refusal
+    // inside the tree and deletes it, the owning repository then refuses to
+    // release the registration, and it refuses the override of that refusal
+    // too, which is what fails the teardown. Neither replay runs Git again.
+    assert_eq!(first_calls.load(Ordering::SeqCst), 3);
     assert!(!session_root.exists());
     assert_eq!(
         first.state().unwrap().operations[1].status,
