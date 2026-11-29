@@ -805,11 +805,13 @@ mod tests {
     struct FakeGit {
         files: String,
         failure: u8,
+        /// When set, only this directory has an index to list.
+        repository: Option<&'static str>,
     }
     impl GitRunner for FakeGit {
         fn run(
             &self,
-            _: &Path,
+            cwd: &Path,
             args: &[&str],
         ) -> anyhow::Result<usagi_core::infrastructure::git::GitOutput> {
             assert_eq!(args, ["ls-files", "-z", "--"]);
@@ -817,7 +819,8 @@ mod tests {
                 return Err(anyhow::anyhow!("git unavailable"));
             }
             Ok(usagi_core::infrastructure::git::GitOutput {
-                success: self.failure != 2,
+                success: self.failure != 2
+                    && self.repository.is_none_or(|repo| cwd == Path::new(repo)),
                 stdout: self.files.clone(),
                 stderr: String::new(),
             })
@@ -826,7 +829,7 @@ mod tests {
     fn git(files: &str) -> FakeGit {
         FakeGit {
             files: files.into(),
-            failure: 0,
+            ..FakeGit::default()
         }
     }
 
@@ -894,26 +897,6 @@ mod tests {
         }
     }
 
-    /// Answers `ls-files` only from the directory the index belongs to.
-    struct RepositoryGit {
-        repository: &'static str,
-        files: &'static str,
-    }
-    impl GitRunner for RepositoryGit {
-        fn run(
-            &self,
-            cwd: &Path,
-            _: &[&str],
-        ) -> anyhow::Result<usagi_core::infrastructure::git::GitOutput> {
-            let success = cwd == Path::new(self.repository);
-            Ok(usagi_core::infrastructure::git::GitOutput {
-                success,
-                stdout: if success { self.files } else { "" }.to_owned(),
-                stderr: String::new(),
-            })
-        }
-    }
-
     #[test]
     fn session_cache_index_comes_from_the_nested_repository_of_a_multi_repo_session() {
         // The session root mirrors a Multi-Repo workspace: a plain directory
@@ -924,9 +907,9 @@ mod tests {
         tree.directory("/fixture/repo-a/.git", 11);
         tree.directory("/fixture/repo-a/target", 12);
         tree.directory("/fixture/repo-a/build", 13);
-        let nested = RepositoryGit {
-            repository: "/fixture/repo-a",
-            files: "target/source\0",
+        let nested = FakeGit {
+            repository: Some("/fixture/repo-a"),
+            ..git("target/source\0")
         };
         assert!(
             super::has_tracked_files(&tree, &nested, root, Path::new("repo-a/target")).unwrap()
@@ -946,9 +929,9 @@ mod tests {
         // A root that is a repository keeps answering for nested repositories:
         // a tracked gitlink protects everything below it.
         tree.directory("/fixture/.git", 14);
-        let outer = RepositoryGit {
-            repository: "/fixture",
-            files: "repo-a\0",
+        let outer = FakeGit {
+            repository: Some("/fixture"),
+            ..git("repo-a\0")
         };
         assert!(super::has_tracked_files(&tree, &outer, root, Path::new("repo-a/target")).unwrap());
         assert!(super::has_tracked_files(&tree, &nested, root, trash).is_err());

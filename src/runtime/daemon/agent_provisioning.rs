@@ -7,8 +7,6 @@
 use super::secure_path::{
     InvalidOwnedDirectory, tighten_owned_directories, validate_owned_directory, validate_owned_path,
 };
-use usagi_core::infrastructure::git::{join_repository, workspace_repositories};
-
 use super::{
     AGENT_PHASE_HOOK_EVENTS, Arc, BTreeMap, BTreeSet, ClaudeProvision, ClaudeProvisionFailure,
     ClaudeProvisioner, CodexProvision, CodexProvisionFailure, CodexProvisioner, DefaultModel,
@@ -18,6 +16,8 @@ use super::{
     claude_product_mcp_arguments, claude_sandbox, codex_product_mcp_arguments,
     launch_system_prompt, paths, scoped_settings_json, user_env,
 };
+
+use usagi_core::infrastructure::git::{join_repository, workspace_repositories};
 
 mod agy;
 mod session_git;

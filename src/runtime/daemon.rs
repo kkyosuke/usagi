@@ -3717,9 +3717,8 @@ pub(crate) fn repair_non_lifecycle_doctor_state(data_dir: &Path) {
                     );
                 }
                 let live = live_generation_endpoints(data_dir);
-                let _ = retire_stale_current_preserving(data_dir, &|generation| {
-                    live.contains(generation)
-                });
+                let preserve = |generation: &str| live.contains(generation);
+                let _ = retire_stale_current_preserving(data_dir, &preserve);
                 let record_path = daemon_dir.join("daemon.json");
                 if std::fs::symlink_metadata(&record_path)
                     .is_ok_and(|meta| meta.file_type().is_file())
