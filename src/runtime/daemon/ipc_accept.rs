@@ -336,6 +336,8 @@ pub(super) fn spawn_ipc_server(
     let decisions = Arc::new(UserDecisionStore::new(data_dir.join("daemon")));
     background_workers.push(start_decision_maintenance(
         Arc::clone(&decisions),
+        Arc::clone(&agent),
+        fence.gate.clone(),
         Arc::clone(&shutdown),
     )?);
     background_workers.push(start_pr_refresh_worker(

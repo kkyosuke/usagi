@@ -224,6 +224,19 @@ impl WorkspaceRegistryTransaction for LockedWorkspaceRegistry<'_> {
     fn save_unites(&self, unites: &[Unite]) -> Result<()> {
         self.storage.save_unites(unites)
     }
+    fn last_projects(&self) -> Result<Option<LastProjectSet>> {
+        self.storage.load_last_projects()
+    }
+
+    fn replace_last_projects(&self, projects: Option<&LastProjectSet>) -> Result<()> {
+        let path = self.storage.dir.join("last-projects.json");
+        if let Some(projects) = projects {
+            json_file::write_versioned(&self.storage.dir, &path, projects)
+        } else {
+            std::fs::remove_file(path)?;
+            Ok(())
+        }
+    }
 }
 
 impl WorkspaceRepository for Storage {
@@ -339,6 +352,7 @@ mod tests {
             modal_selection_mode: crate::domain::settings::ModalSelectionMode::Prompt,
             pr_auto_open: crate::domain::settings::PrAutoOpen::Always,
             terminal_max_concurrent: crate::domain::settings::TerminalConcurrencyLimit::default(),
+            agent_idle_sleep_hours: crate::domain::settings::AgentIdleSleepHours::default(),
             default_model: crate::domain::settings::DefaultModel::Claude,
             default_branch: Some("refs/heads/main".to_owned()),
             memory_enabled: false,

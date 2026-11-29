@@ -357,6 +357,14 @@ impl AgentRuntime {
             client,
             request: request_id,
         } = context;
+        if matches!(
+            request,
+            TerminalRequest::Attach { .. } | TerminalRequest::Input { .. }
+        ) {
+            // A person opening or typing into the pane is using this Agent,
+            // even though its own last report still says it is idle.
+            self.note_activity(runtime.agent_runtime_id);
+        }
         match request {
             TerminalRequest::Attach {
                 geometry: viewport, ..

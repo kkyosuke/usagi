@@ -202,6 +202,7 @@ workerが報告せず終了した場合もdaemonが`no_report`を配送する。
 `cancelled`、`expired` のいずれかになったら処理を続ける。同じ idempotency key の request は同じ decision に
 収束するため、接続をまたぐ retry に使える。`get` は既読にしない。`resolved` の回答を受信・保存した後、
 `user_decision_ack` に同じ `decision_id` を渡して受信確認する。TUI の回答操作だけでは ACK されない。
+未受信の回答が届くと、daemon は質問したチャットへ確認の指示を送る。停止中の会話には exact resume 後に届く。
 
 保留中の質問と未受信の回答を一覧で回収するときは `user_decision_list {}` を呼び、`next_cursor` が `null` になるまで
 その値を `cursor` に渡して取得する。`RevisionConflict` が返ったら途中の一覧を破棄して先頭から取り直す。

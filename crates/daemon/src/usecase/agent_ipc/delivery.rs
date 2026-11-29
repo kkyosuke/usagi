@@ -97,6 +97,7 @@ impl AgentRuntime {
         }
         self.reported_phases
             .insert(caller.runtime.agent_runtime_id, phase);
+        self.note_activity(caller.runtime.agent_runtime_id);
         Ok(())
     }
 
@@ -204,6 +205,10 @@ impl AgentRuntime {
     ) -> Result<(), ProtocolError> {
         let mut bytes = prompt.as_bytes().to_vec();
         bytes.push(b'\r');
+        // A prompt on its way is activity before the provider's hook reports it.
+        if let Some(runtime) = self.coordinator.runtime_for_terminal(terminal) {
+            self.note_activity(runtime.agent_runtime_id);
+        }
         self.pty.select_terminal(terminal);
         self.pty
             .write_all(&bytes)

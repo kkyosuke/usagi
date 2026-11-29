@@ -236,8 +236,10 @@ clientとdaemonの両方が [IPC revision 4のdecision契約](04-ipc.md#frame-�
 caller は同じ credential と `decision_id` で `get` を polling する。`get` は read-only で、応答を失っても回答と
 outbox は残る。`resolved` の回答を受信・保存した後、`user_decision_ack {"decision_id":"..."}` で明示的に受信確認する。
 ACK は owner / exact resume の継承 owner だけに許可し、保持中の同じ回答への重複 ACK は成功する。
-`resolve` は回答と delivery outbox を atomic に保存する。Agent PTY への自動配送は行わず、接続が切れても
-未 ACK の回答を保持し、認証済み owner の `get` / `list` と明示 ACK で回収する。
+`resolve` は回答と delivery outbox を atomic に保存する。daemon は未 ACK の回答があると、質問元のチャットに
+`user_decision_list` で回答を読むよう指示を送る。通知には回答本文を含めない。質問元が停止中なら、
+同じ会話を exact resume した後に通知する。同じ session の別の会話へは配送しない。
+PTY 書き込みが失敗した場合は再試行する。書き込み後も5分間受信確認がなければ再通知する。回答は明示 ACK まで回収できる。
 作成応答を失って `decision_id` が分からない場合も、再 request の前に `list` から質問と未 ACK の回答を回収できる。
 `user_decision_list` は認証済み owner 集合（exact resume の継承分を含む）の pending と未 ACK の resolved を IPC frame 上限内の
 ページに分けて返す。最初は `{}`、応答の `next_cursor` が `null` になるまではその値を `cursor` に渡して次ページを取得する。

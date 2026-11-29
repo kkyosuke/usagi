@@ -5155,6 +5155,39 @@ fn automatic_orphan_cleanup_ticks_until_shutdown() {
 }
 
 #[test]
+fn the_idle_sleep_pass_follows_the_global_threshold_and_reports_only_effects() {
+    use usagi_core::domain::settings::{AgentIdleSleepHours, Settings};
+    use usagi_core::infrastructure::ipc::{ErrorCode, ProtocolError};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let agent = empty_agent_runtime(DispatchStore::new(temporary.path()));
+    // The default threshold runs a pass; with no idle Agent it stays silent.
+    assert_eq!(workers::sleep_idle_agents(temporary.path(), &agent), None);
+
+    Storage::new(temporary.path())
+        .save_settings(&Settings {
+            agent_idle_sleep_hours: AgentIdleSleepHours::new(0).unwrap(),
+            ..Settings::default()
+        })
+        .unwrap();
+    assert_eq!(workers::sleep_idle_agents(temporary.path(), &agent), None);
+
+    // A document that cannot be read may hide a disabled threshold.
+    std::fs::write(temporary.path().join("settings.json"), b"{").unwrap();
+    assert_eq!(workers::sleep_idle_agents(temporary.path(), &agent), None);
+
+    assert_eq!(workers::idle_sleep_report(24, Ok(0)), None);
+    let slept = workers::idle_sleep_report(24, Ok(2)).unwrap();
+    assert!(slept.contains("slept 2") && slept.contains("24h"));
+    let deferred = workers::idle_sleep_report(
+        24,
+        Err(ProtocolError::new(ErrorCode::Unavailable, "reap failed")),
+    )
+    .unwrap();
+    assert!(deferred.contains("deferred") && deferred.contains("reap failed"));
+}
+
+#[test]
 fn automatic_orphan_cleanup_is_fenced_by_the_active_control_lease() {
     let gate = AdmissionGate::new(DaemonGeneration::new(), GenerationRole::Active);
     let lease = active_cleanup_lease(&gate).expect("active generation admits cleanup");
@@ -5390,7 +5423,14 @@ fn decision_maintenance_never_writes_when_nothing_is_due_and_honors_shutdown() {
     let shutdown = Arc::new(ShutdownRequest::new());
     let stopper = Arc::clone(&shutdown);
 
-    let handle = spawn_decision_maintenance(decisions, shutdown, Duration::from_millis(1)).unwrap();
+    let handle = spawn_decision_maintenance(
+        decisions,
+        empty_agent_runtime(DispatchStore::new(&daemon)),
+        AdmissionGate::new(DaemonGeneration::new(), GenerationRole::Active),
+        shutdown,
+        Duration::from_millis(1),
+    )
+    .unwrap();
     // Let several ticks run, then stop: the worker must observe the request
     // rather than needing its tick to be short.
     std::thread::sleep(Duration::from_millis(30));
@@ -5419,7 +5459,9 @@ fn decision_maintenance_stops_at_an_already_requested_shutdown() {
     let shutdown = Arc::new(ShutdownRequest::new());
     shutdown.request();
     spawn_decision_maintenance(
-        Arc::new(UserDecisionStore::new(daemon)),
+        Arc::new(UserDecisionStore::new(&daemon)),
+        empty_agent_runtime(DispatchStore::new(&daemon)),
+        AdmissionGate::new(DaemonGeneration::new(), GenerationRole::Active),
         shutdown,
         Duration::from_secs(30),
     )

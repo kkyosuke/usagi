@@ -245,15 +245,48 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
             collect_session_worktrees(self, session_root, &mut worktrees)?;
         }
         worktrees.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-        for worktree in worktrees {
-            remove_worktree(git, &worktree, &worktree, force)?;
-        }
+        remove_linked_worktrees(git, &worktrees, force, &ErrorLog::record)?;
         match remove_tree(session_root) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// Ask Git to remove each linked worktree found inside a session tree.
+///
+/// Without `force` this is the safety gate: Git refuses a worktree with
+/// modified or untracked files, and any refusal — including one that only says
+/// Git could not judge the worktree — stops the teardown before a file is
+/// deleted.
+///
+/// With `force` the caller has already chosen to discard the tree, so nothing an
+/// Agent left inside it may keep the session alive: a locked worktree, a gitfile
+/// that changed after the scan, a Git that cannot start. The refusal is reported
+/// and the walk continues, because the directory removal that follows deletes
+/// the files either way. That leaves no registration behind for a repository
+/// inside the tree, which is deleted with it, and the managed worktrees are
+/// removed once more through their owning repository after the tree is gone,
+/// where a refusal is still an error.
+fn remove_linked_worktrees(
+    git: &dyn GitRunner,
+    worktrees: &[PathBuf],
+    force: bool,
+    report: &dyn Fn(&str),
+) -> anyhow::Result<()> {
+    for worktree in worktrees {
+        if let Err(error) = remove_worktree(git, worktree, worktree, force) {
+            if !force {
+                return Err(error);
+            }
+            report(&format!(
+                "forced session removal deletes {} without git: {error}",
+                worktree.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn collect_workspace_repositories(
@@ -843,6 +876,83 @@ mod tests {
                 .remove_session_tree(&SystemGit, &session, false)
                 .unwrap();
         }
+    }
+
+    /// Refuses the worktree named `refused` the way Git does, cannot run at all
+    /// for the one named `unstartable`, and records every attempt.
+    struct RefusingGit(std::cell::RefCell<Vec<Vec<String>>>);
+
+    impl GitRunner for RefusingGit {
+        fn run(&self, repo: &Path, args: &[&str]) -> anyhow::Result<GitOutput> {
+            self.0
+                .borrow_mut()
+                .push(args.iter().map(ToString::to_string).collect());
+            if repo.ends_with("unstartable") {
+                anyhow::bail!("git could not be started");
+            }
+            let refused = repo.ends_with("refused");
+            Ok(GitOutput {
+                success: !refused,
+                stdout: String::new(),
+                stderr: if refused {
+                    "fatal: cannot remove a locked working tree".to_owned()
+                } else {
+                    String::new()
+                },
+            })
+        }
+    }
+
+    #[test]
+    fn only_a_forced_removal_continues_past_a_worktree_git_refuses() {
+        let worktrees = [
+            PathBuf::from("/session/first"),
+            PathBuf::from("/session/refused"),
+            PathBuf::from("/session/unstartable"),
+            PathBuf::from("/session/last"),
+        ];
+        let reports = std::cell::RefCell::new(Vec::new());
+        let report = |message: &str| reports.borrow_mut().push(message.to_owned());
+
+        // Unforced, the first refusal ends the walk: the worktrees after it are
+        // not even attempted, and the caller never reaches the tree removal.
+        let git = RefusingGit(std::cell::RefCell::default());
+        let error = remove_linked_worktrees(&git, &worktrees, false, &report)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot remove a locked working tree"));
+        assert_eq!(
+            *git.0.borrow(),
+            [
+                ["worktree", "remove", "--", "/session/first"],
+                ["worktree", "remove", "--", "/session/refused"],
+            ]
+        );
+        assert!(reports.borrow().is_empty());
+
+        // Forced, every worktree is attempted and each refusal is reported
+        // instead of returned.
+        let git = RefusingGit(std::cell::RefCell::default());
+        remove_linked_worktrees(&git, &worktrees, true, &report).unwrap();
+        assert_eq!(
+            *git.0.borrow(),
+            worktrees.map(|worktree| [
+                "worktree".to_owned(),
+                "remove".to_owned(),
+                "--force".to_owned(),
+                "--".to_owned(),
+                worktree.display().to_string(),
+            ])
+        );
+        assert_eq!(
+            *reports.borrow(),
+            [
+                "forced session removal deletes /session/refused without git: \
+                 git worktree remove failed: fatal: cannot remove a locked working tree",
+                "forced session removal deletes /session/unstartable without git: \
+                 git could not be started",
+            ]
+        );
     }
 
     #[test]

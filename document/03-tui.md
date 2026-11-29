@@ -58,7 +58,7 @@ lifecycle は [5. daemon](05-daemon.md) を参照する。全画面を横断し�
 ## 画面と入力
 
 Welcome はマスコットと控えめな緑のロゴ、`Open last projects`、`Open / add projects`、
-`Clone repository` をまとめ、全体の中心を画面の上から約 1/3 に置く。Config / Quit はメニューの直下、
+`Clone repository` をまとめる。Welcome・Open・New・Config はマスコットの位置を端末の高さで固定するため、絞り込みや通知によって行がずれることはない。Config / Quit はメニューの直下、
 操作ヒントだけを最下行に表示する。高さ 20 行未満ではマスコットと項目間の余白を省き、短い端末では操作項目を優先する。
 前回の作業があれば再開を初期選択にし、project 名を薄く 1 行で添える。件数・active project の補足行、
 Recent のカード、番号ショートカットは置かない。履歴がなければ Open を選ぶ。
@@ -71,9 +71,10 @@ Open / add projects は `Tab` で Projects / Recent / Directory を切り替え�
 Recent は単体 workspace と保存済み Unite deck の履歴を検索して開く。Directory は既存ディレクトリを入力し、
 共通の open 経路で canonicalize・登録して開く。入力エラーは画面上に表示し、入力を保持する。
 project を離れて Welcome に戻ると保存済み履歴を読み直すため、同じ起動中に追加した project やグループも Recent に現れる。
-ディレクトリの削除を確認できた project は、一覧の読み込み時に Projects、Recent、Home の `+ Open`、前回の再開候補から外す。
-グループは残った member の順序を保ち、空なら表示しない。登録と保存済み履歴は保持するため、ディレクトリを元に戻すと次の読み込みで再表示される。
-Projects の `C` で確認すると、非表示のものも含め、その時点でディレクトリが存在しない project の登録を解除する。
+ディレクトリの消失を確認できた登録は Projects に残し、タブ列に警告アイコンと件数、行には `⚠ Folder missing` を表示する。
+該当行を選んで `Enter` を押すと、その場所を再確認し、まだ見つからない場合にその登録と Unite・前回のタブ履歴から該当パスを取り除く。
+ほかの行のマークは削除対象に含めない。`C` で一括整理を確定した場合は、フォルダが消失した全登録を同様に整理する。
+残ったメンバーと順序が同じ Unite 履歴は、最終利用時刻が新しい方にまとめる。Recent・Home の `+ Open`・再開候補には既存のメンバーを順序通り表示する。整理する前にフォルダを元に戻せば次の読み込みで通常の行に戻る。
 New と Config はそれぞれの backend port を通じて作成・保存し、失敗時は入力中の draft を保持する。
 
 前回の作業は user-data scope の `last-projects.json` に project の順序と active path を versioned/atomic に保存する。
@@ -110,7 +111,7 @@ stale / duplicate completion が別の draft や workspace を開くことはな
 worker 内の `git clone` 自体は強制終了しないため、処理が完了するまで新しい作成は開始しない。失敗・cancel のどちらでも
 既存 directory は削除せず、clone が途中まで作った destination も自動削除しない。`Ctrl+C` / `Ctrl+Q` は TUI を終了する。
 
-Welcome の Config は、`Global` 見出しに全体へ適用する Theme・Icons・Modal mode・Terminal PTYs・PR auto-open・Environment、`Workspace init` 見出しに
+Welcome の Config は、`Global` 見出しに全体へ適用する Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・PR auto-open・Environment、`Workspace init` 見出しに
 新規 workspace の初期値となる Agent・Team・Memory を表示する。開いている workspace の Overview で `config` を
 実行した場合は、Home 上の overlay modal に Agent・Environment・Base branch・Session setup・Team・Memory を表示し、scope 表示は行わない。overlay の背景は project tab bar を含む通常の workspace frame と同じ行配置を保つ。どちらも
 `↑↓` で行を、`←→` で値を切り替える。
@@ -429,19 +430,19 @@ TUI settings の保存先と解決順序は次のとおりである。この節�
 
 | 設定 | 保存先 | 読み取り・反映 |
 |---|---|---|
-| Global | build channel ごとの user data directory にある `settings.json` | Theme・Icons・Modal mode・Terminal PTYs・PR auto-open・Environment はすべての workspace に適用する。Agent・Team・Memory は新規 workspace の初期値として使う。ファイルが無ければ core `Settings` の既定値、欠損 field と未知 enum token も field ごとの既定値へ縮退する |
+| Global | build channel ごとの user data directory にある `settings.json` | Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・PR auto-open・Environment はすべての workspace に適用する。Agent・Team・Memory は新規 workspace の初期値として使う。ファイルが無ければ core `Settings` の既定値、欠損 field と未知 enum token も field ごとの既定値へ縮退する |
 | Workspace | 対象 repository の `.usagi/settings.json`（development mode は `.usagi/dev/settings.json`、local mode は `.usagi/local/settings.json`） | Agent・Base branch・Team・Memory を保持する。workspace 登録時に Global の初期値を一度コピーし、以後の Global 変更は反映しない。欠損 field は Global を継承する |
 | Workspace session setup | 対象 repository の `.usagi/config.toml` | session worktree 作成直後に順番に実行する command 列を保持する。Global scope はなく、新規 session の admission 時に読み取る |
 
 Config の保存は対象 scope の cross-process lock 内で最新 settings を読み直し、画面が所有する field だけを draft から
-merge して atomic write する。Global Config は Theme・Icons・Modal mode・Terminal PTYs・PR auto-open・Agent・Team・Memory を所有し、Environment 行の
+merge して atomic write する。Global Config は Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・PR auto-open・Agent・Team・Memory を所有し、Environment 行の
 editor は global `env` だけを同じ scope lock 下で保存する。通常の Config 保存は `env` を保持する。
 Workspace Config は Agent・Base branch・Team・Memory、workspace `env`、session setup command を所有する。workspace の Environment editor は
 workspace scope だけを読み書きし、global `env` を表示・変更しない。
 Session setup editor は `.usagi/config.toml` の `[session].setup_commands` だけを atomic に置換し、コメントと `[agents]` を含む他の TOML 設定を保持する。
 同じ owned field を複数の Config が並行して変更した場合は、lock を取得して最後に保存を完了した draft を採用する。
 
-Icons は global-only の `icon_mode`、Terminal PTYs は global-only の `terminal_max_concurrent`、Agent は `default_model`、Base branch は fully-qualified Git ref の `default_branch`、Team は `team_template`、Memory は `memory_enabled` として保存する。Terminal PTYs は次の daemon generation の起動時に反映され、値域と resource policy は [daemon の capacity pool](05-daemon.md#capacity-pool) を正本とする。
+Icons は global-only の `icon_mode`、Terminal PTYs は global-only の `terminal_max_concurrent`、Agent idle sleep は global-only の `agent_idle_sleep_hours`、Agent は `default_model`、Base branch は fully-qualified Git ref の `default_branch`、Team は `team_template`、Memory は `memory_enabled` として保存する。Terminal PTYs は次の daemon generation の起動時に反映され、値域と resource policy は [daemon の capacity pool](05-daemon.md#capacity-pool) を正本とする。Agent idle sleep は daemon を再起動せずに反映され、条件と値域は [idle Agent の自動 sleep](05-daemon.md#idle-agent-の自動-sleep) を正本とする。
 `icon_mode` は `nerd_font`（既定）または `text` である。端末から利用者が設定した font の glyph coverage を
 確実には判定できないため自動検出は行わず、patched font がない場合は Global Config の Icons 行で `text` を選ぶ。
 Home の対応は次のとおりで、Nerd Font glyph は Private Use Area の codepoint を使う。
@@ -1342,6 +1343,8 @@ live Agent の枠は対象 tab で `Ctrl-D` により Agent を終了して解�
 実行できるのは daemon が `ready` または `ended` と観測し、exact provider resume metadata を保持する Agent だけである。
 running / waiting の Agent や再開情報を持たない Agent が 1 件でもあれば、process を止めず request 全体を拒否する。
 sleep は session、worktree、provider conversation を削除せず、phase を `sleeping` として表示する。
+daemon が長時間 idle な Agent を自動で sleep へ移した場合も同じ表示と再開導線になる
+（[idle Agent の自動 sleep](05-daemon.md#idle-agent-の自動-sleep)）。
 
 `session resume <name>` はその session の provider conversation を明示的に再開する。TUI は新しい
 `OperationId` で pending Agent tab を作り、daemon が返す新しい完全な `TerminalRef` だけを同じ pending tab へ

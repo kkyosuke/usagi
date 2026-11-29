@@ -87,7 +87,7 @@ logout 後も端末の OS ユーザー情報・DNS の参照先を保持しま�
 お気に入りは保存中も操作でき、登録・解除の結果は session 一覧のお気に入りマーカーへ反映されます。
 Agent 同士は [handoff・message](document/07-mcp.md#同じ-session-の-agent-間通信) でやり取りします。
 MCP で作成した session の Agent も、[背景観測](document/03-tui.md#home-frame-loop-と背景観測-lane)でワークスペースを切り替えずに表示へ反映されます。
-MCP を接続する Agent には、起動時に人への質問を [user decision](document/10-session-roles.md#tools-fragment) で送り、TUI で回答できるよう指示します。
+MCP を接続する Agent には、起動時に人への質問を [user decision](document/10-session-roles.md#tools-fragment) で送り、TUI で回答できるよう指示します。回答すると、質問したチャットに通知が届きます。チャットが停止中なら、同じ会話を再開したときに届きます。
 質問は別のワークスペースを表示中でも届き、質問元のワークスペース・session を確認してその場で回答できます。
 回答確定後の質問が遅れた一覧更新で再び開かれることはなく、破棄した回答も一覧へ戻りません。
 Agent は保留中の質問と未受信の回答を一覧から回収でき、作成時に通信が切れて質問IDを受け取れなかった場合も再取得できます。回答はAgentが明示的に受信確認するまで保持します。依頼元がなくなった回答もTUIの保存済み回答一覧で確認し、人が明示的に破棄できます。取得手順は [User decision](document/07-mcp.md#user-decision) を参照してください。
@@ -149,7 +149,7 @@ Welcome はロゴとメニューを画面の上から約 1/3 にまとめ、選�
 Config / Quit はメニューの直下、操作ヒントは画面最下部に表示します。
 次回からは `usagi` の Welcome で `Enter` を押すと、前回の project タブ構成と選択中の project を開けます。
 `o` の Open / add projects では登録済み project・Recent・Directory を切り替え、複数 project の選択や既存ディレクトリの追加ができます。
-削除したディレクトリは一覧と再開候補から自動で外れ、元の場所に復元すると再び表示されます。
+フォルダが見つからない project は Projects に `⚠ Folder missing` と表示されます。その行で `Enter` を押すと、登録と履歴から取り除けます。
 Clone は `e`、全体の Config は `c` から開きます。
 サイドバーでは、既定で子 session を親の直下にまとめ、Switch で[表示順を並べ替え](document/03-tui.md#session-sidebar-rows)られます。ワークスペースを開き直しても、その順序を引き継ぎます。
 [Session Garden](document/assets/session-garden.gif) では、[Agent の状態に沿って動くうさぎ](document/03-tui.md#区画とうさぎ)と庭、project ごとの一覧から作業状況を確認できます。うさぎへマウスを重ねると対応する行を強調し、クリックで Agent を開けます。PR のマージ時には短いお祝いを表示します。
@@ -157,6 +157,8 @@ Clone は `e`、全体の Config は `c` から開きます。
 削除した中断タブの[表示規則](document/03-tui.md#区画とうさぎ)は、Garden の右一覧・件数と左サイドバーで共通です。
 中断 Agent の Closeup でも、Ctrl+C は[終了確認](document/03-tui.md)を通します。
 Agent タブと daemon の状態画面では、手動・MCP・daemon の作成元を表示します。
+24 時間使われていない Agent は、会話を保持したまま自動で sleep し、あとから同じ会話を再開できます。待ち時間と無効化は Config の `Agent idle sleep` で設定します（[idle Agent の自動 sleep](document/05-daemon.md#idle-agent-の自動-sleep)）。
+sleep は Agent の process を止めるため、その Agent が起動した dev server や長い build も一緒に終了します。長時間動かす process を Agent に任せる場合は、待ち時間を延ばすか `off` にしてください。
 同じ session に複数の Agent がある場合は `usagi session agents` で、各 runtime の作成時刻・起動操作・呼び出し元を調べられます。
 記録の読み方と過去データの扱いは [Agent の作成元と起動記録](document/05-daemon.md#agent-の作成元と起動記録)を参照してください。
 画面の詳細は [TUI](document/03-tui.md)、全キーボード操作は

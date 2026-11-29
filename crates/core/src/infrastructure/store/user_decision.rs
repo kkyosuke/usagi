@@ -314,8 +314,35 @@ impl UserDecisionStore {
         // the store lock and fsyncing a document it would not change. The read is
         // consistent because every write replaces the file atomically, and the
         // authoritative decision is still made under the lock below.
-        if !self
-            .load()?
+        self.expire_due_in(&self.load()?, now)
+    }
+
+    /// Take one atomic snapshot for the daemon tick. Only a question ID and its
+    /// conversation owner are needed to notify the chat about an unread answer.
+    pub fn maintain(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<BTreeMap<UserDecisionId, UserDecisionOwner>> {
+        let state = self.load()?;
+        self.expire_due_in(&state, now)?;
+        let unread: std::collections::BTreeSet<_> = state
+            .events
+            .into_iter()
+            .map(|event| event.decision_id)
+            .collect();
+        Ok(state
+            .decisions
+            .into_iter()
+            .filter(|decision| {
+                decision.status == UserDecisionStatus::Resolved
+                    && unread.contains(&decision.decision_id)
+            })
+            .map(|decision| (decision.decision_id, decision.owner))
+            .collect())
+    }
+
+    fn expire_due_in(&self, state: &State, now: DateTime<Utc>) -> Result<Vec<UserDecisionId>> {
+        if !state
             .decisions
             .iter()
             .any(|decision| Self::is_due(decision, now))

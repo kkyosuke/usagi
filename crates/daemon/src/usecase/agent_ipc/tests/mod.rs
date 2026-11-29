@@ -3,6 +3,7 @@
 mod admission;
 mod decision_owner;
 mod dispatch;
+mod idle_sleep;
 mod provenance;
 mod restart;
 mod resume;
