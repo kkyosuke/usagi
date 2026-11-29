@@ -318,13 +318,40 @@ pub fn remove_worktree(
     worktree: &Path,
     force: bool,
 ) -> Result<()> {
+    let flags: &[&str] = if force { &["--force"] } else { &[] };
+    run_worktree_remove(runner, repo, worktree, flags)
+}
+
+/// Remove the worktree at `worktree` even when it is locked.
+///
+/// A single `--force` discards modified and untracked files but still honours
+/// `git worktree lock`; Git only overrides the lock when the flag is given
+/// twice. That also releases a locked registration whose directory is already
+/// gone, which `git worktree prune` deliberately keeps. Only a caller that has
+/// already decided to discard the worktree may use this: an unforced removal
+/// must keep reporting the lock. The tolerated outcomes are those of
+/// [`remove_worktree`].
+///
+/// # Errors
+///
+/// Returns an error when the path is not valid UTF-8, the `git` process cannot be
+/// spawned, or `git worktree remove` fails for any reason other than the path not
+/// being a worktree of a repository git can resolve.
+pub fn remove_locked_worktree(runner: &dyn GitRunner, repo: &Path, worktree: &Path) -> Result<()> {
+    run_worktree_remove(runner, repo, worktree, &["--force", "--force"])
+}
+
+fn run_worktree_remove(
+    runner: &dyn GitRunner,
+    repo: &Path,
+    worktree: &Path,
+    flags: &[&str],
+) -> Result<()> {
     let path = worktree
         .to_str()
         .context("worktree path is not valid UTF-8")?;
     let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
+    args.extend(flags);
     args.extend(["--", path]);
     let output = runner.run(repo, &args)?;
     if output.success
@@ -418,7 +445,7 @@ fn parse_porcelain(text: &str) -> Vec<WorktreeInfo> {
 mod tests {
     use super::{
         WorktreeInfo, add_worktree, delete_branch, line_enables_checkout_filter, list_worktrees,
-        remove_worktree,
+        remove_locked_worktree, remove_worktree,
     };
     use crate::infrastructure::git::testkit::{FakeGitRunner, fail, ok};
     use crate::infrastructure::git::{GitOutput, GitRunner};
@@ -757,6 +784,25 @@ mod tests {
         assert_eq!(
             git.calls.borrow()[0],
             vec!["worktree", "remove", "--force", "--", "/dest"]
+        );
+    }
+
+    #[test]
+    fn remove_locked_worktree_doubles_the_force_and_keeps_the_same_tolerances() {
+        let git = FakeGitRunner::new(vec![
+            ok(""),
+            fail("fatal: '/dest' is not a working tree"),
+            fail("fatal: validation failed, cannot remove working tree"),
+        ]);
+        remove_locked_worktree(&git, Path::new("/repo"), Path::new("/dest")).unwrap();
+        remove_locked_worktree(&git, Path::new("/repo"), Path::new("/dest")).unwrap();
+        let error = remove_locked_worktree(&git, Path::new("/repo"), Path::new("/dest"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("validation failed"), "{error}");
+        assert_eq!(
+            git.calls.borrow()[0],
+            vec!["worktree", "remove", "--force", "--force", "--", "/dest"]
         );
     }
 

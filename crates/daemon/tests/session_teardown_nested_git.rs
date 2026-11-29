@@ -1,9 +1,11 @@
 //! What an Agent leaves inside a session tree must not decide whether the
 //! session can be removed.
 //!
-//! The fixture is a multi-repository workspace: the root is a plain directory,
-//! the repository sits one level down, and the session root is a mirror that
-//! holds the managed worktree next to directories Git does not own.
+//! The default fixture is a multi-repository workspace: the root is a plain
+//! directory, the repository sits one level down, and the session root is a
+//! mirror that holds the managed worktree next to directories Git does not own.
+//! The single-repository fixture makes the workspace root the repository, so
+//! the session root is itself the managed worktree.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,16 +21,28 @@ struct Fixture {
     _temp: tempfile::TempDir,
     repository: PathBuf,
     session: PathBuf,
+    /// The worktree usagi registered in `repository` for this session.
+    managed: PathBuf,
     teardown: PendingTeardown,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::build(Path::new("app"))
+    }
+
+    fn single_repository() -> Self {
+        Self::build(Path::new(""))
+    }
+
+    /// `relative` places the repository below the workspace root; empty makes
+    /// the workspace root the repository.
+    fn build(relative: &Path) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         fs::create_dir(root.join("data")).unwrap();
         let workspace = root.join("workspace");
-        let repository = workspace.join("app");
+        let repository = workspace.join(relative);
         fs::create_dir_all(&repository).unwrap();
         init_repository(&repository);
         let container = workspace.join(".usagi/sessions");
@@ -36,10 +50,16 @@ impl Fixture {
         SystemSessionWorktreeIo
             .build_session_tree(&SystemGit, &workspace, &session, "usagi/lp", None)
             .unwrap();
-        assert!(session.join("app/.git").is_file());
+        // Joining an empty path would leave a trailing separator in the name.
+        let managed = session
+            .components()
+            .chain(relative.components())
+            .collect::<PathBuf>();
+        assert!(managed.join(".git").is_file());
         Self {
             _temp: temp,
             repository,
+            managed,
             teardown: PendingTeardown {
                 session_id: SessionId::new(),
                 operation_id: OperationId::new(),
@@ -187,4 +207,75 @@ fn an_unforced_removal_still_refuses_unsaved_work_in_a_nested_worktree() {
 
     fixture.tear_down(true).unwrap();
     fixture.assert_removed();
+}
+
+/// Whether the owning repository still holds the managed worktree locked.
+fn managed_worktree_is_locked(fixture: &Fixture) -> bool {
+    let listing = SystemGit
+        .run(&fixture.repository, &["worktree", "list", "--porcelain"])
+        .unwrap();
+    assert!(listing.success, "{}", listing.stderr);
+    let managed = format!("worktree {}", fixture.managed.display());
+    listing.stdout.split("\n\n").any(|entry| {
+        entry.lines().next() == Some(managed.as_str())
+            && entry.lines().any(|line| line.starts_with("locked"))
+    })
+}
+
+// The two layouts own the managed worktree through a different teardown path:
+// the session root itself, or one repository of a mirrored workspace. Each
+// layout is its own test so a failure in one does not hide the other.
+
+fn forced_removal_completes_over_a_locked_managed_worktree(fixture: &Fixture) {
+    let managed = fixture.managed.to_str().unwrap();
+    git_ok(&fixture.repository, &["worktree", "lock", "--", managed]);
+    fs::write(fixture.managed.join("draft.txt"), b"unsaved").unwrap();
+
+    // Not forced, the lock is the answer and nothing is unlocked or deleted.
+    let refusal = fixture.tear_down(false).unwrap_err();
+    assert!(refusal.contains("locked working tree"), "{refusal}");
+    assert_eq!(
+        fs::read(fixture.managed.join("draft.txt")).unwrap(),
+        b"unsaved"
+    );
+    assert!(managed_worktree_is_locked(fixture));
+
+    fixture.tear_down(true).unwrap();
+    fixture.assert_removed();
+    // A drain that runs again over the removed session stays a success.
+    fixture.tear_down(true).unwrap();
+    fixture.assert_removed();
+}
+
+fn forced_removal_reclaims_a_locked_registration_whose_tree_is_gone(fixture: &Fixture) {
+    let managed = fixture.managed.to_str().unwrap();
+    git_ok(&fixture.repository, &["worktree", "lock", "--", managed]);
+    fs::remove_dir_all(&fixture.session).unwrap();
+
+    let refusal = fixture.tear_down(false).unwrap_err();
+    assert!(refusal.contains("locked working tree"), "{refusal}");
+    assert!(managed_worktree_is_locked(fixture));
+
+    fixture.tear_down(true).unwrap();
+    fixture.assert_removed();
+}
+
+#[test]
+fn a_forced_removal_completes_over_a_locked_managed_worktree_of_a_mirrored_workspace() {
+    forced_removal_completes_over_a_locked_managed_worktree(&Fixture::new());
+}
+
+#[test]
+fn a_forced_removal_completes_over_a_locked_managed_worktree_of_a_single_repository() {
+    forced_removal_completes_over_a_locked_managed_worktree(&Fixture::single_repository());
+}
+
+#[test]
+fn a_forced_removal_reclaims_a_locked_registration_whose_tree_is_gone_in_a_mirrored_workspace() {
+    forced_removal_reclaims_a_locked_registration_whose_tree_is_gone(&Fixture::new());
+}
+
+#[test]
+fn a_forced_removal_reclaims_a_locked_registration_whose_tree_is_gone_in_a_single_repository() {
+    forced_removal_reclaims_a_locked_registration_whose_tree_is_gone(&Fixture::single_repository());
 }
