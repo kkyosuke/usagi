@@ -572,3 +572,34 @@ fn a_concurrent_exit_and_spawn_both_survive_the_shared_document() {
     );
     assert!(TerminalId::new().as_str().len() > 8);
 }
+
+/// An outcome that cannot be read proves as little as an ambiguous one, so both
+/// keep the claim out of any unexplained-claim reclaim.
+#[test]
+fn only_a_known_non_ambiguous_outcome_counts_as_unambiguous() {
+    let (mut document, operation, _) = reserved(ResourceKind::Agent, 1);
+    let claim = document.claims[0].clone();
+    assert!(!document.outcome_is_ambiguous(&claim));
+
+    document.mark_ambiguous(&operation, 3).unwrap();
+    assert!(document.outcome_is_ambiguous(&claim));
+
+    document.operations.clear();
+    assert!(document.outcome_is_ambiguous(&claim));
+}
+
+#[test]
+fn claim_owners_report_unmentioned_generations_as_unlisted() {
+    use usagi_core::usecase::capacity_claim::ClaimOwnerStanding;
+
+    let listed = DaemonGeneration::new();
+    let owners = super::ClaimOwners::new()
+        .with(listed, ClaimOwnerStanding::Registered)
+        .with(listed, ClaimOwnerStanding::RetiredGone);
+    // The later standing replaces the earlier one for the same generation.
+    assert_eq!(owners.standing(listed), ClaimOwnerStanding::RetiredGone);
+    assert_eq!(
+        owners.standing(DaemonGeneration::new()),
+        ClaimOwnerStanding::Unlisted
+    );
+}

@@ -17,11 +17,14 @@
 //!   VT parser（`VtScreen`）。TUI と daemon が共有する単一 parser authority で、
 //!   描画（selection / link / cursor marker）は presentation 側に残す。
 //! - [`agent_phase`] — daemon と TUI が共有する Agent phase の集約分類・順位。
+//! - [`capacity_claim`] — 説明されない capacity claim を解放してよい唯一の条件。daemon の
+//!   hydrate と `usagi clean` が同じ判定を共有する。
 //! - [`session_state`] — session lifecycle と Agent phase 集約を running / waiting /
 //!   failed の表示クラスへ畳む純粋な分類と、その件数集計。
 
 pub mod agent;
 pub mod agent_phase;
+pub mod capacity_claim;
 pub mod claude_sandbox;
 pub mod clean;
 pub mod env;

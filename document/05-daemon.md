@@ -1557,7 +1557,7 @@ client ── session_list ─────▶ deleting 行 → 完了で消滅�
 | branch | client の通常の `session_remove` は worktree 撤去後に `git branch -d -- usagi/<name>` で branch も削除する。daemon-owned PR inventory に merged PR の exact `headRefOid` があり、撤去後に完全修飾した `refs/heads/usagi/<name>` の HEAD と一致する場合だけ squash merge 済みと証明して `git branch -D` を使う（同名 tag は証明に使わない）。PR inventory を読めない場合は証明なしとして安全な `-d` に退避する。PR 後の commit や OID 不明・不一致は Git が拒否し、session は safe summary を持つ `failed` 行として残るため成果は失われず、同名作成フォームの live validation にも反映される。client が worktree force と `DeletePlan.force_delete_branch` を対で送った remove だけは `git branch -D` で削除する。TUI では Switch の `Ctrl-X`、Closeup の `close -f`、Overview の `session remove <name> --force` と `session remove -s --force`、削除失敗行を Enter で選んで破棄確認へ Yes と答えた recovery がこれを送る。plain `x` / `X` は remove 自体を送らない。`session cleanup`、`--force` を付けない Overview の `session remove`、`--purge-orphan` を伴わない CLI・MCP の force remove は対を送らないため安全な `-d` のままである。daemon 所有の compensating teardown も、dispatch 前で成果がないことが確定しているため同じ `DeletePlan.force_delete_branch` を使う（checkout 中の branch は削除できない） |
 | 手動で作る一時 branch | session の削除に合わせて回収したい local branch は `usagi-tmp/<session-name>/<topic>` で作る。通常の remove は各対象 repository でこの接頭辞の枝を `git branch -d` で削除する。worktree force と branch 破棄を対で指定すると `-D` を使う。別 worktree で使用中の枝は Git が保護し、拒否された場合は原因を解消して再試行できる。任意名の枝・tag・remote ref は回収対象外。旧版で受理した削除、orphan recovery、作成の補償削除は元の削除範囲を保つ |
 | Agent | worker は対象 `SessionId` の live Agent を fenced terminal identity で terminate/reap する（[reap の上限](#terminate-後の-reap-の上限)）。終了済み・interrupted を含む全対象について、まず terminal state を durable inventory へ保存して global allocator の capacity claim を解放し、その後に Agent runtime record を除去してから worktree を撤去する。Agent の終了またはどちらかの保存に失敗した場合は worktree を残して retry する |
-| generic terminal | Agent と同じ順序で、対象 `SessionId` の generic terminal も worktree 撤去より前に terminate/reap して record を除去する。session の shell terminal も worktree 内に cwd を持つ child と capacity claim を握るため、残すと `git worktree remove` が使用中で失敗し、claim は daemon の生存中ずっと pool を占有する。reap に失敗した場合は record を残して retry する。`SessionId` を持たない workspace-root terminal は対象外である |
+| generic terminal | Agent と同じ順序で、対象 `SessionId` の generic terminal も worktree 撤去より前に terminate/reap し、終了状態を保存して capacity claim を解放してから record を除去する。session の shell terminal も worktree 内に cwd を持つ child と capacity claim を握るため、残すと `git worktree remove` が使用中で失敗し、claim は daemon の生存中ずっと pool を占有する。reap に失敗した場合は record を残して retry する。`SessionId` を持たない workspace-root terminal は対象外である |
 
 daemon 起動時は canonical な `.usagi/sessions/` 直下も走査し、lifecycle state に所有者がいない物理 entry を
 `Failed` / `Integrity` の recovery row として採用する。採用は attach authority を与えず、actual local branch、dirty、
@@ -2947,30 +2947,62 @@ duplicate、reorder、late delivery、consumer restart は同じ outcome に収�
 
 capacity の解放は証拠に基づく。通常の経路は definite failure か、owner generation が publish した exit を active
 consumer が apply することであり（[exit event の handoff](#exit-event-の-handoff)）、どちらも **claim に対応する
-shard entry があること**を前提にしている。したがって、retired generation の shard entry が失われた claim は
+shard entry があること**を前提にしている。したがって、もう行動できない generation の shard entry が失われた claim は
 どちらの経路からも到達できず、pool の slot を永久に占有する。pool は固定サイズなので、これが積み上がると
 最終的に **どの session でも Agent を起動できなくなる**。
 
-active generation は hydrate 時にこの取りこぼしを回収する。対象は次の 3 条件を **すべて** 満たす claim だけである。
+この節が、説明されない claim を解放する条件の正本である。active generation は hydrate 時にこの取りこぼしを
+回収し、`usagi clean` は同じ取りこぼしを daemon の外から回収する
+（[1. プロジェクト概要](01-overview.md#現在の実装状態)）。両者は条件を別々に持たない。allocator・retained shard・
+generation registry の 3 document から同じ読み方で事実を組み立て、`usagi-core` の 1 つの判定関数
+（`usecase::capacity_claim`）の答えにだけ従う。対象は capacity を保持中の claim のうち、次の 3 条件を
+**すべて** 満たすものだけである。
 
 | 条件 | 意味 |
 |---|---|
 | どの retained shard もその resource を説明しない | owner の真実に record が無く、exit を publish する主体が存在しない |
-| `generations.json` が claim の owner を載せていない | その generation はもう行動できない。稼働中の generation を除外する |
-| outcome が `ambiguous` でない | child が存在し得る final は capacity を保持し続ける |
+| owner generation がもう行動できないと証明できる | 稼働中かもしれない generation を除外する（下表） |
+| outcome が `ambiguous` でない | child が存在し得る final は capacity を保持し続ける。outcome を読めない claim も同じに扱う |
+
+owner generation の状態は `generations.json` から次のように読む。解放を許すのは上 2 行だけである。
+
+| registry が示す owner | 判定 | 理由 |
+|---|---|---|
+| 載っていない | 解放可 | registry から消えた generation はもう publish できない |
+| `retired` で、記録された exact process を OS が不在と観測した | 解放可 | process が無ければ launch を完了させる主体が無い |
+| `retired` だが、process の不在を証明できない | 保持 | 生存、PID 再利用、観測不能のいずれも不在の証明にならない |
+| `standby` / `active` / `draining` | 保持 | 稼働中で、launch の途中かもしれない |
+| registry を読めない（未知の schema、同じ generation の重複を含む） | 保持 | unknown な registry は何も証明しない |
 
 **「説明されない」だけでは leak の証明にならない**。claim は L1 で shard entry より先に durable になるため
 （[launch の書き込み順序](#launch-の書き込み順序)）、稼働中の owner にも「shard entry の無い claim」が
 commit 1 回分の幅で存在する。とくに rollover 中の draining predecessor は、後継の active generation が hydrate
-している間ずっと稼働している。この 2 つを分けるのが registry であり、registry が載せていない generation だけが
-「もう publish できない」ことの証明になる。
+している間ずっと稼働している。この 2 つを分けるのが owner の状態である。
 
-registry を読めなかった場合、この回収は **何も解放しない**（fail closed）。unknown な registry に対する回収は、
-稼働中 generation の in-flight claim を奪うことと区別できないためである。自 generation の claim も対象外で、
-outbox を経由して exactly-once に解放する契約を維持する。回収件数は startup log に残す。
+**`retired` という role だけでは process の不在を証明しない**。recovery の fail closed と activation reclaim は、
+生存を証明できなかった generation の entry を **別の process から** `retired` にする
+（[first activation](#first-activation)）。その時点で owner が launch の L1〜L2 にいた可能性を否定できないため、
+`retired` の owner は記録された process identity の不在を OS が答えた場合だけ「もう行動できない」とみなす。
+`retired` entry は次の first activation まで registry に残るので、rollover だけを繰り返す daemon でも、
+process が消えた `retired` generation の claim はこの条件で回収される。
 
-`usagi clean` も同じ条件で、同じ取りこぼしを daemon の外から回収できる
-（[1. プロジェクト概要](01-overview.md#現在の実装状態)）。
+説明されない claim が生じる経路は 2 つである。launch が L1〜L2 で止まった claim は、shard entry が spawn より先に
+durable になる（L2 が L3 に先行する）ため、child が spawn されたことがない。もう 1 つは、owner が自分の record から
+外した resource の entry が shard から消えた claim で、coordinator は child の terminate/reap を終えた resource
+だけを record から外す。どちらの経路でも、owner がもう行動できず outcome が ambiguous でもなければ、claim を
+解放しても生存 child に対する二重 spawn は起きない。
+
+registry を読めなかった場合、この回収は **何も解放しない**（fail closed）。retained shard を 1 つでも読めない場合も
+同じである。読めない shard が説明する claim を「説明されない」と読み違えないよう、daemon は hydrate 自体を失敗させ、
+`usagi clean` は incomplete inventory として警告し claim を 1 つも候補にしない。daemon の外から読む `usagi clean` は
+`generations.json` が存在しない場合も registry を読めないものとして扱う。hydrate する自 generation の claim も
+対象外で、outbox を経由して exactly-once に解放する契約を維持する。回収件数は startup log に残す。
+
+`usagi clean` は dry-run で解放対象を owner の状態（registry に載っていない／`retired` で process が消えた）とともに
+表示する。shard に説明されず owner も稼働中ではないのに、outcome が ambiguous である、または `retired` owner の
+process の不在を証明できないために解放しない claim は、候補にせず「kept」として理由つきで表示する。
+`--apply` は allocator の更新の中で 3 document を読み直して同じ条件を再判定し、計画後に条件を満たさなくなった
+claim の解放を拒否する。
 
 active daemon は 5 分ごとに保持中 workspace の orphan Git resource を再棚卸しし、merged branch と clean
 worktree だけを自動回収する。同じ周期で [idle Agent の自動 sleep](#idle-agent-の自動-sleep) も実行する。draining generation はこの effect を実行しない。dirty worktree、未マージ branch、
@@ -3068,9 +3100,10 @@ registry role を `retired` として記録する。その後 endpoint を回収
 exit する。retired entry 自体は次の first activation が同じ CAS で compaction する
 （[first activation](#first-activation)）。
 
-回収前に SIGKILL された draining の registry entry は、次の start の activation reclaim が回収する。capacity claim は
-registry liveness から推測解放しない。owner が exit event を publish 済みなら active successor が consume して 1 度だけ
+回収前に SIGKILL された draining の registry entry は、次の start の activation reclaim が回収する。shard が説明する
+capacity claim は registry liveness から推測解放しない。owner が exit event を publish 済みなら active successor が consume して 1 度だけ
 解放するが、publish 前に死んだ resource は ownership を証明できないため claim を保持したまま fail closed にする。
+shard が説明しない claim だけは[説明されない claim の回収](#説明されない-claim-の回収)の条件で解放する。
 registry slot の解放と capacity の推測解放を結び付けないことが、PID reuse や生存 child に対する二重 spawn を防ぐ。
 
 PTY が長時間生き続ければ draining generation はその間ずっと残る。これは PTY を守るための正しい挙動だが

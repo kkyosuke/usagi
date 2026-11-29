@@ -2192,8 +2192,14 @@ fn the_marker_round_trips_through_its_durable_form() {
 
 /// The registry set a hydrate needs before it will reclaim anything: the
 /// generations still listed in `generations.json`.
-fn listing<const N: usize>(generations: [DaemonGeneration; N]) -> BTreeSet<DaemonGeneration> {
-    generations.into_iter().collect()
+/// A readable registry that lists exactly `generations`, all of them in a role
+/// that may still act.
+fn listing<const N: usize>(generations: [DaemonGeneration; N]) -> ClaimOwners {
+    generations
+        .into_iter()
+        .fold(ClaimOwners::new(), |owners, generation| {
+            owners.with(generation, ClaimOwnerStanding::Registered)
+        })
 }
 
 /// Drop every resource entry from `owner`'s shard while leaving the allocator
@@ -2233,7 +2239,7 @@ fn hydrate_reclaims_a_live_claim_no_retained_shard_accounts_for() {
 
     let hydrated = world
         .state(new, ObservedChildren::new())
-        .with_registered_generations(listing([new]))
+        .with_claim_owners(listing([new]))
         .hydrate()
         .unwrap();
 
@@ -2279,7 +2285,7 @@ fn a_reclaimed_pool_slot_admits_the_launch_it_was_blocking() {
 
     let hydrated = world
         .state(new, ObservedChildren::new())
-        .with_registered_generations(listing([new]))
+        .with_claim_owners(listing([new]))
         .hydrate()
         .unwrap();
     assert_eq!(hydrated.reclaimed, 2);
@@ -2319,7 +2325,7 @@ fn hydrate_keeps_an_unbacked_claim_the_hydrating_generation_still_owns() {
     // is supplied so this proves the owner rule, not the closed default.
     let hydrated = world
         .state(owner, ObservedChildren::new())
-        .with_registered_generations(listing([owner]))
+        .with_claim_owners(listing([owner]))
         .hydrate()
         .unwrap();
 
@@ -2365,7 +2371,7 @@ fn hydrate_keeps_an_unbacked_ambiguous_final_holding_its_capacity() {
 
     let hydrated = world
         .state(new, ObservedChildren::new())
-        .with_registered_generations(listing([new]))
+        .with_claim_owners(listing([new]))
         .hydrate()
         .unwrap();
 
@@ -2394,7 +2400,7 @@ fn only_the_active_generation_reclaims_unbacked_claims() {
 
     let hydrated = world
         .role(draining, GenerationRole::Draining, ObservedChildren::new())
-        .with_registered_generations(listing([draining]))
+        .with_claim_owners(listing([draining]))
         .hydrate()
         .unwrap();
 
@@ -2430,7 +2436,7 @@ fn a_registered_generations_in_flight_claim_survives_the_successors_hydrate() {
 
     let hydrated = world
         .state(incoming, ObservedChildren::new())
-        .with_registered_generations(listing([incoming, draining]))
+        .with_claim_owners(listing([incoming, draining]))
         .hydrate()
         .unwrap();
 
@@ -2502,13 +2508,165 @@ fn a_reclaim_that_cannot_be_saved_leaves_the_leaked_claim_alone() {
         Box::new(FakeLogicalClock::at(10)),
     )
     .unwrap()
-    .with_registered_generations(listing([new]));
+    .with_claim_owners(listing([new]));
 
     assert!(state.hydrate().unwrap_err().refusal().is_none());
     assert_eq!(
         world.allocator().claim(&resource).unwrap().state,
         ClaimState::Live,
         "a refused write must not publish capacity as released"
+    );
+}
+
+/// One running Agent of `owner` whose shard entry has since been lost: the
+/// durable shape of the leak.
+fn leaked_agent_claim(world: &World, owner: DaemonGeneration, pid: u32) -> TerminalRef {
+    let resource = terminal(owner);
+    let start = format!("start-{pid}");
+    ShardedAgentStore::new(world.state(owner, ObservedChildren::new().with(pid, &start)))
+        .save(agent_snapshot(vec![agent_record(
+            &resource,
+            OperationId::new(),
+            RuntimeState::Running,
+            Some(process(pid, &start)),
+        )]))
+        .unwrap();
+    forget_shard_resources(world, owner);
+    resource
+}
+
+/// A rollover-only daemon never clears its registry, so a generation that left
+/// through `retired` stays listed. Once the OS proves its exact process gone it
+/// can never finish a launch, and its unexplained claim is as dead as an
+/// unlisted owner's.
+#[test]
+fn hydrate_reclaims_the_claim_of_a_retired_generation_whose_process_is_gone() {
+    let world = World::new();
+    let old = DaemonGeneration::new();
+    let new = DaemonGeneration::new();
+    let resource = leaked_agent_claim(&world, old, 111);
+
+    let hydrated = world
+        .state(new, ObservedChildren::new())
+        .with_claim_owners(listing([new]).with(old, ClaimOwnerStanding::RetiredGone))
+        .hydrate()
+        .unwrap();
+
+    assert_eq!(hydrated.reclaimed, 1);
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Released
+    );
+}
+
+/// A `retired` role is written by *other* processes too, on any observation
+/// short of verified-alive. Until the owner's process is proved gone it may
+/// still be between its claim and its shard entry.
+#[test]
+fn hydrate_keeps_the_claim_of_a_retired_generation_not_proved_gone() {
+    let world = World::new();
+    let old = DaemonGeneration::new();
+    let new = DaemonGeneration::new();
+    let resource = leaked_agent_claim(&world, old, 112);
+
+    let hydrated = world
+        .state(new, ObservedChildren::new())
+        .with_claim_owners(listing([new]).with(old, ClaimOwnerStanding::RetiredUnproven))
+        .hydrate()
+        .unwrap();
+
+    assert_eq!(hydrated.reclaimed, 0);
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Live
+    );
+}
+
+/// The assessment is the one reading of the three documents the daemon and
+/// `usagi clean` share, so every fact it reports is pinned here.
+#[test]
+fn claims_are_assessed_from_the_allocator_the_shards_and_the_registry() {
+    use usagi_core::usecase::capacity_claim::{CapacityClaimFacts, ClaimOwnerStanding};
+
+    let world = World::new();
+    let old = DaemonGeneration::new();
+    let live = DaemonGeneration::new();
+    let leaked = leaked_agent_claim(&world, old, 121);
+    // An unproven record seals an ambiguous final and stays in its shard.
+    let ambiguous = terminal(live);
+    ShardedAgentStore::new(world.state(live, ObservedChildren::new()))
+        .save(agent_snapshot(vec![agent_record(
+            &ambiguous,
+            OperationId::new(),
+            RuntimeState::Running,
+            None,
+        )]))
+        .unwrap();
+    // A definite spawn failure releases its claim; it sits in the other pool so
+    // the three claims do not compete for the same two slots.
+    let released = terminal(live);
+    let released_operation = OperationId::new();
+    let mut terminals = ShardedTerminalStore::new(world.state(live, ObservedChildren::new()));
+    for state in [
+        TerminalRuntimeState::Reserved,
+        TerminalRuntimeState::SpawnFailed,
+    ] {
+        terminals
+            .save(terminal_snapshot(vec![terminal_record(
+                &released,
+                released_operation,
+                state,
+                None,
+            )]))
+            .unwrap();
+    }
+    assert_eq!(
+        world.allocator().claim(&released).unwrap().state,
+        ClaimState::Released
+    );
+
+    let allocator = world.allocator();
+    let shards = [world.shard(old), world.shard(live)];
+    let owners = listing([live]);
+    let assessed = assess_claims(&allocator, &shards, Some(&owners));
+    // A released claim holds no slot and is not assessed at all.
+    assert_eq!(assessed.len(), 2);
+    let facts = |resource: &TerminalRef| {
+        assessed
+            .iter()
+            .find(|claim| &claim.resource == resource)
+            .map(|claim| (claim.owner, claim.kind, claim.facts))
+    };
+    assert_eq!(
+        facts(&leaked),
+        Some((
+            old,
+            ResourceKind::Agent,
+            CapacityClaimFacts {
+                backed: false,
+                ambiguous: false,
+                owner: ClaimOwnerStanding::Unlisted,
+            }
+        ))
+    );
+    assert_eq!(
+        facts(&ambiguous),
+        Some((
+            live,
+            ResourceKind::Agent,
+            CapacityClaimFacts {
+                backed: true,
+                ambiguous: true,
+                owner: ClaimOwnerStanding::Registered,
+            }
+        ))
+    );
+
+    // An unreadable registry says nothing about any owner.
+    assert!(
+        assess_claims(&allocator, &shards, None)
+            .iter()
+            .all(|claim| claim.facts.owner == ClaimOwnerStanding::Unknown)
     );
 }
 

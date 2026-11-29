@@ -777,6 +777,19 @@ impl GenericTerminalCoordinator {
                 TerminalReconcileState::OrphanRunning,
             ));
         }
+        // Publish every reaped target's terminal state before removing it from
+        // the snapshot, exactly as the Agent close does. The sharded store
+        // releases a capacity claim only against a record it is shown as
+        // terminated: a record that just disappears while its shard entry is
+        // still `Running` is fenced as `OwnershipUnknown`, publishes no exit, and
+        // keeps its pool slot for as long as this daemon lives.
+        //
+        // This save is also the crash fence: a retry after it sees only terminal
+        // records and converges on the forgetting save below without signalling
+        // anything again.
+        if !targets.is_empty() {
+            self.persist(store)?;
+        }
         for record in &targets {
             self.records.remove(&record.terminal.terminal_id.as_str());
             self.terminals.forget(&record.terminal);
@@ -1177,6 +1190,136 @@ mod tests {
         assert_eq!(spawner.0, vec![first]);
         assert_eq!(coordinator.snapshot().records.len(), 1);
         assert_eq!(coordinator.snapshot().records[0].terminal, sibling);
+    }
+
+    /// Closing a running terminal has to publish its terminal state *before* the
+    /// record leaves the snapshot. The sharded store releases a capacity claim
+    /// only against a record it is shown as terminated; a record that merely
+    /// disappears while its shard entry is still `Running` is fenced as
+    /// `OwnershipUnknown` and keeps its pool slot for the daemon's lifetime.
+    #[test]
+    fn closing_a_running_terminal_releases_its_capacity_claim() {
+        use crate::usecase::generation::GenerationRole;
+        use crate::usecase::resources::allocator::{
+            AllocatorDocument, ClaimState, ResourceAllocator, ResourceKind,
+        };
+        use crate::usecase::resources::durable::{ShardedRuntimeState, ShardedTerminalStore};
+        use crate::usecase::resources::fixture::{
+            FakeLogicalClock, MemoryArchive, MemoryFile, ObservedChildren, SharedBytes, policy,
+        };
+
+        let owner = DaemonGeneration::new();
+        let allocator = SharedBytes::default();
+        let archive = MemoryArchive::new();
+        let mut store = ShardedTerminalStore::new(
+            ShardedRuntimeState::new(
+                owner,
+                GenerationRole::Active,
+                // One terminal slot, so a leaked claim refuses the relaunch below.
+                ResourceAllocator::new(MemoryFile::new(&allocator), policy(1, 1)),
+                Box::new(archive.clone()),
+                Box::new(ObservedChildren::new().with(7, "start")),
+                Box::new(FakeLogicalClock::at(10)),
+            )
+            .unwrap(),
+        );
+        let owned = |request: &TerminalLaunchRequest| {
+            let (mut terminal, mut fence) = refs(request);
+            terminal.daemon_generation = owner;
+            fence.owner_daemon_generation = owner;
+            (terminal, fence)
+        };
+        let mut coordinator = GenericTerminalCoordinator::new(1, 64, 1);
+        let mut spawner = RetiringSpawner::default();
+        let first = request();
+        let (terminal, fence) = owned(&first);
+        coordinator
+            .launch(
+                &first,
+                terminal.clone(),
+                fence,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut spawner,
+            )
+            .unwrap();
+        let document =
+            || -> AllocatorDocument { serde_json::from_str(&allocator.get().unwrap()).unwrap() };
+        assert_eq!(document().claim(&terminal).unwrap().state, ClaimState::Live);
+
+        assert_eq!(
+            coordinator
+                .close_session(first.scope.session_id.unwrap(), &mut store, &mut spawner)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            document().claim(&terminal).unwrap().state,
+            ClaimState::Released
+        );
+        assert_eq!(document().pool_used(ResourceKind::Terminal), 0);
+
+        // The slot is usable again within the same daemon lifetime.
+        let next = request();
+        let (next_terminal, next_fence) = owned(&next);
+        coordinator
+            .launch(
+                &next,
+                next_terminal,
+                next_fence,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut spawner,
+            )
+            .unwrap();
+        assert_eq!(document().pool_used(ResourceKind::Terminal), 1);
+    }
+
+    /// The save that publishes the terminated state is the crash fence of a
+    /// close: when it fails nothing is forgotten, and the retry converges on the
+    /// same two saves without reaping the child a second time.
+    #[test]
+    fn a_close_whose_first_save_fails_forgets_nothing_and_converges_on_retry() {
+        let request = request();
+        let (terminal, fence) = refs(&request);
+        let session = request.scope.session_id.unwrap();
+        let mut coordinator = GenericTerminalCoordinator::new(1, 64, 1);
+        let mut spawner = RetiringSpawner::default();
+        // The launch takes two saves; the third one is the close's first.
+        let mut failing = FailAfter(3);
+        coordinator
+            .launch(
+                &request,
+                terminal.clone(),
+                fence,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut failing,
+                &mut spawner,
+            )
+            .unwrap();
+
+        assert_eq!(
+            coordinator.close_session(session, &mut failing, &mut spawner),
+            Err(GenericTerminalError::Store)
+        );
+        assert_eq!(
+            coordinator.snapshot().records[0].state,
+            TerminalRuntimeState::Reclaimed
+        );
+
+        let mut store = Store::default();
+        assert_eq!(
+            coordinator.close_session(session, &mut store, &mut spawner),
+            Ok(1)
+        );
+        assert_eq!(spawner.0, vec![terminal.clone()]);
+        assert_eq!(store.0.len(), 2);
+        assert_eq!(store.0[0].records[0].terminal, terminal);
+        assert_eq!(store.0[0].records[0].state, TerminalRuntimeState::Reclaimed);
+        assert_eq!(store.0[1].records, Vec::new());
     }
 
     #[test]

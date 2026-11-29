@@ -20,6 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 use usagi_core::domain::id::{DaemonGeneration, OperationId, TerminalRef};
+use usagi_core::usecase::capacity_claim::ClaimOwnerStanding;
 
 use crate::usecase::resources::{CasDocument, CasFile, CasStore, ResourceError};
 
@@ -93,6 +94,42 @@ pub struct ResourceClaim {
     pub digest: String,
     pub state: ClaimState,
     pub revision: u64,
+}
+
+/// What the generation registry proves about each generation it lists, in the
+/// vocabulary the shared release condition is written in
+/// ([`usagi_core::usecase::capacity_claim`]).
+///
+/// A generation this does not mention is one a readable registry does not list.
+/// An *unreadable* registry is not representable here on purpose: callers hold
+/// an `Option<ClaimOwners>` and `None` keeps every claim.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaimOwners {
+    standings: std::collections::BTreeMap<DaemonGeneration, ClaimOwnerStanding>,
+}
+
+impl ClaimOwners {
+    /// A registry that lists nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `generation`'s standing, replacing any earlier one.
+    #[must_use]
+    pub fn with(mut self, generation: DaemonGeneration, standing: ClaimOwnerStanding) -> Self {
+        self.standings.insert(generation, standing);
+        self
+    }
+
+    /// The standing of `generation`; an unmentioned one is unlisted.
+    #[must_use]
+    pub fn standing(&self, generation: DaemonGeneration) -> ClaimOwnerStanding {
+        self.standings
+            .get(&generation)
+            .copied()
+            .unwrap_or(ClaimOwnerStanding::Unlisted)
+    }
 }
 
 /// Why a launch failed definitely, meaning no child exists.
@@ -501,45 +538,15 @@ impl AllocatorDocument {
         Ok(())
     }
 
-    /// Every claim still holding capacity that neither an owner shard nor the
-    /// generation registry can account for.
+    /// Whether the launch behind `claim` has no known, non-ambiguous outcome.
     ///
-    /// Two independent facts must both hold, because either one alone describes
-    /// ordinary state:
-    ///
-    /// * **`backed`** — no retained shard mentions the resource. A claim becomes
-    ///   durable one CAS *before* its owner's shard entry ([`super::durable`]), so
-    ///   a generation that is still running legitimately has an unbacked claim for
-    ///   the width of that window.
-    /// * **`registered`** — the generation registry does not list the owner. A
-    ///   listed generation may be mid-launch inside exactly that window, and a
-    ///   draining predecessor is listed for the whole of a rollover.
-    ///
-    /// Together they mean the owner can never publish again and nothing will ever
-    /// look at the claim: `super::drain` needs an outbox event the retired owner
-    /// cannot produce, and [`Self::release_unowned`] needs a record that is gone.
-    /// Left alone such a claim holds a pool slot forever.
-    ///
-    /// An [`OperationOutcome::Ambiguous`] final is excluded by construction: it
-    /// means a child may exist and the platform cannot say, so it never releases
-    /// capacity.
+    /// An [`OperationOutcome::Ambiguous`] final means a child may exist and the
+    /// platform cannot say, so it never releases capacity. A claim whose outcome
+    /// record cannot be found proves just as little and is read the same way.
     #[must_use]
-    pub fn unbacked(
-        &self,
-        registered: &std::collections::BTreeSet<DaemonGeneration>,
-        backed: &std::collections::BTreeSet<TerminalRef>,
-    ) -> Vec<TerminalRef> {
-        self.claims
-            .iter()
-            .filter(|claim| claim.state != ClaimState::Released)
-            .filter(|claim| !registered.contains(&claim.owner))
-            .filter(|claim| !backed.contains(&claim.resource))
-            .filter(|claim| {
-                self.operation(&claim.operation)
-                    .is_none_or(|record| record.outcome != OperationOutcome::Ambiguous)
-            })
-            .map(|claim| claim.resource.clone())
-            .collect()
+    pub fn outcome_is_ambiguous(&self, claim: &ResourceClaim) -> bool {
+        self.operation(&claim.operation)
+            .is_none_or(|record| record.outcome == OperationOutcome::Ambiguous)
     }
 
     /// Apply one owner-published progress event (output, command completion).

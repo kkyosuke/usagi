@@ -61,11 +61,11 @@ use workers::{
     spawn_retention_gc_worker, spawn_session_teardown_worker,
 };
 
+pub(crate) use standby::observe_generation_process;
 pub(crate) use standby::trusted_generations;
 use standby::{
     GenerationFence, LaunchedStandby, RegistryGenerationControl, StandbyIpc,
-    StandbyRegistryAuthority, UnixStandbyProbe, live_generation_endpoints,
-    observe_generation_process, registered_generations,
+    StandbyRegistryAuthority, UnixStandbyProbe, claim_owners, live_generation_endpoints,
 };
 #[cfg(test)]
 use standby::{StandbyShutdownDomains, standby_workspace_state_dir};
@@ -486,10 +486,10 @@ fn open_runtime_state(
         Box::new(ObservedChildren(Arc::clone(children))),
         Box::new(SystemLogicalClock),
     )?;
-    Ok(match registered_generations(data_dir, generation) {
+    Ok(match claim_owners(data_dir, generation) {
         // A registry this process cannot read proves nothing retired, so the
         // reclaim stays closed rather than guessing against a live generation.
-        Some(registered) => state.with_registered_generations(registered),
+        Some(owners) => state.with_claim_owners(owners),
         None => state,
     })
 }

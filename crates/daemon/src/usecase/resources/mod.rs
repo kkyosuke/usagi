@@ -36,7 +36,7 @@ pub mod retention;
 pub mod shard;
 
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 
 use std::fmt;
 use std::io;
