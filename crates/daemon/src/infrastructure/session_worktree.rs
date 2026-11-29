@@ -252,6 +252,11 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
             Err(error) => Err(error.into()),
         }
     }
+
+    #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=a_forced_teardown_overrides_a_locked_registration
+    fn report_forced_removal(&self, message: &str) {
+        ErrorLog::record(message);
+    }
 }
 
 /// Ask Git to remove each linked worktree found inside a session tree.
@@ -268,7 +273,7 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
 /// the files either way. That leaves no registration behind for a repository
 /// inside the tree, which is deleted with it, and the managed worktrees are
 /// removed once more through their owning repository after the tree is gone,
-/// where a refusal is still an error.
+/// where the teardown overrides a lock that Git still honours.
 fn remove_linked_worktrees(
     git: &dyn GitRunner,
     worktrees: &[PathBuf],

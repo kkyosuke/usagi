@@ -1613,6 +1613,7 @@ teardown の冪等性は physical tree と Git の登録の両方を対象にす
 | workspace root が repository でなくなっている | `git branch -d` / `-D` が `fatal: not a git repository (or any of the parent directories): .git` | 削除すべき branch を持つ repository が無いため no-op として進む |
 | session tree の中に、linked worktree として読めない `.git`（空の file、`gitdir:` を持たない file、登録と対応しない pointer）がある | その directory 以下で実行した Git が `fatal: invalid gitfile format: <path>` | linked worktree として数えず、そこでは Git を実行しない。tree の除去でそのまま削除する |
 | session tree の中の linked worktree の撤去を Git が拒否する | `git worktree remove` が失敗する（未保存の変更、lock など） | force でない remove は tree を消す前に失敗として止まる。force remove は拒否を error log に記録して tree の除去へ進む |
+| 管理対象の worktree が lock されている（`git worktree lock`） | `git worktree remove` / `git worktree remove --force` が `fatal: cannot remove a locked working tree` | force でない remove は lock を解除せず、tree を消す前に失敗として止まる。force remove は tree の除去後に owner repository から `git worktree remove --force --force` で登録を回収し、拒否された理由を error log に記録する。checkout が既に消えている登録も同じ手順で回収する |
 | session tree に owner の write を拒否する directory が含まれる | `remove_dir_all` が `PermissionDenied`（directory は自分の子の unlink を拒否する） | owner の read/write/traverse を tree 全体へ回復してから、除去をその attempt で一度だけ再試行する。mode を実際に変えられなかった場合は元の error をそのまま返す。走査は symlink を辿らず link 自体で止まる |
 
 owner の write を拒否する形は session の tree 配下で動いた process が残す。該当 directory が 1 つ残るだけで、
@@ -1621,12 +1622,14 @@ owner の write を拒否する形は session の tree 配下で動いた proces
 session tree の中身は Agent や build tool が自由に置くため、その内容が force remove を止めることはない。
 package manager が cache へ置く空の `.git` file、Agent が作った clone、その clone の linked worktree は、
 いずれも tree と一緒に削除する。force remove が Git の拒否を越えて進むのは tree の中の撤去だけであり、
-管理対象の worktree の登録は tree の除去後に owner repository から回収する。その回収の失敗は force でも
-teardown の失敗である。tree の外の repository が session tree の中へ作った管理対象外の linked worktree は、
+管理対象の worktree の登録は tree の除去後に owner repository から回収する。Git は lock された worktree の登録を
+`--force` 1 つでは手放さず、登録が残ると `usagi/<name>` branch の削除も拒否する。そのため force remove は、
+この回収を Git が拒否した場合に限り `--force --force` で再実行し、`forced session removal overrides git for <path>: <理由>`
+を error log に記録する。再実行も拒否された場合は force でも teardown の失敗である。tree の外の repository が session tree の中へ作った管理対象外の linked worktree は、
 撤去を拒否された場合に限り、その repository 側へ登録が残る。
 
 workspace root が repository でない mirror 構成では、teardown は workspace root の下にある nested repository を
-列挙し、worktree の登録回収と `usagi/<name>` branch の削除を repository ごとに行う。
+列挙し、worktree の登録回収（lock された登録の force 回収を含む）と `usagi/<name>` branch の削除を repository ごとに行う。
 
 ## terminal ownership
 

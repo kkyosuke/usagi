@@ -24,7 +24,9 @@ use usagi_core::domain::session_lifecycle::{
 };
 use usagi_core::domain::workspace_layout::session_temporary_branch_directory;
 use usagi_core::infrastructure::git::worktree::repository_unresolved;
-use usagi_core::infrastructure::git::{GitRunner, delete_branch, remove_worktree};
+use usagi_core::infrastructure::git::{
+    GitRunner, delete_branch, remove_locked_worktree, remove_worktree,
+};
 use usagi_core::infrastructure::gitignore::migrate_usagi_ignore_rules;
 use usagi_core::infrastructure::ipc::ErrorCode;
 use usagi_core::infrastructure::ipc::SessionAction;
@@ -295,6 +297,9 @@ pub trait SessionWorktreeIo {
         session_root: &Path,
         force: bool,
     ) -> anyhow::Result<()>;
+    /// Records what a forced removal overrode, for the operator who reads the
+    /// error log afterwards. The teardown result does not depend on it.
+    fn report_forced_removal(&self, _message: &str) {}
 }
 
 #[derive(Clone)]
@@ -936,6 +941,11 @@ fn join_relative(base: &Path, relative: &Path) -> PathBuf {
 /// registration. After physical teardown, remove that exact target through the
 /// stable owning repository before any branch deletion. This also makes retry
 /// safe after an interrupted `git worktree remove` lost the checkout first.
+///
+/// Git keeps the registration of a locked worktree through a single `--force`,
+/// and a registration that survives refuses the branch deletion that follows.
+/// A forced teardown has already discarded the tree, so it reports the refusal
+/// and overrides it; an unforced teardown never reaches that override.
 fn remove_teardown_tree(
     git: &dyn GitRunner,
     io: &dyn SessionWorktreeIo,
@@ -950,8 +960,16 @@ fn remove_teardown_tree(
     for relative in repositories {
         let repo = join_relative(&teardown.repository_root, &relative);
         let worktree = join_relative(&teardown.session_root, &relative);
-        remove_worktree(git, &repo, &worktree, teardown.force)
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = remove_worktree(git, &repo, &worktree, teardown.force) {
+            if !teardown.force {
+                return Err(error.to_string());
+            }
+            io.report_forced_removal(&format!(
+                "forced session removal overrides git for {}: {error}",
+                worktree.display()
+            ));
+            remove_locked_worktree(git, &repo, &worktree).map_err(|error| error.to_string())?;
+        }
     }
     Ok(())
 }

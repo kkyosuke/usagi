@@ -5812,6 +5812,129 @@ impl SessionWorktreeIo for MultiRepoIo {
     fn remove_session_tree(&self, _: &dyn GitRunner, _: &Path, _: bool) -> anyhow::Result<()> {
         Ok(())
     }
+    fn report_forced_removal(&self, message: &str) {
+        MULTI_REPO_FORCED_REPORTS
+            .lock()
+            .unwrap()
+            .push(message.to_owned());
+    }
+}
+
+/// What [`MultiRepoIo`] was told a forced removal overrode. Only the locked
+/// registration test produces a report, so it owns the contents.
+static MULTI_REPO_FORCED_REPORTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Git as it answers for a locked worktree: one `--force` is refused, and the
+/// second one decides.
+struct LockedWorktreeGit {
+    calls: RecordingCalls,
+    override_succeeds: bool,
+}
+
+impl LockedWorktreeGit {
+    fn new(override_succeeds: bool) -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            override_succeeds,
+        }
+    }
+
+    fn removals(&self) -> Vec<(PathBuf, Vec<String>)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl GitRunner for LockedWorktreeGit {
+    fn run(&self, repo: &Path, args: &[&str]) -> anyhow::Result<GitOutput> {
+        self.calls.lock().unwrap().push((
+            repo.into(),
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+        ));
+        let overriding = args.iter().filter(|arg| **arg == "--force").count() == 2;
+        let (success, stderr) = if overriding && self.override_succeeds {
+            (true, "")
+        } else if overriding {
+            (false, "fatal: failed to delete the administrative files")
+        } else {
+            (
+                false,
+                "fatal: cannot remove a locked working tree;\nuse 'remove -f -f' to override or unlock first",
+            )
+        };
+        Ok(GitOutput {
+            success,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+        })
+    }
+}
+
+fn removal(repo: &str, flags: &[&str], worktree: &str) -> (PathBuf, Vec<String>) {
+    let mut args = vec!["worktree", "remove"];
+    args.extend(flags);
+    args.extend(["--", worktree]);
+    (
+        PathBuf::from(repo),
+        args.into_iter().map(str::to_owned).collect(),
+    )
+}
+
+#[test]
+fn a_forced_teardown_overrides_a_locked_registration() {
+    let session = "/repo/.usagi/sessions/one";
+    let mut teardown = confined_teardown();
+
+    // Not forced, the lock is the answer: no override is attempted.
+    let git = LockedWorktreeGit::new(true);
+    let refusal =
+        remove_teardown_tree(&git, &MultiRepoIo { fail_repos: false }, &teardown).unwrap_err();
+    assert!(refusal.contains("locked working tree"), "{refusal}");
+    assert_eq!(
+        git.removals(),
+        [removal("/repo/svc-a", &[], &format!("{session}/svc-a"))]
+    );
+    assert!(MULTI_REPO_FORCED_REPORTS.lock().unwrap().is_empty());
+
+    // Forced, every repository of the mirror gets the same override.
+    teardown.force = true;
+    let git = LockedWorktreeGit::new(true);
+    remove_teardown_tree(&git, &MultiRepoIo { fail_repos: false }, &teardown).unwrap();
+    let mut expected = Vec::new();
+    for name in ["svc-a", "svc-b"] {
+        let (repo, worktree) = (format!("/repo/{name}"), format!("{session}/{name}"));
+        expected.push(removal(&repo, &["--force"], &worktree));
+        expected.push(removal(&repo, &["--force", "--force"], &worktree));
+    }
+    assert_eq!(git.removals(), expected);
+    let reports = std::mem::take(&mut *MULTI_REPO_FORCED_REPORTS.lock().unwrap());
+    assert_eq!(
+        reports,
+        ["svc-a", "svc-b"].map(|name| format!(
+            "forced session removal overrides git for {session}/{name}: \
+             git worktree remove failed: fatal: cannot remove a locked working tree;\n\
+             use 'remove -f -f' to override or unlock first"
+        ))
+    );
+
+    // The single-repository layout takes the same path through its one owner.
+    let io = FakeSessionWorktreeIo {
+        occupied: false,
+        build_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let git = LockedWorktreeGit::new(true);
+    remove_teardown_tree(&git, &io, &teardown).unwrap();
+    assert_eq!(
+        git.removals(),
+        [
+            removal("/repo", &["--force"], session),
+            removal("/repo", &["--force", "--force"], session),
+        ]
+    );
+
+    // An override Git still refuses is the teardown's failure.
+    let git = LockedWorktreeGit::new(false);
+    let failure = remove_teardown_tree(&git, &io, &teardown).unwrap_err();
+    assert!(failure.contains("administrative files"), "{failure}");
 }
 
 #[test]
