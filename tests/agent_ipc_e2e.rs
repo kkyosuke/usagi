@@ -1292,10 +1292,10 @@ fn clean_reclaims_orphan_resources_in_the_nested_repositories_of_a_mirror_worksp
 /// so an orphan that is locked is only reclaimed by `clean --apply --force`,
 /// which overrides the lock and records that it did. Without `--force` the lock
 /// is the answer and nothing is unlocked. `nested` places the repository below
-/// a mirror workspace root; otherwise the workspace root is the repository.
+/// a mirror workspace root; otherwise the workspace root is the repository. The
+/// calling test holds the heavy E2E lane.
 #[allow(clippy::too_many_lines)] // One daemon carries the workspace through the delegated half and then the offline half of the same refusal-and-override sequence.
 fn forced_clean_overrides_a_locked_orphan_worktree(nested: bool) {
-    let _serial = serial();
     let workspace = short_dir("usagi-cll-ws-");
     let root = workspace.path().canonicalize().unwrap();
     let relative = if nested { "alpha" } else { "" };
@@ -1425,11 +1425,13 @@ fn forced_clean_overrides_a_locked_orphan_worktree(nested: bool) {
 
 #[test]
 fn forced_clean_overrides_a_locked_orphan_worktree_of_a_single_repository() {
+    let _serial = serial();
     forced_clean_overrides_a_locked_orphan_worktree(false);
 }
 
 #[test]
 fn forced_clean_overrides_a_locked_orphan_worktree_of_a_mirror_workspace() {
+    let _serial = serial();
     forced_clean_overrides_a_locked_orphan_worktree(true);
 }
 
