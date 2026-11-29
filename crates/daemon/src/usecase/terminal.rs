@@ -46,11 +46,25 @@ pub const SCREEN_CELLS_PER_TERMINAL_MAX: usize = 512 * 1024;
 /// adds only its visible grid before its first output is accounted for.
 pub const SCREEN_CELLS_AGGREGATE_MAX: usize = 2 * 1024 * 1024;
 
+/// The part of [`SCREEN_CELLS_AGGREGATE_MAX`] scrollback may never occupy, so
+/// it stays available to visible grids.
+///
+/// Without it a busy screen's history takes whatever the ceiling leaves, and
+/// the grid a new terminal needs — or the larger grid a resize asks for — is
+/// refused. A registry can reclaim history from its own screens, but the Agent
+/// and generic terminal owners keep separate registries under this one
+/// ceiling, so history held by one starved launches and resizes in the other.
+/// Capping history at the ceiling minus this reserve makes admitting a grid
+/// independent of who holds the history.
+pub const SCREEN_CELLS_GRID_RESERVE: usize = 512 * 1024;
+
 static RETENTION_DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 static RETENTION_COALESCED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SCREEN_TRIMMED_ROWS: AtomicU64 = AtomicU64::new(0);
 static CHECKPOINT_TRIMMED_ROWS: AtomicU64 = AtomicU64::new(0);
 static RETAINED_SCREEN_CELLS: AtomicU64 = AtomicU64::new(0);
+/// The scrollback share of [`RETAINED_SCREEN_CELLS`].
+static RETAINED_HISTORY_CELLS: AtomicU64 = AtomicU64::new(0);
 /// Serializes process-shared screen growth from preflight through accounting.
 /// Different terminal actors otherwise could both observe the same remaining
 /// allowance and commit grids whose combined retention exceeds the ceiling.
@@ -674,11 +688,15 @@ struct Entry {
     /// Cells this screen contributed to [`RETAINED_SCREEN_CELLS`] when it was
     /// last accounted for.
     screen_cells: usize,
+    /// The scrollback share of `screen_cells`, as contributed to
+    /// [`RETAINED_HISTORY_CELLS`].
+    history_cells: usize,
 }
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        release_screen_cells(self.screen_cells);
+        recount(&RETAINED_SCREEN_CELLS, self.screen_cells, 0);
+        recount(&RETAINED_HISTORY_CELLS, self.history_cells, 0);
     }
 }
 
@@ -700,6 +718,7 @@ pub struct TerminalRegistry {
     checkpoint_bytes_limit: usize,
     screen_cells_limit: usize,
     screen_cells_aggregate_limit: usize,
+    screen_cells_grid_reserve: usize,
     /// Production registries share the process counter. Test-only budget
     /// overrides account this registry alone so parallel fixtures cannot spend
     /// one another's deliberately tiny ceilings.
@@ -720,6 +739,7 @@ impl TerminalRegistry {
             checkpoint_bytes_limit: CHECKPOINT_BYTES_MAX,
             screen_cells_limit: SCREEN_CELLS_PER_TERMINAL_MAX,
             screen_cells_aggregate_limit: SCREEN_CELLS_AGGREGATE_MAX,
+            screen_cells_grid_reserve: SCREEN_CELLS_GRID_RESERVE,
             screen_cells_process_shared: true,
             operations: InputOperationLedger::new(InputOperationBounds::default()),
         }
@@ -763,7 +783,20 @@ impl TerminalRegistry {
     ) -> Self {
         self.screen_cells_limit = per_terminal;
         self.screen_cells_aggregate_limit = process_aggregate;
+        self.screen_cells_grid_reserve = 0;
         self.screen_cells_process_shared = false;
+        self
+    }
+
+    /// Overrides how much of the injected ceiling scrollback may not occupy.
+    ///
+    /// [`with_screen_cell_budgets`](Self::with_screen_cell_budgets) leaves no
+    /// reserve so a test can fill its ceiling with history; this restores one
+    /// at the test's scale.
+    #[must_use]
+    #[cfg(test)]
+    pub const fn with_screen_grid_reserve(mut self, cells: usize) -> Self {
+        self.screen_cells_grid_reserve = cells;
         self
     }
 
@@ -782,16 +815,11 @@ impl TerminalRegistry {
         }
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
         let (rows, cols) = screen_dimensions(geometry);
-        let budgets = self.screen_budgets();
-        let visible = counted(rows.saturating_mul(cols));
-        let available = counted(budgets.process_aggregate).saturating_sub(budgets.retained_cells);
-        if visible > available && visible <= counted(budgets.per_terminal) {
-            self.reclaim_screen_cells(visible - available);
-        }
+        self.make_room_for_grid(geometry, None);
         ensure_screen_geometry_fits(geometry, self.screen_budgets(), 0)?;
         let screen = VtScreen::new(rows, cols);
         let screen_cells = screen.retained_cells();
-        reserve_screen_cells(screen_cells);
+        recount(&RETAINED_SCREEN_CELLS, 0, screen_cells);
         self.entries.insert(
             key,
             Entry {
@@ -808,6 +836,7 @@ impl TerminalRegistry {
                 inputs: BTreeMap::new(),
                 screen,
                 screen_cells,
+                history_cells: 0,
             },
         );
         Ok(())
@@ -843,6 +872,10 @@ impl TerminalRegistry {
     ) -> Result<Attached, RegistryError> {
         let checkpoint_bytes_limit = self.checkpoint_bytes_limit;
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
+        if let Some(viewport) = viewport {
+            // The shared geometry is at most what this window asks for.
+            self.make_room_for_grid(viewport, Some(reference));
+        }
         let budgets = self.screen_budgets();
         let entry = self.entry_mut(reference)?;
         let existing = entry
@@ -1155,6 +1188,8 @@ impl TerminalRegistry {
         // old or the new geometry with its matching revision, never a mix.
         let checkpoint_bytes_limit = self.checkpoint_bytes_limit;
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
+        // The shared geometry is at most what this request asks for.
+        self.make_room_for_grid(geometry, Some(reference));
         let budgets = self.screen_budgets();
         let entry = self.entry_mut(reference)?;
         if entry.exited.is_some() {
@@ -1448,31 +1483,51 @@ impl TerminalRegistry {
             .sum()
     }
 
-    /// Frees up to `needed` cells of scrollback from this registry's screens so
-    /// a new visible grid can be admitted.
+    /// Reclaims scrollback from this registry's other screens when `geometry`'s
+    /// visible grid does not fit what the process ceiling leaves.
     ///
-    /// A growing screen takes whatever the process ceiling leaves, and nothing
-    /// hands it back until that screen is forgotten. Exited screens are kept
-    /// until retention evicts them, so repeated Agent launches filled the
-    /// ceiling with history nobody is reading, and every later launch was
-    /// refused. Exited
-    /// screens give up their history first, then the largest live ones; no
-    /// visible grid is touched, so a screen stays drawable.
-    fn reclaim_screen_cells(&mut self, needed: u64) {
+    /// `resized` is the terminal taking the grid, or `None` for a registration.
+    /// Its own cells are replaced rather than added, and its own history never
+    /// stands in the way of its grid, so it neither counts against the
+    /// allowance nor pays.
+    ///
+    /// History is capped below the ceiling by the grid reserve, but past that
+    /// reserve a grid still has to displace history. Exited screens are kept
+    /// until retention evicts them, so without this, repeated Agent launches
+    /// left history nobody is reading in the way of every later launch, and a
+    /// freshly launched pane could not grow from its initial grid to its
+    /// window. Exited screens give up their history first, then live screens no
+    /// window is attached to, then the ones somebody is looking at; within each
+    /// group the largest pays first. No visible grid is touched, so a screen
+    /// stays drawable.
+    fn make_room_for_grid(&mut self, geometry: Geometry, resized: Option<&TerminalRef>) {
+        let resized = resized.and_then(|reference| self.entry(reference).ok());
+        let own_cells = resized.map_or(0, |entry| entry.screen_cells);
+        let own_key = resized.map(|entry| key(&entry.reference));
+        let budgets = self.screen_budgets();
+        let (rows, cols) = screen_dimensions(geometry);
+        let visible = counted(rows.saturating_mul(cols));
+        let elsewhere = budgets.retained_cells.saturating_sub(counted(own_cells));
+        let available = counted(budgets.process_aggregate).saturating_sub(elsewhere);
+        if visible <= available || visible > counted(budgets.per_terminal) {
+            return;
+        }
         let mut order = self
             .entries
             .iter()
+            .filter(|(key, _)| own_key.as_ref() != Some(*key))
             .map(|(key, entry)| {
                 (
                     entry.exited.is_none(),
+                    !entry.attachments.is_empty(),
                     std::cmp::Reverse(entry.screen_cells),
                     key.clone(),
                 )
             })
             .collect::<Vec<_>>();
         order.sort();
-        let mut remaining = needed;
-        for (_, _, key) in order {
+        let mut remaining = visible - available;
+        for (_, _, _, key) in order {
             if remaining == 0 {
                 break;
             }
@@ -1494,10 +1549,21 @@ impl TerminalRegistry {
         ScreenBudgets {
             per_terminal: self.screen_cells_limit,
             process_aggregate: self.screen_cells_aggregate_limit,
+            history: self
+                .screen_cells_aggregate_limit
+                .saturating_sub(self.screen_cells_grid_reserve),
             retained_cells: if self.screen_cells_process_shared {
                 RETAINED_SCREEN_CELLS.load(Ordering::Relaxed)
             } else {
                 self.retained_screen_cells()
+            },
+            retained_history: if self.screen_cells_process_shared {
+                RETAINED_HISTORY_CELLS.load(Ordering::Relaxed)
+            } else {
+                self.entries
+                    .values()
+                    .map(|entry| counted(entry.history_cells))
+                    .sum()
             },
         }
     }
@@ -1620,11 +1686,15 @@ fn screen_dimensions(geometry: Geometry) -> (usize, usize) {
 fn counted(cells: usize) -> u64 {
     u64::try_from(cells).unwrap_or(u64::MAX)
 }
-fn reserve_screen_cells(cells: usize) {
-    RETAINED_SCREEN_CELLS.fetch_add(counted(cells), Ordering::Relaxed);
-}
-fn release_screen_cells(cells: usize) {
-    RETAINED_SCREEN_CELLS.fetch_sub(counted(cells), Ordering::Relaxed);
+
+/// Moves a process counter from what an entry last contributed to what it
+/// holds now.
+fn recount(counter: &AtomicU64, previous: usize, current: usize) {
+    if current >= previous {
+        counter.fetch_add(counted(current - previous), Ordering::Relaxed);
+    } else {
+        counter.fetch_sub(counted(previous - current), Ordering::Relaxed);
+    }
 }
 
 fn lock_screen_budget(process_shared: bool) -> Option<MutexGuard<'static, ()>> {
@@ -1640,9 +1710,14 @@ fn lock_screen_budget(process_shared: bool) -> Option<MutexGuard<'static, ()>> {
 struct ScreenBudgets {
     per_terminal: usize,
     process_aggregate: usize,
+    /// What scrollback may occupy of `process_aggregate`: the ceiling minus
+    /// the grid reserve.
+    history: usize,
     /// Accounted cells before the current mutation. This is process-global in
     /// production and registry-local for an injected test budget.
     retained_cells: u64,
+    /// The scrollback share of `retained_cells`.
+    retained_history: u64,
 }
 
 /// Refuses a visible grid that cannot fit before `VtScreen` allocates or a PTY
@@ -1665,17 +1740,28 @@ fn ensure_screen_geometry_fits(
 }
 
 /// Re-accounts this screen's retention and trims its oldest history until it
-/// fits both the per-terminal budget and whatever the process aggregate ceiling
-/// leaves after the other terminals' current retention.
+/// fits the per-terminal budget, whatever the process aggregate ceiling leaves
+/// after the other terminals' current retention, and — for its history alone —
+/// whatever the history allowance leaves after the other terminals' history.
 fn enforce_screen_budget(entry: &mut Entry, budgets: ScreenBudgets) {
     let previous_cells = entry.screen_cells;
+    let previous_history = entry.history_cells;
     let cells = account_screen(entry);
     let others = budgets
         .retained_cells
         .saturating_sub(counted(previous_cells));
     let aggregate_share =
         usize::try_from(counted(budgets.process_aggregate).saturating_sub(others)).unwrap_or(0);
-    let budget = budgets.per_terminal.min(aggregate_share);
+    let other_history = budgets
+        .retained_history
+        .saturating_sub(counted(previous_history));
+    let history_share =
+        usize::try_from(counted(budgets.history).saturating_sub(other_history)).unwrap_or(0);
+    let grids = cells - entry.history_cells;
+    let budget = budgets
+        .per_terminal
+        .min(aggregate_share)
+        .min(grids.saturating_add(history_share));
     if cells <= budget {
         return;
     }
@@ -1688,12 +1774,11 @@ fn enforce_screen_budget(entry: &mut Entry, budgets: ScreenBudgets) {
 /// returns it.
 fn account_screen(entry: &mut Entry) -> usize {
     let cells = entry.screen.retained_cells();
-    if cells >= entry.screen_cells {
-        reserve_screen_cells(cells - entry.screen_cells);
-    } else {
-        release_screen_cells(entry.screen_cells - cells);
-    }
+    let history = entry.screen.history_cells();
+    recount(&RETAINED_SCREEN_CELLS, entry.screen_cells, cells);
+    recount(&RETAINED_HISTORY_CELLS, entry.history_cells, history);
     entry.screen_cells = cells;
+    entry.history_cells = history;
     cells
 }
 

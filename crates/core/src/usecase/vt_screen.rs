@@ -598,6 +598,24 @@ impl VtScreen {
         live.saturating_add(saved).saturating_mul(self.cols)
     }
 
+    /// The part of [`retained_cells`](Self::retained_cells) that is scrollback
+    /// history rather than a visible grid, across both buffers.
+    ///
+    /// This is exactly what [`trim_to_cells`](Self::trim_to_cells) can give
+    /// back, so a holder can bound history separately from the grids it must
+    /// keep drawable.
+    #[must_use]
+    pub fn history_cells(&self) -> usize {
+        let saved = self
+            .primary_screen
+            .as_ref()
+            .map_or(0, |primary| primary.scrollback.len());
+        self.scrollback
+            .len()
+            .saturating_add(saved)
+            .saturating_mul(self.cols)
+    }
+
     /// Drops the oldest scrollback rows until the screen retains at most
     /// `max_cells` cells, and returns how many rows were dropped.
     ///
@@ -3277,6 +3295,7 @@ mod tests {
         let mut screen = built(3, 8, &[b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix"]);
         assert_eq!(screen.scrollback().len(), 3);
         assert_eq!(screen.retained_cells(), 6 * 8);
+        assert_eq!(screen.history_cells(), 3 * 8);
 
         // A budget above the retention keeps every row.
         assert_eq!(screen.trim_to_cells(6 * 8), 0);
@@ -3298,6 +3317,7 @@ mod tests {
         assert_eq!(screen.scrollback_len(), 0);
         assert_eq!(screen.scrollback_len(), 0);
         assert_eq!(screen.retained_cells(), 3 * 8);
+        assert_eq!(screen.history_cells(), 0);
         assert_eq!(screen.trim_to_cells(0), 0);
     }
 
@@ -3315,6 +3335,7 @@ mod tests {
             screen.retained_cells() > 4 * 6,
             "the saved primary buffer is accounted for too"
         );
+        assert_eq!(screen.history_cells(), screen.retained_cells() - 4 * 6);
 
         // Each buffer keeps an equal share of the surviving history.
         let dropped = screen.trim_to_cells(5 * 6);
