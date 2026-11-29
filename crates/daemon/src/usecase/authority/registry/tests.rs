@@ -560,10 +560,12 @@ fn claim_owners_settle_a_retired_generation_only_when_its_process_is_gone() {
     };
 
     let mut observed = 0;
-    let gone = document.claim_owners(&mut |_| {
-        observed += 1;
-        ProcessObservation::Gone
-    });
+    let gone = document
+        .claim_owners(&mut |_| {
+            observed += 1;
+            ProcessObservation::Gone
+        })
+        .unwrap();
     // Only the retired entry's liveness is ever consulted.
     assert_eq!(observed, 1);
     for registered in [standby, active, draining] {
@@ -576,10 +578,25 @@ fn claim_owners_settle_a_retired_generation_only_when_its_process_is_gone() {
         ProcessObservation::Unknown,
         ProcessObservation::VerifiedAlive(process(11)),
     ] {
-        let owners = document.claim_owners(&mut |_| unproven.clone());
+        let owners = document.claim_owners(&mut |_| unproven.clone()).unwrap();
         assert_eq!(
             owners.standing(retired),
             ClaimOwnerStanding::RetiredUnproven
         );
     }
+
+    // A document this build may be misreading proves nothing about anyone:
+    // these callers read it from disk without `validate`. One observer serves
+    // both cases because the unknown schema is refused before any observation.
+    let mut gone = |_: &ProcessIdentity| ProcessObservation::Gone;
+    let mut duplicated = document.clone();
+    duplicated
+        .generations
+        .push(entry(active, GenerationRole::Retired));
+    assert_eq!(duplicated.claim_owners(&mut gone), None);
+    let future = RegistryDocument {
+        schema: "usagi-generation-registry-v9".to_owned(),
+        ..document.clone()
+    };
+    assert_eq!(future.claim_owners(&mut gone), None);
 }

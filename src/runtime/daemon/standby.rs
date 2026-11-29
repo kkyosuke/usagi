@@ -40,7 +40,7 @@ pub(super) fn claim_owners(
     generation: usagi_core::domain::id::DaemonGeneration,
 ) -> Option<usagi_daemon::usecase::resources::allocator::ClaimOwners> {
     let owners = match read_registry_document(data_dir).ok()? {
-        Some(document) => document.claim_owners(&mut observe_generation_process),
+        Some(document) => document.claim_owners(&mut observe_generation_process)?,
         None => usagi_daemon::usecase::resources::allocator::ClaimOwners::new(),
     };
     Some(owners.with(

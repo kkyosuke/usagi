@@ -2972,7 +2972,7 @@ owner generation の状態は `generations.json` から次のように読む。�
 | `retired` で、記録された exact process を OS が不在と観測した | 解放可 | process が無ければ launch を完了させる主体が無い |
 | `retired` だが、process の不在を証明できない | 保持 | 生存、PID 再利用、観測不能のいずれも不在の証明にならない |
 | `standby` / `active` / `draining` | 保持 | 稼働中で、launch の途中かもしれない |
-| registry を読めない | 保持 | unknown な registry は何も証明しない |
+| registry を読めない（未知の schema、同じ generation の重複を含む） | 保持 | unknown な registry は何も証明しない |
 
 **「説明されない」だけでは leak の証明にならない**。claim は L1 で shard entry より先に durable になるため
 （[launch の書き込み順序](#launch-の書き込み順序)）、稼働中の owner にも「shard entry の無い claim」が
@@ -2986,11 +2986,16 @@ commit 1 回分の幅で存在する。とくに rollover 中の draining predec
 `retired` entry は次の first activation まで registry に残るので、rollover だけを繰り返す daemon でも、
 process が消えた `retired` generation の claim はこの条件で回収される。
 
-shard entry は spawn より先に durable になる（L2 が L3 に先行する）ため、説明されない claim の下で child が
-spawn されたことはない。owner が行動できず、outcome が ambiguous でもなければ、その claim を解放しても
-生存 child に対する二重 spawn は起きない。
+説明されない claim が生じる経路は 2 つである。launch が L1〜L2 で止まった claim は、shard entry が spawn より先に
+durable になる（L2 が L3 に先行する）ため、child が spawn されたことがない。もう 1 つは、owner が自分の record から
+外した resource の entry が shard から消えた claim で、coordinator は child の terminate/reap を終えた resource
+だけを record から外す。どちらの経路でも、owner がもう行動できず outcome が ambiguous でもなければ、claim を
+解放しても生存 child に対する二重 spawn は起きない。
 
-registry を読めなかった場合、この回収は **何も解放しない**（fail closed）。hydrate する自 generation の claim も
+registry を読めなかった場合、この回収は **何も解放しない**（fail closed）。retained shard を 1 つでも読めない場合も
+同じである。読めない shard が説明する claim を「説明されない」と読み違えないよう、daemon は hydrate 自体を失敗させ、
+`usagi clean` は incomplete inventory として警告し claim を 1 つも候補にしない。daemon の外から読む `usagi clean` は
+`generations.json` が存在しない場合も registry を読めないものとして扱う。hydrate する自 generation の claim も
 対象外で、outbox を経由して exactly-once に解放する契約を維持する。回収件数は startup log に残す。
 
 `usagi clean` は dry-run で解放対象を owner の状態（registry に載っていない／`retired` で process が消えた）とともに

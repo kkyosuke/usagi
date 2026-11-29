@@ -476,13 +476,25 @@ impl RegistryDocument {
     /// finishing a launch. Only a retired entry whose exact recorded process the
     /// OS reports absent is settled. `observe` is asked about retired entries
     /// only — every other role keeps its claims whatever the answer.
+    ///
+    /// `None` is a document that proves nothing: one whose schema this build
+    /// does not know, or one that lists a generation twice. Its callers read it
+    /// straight from disk without [`Self::validate`], and a release must never
+    /// rest on a document this build may be misreading.
     #[must_use]
     pub fn claim_owners(
         &self,
         observe: &mut dyn FnMut(&ProcessIdentity) -> ProcessObservation,
-    ) -> ClaimOwners {
+    ) -> Option<ClaimOwners> {
+        if self.schema != REGISTRY_SCHEMA {
+            return None;
+        }
         let mut owners = ClaimOwners::new();
+        let mut seen = BTreeSet::new();
         for entry in &self.generations {
+            if !seen.insert(entry.generation) {
+                return None;
+            }
             let standing = if entry.role != GenerationRole::Retired {
                 ClaimOwnerStanding::Registered
             } else if observe(&entry.process) == ProcessObservation::Gone {
@@ -492,7 +504,7 @@ impl RegistryDocument {
             };
             owners = owners.with(entry.generation, standing);
         }
-        owners
+        Some(owners)
     }
 
     /// Admit a private standby for an exact expected artifact.

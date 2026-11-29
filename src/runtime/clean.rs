@@ -27,6 +27,7 @@ use usagi_daemon::infrastructure::resource_store::AllocatorFile;
 use usagi_daemon::infrastructure::unix_transport::ensure_private_dir;
 use usagi_daemon::usecase::authority::registry::RegistryDocument;
 use usagi_daemon::usecase::generation::{GenerationRole, ProcessIdentity, ProcessObservation};
+use usagi_daemon::usecase::resources::CasDocument;
 use usagi_daemon::usecase::resources::allocator::{
     AllocatorDocument, CapacityPolicy, ResourceAllocator,
 };
@@ -119,11 +120,9 @@ fn report_kept_claims(out: &mut dyn Write, kept: &[KeptCapacityClaim]) -> io::Re
     if kept.is_empty() {
         return Ok(());
     }
-    writeln!(
-        out,
-        "clean: {} capacity claim(s) kept (never released by `usagi clean`)",
-        kept.len()
-    )?;
+    let count = kept.len();
+    let header = format!("clean: {count} capacity claim(s) kept (never released by `usagi clean`)");
+    writeln!(out, "{header}")?;
     for claim in kept {
         writeln!(out, "  {}", describe_kept(claim))?;
     }
@@ -243,9 +242,15 @@ fn discover() -> io::Result<Discovery> {
             }
         }
     }
+    let (claims, unreadable_shards) = discover_capacity_claims(&daemon_dir);
+    if let Some(error) = unreadable_shards {
+        warnings.push(format!(
+            "{error}; no capacity claim can be proved leaked without every owner shard"
+        ));
+    }
     Ok(Discovery {
         inventory: CleanInventory {
-            claims: discover_capacity_claims(&daemon_dir),
+            claims,
             processes: discover_processes(&daemon_dir),
             registered,
             daemon_data,
@@ -398,36 +403,98 @@ fn apply_selected_resource(
 
 /// Read the shared allocator, every owner shard, and the generation registry,
 /// and describe each capacity claim that still holds a slot.
+///
+/// The second value is set when the owner shards could not be read in full, in
+/// which case no claim is offered for release ([`read_claim_evidence`]).
 #[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=leaked_capacity_claims_are_classified_from_the_three_documents
-fn discover_capacity_claims(daemon_dir: &Path) -> Vec<ObservedCapacityClaim> {
+fn discover_capacity_claims(daemon_dir: &Path) -> (Vec<ObservedCapacityClaim>, Option<String>) {
     let Some(allocator) = read_json::<AllocatorDocument>(&daemon_dir.join("allocations.json"))
     else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    let shards = read_shards(daemon_dir);
-    let registry = read_json::<RegistryDocument>(&daemon_dir.join("generations.json"));
-    classify_capacity_claims(
+    let evidence = read_claim_evidence(daemon_dir);
+    let claims = classify_capacity_claims(
         &allocator,
-        &shards,
-        registry.as_ref(),
+        &evidence.shards,
+        evidence.registry.as_ref(),
         &mut observe_generation_process,
-    )
+    );
+    (claims, evidence.unreadable_shards)
 }
 
-/// Every owner shard this data home retains. A missing directory is a daemon
-/// that never launched anything, and an unreadable document is skipped: the
-/// claims it would have backed then read as unbacked, which the registry and
-/// outcome conditions still have to agree with before anything is released.
-fn read_shards(daemon_dir: &Path) -> Vec<ShardDocument> {
-    let mut shards = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(daemon_dir.join("shards")) {
-        for entry in entries.flatten() {
-            if let Some(shard) = read_json::<ShardDocument>(&entry.path()) {
-                shards.push(shard);
-            }
-        }
+/// The two documents a claim is judged against besides the allocator.
+struct ClaimEvidence {
+    shards: Vec<ShardDocument>,
+    registry: Option<RegistryDocument>,
+    /// Why the owner shards could not be read in full, when they could not.
+    unreadable_shards: Option<String>,
+}
+
+/// Read the owner shards and the generation registry as one piece of evidence.
+///
+/// A shard that cannot be read hides which claims it backs, and a backed claim
+/// may have a live child. The daemon's own hydrate refuses to start on such a
+/// shard; this reader has to be just as closed, so it then withholds the
+/// registry as well: with no readable registry the shared condition keeps every
+/// claim, which is the only safe answer when one of the three documents is
+/// missing from the picture.
+fn read_claim_evidence(daemon_dir: &Path) -> ClaimEvidence {
+    match read_shards(daemon_dir) {
+        Ok(shards) => ClaimEvidence {
+            shards,
+            registry: read_json::<RegistryDocument>(&daemon_dir.join("generations.json")),
+            unreadable_shards: None,
+        },
+        Err(error) => ClaimEvidence {
+            shards: Vec::new(),
+            registry: None,
+            unreadable_shards: Some(error.to_string()),
+        },
     }
-    shards
+}
+
+/// Every owner shard this data home retains, or an error when any one of them
+/// cannot be read as a shard this build understands.
+///
+/// A missing directory is a daemon that never launched anything, and a shard
+/// that disappears between the listing and the read was collected, which only
+/// happens once its claims are released. Anything else — an unreadable node, a
+/// document that does not parse, an unknown schema, broken invariants — fails
+/// the whole read, exactly as the owner's hydrate does. Shards are written
+/// temp+rename under names that do not end in `.json`, so a concurrent write is
+/// never seen half done.
+fn read_shards(daemon_dir: &Path) -> io::Result<Vec<ShardDocument>> {
+    let entries = match std::fs::read_dir(daemon_dir.join("shards")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut shards = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(unreadable_shard(&path, &error)),
+        };
+        let shard = serde_json::from_str::<ShardDocument>(&contents)
+            .map_err(|error| unreadable_shard(&path, &error))?;
+        shard
+            .validate()
+            .map_err(|error| unreadable_shard(&path, &error))?;
+        shards.push(shard);
+    }
+    Ok(shards)
+}
+
+fn unreadable_shard(path: &Path, error: &dyn std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("owner shard {} could not be read: {error}", path.display()),
+    )
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=leaked_capacity_claims_are_classified_from_the_three_documents
@@ -449,7 +516,7 @@ fn classify_capacity_claims(
     registry: Option<&RegistryDocument>,
     observe: &mut dyn FnMut(&ProcessIdentity) -> ProcessObservation,
 ) -> Vec<ObservedCapacityClaim> {
-    let owners = registry.map(|document| document.claim_owners(observe));
+    let owners = registry.and_then(|document| document.claim_owners(observe));
     assess_claims(allocator, shards, owners.as_ref())
         .into_iter()
         .map(|claim| ObservedCapacityClaim {
@@ -490,7 +557,7 @@ fn recheck_release(
     resource_id: &str,
     owner: &str,
 ) -> ReleaseCheck {
-    let owners = registry.map(|document| document.claim_owners(observe));
+    let owners = registry.and_then(|document| document.claim_owners(observe));
     let planned = assess_claims(allocator, shards, owners.as_ref())
         .into_iter()
         .find(|claim| {
@@ -518,12 +585,11 @@ fn release_capacity_claim(resource_id: &str, owner: &str) -> io::Result<()> {
     );
     let (check, _) = allocator
         .update(|document| {
-            let shards = read_shards(&daemon_dir);
-            let registry = read_json::<RegistryDocument>(&daemon_dir.join("generations.json"));
+            let evidence = read_claim_evidence(&daemon_dir);
             let check = recheck_release(
                 document,
-                &shards,
-                registry.as_ref(),
+                &evidence.shards,
+                evidence.registry.as_ref(),
                 &mut observe_generation_process,
                 resource_id,
                 owner,
@@ -1441,6 +1507,14 @@ not a process line
             }
         }
 
+        /// An observer that reports every process gone. It is one named
+        /// function, not a closure per call site, because several cases below
+        /// must never consult the process table at all — and a closure that is
+        /// never called is an uncovered function.
+        fn gone(_: &ProcessIdentity) -> ProcessObservation {
+            ProcessObservation::Gone
+        }
+
         fn disposition(
             observed: &[ObservedCapacityClaim],
             resource: &TerminalRef,
@@ -1458,7 +1532,7 @@ not a process line
                 &world.allocator,
                 &world.shards,
                 Some(&world.registry),
-                &mut |_| ProcessObservation::Gone,
+                &mut gone,
             );
             assert_eq!(
                 disposition(&observed, &world.leaked),
@@ -1510,10 +1584,7 @@ not a process line
 
             // An unreadable registry proves nothing about any owner, so nothing
             // is swept and the process table is never consulted.
-            let blind =
-                classify_capacity_claims(&world.allocator, &world.shards, None, &mut |_| {
-                    ProcessObservation::Gone
-                });
+            let blind = classify_capacity_claims(&world.allocator, &world.shards, None, &mut gone);
             assert!(
                 blind
                     .iter()
@@ -1524,26 +1595,127 @@ not a process line
                     .iter()
                     .all(|claim| claim.facts.release_reason().is_none())
             );
+
+            // A registry written under a schema this build does not know is
+            // just as unreadable.
+            let future = RegistryDocument {
+                schema: "usagi-generation-registry-v9".to_owned(),
+                ..world.registry.clone()
+            };
+            let misread =
+                classify_capacity_claims(&world.allocator, &world.shards, Some(&future), &mut gone);
+            assert_eq!(misread, blind);
         }
 
+        /// A shard that cannot be read hides which claims it backs. Skipping it
+        /// would turn a backed claim — whose child may be alive — into a release
+        /// candidate, so one unreadable shard fails the whole read, as it fails
+        /// the daemon's own hydrate.
         #[test]
-        fn shards_are_read_from_the_data_home_and_unreadable_ones_are_skipped() {
+        fn shards_are_read_strictly_from_the_data_home() {
+            use super::super::read_shards;
+
             let home = tempfile::tempdir().unwrap();
-            assert_eq!(super::super::read_shards(home.path()), Vec::new());
+            assert_eq!(read_shards(home.path()).unwrap(), Vec::new());
 
             let shards = home.path().join("shards");
             std::fs::create_dir(&shards).unwrap();
             let owner = DaemonGeneration::new();
-            std::fs::write(
-                shards.join("owner.json"),
-                serde_json::to_string(&ShardDocument::empty(owner)).unwrap(),
-            )
-            .unwrap();
-            std::fs::write(shards.join("torn.json"), "{ not json").unwrap();
-
-            let read = super::super::read_shards(home.path());
+            let valid = serde_json::to_string(&ShardDocument::empty(owner)).unwrap();
+            std::fs::write(shards.join("owner.json"), &valid).unwrap();
+            // Lock nodes and in-flight temp files are not shards, and a shard
+            // collected between the listing and the read is simply gone.
+            std::fs::write(shards.join("owner.lock"), "").unwrap();
+            std::fs::write(shards.join(".owner.json.tmp.1"), "{ half").unwrap();
+            std::os::unix::fs::symlink(shards.join("absent"), shards.join("collected.json"))
+                .unwrap();
+            let read = read_shards(home.path()).unwrap();
             assert_eq!(read.len(), 1);
             assert_eq!(read[0].owner, owner);
+
+            let refused = |name: &str, contents: &str| {
+                let path = shards.join(name);
+                std::fs::write(&path, contents).unwrap();
+                let error = read_shards(home.path()).unwrap_err().to_string();
+                std::fs::remove_file(&path).unwrap();
+                assert!(error.contains(name), "{error}");
+            };
+            refused("torn.json", "{ not json");
+            refused(
+                "future.json",
+                &valid.replace("usagi-owner-shard-v1", "usagi-owner-shard-v9"),
+            );
+            // A node that is not a readable file at all.
+            std::fs::create_dir(shards.join("node.json")).unwrap();
+            assert!(read_shards(home.path()).is_err());
+            std::fs::remove_dir(shards.join("node.json")).unwrap();
+            // A shard directory that cannot be listed.
+            let blocked = tempfile::tempdir().unwrap();
+            std::fs::write(blocked.path().join("shards"), "").unwrap();
+            assert!(read_shards(blocked.path()).is_err());
+        }
+
+        /// With an unreadable shard the registry is withheld too, so the shared
+        /// condition keeps every claim instead of reading the hidden ones as
+        /// unbacked.
+        #[test]
+        fn an_unreadable_shard_withholds_all_claim_evidence() {
+            use super::super::read_claim_evidence;
+
+            let world = documents();
+            let home = tempfile::tempdir().unwrap();
+            let shards = home.path().join("shards");
+            std::fs::create_dir(&shards).unwrap();
+            std::fs::write(
+                shards.join("owner.json"),
+                serde_json::to_string(&world.shards[0]).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                home.path().join("generations.json"),
+                serde_json::to_string(&world.registry).unwrap(),
+            )
+            .unwrap();
+
+            let evidence = read_claim_evidence(home.path());
+            assert_eq!(evidence.shards, world.shards);
+            assert_eq!(evidence.registry.as_ref(), Some(&world.registry));
+            assert_eq!(evidence.unreadable_shards, None);
+            assert_eq!(
+                recheck_release(
+                    &world.allocator,
+                    &evidence.shards,
+                    evidence.registry.as_ref(),
+                    &mut gone,
+                    &world.leaked.terminal_id.as_str(),
+                    &world.unlisted.as_str(),
+                ),
+                ReleaseCheck::Release(world.leaked.clone())
+            );
+
+            // The shard that backs `world.backed` stops parsing.
+            std::fs::write(shards.join("owner.json"), "{ not json").unwrap();
+            let evidence = read_claim_evidence(home.path());
+            assert!(
+                evidence
+                    .unreadable_shards
+                    .as_deref()
+                    .is_some_and(|error| error.contains("owner.json"))
+            );
+            assert_eq!(evidence.registry, None);
+            for resource in [&world.backed, &world.leaked] {
+                assert_eq!(
+                    recheck_release(
+                        &world.allocator,
+                        &evidence.shards,
+                        evidence.registry.as_ref(),
+                        &mut gone,
+                        &resource.terminal_id.as_str(),
+                        &world.unlisted.as_str(),
+                    ),
+                    ReleaseCheck::NoLongerProvable
+                );
+            }
         }
 
         #[test]
@@ -1613,7 +1785,7 @@ not a process line
                     &world.allocator,
                     &world.shards,
                     None,
-                    &mut |_| ProcessObservation::Gone,
+                    &mut gone,
                     &world.leaked.terminal_id.as_str(),
                     &world.unlisted.as_str(),
                 ),

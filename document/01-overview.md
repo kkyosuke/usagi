@@ -51,7 +51,7 @@ shell を同じ pane model で起動できる。画面、キー操作、設定 U
 | `usagi config` | Global Config TUI を開く |
 | `usagi doctor [--fix]` | 必要ツール、settings、既存 daemon を診断し、daemon / Agent lifecycle 以外の修復可能項目だけを修復する |
 | `usagi daemon restart [--restart-agents] [--force]` | daemon を入れ替える。`--restart-agents` は実行中の Agent も中断して同じ会話から作業を続行する。再開条件は [daemon の Agent 更新](05-daemon.md#daemon-restart-による-agent-integration-更新) を参照する |
-| `usagi clean [--dry-run\|--apply [--force]]` | 孤立 workspace data、worktree、branch、process を照合する。既定は dry-run |
+| `usagi clean [--dry-run\|--apply [--force]]` | 孤立 workspace data、worktree、branch、process、capacity claim を照合する。既定は dry-run |
 | `usagi update [-v] [--restart-agents]` | 最新 release、または `-v` で選択した release へ更新する（[利用手順](12-installation.md#更新)） |
 | `usagi completion <shell>` | shell 補完スクリプトを標準出力へ生成する（[設定例](12-installation.md#shell-補完)） |
 | `usagi version` / `usagi --version` | 配布 version を表示する |
@@ -68,6 +68,8 @@ CLI の `usagi clean` はカレントディレクトリに限らず、data home 
 Git resource の workspace fence を取得できる場合は CLI が直接削除し、稼働中 daemon が保持している場合は
 その daemon へ選択済みの resource だけを依頼する。daemon の停止やロックの無視は行わない。
 接続先が対象を限定する cleanup に対応していなければ、読み取り確認の段階で拒否して daemon の更新・再起動を案内する。
+どの generation にも説明されない capacity claim も候補にする。解放条件は
+[5. daemon](05-daemon.md#説明されない-claim-の回収) が正本である。
 
 workspace root が Git repository でない mirror 構成では、配下の nested repository ごとに worktree 登録と
 `usagi/<name>` branch を照合し、候補の行に repository の path を表示する。対象 repository の決め方は
