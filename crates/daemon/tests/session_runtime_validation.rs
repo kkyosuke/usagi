@@ -16,7 +16,7 @@ fn invalid_base_ref_is_rejected_before_a_worktree_effect() {
         &fixture.path().join("data/daemon"),
         DaemonGeneration::new(),
         SystemGit,
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .expect("session runtime");
     let operation_id = OperationId::new().as_str();

@@ -47,7 +47,7 @@ impl Fixture {
         init_repository(&repository);
         let container = workspace.join(".usagi/sessions");
         let session = container.join("lp");
-        SystemSessionWorktreeIo
+        SystemSessionWorktreeIo::unreported()
             .build_session_tree(&SystemGit, &workspace, &session, "usagi/lp", None)
             .unwrap();
         // Joining an empty path would leave a trailing separator in the name.
@@ -84,7 +84,7 @@ impl Fixture {
             force,
             ..self.teardown.clone()
         };
-        WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo).tear_down(&teardown)
+        WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported()).tear_down(&teardown)
     }
 
     /// The session is gone and the owning repository kept nothing of it.
