@@ -292,13 +292,15 @@ impl<R, S, P, Q> GenericTerminalRuntime<R, S, P, Q> {
             .map_err(map_error)
     }
 
-    /// Closes every generic terminal that stayed idle for at least `threshold`.
+    /// Runs one cleanup pass: finishes the closes that could not be saved, and
+    /// with a `threshold` closes a generic terminal that stayed idle for at
+    /// least that long.
     ///
     /// The selection rules are the coordinator's
     /// ([`GenericTerminalCoordinator::close_idle_terminals`]).
     pub fn close_idle_terminals(
         &mut self,
-        threshold: std::time::Duration,
+        threshold: Option<std::time::Duration>,
     ) -> super::generic_terminal::IdleTerminalCloseReport
     where
         S: TerminalStore,
@@ -968,7 +970,7 @@ mod tests {
         // its prompt may still have a background job.
         for foreground in [None, Some(true)] {
             runtime.pty.shell_is_foreground = foreground;
-            let report = runtime.close_idle_terminals(std::time::Duration::ZERO);
+            let report = runtime.close_idle_terminals(Some(std::time::Duration::ZERO));
             assert_eq!(
                 report,
                 super::super::generic_terminal::IdleTerminalCloseReport::default()
@@ -977,7 +979,7 @@ mod tests {
         }
 
         runtime.pty.shell_is_alone = Some(true);
-        let report = runtime.close_idle_terminals(std::time::Duration::ZERO);
+        let report = runtime.close_idle_terminals(Some(std::time::Duration::ZERO));
         assert_eq!(report.deferred, 0);
         assert_eq!(report.closed.len(), 1);
         assert_eq!(report.closed[0].terminal, terminal);

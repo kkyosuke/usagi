@@ -241,9 +241,14 @@ pub struct GenericTerminalCoordinator {
     idle_ms: BTreeMap<String, u64>,
     /// Wall-clock time of the last idle pass, or of this owner's creation.
     last_idle_pass_ms: u64,
-    /// Terminals an idle pass terminated and reaped, but whose close could not
-    /// be saved. Their records are terminal and wait for a pass that can save.
-    unsaved_idle_closes: BTreeSet<String>,
+    /// Terminals a close terminated and reaped, but did not forget: the save
+    /// that publishes their terminal state failed, or another terminal of the
+    /// same close could not be reaped. Their records are `Reclaimed` and wait
+    /// for [`Self::finish_unsaved_closes`], whichever close they came from.
+    unsaved_closes: BTreeSet<String>,
+    /// A close forgot its records in memory, but the save that removes them
+    /// from the store failed.
+    unsaved_forget: bool,
 }
 impl GenericTerminalCoordinator {
     #[must_use]
@@ -271,7 +276,8 @@ impl GenericTerminalCoordinator {
             last_idle_pass_ms: retention.now_ms(),
             retention,
             idle_ms: BTreeMap::new(),
-            unsaved_idle_closes: BTreeSet::new(),
+            unsaved_closes: BTreeSet::new(),
+            unsaved_forget: false,
         }
     }
     pub fn from_snapshot(
@@ -335,7 +341,8 @@ impl GenericTerminalCoordinator {
             last_idle_pass_ms: retention.now_ms(),
             retention,
             idle_ms: BTreeMap::new(),
-            unsaved_idle_closes: BTreeSet::new(),
+            unsaved_closes: BTreeSet::new(),
+            unsaved_forget: false,
         })
     }
     pub fn launch(
@@ -842,6 +849,11 @@ impl GenericTerminalCoordinator {
             let retained = self.record_mut(&record.terminal)?;
             retained.state = TerminalRuntimeState::Reclaimed;
             retained.process = None;
+            // The child is gone, so nothing but a later save can finish this
+            // close. The cleanup pass retries it if this call does not get
+            // that far.
+            self.unsaved_closes
+                .insert(record.terminal.terminal_id.as_str());
         }
         if terminate_failed {
             self.persist(store)?;
@@ -863,17 +875,27 @@ impl GenericTerminalCoordinator {
             self.persist(store)?;
         }
         for record in &targets {
-            self.records.remove(&record.terminal.terminal_id.as_str());
+            let key = record.terminal.terminal_id.as_str();
+            self.records.remove(&key);
+            // Forgotten here, so the retry has nothing left to finish for it.
+            // A generation that runs no cleanup pass would otherwise keep one
+            // key per closed terminal.
+            self.unsaved_closes.remove(&key);
             self.terminals.forget(&record.terminal);
             self.retention.forget(&record.terminal);
         }
+        self.unsaved_forget = true;
         self.persist(store)?;
+        self.unsaved_forget = false;
         Ok(targets.len())
     }
 
-    /// Runs one idle pass: counts the idle time of every running generic
-    /// terminal, and closes at most one that stayed idle for at least
-    /// `threshold`, through the same path a session close takes.
+    /// Runs one cleanup pass. It first retries the save of every close that
+    /// could not be saved ([`Self::finish_unsaved_closes`]). With a `threshold`
+    /// it then counts the idle time of every running generic terminal, and
+    /// closes at most one that stayed idle for at least `threshold`, through
+    /// the same path a session close takes. Without one, the automatic close is
+    /// disabled: the pass counts nothing and closes nothing.
     ///
     /// A shell cannot be resumed, so the selection is deliberately narrow. A
     /// terminal is closed only when all of these hold:
@@ -902,13 +924,16 @@ impl GenericTerminalCoordinator {
     /// record is forgotten.
     pub fn close_idle_terminals(
         &mut self,
-        threshold: Duration,
+        threshold: Option<Duration>,
         store: &mut dyn TerminalStore,
         spawner: &mut dyn GenericPtySpawner,
     ) -> IdleTerminalCloseReport {
-        let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
         let mut report = IdleTerminalCloseReport::default();
-        self.finish_unsaved_idle_closes(store, spawner);
+        self.finish_unsaved_closes(store, spawner);
+        let Some(threshold) = threshold else {
+            return report;
+        };
+        let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
         for (terminal, idle_ms) in self.count_idle_time() {
             if idle_ms < threshold_ms {
                 continue;
@@ -922,19 +947,17 @@ impl GenericTerminalCoordinator {
             // The record decides the outcome, not the store result. A child that
             // could not be reaped keeps a record that still requires
             // termination. A reaped child whose close could not be saved keeps
-            // a terminal record, or none: that shell is closed and must not be
-            // reported as a terminal that is still running.
+            // a terminal record, which the following passes save and forget,
+            // or none: that shell is closed and must not be reported as a
+            // terminal that is still running.
             let _ = self.close_matching(|record| record.terminal == terminal, store, spawner);
-            let key = terminal.terminal_id.as_str();
-            match self.records.get(&key).map(|record| record.state) {
-                Some(state) if state.requires_termination() => {
-                    report.deferred += 1;
-                    continue;
-                }
-                Some(_) => {
-                    self.unsaved_idle_closes.insert(key);
-                }
-                None => {}
+            let state = self
+                .records
+                .get(&terminal.terminal_id.as_str())
+                .map(|record| record.state);
+            if state.is_some_and(TerminalRuntimeState::requires_termination) {
+                report.deferred += 1;
+                continue;
             }
             report.closed.push(IdleTerminalClose {
                 terminal,
@@ -945,28 +968,42 @@ impl GenericTerminalCoordinator {
         report
     }
 
-    /// Retries the save of every close an earlier idle pass could not save.
+    /// Finishes every close that reaped its child but could not be saved,
+    /// whether it came from a session close, a workspace close, or an idle
+    /// pass.
     ///
     /// The child of such a terminal is already reaped, so this signals nothing
-    /// and waits for nothing: the close path only publishes the terminal state
-    /// and forgets the record.
-    fn finish_unsaved_idle_closes(
+    /// and waits for nothing: it only publishes the `Reclaimed` state, forgets
+    /// the record, and saves again. Only a record that is still `Reclaimed` is
+    /// finished. One that is gone was forgotten by another close, and one that
+    /// left that state needs its owner's attention again, so both are dropped
+    /// from the retry instead of being forgotten by it.
+    fn finish_unsaved_closes(
         &mut self,
         store: &mut dyn TerminalStore,
         spawner: &mut dyn GenericPtySpawner,
     ) {
-        for key in std::mem::take(&mut self.unsaved_idle_closes) {
+        for key in std::mem::take(&mut self.unsaved_closes) {
+            let state = self.records.get(&key).map(|record| record.state);
+            if state != Some(TerminalRuntimeState::Reclaimed) {
+                continue;
+            }
             let _ = self.close_matching(
                 |record| {
                     record.terminal.terminal_id.as_str() == key
-                        && !record.state.requires_termination()
+                        && record.state == TerminalRuntimeState::Reclaimed
                 },
                 store,
                 spawner,
             );
             if self.records.contains_key(&key) {
-                self.unsaved_idle_closes.insert(key);
+                self.unsaved_closes.insert(key);
             }
+        }
+        // The records are already gone from memory; only the store still
+        // lists them.
+        if self.unsaved_forget && self.persist(store).is_ok() {
+            self.unsaved_forget = false;
         }
     }
 

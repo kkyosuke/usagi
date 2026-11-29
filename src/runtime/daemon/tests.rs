@@ -5237,19 +5237,26 @@ fn the_idle_close_pass_follows_its_own_global_threshold_and_logs_each_close() {
         Some(Vec::new())
     );
 
-    // Disabling the Terminal threshold leaves the Agent one alone, and stops
-    // the pass before it reaches the owner.
+    // Disabling the Terminal threshold leaves the Agent one alone. The pass
+    // still reaches the owner, which finishes closes it could not save, and
+    // closes nothing new.
     Storage::new(&data)
         .save_settings(&Settings {
             terminal_idle_close_hours: TerminalIdleCloseHours::new(0).unwrap(),
             ..Settings::default()
         })
         .unwrap();
-    assert_eq!(workers::close_idle_terminals(&data, &terminal), None);
+    assert_eq!(
+        workers::close_idle_terminals(&data, &terminal),
+        Some(Vec::new())
+    );
 
     // A document that cannot be read may hide a disabled threshold.
     std::fs::write(data.join("settings.json"), b"{").unwrap();
-    assert_eq!(workers::close_idle_terminals(&data, &terminal), None);
+    assert_eq!(
+        workers::close_idle_terminals(&data, &terminal),
+        Some(Vec::new())
+    );
 
     assert_eq!(
         workers::idle_close_report(24, &IdleTerminalCloseReport::default()),
@@ -9415,7 +9422,7 @@ fn the_idle_pass_closes_a_real_shell_at_its_prompt_but_not_one_with_a_background
     let threshold = Duration::from_hours(1);
     let mut pass = |runtime: &mut GenericTerminalRuntime<_, _, _, _>| {
         now.fetch_add(600_000, Ordering::SeqCst);
-        let report = runtime.close_idle_terminals(threshold);
+        let report = runtime.close_idle_terminals(Some(threshold));
         assert_eq!(report.deferred, 0);
         report
             .closed
