@@ -498,6 +498,39 @@ fn a_geometry_beyond_the_screen_bounds_is_clamped_by_the_authority() {
 }
 
 #[test]
+fn releasing_history_returns_scrollback_and_keeps_the_visible_grid() {
+    let terminal = reference();
+    let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)
+        .with_screen_cell_budgets(usize::MAX, usize::MAX);
+    registry
+        .register(terminal.clone(), Geometry { cols: 4, rows: 2 })
+        .unwrap();
+    registry
+        .append_output(&terminal, b"a\r\nb\r\nc\r\nd\r\nlast".to_vec())
+        .unwrap();
+    let grid = 4 * 2;
+    let before = registry.retained_screen_cells();
+    assert!(before > grid);
+
+    let released = registry.release_history(&terminal);
+    assert_eq!(counted(released), before - grid);
+    assert_eq!(registry.retained_screen_cells(), grid);
+    // The grid is the floor: the last screen is still there to inspect.
+    let frame = registry
+        .snapshot(&terminal)
+        .unwrap()
+        .into_frame(SnapshotWire::ScreenCheckpoint);
+    let screen = restored(&frame);
+    assert_eq!(screen.cells_with_scrollback(), screen.cells());
+    assert!(screen.cells().iter().any(|row| row.contains("last")));
+    assert_eq!(registry.release_history(&terminal), 0);
+
+    // A stale or unknown terminal releases nothing.
+    assert_eq!(registry.release_history(&reference()), 0);
+    assert_eq!(registry.retained_screen_cells(), grid);
+}
+
+#[test]
 fn visible_grids_are_refused_before_allocation_or_pty_resize() {
     let terminal = reference();
     let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)

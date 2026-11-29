@@ -352,6 +352,7 @@ mod tests {
             modal_selection_mode: crate::domain::settings::ModalSelectionMode::Prompt,
             pr_auto_open: crate::domain::settings::PrAutoOpen::Always,
             terminal_max_concurrent: crate::domain::settings::TerminalConcurrencyLimit::default(),
+            agent_idle_sleep_hours: crate::domain::settings::AgentIdleSleepHours::default(),
             default_model: crate::domain::settings::DefaultModel::Claude,
             default_branch: Some("refs/heads/main".to_owned()),
             memory_enabled: false,

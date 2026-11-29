@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use usagi_core::domain::settings::{
-    DefaultModel, EnvBindings, IconMode, ModalSelectionMode, PrAutoOpen, Settings, TeamTemplate,
-    Theme, format_env_bindings,
+    AgentIdleSleepHours, DefaultModel, EnvBindings, IconMode, ModalSelectionMode, PrAutoOpen,
+    Settings, TeamTemplate, Theme, format_env_bindings,
 };
 use usagi_core::usecase::settings::{SettingsPort, SettingsScope};
 
@@ -126,6 +126,7 @@ pub enum Field {
     Icons,
     ModalSelectionMode,
     TerminalLimit,
+    AgentIdleSleep,
     PrAutoOpen,
     Environment,
     SessionSetup,
@@ -284,7 +285,8 @@ impl Config {
                 Field::Theme => Field::Icons,
                 Field::Icons => Field::ModalSelectionMode,
                 Field::ModalSelectionMode => Field::TerminalLimit,
-                Field::TerminalLimit => Field::Environment,
+                Field::TerminalLimit => Field::AgentIdleSleep,
+                Field::AgentIdleSleep => Field::Environment,
                 Field::Environment => Field::DefaultModel,
                 Field::DefaultModel | Field::DefaultBranch | Field::SessionSetup => {
                     Field::TeamTemplate
@@ -306,6 +308,7 @@ impl Config {
                 | Field::Icons
                 | Field::ModalSelectionMode
                 | Field::TerminalLimit
+                | Field::AgentIdleSleep
                 | Field::PrAutoOpen => Field::DefaultModel,
             },
         };
@@ -326,7 +329,8 @@ impl Config {
                 Field::Icons => Field::Theme,
                 Field::ModalSelectionMode => Field::Icons,
                 Field::TerminalLimit => Field::ModalSelectionMode,
-                Field::Environment => Field::TerminalLimit,
+                Field::AgentIdleSleep => Field::TerminalLimit,
+                Field::Environment => Field::AgentIdleSleep,
                 Field::DefaultModel | Field::DefaultBranch | Field::SessionSetup => {
                     Field::Environment
                 }
@@ -347,6 +351,7 @@ impl Config {
                 | Field::Icons
                 | Field::ModalSelectionMode
                 | Field::TerminalLimit
+                | Field::AgentIdleSleep
                 | Field::PrAutoOpen => Field::Save,
             },
         };
@@ -413,6 +418,13 @@ impl Config {
     pub fn cycle_terminal_limit(&mut self, forward: bool) {
         let limit = &mut self.current_mut().draft.terminal_max_concurrent;
         *limit = limit.cycle(forward);
+        self.notice = None;
+    }
+
+    /// Cycle how long an Agent may stay idle before the daemon sleeps it.
+    pub fn cycle_agent_idle_sleep(&mut self, forward: bool) {
+        let hours = &mut self.current_mut().draft.agent_idle_sleep_hours;
+        *hours = hours.cycle(forward);
         self.notice = None;
     }
 
@@ -522,6 +534,7 @@ impl Config {
             Field::Icons => self.cycle_icon_mode(),
             Field::ModalSelectionMode => self.cycle_modal_selection_mode(),
             Field::TerminalLimit => self.cycle_terminal_limit(forward),
+            Field::AgentIdleSleep => self.cycle_agent_idle_sleep(forward),
             Field::PrAutoOpen => self.cycle_pr_auto_open(forward),
             Field::DefaultModel => self.cycle_default_model(),
             Field::DefaultBranch => self.cycle_default_branch(forward),
@@ -1074,6 +1087,14 @@ fn save_action(config: &Config) -> String {
     }
 }
 
+/// `off` for the disabled threshold, otherwise the idle hours before a sleep.
+fn agent_idle_sleep_name(hours: AgentIdleSleepHours) -> String {
+    match hours.get() {
+        0 => "off".to_owned(),
+        hours => format!("{hours}h"),
+    }
+}
+
 fn global_rows(config: &Config) -> Vec<String> {
     let mut lines = vec![
         section_heading("Global"),
@@ -1101,6 +1122,13 @@ fn global_rows(config: &Config) -> Vec<String> {
             config.field() == Field::TerminalLimit,
             config.settings().terminal_max_concurrent
                 != config.current().saved.terminal_max_concurrent,
+        ),
+        select::render(
+            "Agent idle sleep",
+            &agent_idle_sleep_name(config.settings().agent_idle_sleep_hours),
+            config.field() == Field::AgentIdleSleep,
+            config.settings().agent_idle_sleep_hours
+                != config.current().saved.agent_idle_sleep_hours,
         ),
     ];
     lines.push(environment_row(config));
@@ -2275,6 +2303,45 @@ mod tests {
             !render(24, 80, &workspace)
                 .join("\n")
                 .contains("Terminal PTYs")
+        );
+    }
+
+    #[test]
+    fn agent_idle_sleep_cycles_through_off_and_is_saved_only_by_global_config() {
+        let mut port = FakeSettingsPort::default();
+        let mut config = Config::load(&mut port);
+        move_to_field(&mut config, Field::AgentIdleSleep);
+        assert_eq!(config.settings().agent_idle_sleep_hours.get(), 24);
+        assert!(
+            render(24, 80, &config)
+                .join("\n")
+                .contains("Agent idle sleep")
+        );
+        assert_eq!(
+            super::agent_idle_sleep_name(config.settings().agent_idle_sleep_hours),
+            "24h"
+        );
+
+        assert!(config.cycle_selected(true));
+        assert_eq!(config.settings().agent_idle_sleep_hours.get(), 48);
+        for _ in 0..5 {
+            assert!(config.cycle_selected(false));
+        }
+        assert_eq!(
+            super::agent_idle_sleep_name(config.settings().agent_idle_sleep_hours),
+            "off"
+        );
+        move_to_field(&mut config, Field::Save);
+        assert!(config.begin_save());
+        assert!(config.commit_save(&mut port));
+        assert_eq!(port.global.agent_idle_sleep_hours.get(), 0);
+
+        let workspace =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        assert!(
+            !render(24, 80, &workspace)
+                .join("\n")
+                .contains("Agent idle sleep")
         );
     }
 

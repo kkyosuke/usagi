@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -439,6 +440,12 @@ pub struct AgentRuntime {
     /// Like the caller credentials, it is in-memory only: a phase report refines
     /// a live runtime's projection and must fail closed across daemon restart.
     reported_phases: BTreeMap<AgentRuntimeId, AgentPhase>,
+    /// When this daemon last observed activity on a runtime: a phase report, a
+    /// client attach, terminal input, or a delivered prompt. It is the idle
+    /// clock of the automatic sleep and, like the phases, in-memory only. A
+    /// runtime the idle pass meets without an entry starts counting at that
+    /// pass, so an unknown history is never read as a long idle time.
+    last_activity_ms: BTreeMap<AgentRuntimeId, u64>,
 }
 
 /// A daemon-restart stop that failed, including the exact subset already
@@ -751,6 +758,7 @@ impl AgentRuntime {
             operation_bounds: AgentOperationBounds::default(),
             mcp_callers: BTreeMap::new(),
             reported_phases: BTreeMap::new(),
+            last_activity_ms: BTreeMap::new(),
         }
     }
 
@@ -840,6 +848,7 @@ impl AgentRuntime {
             // daemon restart.
             mcp_callers: BTreeMap::new(),
             reported_phases: BTreeMap::new(),
+            last_activity_ms: BTreeMap::new(),
         })
     }
 
@@ -1266,6 +1275,49 @@ impl AgentRuntime {
         self.reported_phases
             .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
         Ok(slept)
+    }
+
+    /// Sleeps every Agent that stayed idle for at least `threshold`.
+    ///
+    /// Idle means the runtime is live, its own last report is `ready` or
+    /// `ended`, no activity was observed since, and an exact resume source
+    /// exists. Selection is per runtime: a busy peer in the same session keeps
+    /// running, and an Agent that cannot be resumed is never stopped.
+    pub fn sleep_idle_agents(&mut self, threshold: Duration) -> Result<usize, ProtocolError> {
+        let now = self.coordinator.retention().now_ms();
+        let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
+        let reported = &self.reported_phases;
+        self.last_activity_ms
+            .retain(|runtime, _| reported.contains_key(runtime));
+        let records = self.coordinator.records().collect::<Vec<_>>();
+        let mut idle = BTreeSet::new();
+        for record in &records {
+            let runtime = record.runtime.agent_runtime_id;
+            if record.state != super::runtime::RuntimeState::Running
+                || !matches!(
+                    self.reported_phases.get(&runtime),
+                    Some(AgentPhase::Ready | AgentPhase::Ended)
+                )
+            {
+                continue;
+            }
+            let since = *self.last_activity_ms.entry(runtime).or_insert(now);
+            if now.saturating_sub(since) >= threshold_ms
+                && self.resume_source_availability(record, &records).0
+            {
+                idle.insert(runtime.as_str());
+            }
+        }
+        if idle.is_empty() {
+            return Ok(0);
+        }
+        self.sleep_runtime_ids(&idle)
+    }
+
+    /// Restarts the idle clock of a runtime this daemon is tracking.
+    pub(super) fn note_activity(&mut self, runtime: AgentRuntimeId) {
+        let now = self.coordinator.retention().now_ms();
+        self.last_activity_ms.insert(runtime, now);
     }
 
     /// Resolves an authenticated MCP child to its owning managed session.

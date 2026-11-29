@@ -1381,6 +1381,10 @@ impl RuntimeCoordinator {
             let retained = self.records.get_mut(&key).expect("selected runtime exists");
             retained.state = RuntimeState::Sleeping;
             retained.process = None;
+            // Nothing can extend or attach to a slept screen, so its history
+            // goes back to the shared screen budget; the visible grid stays
+            // for inspection until the record itself is collected.
+            self.terminals.release_history(&record.runtime.terminal);
             if let Some(provider) = &mut retained.provider_resume {
                 provider.last_known_status = ProviderResumeStatus::Interrupted;
                 provider.last_known_phase = Some(ProviderResumePhase::Interrupted);
@@ -1389,6 +1393,13 @@ impl RuntimeCoordinator {
         }
         self.persist(store)?;
         Ok(slept)
+    }
+
+    /// Screen cells this owner's terminals hold, for tests of what a
+    /// transition hands back to the screen budget.
+    #[cfg(test)]
+    pub(crate) fn retained_screen_cells(&self) -> u64 {
+        self.terminals.retained_screen_cells()
     }
 
     /// The aggregate retention authority this owner shares with the generic
