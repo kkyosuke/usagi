@@ -177,10 +177,12 @@ impl<P: ClaudeProvisioner> AgentAdapter for ClaudeAdapter<P> {
 /// `Notification` hook の matcher。利用者の応答を待っている notification type だけを選ぶ。
 ///
 /// Claude Code は matcher を notification type に対する `|` 区切りの完全一致として評価する。
-/// 権限確認（`permission_prompt`）と MCP elicitation（`elicitation_dialog` /
+/// 権限確認（`permission_prompt` / `worker_permission_prompt`）、background の agent が入力を
+/// 待つ通知（`agent_needs_input`）、MCP elicitation（`elicitation_dialog` /
 /// `elicitation_url_dialog`）だけが `waiting` を意味し、それ以外の type は phase を変えない。
-pub const WAITING_NOTIFICATION_MATCHER: &str =
-    "permission_prompt|elicitation_dialog|elicitation_url_dialog";
+/// 応答待ちの type を取りこぼすと、待たされている Agent が turn を終えた Agent と同じに見え、
+/// 自動 sleep の対象になる。迷う type は含める側へ倒す。
+pub const WAITING_NOTIFICATION_MATCHER: &str = "permission_prompt|worker_permission_prompt|agent_needs_input|elicitation_dialog|elicitation_url_dialog";
 
 /// Claude Code の `--settings` に渡す hook 配線 JSON を組む。
 ///
@@ -638,7 +640,9 @@ mod tests {
         // `ended` が `waiting` で上書きされ、idle な Agent が自動 sleep の対象から外れ続ける。
         assert_eq!(
             settings["hooks"]["Notification"][0]["matcher"],
-            serde_json::json!("permission_prompt|elicitation_dialog|elicitation_url_dialog")
+            serde_json::json!(
+                "permission_prompt|worker_permission_prompt|agent_needs_input|elicitation_dialog|elicitation_url_dialog"
+            )
         );
         assert_eq!(
             settings["hooks"]["Notification"].as_array().unwrap().len(),

@@ -2223,8 +2223,8 @@ process identity で報告元 runtime に束縛される。Claude の command ho
 Claude の `PermissionRequest` / `Notification` と Codex の `PostToolUse` は `waiting` を報告する。Codex は
 `approval_policy = "never"` で起動するため `PermissionRequest` を配線しない。
 
-Claude の `Notification` は、利用者の応答を待つ notification type（`permission_prompt` / `elicitation_dialog` /
-`elicitation_url_dialog`）だけを matcher で選んで配線する。応答完了から約 60 秒後に届く `idle_prompt` や
+Claude の `Notification` は、利用者の応答を待つ notification type（`permission_prompt` / `worker_permission_prompt` /
+`agent_needs_input` / `elicitation_dialog` / `elicitation_url_dialog`）だけを matcher で選んで配線する。応答完了から約 60 秒後に届く `idle_prompt` や
 `auth_success` などの type は phase を変えないため、turn を終えた Agent は `ended` のまま残る。配線は Agent の
 起動引数で渡すので、matcher は起動または再開のたびに適用され、起動済みの Agent は起動時の配線を使い続ける。
 
@@ -2299,10 +2299,10 @@ sleep へ移した件数は daemon の日次 log に 1 行で残す。terminate 
 
 sleep は Agent の process を止めるため、その Agent が起動して動かし続けている process（dev server、長い build など）も
 利用者の操作なしに一緒に終了する。Agent が turn を終えると報告 phase は `ended` になり、以後の活動がなければ
-background の process が動いていても idle として数えるためである。daemon は Agent process へ `SIGHUP` を送り、
-猶予内に終了しなければ `SIGKILL` したうえで PTY を閉じる。process group 全体へは signal を送らないので、Agent が
-別の session へ切り離した process や `SIGHUP` を無視する process は残ることがある。長時間動かす process を Agent に
-任せる場合は、しきい値を延ばすか `0` で自動 sleep を無効にする。
+background の process が動いていても idle として数えるためである。daemon が止めるのは Agent process だけで、
+process group 全体へは signal を送らないので、Agent が別の session へ切り離した process や hangup を無視する
+process は残ることがある。長時間動かす process を Agent に任せる場合は、しきい値を延ばすか `0` で自動 sleep を
+無効にする。
 
 どの経路の sleep も、その terminal の scrollback を screen budget へ返す。sleeping の runtime は attach できず出力も
 増えないためである。可視 grid は record が回収されるまで保持するので、最後の画面は inspect できる。sleep 前の
