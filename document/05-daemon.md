@@ -1449,7 +1449,7 @@ tick の長さに依存しない。
 | session teardown | 1 s | finalization に失敗している間だけ teardown を再試行する間隔。受理は即座に worker を起こす（[session teardown worker](#session-teardown-worker)） |
 | decision maintenance | 250 ms | 期限切れの decision が `Pending` として読める残り時間 |
 | retention GC | 30 s | idle 時に age budget と最小可視 TTL を反映するまでの遅れ（[final retention と aggregate GC](#final-retention-と-aggregate-gc)） |
-| orphan cleanup | 1 s | 依頼された [session 成果物の回収](#session-成果物の自動回収)を始めるまでの遅れ。orphan resource の再棚卸しと [idle Agent の自動 sleep](#idle-agent-の自動-sleep) は同じ worker が 5 分ごとに間引いて実行する |
+| orphan cleanup | 1 s | 依頼された [session 成果物の回収](#session-成果物の自動回収)を始めるまでの遅れ。orphan resource の再棚卸し、[idle Agent の自動 sleep](#idle-agent-の自動-sleep)、[idle Terminal の自動 close](#idle-terminal-の自動-close) は同じ worker が 5 分ごとに間引いて実行する |
 
 IPC accept は tick を持たない。listener の readiness descriptor と、shutdown 要求を写した descriptor を
 `poll(2)` で同時に待つため、接続が来るまで wakeup は発生しない。lifecycle owner も同じく park し、
@@ -1746,6 +1746,48 @@ generic shell terminal は root IPC server が全 connection で共有する own
 generic terminal coordinator、trusted `login-shell` profile resolver、durable terminal store、実 PTY adapter
 を一つの ownership loop に保持する。PTY reader は output journal へ drain され、connection close は runtime
 に通知して当該 connection の subscription だけを外し、profile resolution や replacement spawn を行わない。
+
+### idle Terminal の自動 close
+
+active daemon は、長時間使われていない generic shell terminal を自動的に閉じる。本節がその条件と設定の正本である。
+閉じ忘れた shell は child process と [capacity pool](#capacity-pool) の slot、[terminal screen](#terminal-ownership) を
+保持し続けるうえ、live runtime として数えられる間は workspace の retire と
+[更新後の daemon 同期](02-architecture.md#入口面-cli-のコマンド-dispatch)を保留させ続けるためである。
+
+shell は Agent と違って再開できないため、対象は保守的に選ぶ。次のすべてを満たす terminal だけを閉じる。
+
+| 条件 | 内容 |
+|---|---|
+| live | durable state が `running` |
+| 経過時間 | 最後の活動からしきい値以上が経過している |
+| 誰も見ていない | どの client も attach していない |
+| foreground job が無い | PTY の foreground process group が shell 自身である |
+
+活動として数えるのは起動、client の attach、terminal へ書き込んだ入力、terminal が出した出力である。いずれも idle の
+起点を現在時刻へ戻す。出力は誰も attach していなくても数えるため、表示を続ける job は閉じない。TUI は表示中の pane
+だけを attach するので、attach 中の terminal は「画面に開いている」ものとして閉じず、開いている間は周期処理のたびに
+起点を進める。したがって pane を離れてからしきい値が経過するまでは閉じない。起点は in-memory で、daemon restart で
+失効する。起点を知らない terminal は、周期処理が最初に観測した時刻から数える。経過時間は wall clock で測り、時計が
+戻った場合は経過 0 として扱う。
+
+foreground job の有無は、daemon が PTY master へ `tcgetpgrp` を行い、起動した shell の process ID と比べて判定する。
+editor、`ssh`、pager、長い build のように shell が terminal を渡している間は、出力が無くても閉じない。foreground
+process group を観測できない場合も job があるものとして扱い、閉じない。shell の prompt に戻っていれば、`&` で
+background に回した process が残っていても閉じる対象になる。出力しない background process を長時間動かす場合は、
+しきい値を延ばすか `0` で自動 close を無効にする。
+
+しきい値は Global Config の `Terminal idle close`（保存 field `terminal_idle_close_hours`）で、既定は 24 時間である。
+[idle Agent の自動 sleep](#idle-agent-の自動-sleep) のしきい値とは独立しており、片方だけを無効にできる。Config は
+`off` / 1 / 6 / 12 / 24 / 48 / 72 / 168 時間を選択でき、field を直接編集する場合は 0〜720 を受け付ける。`0` は自動 close を
+無効にする。daemon は idle Agent の自動 sleep と同じ 5 分ごとの周期処理でこの値を読み直すため、変更は daemon を
+再起動せず次の周期から反映される。settings を読めない間は 1 件も閉じない。draining generation はこの処理を実行しない。
+
+効果は [session teardown](#session-teardown-worker) が session の generic terminal を閉じるときと同一で、terminal ごとに
+行う。child を terminate して reap し、record、PTY slot、screen と journal、retention の予約を破棄する。exited tombstone は
+残さないため、閉じた terminal は inventory から消え、TUI の tab も次の inventory 観測で消える。scrollback と実行中だった
+shell の状態は復元できない。閉じた terminal は live runtime に数えられなくなる。閉じた terminal ごとに workspace、
+session、terminal ID、idle だった時間、しきい値を daemon の日次 log に 1 行で残す。terminate / reap に失敗した terminal は
+`running` のまま残して次の周期に再試行し、他の terminal の close は妨げない。失敗した件数は同じ log に残す。
 
 ## terminal launch environment
 
@@ -3005,7 +3047,7 @@ process の不在を証明できないために解放しない claim は、候�
 claim の解放を拒否する。
 
 active daemon は 5 分ごとに保持中 workspace の orphan Git resource を再棚卸しし、merged branch と clean
-worktree だけを自動回収する。同じ周期で [idle Agent の自動 sleep](#idle-agent-の自動-sleep) も実行する。draining generation はこの effect を実行しない。dirty worktree、未マージ branch、
+worktree だけを自動回収する。同じ周期で [idle Agent の自動 sleep](#idle-agent-の自動-sleep) と [idle Terminal の自動 close](#idle-terminal-の自動-close) も実行する。draining generation はこの effect を実行しない。dirty worktree、未マージ branch、
 failed Agent reservation など force を要する候補は自動回収せず、`usagi clean --apply --force` の明示を必要とする。
 
 ### orphan Git resource の棚卸し

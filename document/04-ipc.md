@@ -792,6 +792,9 @@ generic terminal の request vocabulary は `terminal` kind の `launch`、`inve
 `resume`、`resync`、`input`、`resize`、`detach` である。launch は stable profile ID、
 `WorkspaceId` / optional `SessionId` / `WorktreeId` の scope、geometry だけを送る。command、argv、
 working directory、environment、secret は wire field ではなく、daemon が trusted profile から解決する。
+generic terminal を閉じる request は無い。shell の終了は exit として観測され、daemon が自発的に行う
+[idle Terminal の自動 close](05-daemon.md#idle-terminal-の自動-close) は request を持たない。閉じられた terminal は
+inventory から消え、その `TerminalRef` への後続 request は `stale_target` になる。
 
 attach は additive optional field として自分の viewport を載せる。terminal を共有する window の要求は
 attachment と同じ寿命を持つため、attach 自体が要求を宣言し、daemon は最小値を再計算してから同じ排他区間で
