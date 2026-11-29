@@ -687,6 +687,49 @@ fn a_larger_grid_reclaims_history_from_the_other_screens() {
 }
 
 #[test]
+fn a_grid_no_terminal_can_take_reclaims_nothing() {
+    // The request is refused or ignored either way, so trimming the other
+    // screens for it would only lose their history.
+    let grid = Geometry { cols: 4, rows: 4 };
+    let wider = Geometry { cols: 8, rows: 4 };
+    let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)
+        .with_screen_cell_budgets(usize::MAX, 96);
+    let busy = reference();
+    let pane = reference();
+    registry.register(busy.clone(), grid).unwrap();
+    registry.register(pane.clone(), grid).unwrap();
+    registry.append_output(&busy, numbered_lines(40)).unwrap();
+    registry.exited(&pane, 0).unwrap();
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 80);
+
+    let mut writer = Writer::default();
+    assert_eq!(
+        registry
+            .resize(&pane, wider, None, &mut writer)
+            .unwrap_err(),
+        RegistryError::Exited
+    );
+    let attached = registry
+        .attach_for_client(
+            &pane,
+            ConnectionId::new(),
+            ClientId::new(),
+            Some(wider),
+            &mut writer,
+        )
+        .unwrap();
+    assert_eq!(attached.snapshot.geometry, grid);
+    assert_eq!(
+        registry
+            .resize(&reference(), wider, None, &mut writer)
+            .unwrap_err(),
+        RegistryError::StaleTarget
+    );
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 80);
+    assert_eq!(writer.resized, [] as [Geometry; 0]);
+}
+
+#[test]
 fn a_screen_nobody_is_attached_to_pays_before_one_in_view() {
     let grid = Geometry { cols: 4, rows: 4 };
     let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)

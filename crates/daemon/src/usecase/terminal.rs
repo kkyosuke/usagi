@@ -1501,7 +1501,14 @@ impl TerminalRegistry {
     /// group the largest pays first. No visible grid is touched, so a screen
     /// stays drawable.
     fn make_room_for_grid(&mut self, geometry: Geometry, resized: Option<&TerminalRef>) {
-        let resized = resized.and_then(|reference| self.entry(reference).ok());
+        // A terminal that cannot take the grid — a stale reference, or one whose
+        // process exited — is about to be refused or left as it is, so nobody
+        // else's history is spent on it.
+        let resized = match resized.map(|reference| self.entry(reference)) {
+            Some(Ok(entry)) if entry.exited.is_none() => Some(entry),
+            Some(_) => return,
+            None => None,
+        };
         let own_cells = resized.map_or(0, |entry| entry.screen_cells);
         let own_key = resized.map(|entry| key(&entry.reference));
         let budgets = self.screen_budgets();
