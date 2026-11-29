@@ -2527,6 +2527,9 @@ fi
   printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/initialized"}}'
   printf '%s\n' '{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"user_decision_request","arguments":{request_args}}}}}'
   printf '%s\n' '{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"user_decision_list","arguments":{{}}}}}}'
+  IFS= read -r notice || exit 1
+  printf 'decision-notice:%s\n' "$notice" >> "$USAGI_MCP_FIXTURE_LOG"
+  printf '%s\n' '{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"user_decision_list","arguments":{{}}}}}}'
 }} | env -i PATH="$PATH" USAGI_HOME="$USAGI_HOME" USAGI_RUNTIME_MODE="$USAGI_RUNTIME_MODE" USAGI_WORKSPACE_ROOT="$USAGI_WORKSPACE_ROOT" "{executable_placeholder}" mcp >> "$USAGI_MCP_FIXTURE_LOG" 2>&1
 "#,
         ),
@@ -2695,8 +2698,11 @@ fi
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let output = fs::read_to_string(mcp.fixture_log()).unwrap_or_default();
-        if output.contains("\"id\":2")
+        if output.contains("decision-notice:usagi: 質問への回答が届きました")
+            && output.contains("\"id\":2")
             && output.contains("\"id\":3")
+            && output.contains("\"id\":4")
+            && output.contains("\\\"status\\\":\\\"resolved\\\"")
             && output.contains("\\\"status\\\":\\\"pending\\\"")
             && !output.contains("OwnershipUnknown")
         {
@@ -2704,7 +2710,7 @@ fi
         }
         assert!(
             Instant::now() < deadline,
-            "decision fixture did not complete both calls:\n{output}"
+            "decision fixture did not observe the submitted chat instruction and resolved answer:\n{output}"
         );
         thread::sleep(Duration::from_millis(50));
     }

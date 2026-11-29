@@ -444,15 +444,15 @@ pub(super) fn reconcile_removed_session_agents(
     Ok(closed)
 }
 
-/// Keeps decision deadlines progressing even when no subsequent MCP/TUI
-/// request arrives. Every action is idempotent, so a daemon restart simply
-/// resumes from the JSON store.
+/// Expires questions and delivers reminders for durable, unacknowledged answers.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_user_decision_round_trip_reaches_the_original_caller
 pub(super) fn start_decision_maintenance(
     decisions: Arc<UserDecisionStore>,
+    agent: SharedAgentRuntime,
+    gate: AdmissionGate,
     shutdown: Arc<ShutdownRequest>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    spawn_decision_maintenance(decisions, shutdown, DECISION_MAINTENANCE_TICK)
+    spawn_decision_maintenance(decisions, agent, gate, shutdown, DECISION_MAINTENANCE_TICK)
 }
 
 /// The loop, with the tick injected so a test can drive it without waiting out
@@ -460,6 +460,8 @@ pub(super) fn start_decision_maintenance(
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_user_decision_round_trip_reaches_the_original_caller
 pub(super) fn spawn_decision_maintenance(
     decisions: Arc<UserDecisionStore>,
+    agent: SharedAgentRuntime,
+    gate: AdmissionGate,
     shutdown: Arc<ShutdownRequest>,
     tick: Duration,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
@@ -468,8 +470,21 @@ pub(super) fn spawn_decision_maintenance(
         .spawn(move || {
             let worker_health =
                 shutdown.monitor_background_worker(BackgroundWorker::DecisionMaintenance);
+            let mut notified = BTreeMap::new();
             while !shutdown.is_requested() {
-                let _ = decisions.expire_due(chrono::Utc::now());
+                if let Some(_lease) = super::active_cleanup_lease(&gate)
+                    && let Ok(unread) = decisions.maintain(chrono::Utc::now())
+                {
+                    if unread.is_empty() {
+                        notified.clear();
+                    } else if let Ok(mut runtime) = agent.owner.try_lock() {
+                        runtime.notify_decision_answers(
+                            &unread,
+                            &mut notified,
+                            std::time::Instant::now(),
+                        );
+                    }
+                }
                 if shutdown.wait_for_tick(tick) {
                     break;
                 }
