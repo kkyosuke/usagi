@@ -716,9 +716,11 @@ slot を解放する。generic Terminal Launch は producer `OperationId` を wi
 [5. daemon](05-daemon.md#owner-generation-runtime-shard-と-global-resource-allocator) を正本とする。
 
 `GenericPtySpawner` port は spawn と exact terminate / reap に加えて、PTY の foreground process group が shell 自身か
-どうかを答える。`GenericTerminalCoordinator` は in-memory の最終活動時刻、attachment、この観測から
+どうかと、その PTY を制御端末とする process が shell だけかどうかを答える。`GenericTerminalCoordinator` は周期処理ごとに
+数える in-memory の idle 時間、attachment、この 2 つの観測から
 [idle Terminal の自動 close](05-daemon.md#idle-terminal-の自動-close) の対象を選び、session teardown と同じ close 経路で
-閉じる。`tcgetpgrp` を行うのは `infrastructure::pty` だけで、観測できない adapter は「不明」を返して close 対象から外れる。
+閉じる。`tcgetpgrp` と `ps` の実行を行うのは `infrastructure::pty` だけで、観測できない adapter は「不明」を返して
+close 対象から外れる。
 
 ### Agent orchestration の fence
 

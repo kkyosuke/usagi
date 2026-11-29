@@ -314,6 +314,24 @@ impl PtyTerminal {
         Some(u32::try_from(foreground).ok() == Some(shell))
     }
 
+    /// Whether the spawned child is the only process attached to its PTY.
+    ///
+    /// A shell that put a job in the background, or whose job was suspended, is
+    /// its PTY's foreground process group again, so
+    /// [`Self::shell_is_foreground`] cannot see that job. Every such process
+    /// keeps the PTY as its controlling terminal, and closing the shell hangs
+    /// them all up. `None` means the processes could not be listed, or the
+    /// listing does not name the child, which callers must not read as alone.
+    ///
+    /// A process that replaced the shell through `exec` keeps the child's
+    /// process id and is not told apart from the shell.
+    #[must_use]
+    pub fn shell_is_alone(&self) -> Option<bool> {
+        let tty = self.master.tty_name()?;
+        let shell = self.process_id()?;
+        only_process(&processes_on_tty(PS_PROGRAMS, &tty)?, shell)
+    }
+
     /// Applies a terminal size change to the daemon-owned master.
     ///
     /// # Errors
@@ -399,6 +417,53 @@ impl PtyWriter for PtyTerminal {
             .map_err(|_| PtyWriteError { applied_prefix: 0 })?
             .write_all(bytes)
     }
+}
+
+/// Where `ps(1)` lives on the supported platforms, in lookup order. The
+/// daemon names it by absolute path instead of trusting its `PATH`.
+const PS_PROGRAMS: &[&str] = &["/bin/ps", "/usr/bin/ps"];
+
+/// Lists the process ids whose controlling terminal is `tty`, one per line, by
+/// asking the first of `programs` that exists.
+///
+/// `ps -t` is the one interface macOS and Linux share for this question; the
+/// native ones (`proc_listpids`, `/proc/<pid>/stat`) differ per platform.
+/// `None` means no program exists, it could not run, or it reported a failure
+/// (for example because no process is attached to `tty` any more).
+fn processes_on_tty(programs: &[&str], tty: &Path) -> Option<String> {
+    let program = programs
+        .iter()
+        .find(|program| Path::new(program).is_file())?;
+    // Both implementations accept the name relative to `/dev` (`ttys003`,
+    // `pts/3`).
+    let name = tty.strip_prefix("/dev").unwrap_or(tty);
+    let output = std::process::Command::new(program)
+        .args(["-o", "pid=", "-t"])
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whether `shell` is the only process id in a [`processes_on_tty`] listing.
+///
+/// `None` means the listing cannot be trusted: a line is not a process id, or
+/// the shell itself is missing from it.
+fn only_process(listing: &str, shell: u32) -> Option<bool> {
+    let processes = listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    processes
+        .contains(&shell)
+        .then(|| processes.iter().all(|process| *process == shell))
 }
 
 /// How often [`wait_for_exit`] re-checks a child whose output already ended.
@@ -496,9 +561,9 @@ fn io_error_with_context(context: &str, error: impl std::fmt::Display) -> std::i
 #[cfg(test)]
 mod tests {
     use super::{
-        PollReadiness, PtyTerminal, Readiness, ReadinessReader, ReapOutcome, StallBoundedWriter,
-        fcntl_outcome, poll_exit_within, poll_outcome, reap_in_background, set_nonblocking,
-        wait_for_exit,
+        PS_PROGRAMS, PollReadiness, PtyTerminal, Readiness, ReadinessReader, ReapOutcome,
+        StallBoundedWriter, fcntl_outcome, only_process, poll_exit_within, poll_outcome,
+        processes_on_tty, reap_in_background, set_nonblocking, wait_for_exit,
     };
     use crate::usecase::terminal::{Geometry, InputAck, InputRequest, PtyWriter, TerminalRegistry};
     use std::collections::VecDeque;
@@ -1240,6 +1305,82 @@ mod tests {
         assert_eq!(terminal.shell_is_foreground(), Some(false));
 
         assert_eq!(finish_after_one_line(&mut terminal, reader), 0);
+    }
+
+    #[test]
+    fn a_shell_waiting_for_input_is_the_only_process_on_its_pty() {
+        let mut terminal = PtyTerminal::spawn_with(
+            "/bin/sh",
+            &["-c".to_owned(), "read line".to_owned()],
+            &[],
+            std::path::Path::new("/"),
+            Geometry { cols: 80, rows: 24 },
+        )
+        .unwrap();
+        let reader = terminal.reader().unwrap();
+
+        assert_eq!(terminal.shell_is_alone(), Some(true));
+
+        assert_eq!(finish_after_one_line(&mut terminal, reader), 0);
+    }
+
+    #[test]
+    fn a_background_job_shares_the_pty_with_a_shell_that_is_back_in_the_foreground() {
+        // Without job control the job stays in the shell's process group, so
+        // the foreground group cannot tell this shell from one at its prompt.
+        // The shell ends its job before it exits, so nothing outlives the test.
+        let mut terminal = PtyTerminal::spawn_with(
+            "/bin/sh",
+            &[
+                "-c".to_owned(),
+                "/bin/sleep 300 & echo ready; read line; kill $!; wait".to_owned(),
+            ],
+            &[],
+            std::path::Path::new("/"),
+            Geometry { cols: 80, rows: 24 },
+        )
+        .unwrap();
+        let mut reader = terminal.reader().unwrap();
+        let mut output = Vec::new();
+        let mut buffer = [0; 256];
+        while !String::from_utf8_lossy(&output).contains("ready") {
+            let read = reader.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "output ended before the job started");
+            output.extend_from_slice(&buffer[..read]);
+        }
+
+        assert_eq!(terminal.shell_is_foreground(), Some(true));
+        assert_eq!(terminal.shell_is_alone(), Some(false));
+
+        assert_eq!(finish_after_one_line(&mut terminal, reader), 0);
+    }
+
+    #[test]
+    fn a_process_listing_names_the_shell_alone_or_is_not_trusted() {
+        assert_eq!(only_process("  4242\n", 4242), Some(true));
+        assert_eq!(only_process("4242\n\n", 4242), Some(true));
+        assert_eq!(only_process(" 4242\n 4300\n", 4242), Some(false));
+        assert_eq!(only_process("4300\n4242\n", 4242), Some(false));
+        // The shell is missing, or a line is not a process id.
+        assert_eq!(only_process("4300\n", 4242), None);
+        assert_eq!(only_process("", 4242), None);
+        assert_eq!(only_process("4242 sh\n", 4242), None);
+        assert_eq!(only_process("4242\n-1\n", 4242), None);
+    }
+
+    #[test]
+    fn processes_cannot_be_listed_without_ps_or_for_a_terminal_nobody_is_attached_to() {
+        let missing = std::path::Path::new("/dev/usagi-no-such-terminal");
+        assert_eq!(processes_on_tty(&[], missing), None);
+        assert_eq!(
+            processes_on_tty(&["/usagi-no-such-directory/ps"], missing),
+            None
+        );
+        assert_eq!(processes_on_tty(PS_PROGRAMS, missing), None);
+        assert_eq!(
+            processes_on_tty(PS_PROGRAMS, std::path::Path::new("usagi-no-such-terminal")),
+            None
+        );
     }
 
     #[test]

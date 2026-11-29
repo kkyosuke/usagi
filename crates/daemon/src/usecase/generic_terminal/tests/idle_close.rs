@@ -7,8 +7,14 @@ use std::sync::{
 };
 use usagi_core::domain::{clock::WallClock, id::ConnectionId, terminal_retention::RetentionBudget};
 
-const HOUR_MS: i64 = 3_600_000;
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY: Duration = Duration::from_hours(24);
+/// Minutes between two passes of [`Fixture::steps`], shorter than
+/// [`IDLE_PASS_MAX_STEP`] as the daemon's own cadence is.
+const STEP_MINUTES: i64 = 10;
+/// Passes that count one threshold of idle time.
+const DAY_STEPS: usize = 144;
 
 struct FakeClock(Arc<AtomicI64>);
 
@@ -18,12 +24,15 @@ impl WallClock for FakeClock {
     }
 }
 
-/// A PTY whose foreground group and reap outcome each test scripts per terminal.
+/// A PTY whose observations and reap outcome each test scripts per terminal.
 #[derive(Default)]
 struct IdlePty {
-    /// What the PTY reports for a terminal; absent means the shell is at its
-    /// prompt.
+    /// What the PTY reports as its foreground; absent means the shell is at
+    /// its prompt.
     foreground: BTreeMap<String, Option<bool>>,
+    /// What the PTY reports about other processes; absent means the shell is
+    /// alone.
+    alone: BTreeMap<String, Option<bool>>,
     unreapable: BTreeSet<String>,
     reaped: Vec<TerminalRef>,
 }
@@ -48,6 +57,13 @@ impl GenericPtySpawner for IdlePty {
 
     fn shell_is_foreground(&mut self, terminal: &TerminalRef) -> Option<bool> {
         self.foreground
+            .get(&terminal.terminal_id.as_str())
+            .copied()
+            .unwrap_or(Some(true))
+    }
+
+    fn shell_is_alone(&mut self, terminal: &TerminalRef) -> Option<bool> {
+        self.alone
             .get(&terminal.terminal_id.as_str())
             .copied()
             .unwrap_or(Some(true))
@@ -80,8 +96,8 @@ impl Fixture {
         }
     }
 
-    fn advance_hours(&self, hours: i64) {
-        self.now.fetch_add(hours * HOUR_MS, Ordering::SeqCst);
+    fn advance_minutes(&self, minutes: i64) {
+        self.now.fetch_add(minutes * MINUTE_MS, Ordering::SeqCst);
     }
 
     fn launch(&mut self) -> TerminalRef {
@@ -106,14 +122,16 @@ impl Fixture {
             .close_idle_terminals(DAY, &mut self.store, &mut self.pty)
     }
 
-    fn closed(&mut self) -> Vec<TerminalRef> {
-        let report = self.pass();
-        assert_eq!(report.deferred, 0);
-        report
-            .closed
-            .into_iter()
-            .map(|closed| closed.terminal)
-            .collect()
+    /// Runs `count` passes [`STEP_MINUTES`] apart and returns what they closed.
+    fn steps(&mut self, count: usize) -> Vec<TerminalRef> {
+        let mut closed = Vec::new();
+        for _ in 0..count {
+            self.advance_minutes(STEP_MINUTES);
+            let report = self.pass();
+            assert_eq!(report.deferred, 0);
+            closed.extend(report.closed.into_iter().map(|closed| closed.terminal));
+        }
+        closed
     }
 
     fn state(&self, terminal: &TerminalRef) -> Option<TerminalRuntimeState> {
@@ -124,6 +142,11 @@ impl Fixture {
     }
 }
 
+fn sorted(mut terminals: Vec<TerminalRef>) -> Vec<TerminalRef> {
+    terminals.sort_by_key(|terminal| terminal.terminal_id.as_str());
+    terminals
+}
+
 #[test]
 fn a_forgotten_shell_is_closed_once_the_threshold_passes_and_releases_everything() {
     let mut fixture = Fixture::new();
@@ -131,14 +154,15 @@ fn a_forgotten_shell_is_closed_once_the_threshold_passes_and_releases_everything
     assert_eq!(fixture.coordinator.occupied_slots(), 1);
     assert_ne!(fixture.coordinator.terminals.retained_screen_cells(), 0);
 
-    fixture.advance_hours(23);
+    // The first pass that meets the terminal starts counting at zero.
     assert_eq!(fixture.pass(), IdleTerminalCloseReport::default());
+    assert_eq!(fixture.steps(DAY_STEPS - 1), Vec::new());
     assert_eq!(
         fixture.state(&terminal),
         Some(TerminalRuntimeState::Running)
     );
 
-    fixture.advance_hours(1);
+    fixture.advance_minutes(STEP_MINUTES);
     let report = fixture.pass();
     assert_eq!(
         report,
@@ -168,21 +192,21 @@ fn a_forgotten_shell_is_closed_once_the_threshold_passes_and_releases_everything
         FinalLookup::Unknown
     );
     assert_eq!(fixture.store.0.last().unwrap().records, Vec::new());
-    assert_eq!(fixture.coordinator.last_activity_ms, BTreeMap::new());
 
-    // Nothing is left for a later pass to act on.
+    // Nothing is left for a later pass to act on, its idle time included.
     assert_eq!(fixture.pass(), IdleTerminalCloseReport::default());
+    assert_eq!(fixture.coordinator.idle_ms, BTreeMap::new());
 }
 
 #[test]
-fn output_input_and_an_attach_each_restart_the_idle_clock() {
+fn output_input_and_an_attach_each_restart_the_idle_time_and_a_pass_closes_one_terminal() {
     let mut fixture = Fixture::new();
     let printing = fixture.launch();
     let typed = fixture.launch();
     let opened = fixture.launch();
     let connection = ConnectionId::new();
 
-    fixture.advance_hours(30);
+    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
     fixture
         .coordinator
         .output(&printing, b"tick\r\n".to_vec())
@@ -218,16 +242,19 @@ fn output_input_and_an_attach_each_restart_the_idle_clock() {
         .detach(&opened, viewed.subscription, connection, &mut writer)
         .unwrap();
 
-    // Thirty hours have passed since launch, but each terminal was used just now.
-    assert_eq!(fixture.closed(), Vec::new());
-    fixture.advance_hours(23);
-    assert_eq!(fixture.closed(), Vec::new());
-    fixture.advance_hours(1);
-    let mut closed = fixture.closed();
-    closed.sort_by_key(|terminal| terminal.terminal_id.as_str());
-    let mut expected = vec![printing, typed, opened];
-    expected.sort_by_key(|terminal| terminal.terminal_id.as_str());
-    assert_eq!(closed, expected);
+    // Each terminal was one pass short of the threshold, and was used just now:
+    // the next pass starts all three at zero again.
+    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
+
+    // All three reach the threshold in the same pass. Closing waits for the
+    // child under the owner's lock, so each pass closes one of them.
+    let mut closed = Vec::new();
+    for _ in 0..3 {
+        let step = fixture.steps(1);
+        assert_eq!(step.len(), 1);
+        closed.extend(step);
+    }
+    assert_eq!(sorted(closed), sorted(vec![printing, typed, opened]));
 }
 
 #[test]
@@ -237,10 +264,9 @@ fn a_terminal_a_client_is_looking_at_is_never_closed_and_its_open_time_is_not_id
     let connection = ConnectionId::new();
     let attached = fixture.coordinator.attach(&terminal, connection).unwrap();
 
-    fixture.advance_hours(100);
-    assert_eq!(fixture.closed(), Vec::new());
+    assert_eq!(fixture.steps(5 * DAY_STEPS), Vec::new());
 
-    // Leaving the pane starts the clock at the last pass that saw it open.
+    // Leaving the pane starts the count at the next pass.
     fixture
         .coordinator
         .detach(
@@ -250,42 +276,60 @@ fn a_terminal_a_client_is_looking_at_is_never_closed_and_its_open_time_is_not_id
             &mut Writer::default(),
         )
         .unwrap();
-    assert_eq!(fixture.closed(), Vec::new());
-    fixture.advance_hours(23);
-    assert_eq!(fixture.closed(), Vec::new());
-    fixture.advance_hours(1);
-    assert_eq!(fixture.closed(), vec![terminal]);
+    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
+    assert_eq!(fixture.steps(1), vec![terminal]);
 }
 
 #[test]
-fn a_foreground_job_or_an_unknown_foreground_keeps_the_shell_running() {
+fn a_shell_with_a_job_or_an_unknown_observation_keeps_running_and_starts_counting_again() {
     let mut fixture = Fixture::new();
-    let busy = fixture.launch();
-    let unknown = fixture.launch();
+    let foreground_job = fixture.launch();
+    let unknown_foreground = fixture.launch();
+    let background_job = fixture.launch();
+    let unknown_processes = fixture.launch();
+    let key = |terminal: &TerminalRef| terminal.terminal_id.as_str();
     fixture
         .pty
         .foreground
-        .insert(busy.terminal_id.as_str(), Some(false));
+        .insert(key(&foreground_job), Some(false));
     fixture
         .pty
         .foreground
-        .insert(unknown.terminal_id.as_str(), None);
+        .insert(key(&unknown_foreground), None);
+    fixture.pty.alone.insert(key(&background_job), Some(false));
+    fixture.pty.alone.insert(key(&unknown_processes), None);
 
-    fixture.advance_hours(200);
-    assert_eq!(fixture.closed(), Vec::new());
+    assert_eq!(fixture.steps(10 * DAY_STEPS), Vec::new());
     assert_eq!(fixture.pty.reaped, Vec::new());
 
-    // The job ended without printing anything: the shell is at its prompt and
-    // has been silent for the whole time.
-    fixture.pty.foreground.remove(&busy.terminal_id.as_str());
-    assert_eq!(fixture.closed(), vec![busy]);
-    assert_eq!(fixture.state(&unknown), Some(TerminalRuntimeState::Running));
+    // Bring every terminal to the pass that finds it busy at the threshold.
+    fixture.coordinator.idle_ms.clear();
+    assert_eq!(fixture.steps(1 + DAY_STEPS), Vec::new());
+    assert_eq!(fixture.coordinator.idle_ms, BTreeMap::new());
+
+    // Both jobs ended without printing anything. A shell that was running
+    // something at the threshold was in use: it is not closed by the next pass
+    // but once a whole threshold has been counted again.
+    fixture.pty.foreground.remove(&key(&foreground_job));
+    fixture.pty.alone.remove(&key(&background_job));
+    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
+    let closed = [fixture.steps(1), fixture.steps(1)].concat();
+    assert_eq!(sorted(closed), sorted(vec![foreground_job, background_job]));
+    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
+    assert_eq!(
+        fixture.state(&unknown_foreground),
+        Some(TerminalRuntimeState::Running)
+    );
+    assert_eq!(
+        fixture.state(&unknown_processes),
+        Some(TerminalRuntimeState::Running)
+    );
 }
 
 #[test]
-fn an_adapter_that_cannot_observe_the_foreground_closes_nothing() {
+fn an_adapter_that_cannot_observe_the_shell_closes_nothing() {
     let mut fixture = Fixture::new();
-    // `RetiringSpawner` keeps the port's default answer.
+    // `RetiringSpawner` keeps the port's default answers.
     let mut pty = RetiringSpawner::default();
     let request = request();
     let (terminal, fence) = refs(&request);
@@ -301,12 +345,16 @@ fn an_adapter_that_cannot_observe_the_foreground_closes_nothing() {
             &mut pty,
         )
         .unwrap();
+    assert_eq!(pty.shell_is_foreground(&terminal), None);
+    assert_eq!(pty.shell_is_alone(&terminal), None);
 
-    fixture.advance_hours(200);
-    let report = fixture
-        .coordinator
-        .close_idle_terminals(DAY, &mut fixture.store, &mut pty);
-    assert_eq!(report, IdleTerminalCloseReport::default());
+    for _ in 0..3 * DAY_STEPS {
+        fixture.advance_minutes(STEP_MINUTES);
+        let report = fixture
+            .coordinator
+            .close_idle_terminals(DAY, &mut fixture.store, &mut pty);
+        assert_eq!(report, IdleTerminalCloseReport::default());
+    }
     assert_eq!(pty.0, Vec::new());
     assert_eq!(
         fixture.state(&terminal),
@@ -315,27 +363,56 @@ fn an_adapter_that_cannot_observe_the_foreground_closes_nothing() {
 }
 
 #[test]
-fn an_unknown_history_starts_counting_at_the_pass_that_first_sees_it() {
+fn time_the_daemon_was_not_observing_is_not_idle_time() {
     let mut fixture = Fixture::new();
     let terminal = fixture.launch();
-    fixture.advance_hours(200);
-    fixture.coordinator.last_activity_ms.clear();
 
-    assert_eq!(fixture.closed(), Vec::new());
-    fixture.advance_hours(23);
-    assert_eq!(fixture.closed(), Vec::new());
-    fixture.advance_hours(1);
-    assert_eq!(fixture.closed(), vec![terminal]);
+    // The owner existed for a week before the first pass (the automatic close
+    // was disabled): that pass starts at zero whatever came before.
+    fixture.advance_minutes(7 * 24 * 60);
+    assert_eq!(fixture.pass(), IdleTerminalCloseReport::default());
+
+    // The machine slept for a week, or the wall clock jumped ahead. The gap
+    // counts as one capped step, not as a week of idle time.
+    fixture.advance_minutes(7 * 24 * 60);
+    assert_eq!(fixture.pass(), IdleTerminalCloseReport::default());
+    let max_step_ms = u64::try_from(IDLE_PASS_MAX_STEP.as_millis()).unwrap();
+    assert_eq!(
+        fixture.coordinator.idle_ms.values().collect::<Vec<_>>(),
+        vec![&max_step_ms]
+    );
+
+    // A wall clock that moved backwards counts as no time.
+    fixture.advance_minutes(-5 * 60);
+    assert_eq!(fixture.pass(), IdleTerminalCloseReport::default());
+    assert_eq!(
+        fixture.coordinator.idle_ms.values().collect::<Vec<_>>(),
+        vec![&max_step_ms]
+    );
+
+    // 15 minutes are counted; 23 hours 45 minutes of observed idle time remain.
+    assert_eq!(fixture.steps(142), Vec::new());
+    fixture.advance_minutes(STEP_MINUTES);
+    let report = fixture.pass();
+    assert_eq!(
+        report.closed,
+        vec![IdleTerminalClose {
+            terminal,
+            idle: DAY + Duration::from_mins(5),
+        }]
+    );
 }
 
 #[test]
 fn a_child_that_cannot_be_reaped_stays_running_without_holding_back_the_others() {
     let mut fixture = Fixture::new();
-    let stuck = fixture.launch();
-    let idle = fixture.launch();
+    // Passes visit terminals in id order: the stuck one comes first.
+    let launched = sorted(vec![fixture.launch(), fixture.launch()]);
+    let (stuck, idle) = (launched[0].clone(), launched[1].clone());
     fixture.pty.unreapable.insert(stuck.terminal_id.as_str());
 
-    fixture.advance_hours(24);
+    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
+    fixture.advance_minutes(STEP_MINUTES);
     let report = fixture.pass();
     assert_eq!(report.deferred, 1);
     assert_eq!(
@@ -349,23 +426,27 @@ fn a_child_that_cannot_be_reaped_stays_running_without_holding_back_the_others()
     assert_eq!(fixture.state(&stuck), Some(TerminalRuntimeState::Running));
     assert_eq!(fixture.coordinator.occupied_slots(), 1);
 
-    // The next pass retries it.
+    // Every following pass retries it, without starting its count again.
+    fixture.advance_minutes(STEP_MINUTES);
+    let report = fixture.pass();
+    assert_eq!((report.deferred, report.closed.len()), (1, 0));
     fixture.pty.unreapable.clear();
-    assert_eq!(fixture.closed(), vec![stuck]);
+    assert_eq!(fixture.steps(1), vec![stuck]);
 }
 
 #[test]
-fn only_running_terminals_are_candidates_and_an_exit_drops_its_clock() {
+fn only_running_terminals_are_candidates_and_an_exit_drops_its_idle_time() {
     let mut fixture = Fixture::new();
     let exited = fixture.launch();
+    assert_eq!(fixture.steps(2), Vec::new());
+    assert_eq!(fixture.coordinator.idle_ms.len(), 1);
     fixture
         .coordinator
         .exit(&exited, 0, &mut fixture.store)
         .unwrap();
-    assert_eq!(fixture.coordinator.last_activity_ms, BTreeMap::new());
 
-    fixture.advance_hours(200);
-    assert_eq!(fixture.closed(), Vec::new());
+    assert_eq!(fixture.steps(2 * DAY_STEPS), Vec::new());
+    assert_eq!(fixture.coordinator.idle_ms, BTreeMap::new());
     assert_eq!(fixture.pty.reaped, Vec::new());
     assert_eq!(fixture.state(&exited), Some(TerminalRuntimeState::Exited));
 }
@@ -374,7 +455,8 @@ fn only_running_terminals_are_candidates_and_an_exit_drops_its_clock() {
 fn a_failed_save_after_the_close_still_reports_the_terminal_as_closed() {
     let mut fixture = Fixture::new();
     let terminal = fixture.launch();
-    fixture.advance_hours(24);
+    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
+    fixture.advance_minutes(STEP_MINUTES);
 
     let report = fixture
         .coordinator

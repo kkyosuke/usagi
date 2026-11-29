@@ -9258,6 +9258,223 @@ fn generic_pty_reports_child_exit_after_the_shell_exits() {
     assert!(!shutdown.is_requested());
 }
 
+/// A wall clock the idle-close test moves by hand.
+struct IdleCloseClock(Arc<std::sync::atomic::AtomicI64>);
+
+impl usagi_core::domain::clock::WallClock for IdleCloseClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp_millis(self.0.load(Ordering::SeqCst)).unwrap()
+    }
+}
+
+/// Types one line into a real generic terminal the way a client does, then
+/// leaves it, so the terminal is not held open by an attachment.
+fn type_into_generic_terminal<R, S, Q>(
+    runtime: &mut GenericTerminalRuntime<R, S, DaemonPty, Q>,
+    terminal: &TerminalRef,
+    line: &str,
+) where
+    GenericTerminalRuntime<R, S, DaemonPty, Q>: TerminalOwner,
+{
+    let connection = ConnectionId::new();
+    let client = ClientId::new();
+    let mut request = |action, request: TerminalRequest| {
+        request_terminal_json(
+            &mut *runtime,
+            connection,
+            client,
+            RequestId::new(),
+            action,
+            serde_json::to_value(request).unwrap(),
+            SnapshotWire::RawTail,
+        )
+        .unwrap()
+    };
+    let subscription = request(
+        TerminalAction::Attach,
+        TerminalRequest::Attach {
+            terminal: terminal.clone(),
+            geometry: None,
+        },
+    )["subscription"]
+        .as_u64()
+        .unwrap();
+    request(
+        TerminalAction::Input,
+        TerminalRequest::Input {
+            terminal: terminal.clone(),
+            subscription,
+            input_seq: 0,
+            input_operation: None,
+            bytes: line.as_bytes().to_vec(),
+        },
+    );
+    request(
+        TerminalAction::Detach,
+        TerminalRequest::Detach {
+            terminal: terminal.clone(),
+            subscription,
+        },
+    );
+}
+
+/// Drains real PTY output until `terminal` has printed `needle`.
+fn wait_for_generic_terminal_output(
+    observations: &Receiver<PtyObservation>,
+    terminal: &TerminalRef,
+    needle: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut output = String::new();
+    while !output.contains(needle) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match observations.recv_timeout(remaining) {
+            Ok(PtyObservation::Output(from, bytes)) if from == *terminal => {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            Ok(_) => {}
+            Err(error) => panic!("terminal never printed {needle:?} ({error}): {output:?}"),
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // One real-PTY scenario: two shells, one job, the passes between.
+fn the_idle_pass_closes_a_real_shell_at_its_prompt_but_not_one_with_a_background_job() {
+    let directory = tempfile::tempdir().unwrap();
+    let scope = TerminalLaunchScope {
+        workspace_id: WorkspaceId::new(),
+        session_id: Some(SessionId::new()),
+        worktree_id: WorktreeId::new(),
+    };
+    let (pty, observations) = DaemonPty::new(
+        Arc::new(TerminalPipelineMetrics::default()),
+        Arc::new(SpawnedChildren::default()),
+        Arc::new(ShutdownRequest::new()),
+    );
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000_000_000_000));
+    let mut runtime = GenericTerminalRuntime::from_snapshot_with_retention(
+        DaemonGeneration::new(),
+        TrustedLoginShell {
+            workspaces: None,
+            profile: LoginShellProfile::new(BTreeMap::new(), directory.path().to_path_buf()),
+            environment: None,
+            workspace_root: PathBuf::new(),
+        },
+        TestTerminalStore,
+        pty,
+        TestTerminalScope {
+            scope: scope.clone(),
+            working_directory: directory.path().to_path_buf(),
+        },
+        TerminalStoreSnapshot::default(),
+        usagi_daemon::usecase::terminal_retention_ipc::SharedTerminalRetention::with_budget_and_clock(
+            usagi_core::domain::terminal_retention::RetentionBudget::default(),
+            Arc::new(IdleCloseClock(Arc::clone(&now))),
+        ),
+    )
+    .unwrap();
+    let mut launch = || -> TerminalRef {
+        serde_json::from_value(
+            request_terminal_json(
+                &mut runtime,
+                ConnectionId::new(),
+                ClientId::new(),
+                RequestId::new(),
+                TerminalAction::Launch,
+                serde_json::to_value(TerminalRequest::Launch {
+                    intent: TerminalLaunchIntent {
+                        request: TerminalLaunchRequest {
+                            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+                            scope: scope.clone(),
+                        },
+                        geometry: TerminalGeometry { cols: 80, rows: 24 },
+                        launch_operation: None,
+                    },
+                })
+                .unwrap(),
+                SnapshotWire::RawTail,
+            )
+            .unwrap()["terminal"]
+                .clone(),
+        )
+        .unwrap()
+    };
+    let plain = launch();
+    let busy = launch();
+
+    // The quotes keep the terminal's echo of the typed line from matching: only
+    // the shell's own `echo`, which runs after the job was started, prints the
+    // needle.
+    type_into_generic_terminal(&mut runtime, &busy, "/bin/sleep 300 & echo bg-\"ready\"\n");
+    wait_for_generic_terminal_output(&observations, &busy, "bg-ready");
+
+    // Each pass counts ten minutes against a one-hour threshold. A pass that
+    // meets a shell still starting up finds a foreground job and starts its
+    // count again, so the wait is on the close itself, not on a pass count.
+    let threshold = Duration::from_hours(1);
+    let mut pass = |runtime: &mut GenericTerminalRuntime<_, _, _, _>| {
+        now.fetch_add(600_000, Ordering::SeqCst);
+        let report = runtime.close_idle_terminals(threshold);
+        assert_eq!(report.deferred, 0);
+        report
+            .closed
+            .into_iter()
+            .map(|closed| closed.terminal)
+            .collect::<Vec<_>>()
+    };
+    let close_within = |runtime: &mut GenericTerminalRuntime<_, _, _, _>,
+                        pass: &mut dyn FnMut(
+        &mut GenericTerminalRuntime<_, _, _, _>,
+    ) -> Vec<TerminalRef>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let closed = pass(runtime);
+            if !closed.is_empty() {
+                return closed;
+            }
+            assert!(Instant::now() < deadline, "no idle terminal was closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // The shell at its prompt is the only one closed, however many thresholds
+    // the one with the job sits through.
+    assert_eq!(close_within(&mut runtime, &mut pass), vec![plain.clone()]);
+    for _ in 0..24 {
+        assert_eq!(pass(&mut runtime), Vec::new());
+    }
+    assert_eq!(
+        runtime.retirement_blocker_count_in_workspace(busy.workspace_id),
+        1
+    );
+
+    // The job was the only thing protecting it: once the job is gone and
+    // reaped, the same shell is closed, which also ends the child. (`%1`, not
+    // `$!`: an interactive bash reads `!;` as a history event.)
+    type_into_generic_terminal(&mut runtime, &busy, "kill %1; wait; echo bg-\"gone\"\n");
+    wait_for_generic_terminal_output(&observations, &busy, "bg-gone");
+    assert_eq!(close_within(&mut runtime, &mut pass), vec![busy.clone()]);
+    assert_eq!(
+        runtime.retirement_blocker_count_in_workspace(busy.workspace_id),
+        0
+    );
+
+    // Both watchers saw their PTY end and their child reaped: the observation
+    // channel closes only when the last of them returns, so no thread and no
+    // process outlives the test.
+    drop(runtime);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match observations.recv_timeout(remaining) {
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(error) => panic!("PTY watchers did not finish: {error}"),
+        }
+    }
+}
+
 #[test]
 fn full_pty_observation_queue_backpressures_without_reordering() {
     let metrics = Arc::new(TerminalPipelineMetrics::default());

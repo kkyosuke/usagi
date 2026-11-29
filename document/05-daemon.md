@@ -1759,32 +1759,64 @@ shell は Agent と違って再開できないため、対象は保守的に選�
 | 条件 | 内容 |
 |---|---|
 | live | durable state が `running` |
-| 経過時間 | 最後の活動からしきい値以上が経過している |
+| idle 時間 | 周期処理が数えた idle 時間がしきい値以上である |
 | 誰も見ていない | どの client も attach していない |
 | foreground job が無い | PTY の foreground process group が shell 自身である |
+| 他の process が無い | その PTY を制御端末とする process が shell だけである |
 
-活動として数えるのは起動、client の attach、terminal へ書き込んだ入力、terminal が出した出力である。いずれも idle の
-起点を現在時刻へ戻す。出力は誰も attach していなくても数えるため、表示を続ける job は閉じない。TUI は表示中の pane
-だけを attach するので、attach 中の terminal は「画面に開いている」ものとして閉じず、開いている間は周期処理のたびに
-起点を進める。したがって pane を離れてからしきい値が経過するまでは閉じない。起点は in-memory で、daemon restart で
-失効する。起点を知らない terminal は、周期処理が最初に観測した時刻から数える。経過時間は wall clock で測り、時計が
-戻った場合は経過 0 として扱う。
+判定に使う観測のどれか 1 つでも得られない場合は、job があるものとして扱い、閉じない。
+
+#### idle 時間の数え方
+
+idle 時間は時刻の差ではなく、周期処理が自分で数える。周期処理は前回の周期処理からの経過を、その間に使われず
+attach もされなかった terminal の idle 時間へ加える。1 回に加える経過は 15 分を上限とする。したがって daemon が
+観測していなかった時間は idle 時間に数えない。machine の suspend、wall clock の変更、自動 close を無効にしていた期間が
+これに当たる。wall clock が戻った場合は経過 0 として扱う。
+
+| 出来事 | idle 時間 |
+|---|---|
+| terminal へ入力を書き込んだ、terminal が出力した、client が attach した | 破棄し、次の周期処理が 0 から数え直す |
+| client が attach している | 数えない。離れたあとの周期処理が 0 から数え始める |
+| しきい値に達した周期処理が job（foreground、または他の process）を観測した | 破棄し、次の周期処理が 0 から数え直す |
+| daemon restart | 失効する。新しい daemon の最初の周期処理が 0 から数え始める |
+
+出力は誰も attach していなくても数えるため、表示を続ける job は閉じない。TUI は表示中の pane だけを attach するので、
+attach 中の terminal は「画面に開いている」ものとして閉じず、pane を離れてからしきい値ぶんの idle 時間が数えられるまでは
+閉じない。同じ session の tab として一覧に出ているだけで表示していない terminal は attach していないので、対象になる。
+job を観測した terminal は使用中とみなすため、job が終わった直後には閉じず、そこからしきい値ぶんを数え直す。
+
+#### job の判定
 
 foreground job の有無は、daemon が PTY master へ `tcgetpgrp` を行い、起動した shell の process ID と比べて判定する。
 job control を持つ shell が editor、`ssh`、pager、長い build へ terminal を渡している間は、出力が無くても閉じない。
-foreground process group を観測できない場合も job があるものとして扱い、閉じない。
 
-この判定は shell 自身が foreground である場合を job と区別できない。次の場合は、入出力が無く attach もされないまま
-しきい値を超えると閉じる対象になる。
+prompt に戻った shell は foreground process group でも、background や suspend 中の job を持ちうる。そこで foreground が
+shell 自身だった terminal には、その PTY を制御端末とする process を `ps -o pid= -t <tty>`（`/bin/ps`、無ければ
+`/usr/bin/ps`）で列挙し、起動した shell の process ID だけが載っている場合に限り閉じる。次の process はいずれも
+PTY を制御端末として保持するため、残っている間は閉じない。
 
 | 場合 | 例 |
 |---|---|
-| background の process だけが残っている | `&` で回した process、`Ctrl-Z` で suspend した editor |
-| shell の process を置き換えた | shell 上で `exec <command>` を実行した |
-| shell が job control を持たない | job control の無い shell、`set +m` |
-| shell が builtin で待っている | `wait`、`read` |
+| background の process | `&` で回した dev server や watcher、`nohup` や `disown` した process |
+| suspend した job | `Ctrl-Z` で止めた editor |
+| job control を持たない shell の job | `set +m` の shell が実行中の command |
+| shell が常駐させる helper | prompt が terminal に残す常駐 process。この shell は自動では閉じない |
+
+`ps` を実行できない、失敗した、出力を解釈できない、出力に shell 自身が載っていない場合は、他の process があるものとして
+扱う。
+
+次の場合は shell と区別できない。入出力が無く attach もされないまましきい値ぶんの idle 時間が数えられると、
+閉じる対象になる。
+
+| 場合 | 例 |
+|---|---|
+| shell の process を置き換えた | shell 上で `exec <command>` を実行した。process ID が shell のまま変わらない |
+| shell が builtin だけで待っている | 子 process を持たずに `read` で入力を待つ script |
 
 こうした使い方で出力しない process を長時間動かす場合は、しきい値を延ばすか `0` で自動 close を無効にする。
+`setsid` などで terminal を手放した process は列挙に載らないが、shell を閉じても hangup されない。
+
+#### 設定と効果
 
 しきい値は Global Config の `Terminal idle close`（保存 field `terminal_idle_close_hours`）で、既定は 24 時間である。
 [idle Agent の自動 sleep](#idle-agent-の自動-sleep) のしきい値とは独立しており、片方だけを無効にできる。Config は
@@ -1794,11 +1826,12 @@ foreground process group を観測できない場合も job があるものと�
 したがって rollover 後に draining generation が保持し続ける shell は、この処理では閉じない。
 
 効果は [session teardown](#session-teardown-worker) が session の generic terminal を閉じるときと同一で、terminal ごとに
-行う。child を terminate して reap し、record、PTY slot、screen と journal、retention の予約を破棄する。exited tombstone は
+行う。close は terminal owner の排他区間で child の終了を待つため、1 回の周期処理が閉じる terminal は 1 つまでとし、
+同時に条件を満たした残りは後続の周期処理が 1 つずつ閉じる。child を terminate して reap し、record、PTY slot、screen と journal、retention の予約を破棄する。exited tombstone は
 残さないため、閉じた terminal は inventory から消え、TUI の tab も次の inventory 観測で消える。scrollback と実行中だった
 shell の状態は復元できない。閉じた terminal は live runtime に数えられなくなる。閉じた terminal ごとに workspace、
 session、terminal ID、idle だった時間、しきい値を daemon の日次 log に 1 行で残す。terminate / reap に失敗した terminal は
-`running` のまま残して次の周期に再試行し、他の terminal の close は妨げない。失敗した件数は同じ log に残す。
+`running` のまま残して次の周期に再試行し、同じ周期処理は続けて他の terminal を閉じる。失敗した件数は同じ log に残す。
 
 ## terminal launch environment
 

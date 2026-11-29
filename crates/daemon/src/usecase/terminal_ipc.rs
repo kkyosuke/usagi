@@ -817,6 +817,8 @@ mod tests {
         reap_failure: bool,
         /// What the PTY reports as its foreground process group.
         shell_is_foreground: Option<bool>,
+        /// What the PTY reports about processes other than the shell.
+        shell_is_alone: Option<bool>,
         resize_started: Option<std::sync::mpsc::SyncSender<()>>,
         resize_continue: Option<std::sync::mpsc::Receiver<()>>,
     }
@@ -850,6 +852,10 @@ mod tests {
 
         fn shell_is_foreground(&mut self, _: &TerminalRef) -> Option<bool> {
             self.shell_is_foreground
+        }
+
+        fn shell_is_alone(&mut self, _: &TerminalRef) -> Option<bool> {
+            self.shell_is_alone
         }
     }
     impl PtyWriter for Pty {
@@ -958,15 +964,19 @@ mod tests {
     fn the_idle_pass_closes_a_shell_at_its_prompt_and_leaves_a_busy_one_running() {
         let (mut runtime, terminal) = launched_runtime();
 
-        // The fake reports no foreground observation until told otherwise.
-        let report = runtime.close_idle_terminals(std::time::Duration::ZERO);
-        assert_eq!(
-            report,
-            super::super::generic_terminal::IdleTerminalCloseReport::default()
-        );
-        assert_eq!(runtime.retained_resources().len(), 1);
+        // The fake reports no observation until told otherwise, and a shell at
+        // its prompt may still have a background job.
+        for foreground in [None, Some(true)] {
+            runtime.pty.shell_is_foreground = foreground;
+            let report = runtime.close_idle_terminals(std::time::Duration::ZERO);
+            assert_eq!(
+                report,
+                super::super::generic_terminal::IdleTerminalCloseReport::default()
+            );
+            assert_eq!(runtime.retained_resources().len(), 1);
+        }
 
-        runtime.pty.shell_is_foreground = Some(true);
+        runtime.pty.shell_is_alone = Some(true);
         let report = runtime.close_idle_terminals(std::time::Duration::ZERO);
         assert_eq!(report.deferred, 0);
         assert_eq!(report.closed.len(), 1);

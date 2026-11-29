@@ -157,7 +157,28 @@ pub trait GenericPtySpawner {
     fn shell_is_foreground(&mut self, _terminal: &TerminalRef) -> Option<bool> {
         None
     }
+
+    /// Whether the shell is the only process attached to its PTY, that is, it
+    /// has no background job, no suspended job, and no other process that still
+    /// uses the terminal.
+    ///
+    /// The foreground process group alone cannot see those: a shell that put a
+    /// job in the background is back at its prompt. `None` means the adapter
+    /// cannot tell, which the idle pass reads as a process that is still there.
+    fn shell_is_alone(&mut self, _terminal: &TerminalRef) -> Option<bool> {
+        None
+    }
 }
+
+/// Longest time one idle pass adds to a terminal's idle time.
+///
+/// The idle pass counts idle time itself, by the time since the pass before
+/// it, instead of comparing wall-clock timestamps. The composition root runs it
+/// every few minutes, so a longer gap means the daemon was not observing: the
+/// machine was suspended, the wall clock was moved, or the automatic close was
+/// disabled. Such a gap is counted as this much and no more, so time nobody
+/// could have used the shell in never closes it.
+pub const IDLE_PASS_MAX_STEP: Duration = Duration::from_mins(15);
 
 /// One generic terminal the idle pass closed, and how long it had been idle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,12 +231,16 @@ pub struct GenericTerminalCoordinator {
     records: BTreeMap<String, DurableTerminalRecord>,
     terminals: TerminalRegistry,
     retention: SharedTerminalRetention,
-    /// When this daemon last observed activity on a running terminal: its
-    /// launch, a client attach, input written to it, or output it produced. It
-    /// is the idle clock of the automatic close and in-memory only. A terminal
-    /// the idle pass meets without an entry starts counting at that pass, so an
-    /// unknown history is never read as a long idle time.
-    last_activity_ms: BTreeMap<String, u64>,
+    /// How long each running terminal has been idle, as counted by the idle
+    /// passes ([`Self::close_idle_terminals`]). It is in-memory only.
+    ///
+    /// Activity — a launch, a client attach, input written to the terminal, or
+    /// output it produced — removes the entry. A pass that meets a terminal
+    /// without an entry starts it at zero, so neither an unknown history nor
+    /// the time before the activity is ever read as idle time.
+    idle_ms: BTreeMap<String, u64>,
+    /// Wall-clock time of the last idle pass, or of this owner's creation.
+    last_idle_pass_ms: u64,
 }
 impl GenericTerminalCoordinator {
     #[must_use]
@@ -240,8 +265,9 @@ impl GenericTerminalCoordinator {
             limit,
             records: BTreeMap::new(),
             terminals: TerminalRegistry::new(journal_limit, input_cache_limit),
+            last_idle_pass_ms: retention.now_ms(),
             retention,
-            last_activity_ms: BTreeMap::new(),
+            idle_ms: BTreeMap::new(),
         }
     }
     pub fn from_snapshot(
@@ -302,8 +328,9 @@ impl GenericTerminalCoordinator {
             limit,
             records,
             terminals: TerminalRegistry::new(journal_limit, input_cache_limit),
+            last_idle_pass_ms: retention.now_ms(),
             retention,
-            last_activity_ms: BTreeMap::new(),
+            idle_ms: BTreeMap::new(),
         })
     }
     pub fn launch(
@@ -419,7 +446,6 @@ impl GenericTerminalCoordinator {
                         TerminalReconcileState::PersistAfterSpawn,
                     ));
                 }
-                self.note_activity(&terminal);
                 Ok(())
             }
             Err(SpawnFailure::Definite) => {
@@ -632,7 +658,6 @@ impl GenericTerminalCoordinator {
         store: &mut dyn TerminalStore,
     ) -> Result<(), GenericTerminalError> {
         self.running(terminal)?;
-        self.last_activity_ms.remove(&terminal.terminal_id.as_str());
         self.terminals
             .exited(terminal, status)
             .map_err(GenericTerminalError::Terminal)?;
@@ -833,9 +858,7 @@ impl GenericTerminalCoordinator {
             self.persist(store)?;
         }
         for record in &targets {
-            let key = record.terminal.terminal_id.as_str();
-            self.records.remove(&key);
-            self.last_activity_ms.remove(&key);
+            self.records.remove(&record.terminal.terminal_id.as_str());
             self.terminals.forget(&record.terminal);
             self.retention.forget(&record.terminal);
         }
@@ -843,50 +866,46 @@ impl GenericTerminalCoordinator {
         Ok(targets.len())
     }
 
-    /// Closes every running generic terminal that stayed idle for at least
+    /// Runs one idle pass: counts the idle time of every running generic
+    /// terminal, and closes at most one that stayed idle for at least
     /// `threshold`, through the same path a session close takes.
     ///
     /// A shell cannot be resumed, so the selection is deliberately narrow. A
     /// terminal is closed only when all of these hold:
     ///
-    /// - no input was written to it and it produced no output for `threshold`;
+    /// - no input was written to it and it produced no output while the passes
+    ///   counted `threshold` of idle time ([`IDLE_PASS_MAX_STEP`]);
     /// - no client is attached to it — a pane open on screen is not forgotten,
     ///   and the time it stays open does not count as idle time;
     /// - the shell is the PTY's foreground process group, so no foreground job
-    ///   is running. An adapter that cannot tell is read as a running job.
+    ///   is running;
+    /// - the shell is the only process on its PTY, so no background or
+    ///   suspended job is left.
     ///
-    /// Each terminal is closed on its own: one child that cannot be reaped
-    /// stays running and is retried by the next pass without holding back the
-    /// others.
+    /// An adapter that cannot tell is read as a job that is still there, and a
+    /// terminal found with a job starts counting again from zero: a shell that
+    /// runs something is in use, however quiet it is.
+    ///
+    /// Closing waits for the child under the owner's lock, so one pass closes
+    /// one terminal and leaves the others to the following passes. A child that
+    /// cannot be reaped stays running, is retried by the next pass, and does
+    /// not hold back the others.
     pub fn close_idle_terminals(
         &mut self,
         threshold: Duration,
         store: &mut dyn TerminalStore,
         spawner: &mut dyn GenericPtySpawner,
     ) -> IdleTerminalCloseReport {
-        let now = self.retention.now_ms();
         let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
-        let running = self
-            .records
-            .values()
-            .filter(|record| record.state == TerminalRuntimeState::Running)
-            .map(|record| record.terminal.clone())
-            .collect::<Vec<_>>();
-        let live = running
-            .iter()
-            .map(|terminal| terminal.terminal_id.as_str())
-            .collect::<BTreeSet<_>>();
-        self.last_activity_ms.retain(|key, _| live.contains(key));
         let mut report = IdleTerminalCloseReport::default();
-        for terminal in running {
-            let key = terminal.terminal_id.as_str();
-            if self.terminals.is_attached(&terminal) {
-                self.last_activity_ms.insert(key, now);
+        for (terminal, idle_ms) in self.count_idle_time() {
+            if idle_ms < threshold_ms {
                 continue;
             }
-            let since = *self.last_activity_ms.entry(key.clone()).or_insert(now);
-            let idle_ms = now.saturating_sub(since);
-            if idle_ms < threshold_ms || spawner.shell_is_foreground(&terminal) != Some(true) {
+            if spawner.shell_is_foreground(&terminal) != Some(true)
+                || spawner.shell_is_alone(&terminal) != Some(true)
+            {
+                self.note_activity(&terminal);
                 continue;
             }
             // The record decides the outcome, not the store result: a child that
@@ -894,23 +913,53 @@ impl GenericTerminalCoordinator {
             // the close converges on the next one and must not be reported as a
             // terminal that is still running.
             let _ = self.close_matching(|record| record.terminal == terminal, store, spawner);
-            if self.records.contains_key(&key) {
+            if self.records.contains_key(&terminal.terminal_id.as_str()) {
                 report.deferred += 1;
-            } else {
-                report.closed.push(IdleTerminalClose {
-                    terminal,
-                    idle: Duration::from_millis(idle_ms),
-                });
+                continue;
             }
+            report.closed.push(IdleTerminalClose {
+                terminal,
+                idle: Duration::from_millis(idle_ms),
+            });
+            break;
         }
         report
     }
 
-    /// Restarts the idle clock of a terminal this owner is running.
-    fn note_activity(&mut self, terminal: &TerminalRef) {
+    /// Adds the time since the last idle pass to every running terminal that
+    /// was neither used nor open on a client since then, and returns each
+    /// running, unattached terminal with its idle time.
+    fn count_idle_time(&mut self) -> Vec<(TerminalRef, u64)> {
         let now = self.retention.now_ms();
-        self.last_activity_ms
-            .insert(terminal.terminal_id.as_str(), now);
+        let max_step = u64::try_from(IDLE_PASS_MAX_STEP.as_millis()).unwrap_or(u64::MAX);
+        // A wall clock that moved backwards counts as no time at all.
+        let step = now.saturating_sub(self.last_idle_pass_ms).min(max_step);
+        self.last_idle_pass_ms = now;
+        let mut counted = BTreeMap::new();
+        let mut unattached = Vec::new();
+        for record in self.records.values() {
+            if record.state != TerminalRuntimeState::Running
+                || self.terminals.is_attached(&record.terminal)
+            {
+                continue;
+            }
+            let key = record.terminal.terminal_id.as_str();
+            let idle_ms = self
+                .idle_ms
+                .get(&key)
+                .map_or(0, |idle_ms| idle_ms.saturating_add(step));
+            unattached.push((record.terminal.clone(), idle_ms));
+            counted.insert(key, idle_ms);
+        }
+        // Terminals that ended, were closed, or are open on a client drop out.
+        self.idle_ms = counted;
+        unattached
+    }
+
+    /// Restarts the idle time of a terminal: the next idle pass starts it at
+    /// zero.
+    fn note_activity(&mut self, terminal: &TerminalRef) {
+        self.idle_ms.remove(&terminal.terminal_id.as_str());
     }
 
     /// Lists only terminals in the exact requested durable scope. Each entry is
