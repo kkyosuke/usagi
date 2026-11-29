@@ -3699,8 +3699,11 @@ pub(crate) fn repair_non_lifecycle_doctor_state(data_dir: &Path) {
         });
         if absence.acquire().unwrap_or(false) {
             let record = store.load().ok().flatten();
-            // Only a record whose process is provably gone is residue. One that
-            // names a live process, or a process that cannot be observed, stays.
+            // The stale recovery above already reclaimed a record whose owner
+            // is gone or cannot be observed, with the instance lock as its
+            // authority. What reaches this point is a record that names a live
+            // process, which stays, or one that recovery could not retire: of
+            // those, only a provably gone owner is residue here.
             let retained = record.as_ref().is_some_and(|expected| {
                 !matches!(
                     usagi_core::domain::daemon::classify(
@@ -3765,8 +3768,10 @@ fn repair_owned_node_permissions(path: &Path, is_dir: bool, mode: u32) {
                 .custom_flags(flags)
                 .open(path)
         });
-    // Only the exact inode observed above is repaired; a node swapped in
-    // between the observation and the open is left untouched.
+    // Only the exact inode observed above gets its final mode; a node swapped
+    // in between the observation and the open is not repaired through the
+    // descriptor. The by-path restore above cannot follow a link, and the
+    // kernel refuses it for a node this user does not own.
     let _ = file
         .ok()
         .filter(|file| {

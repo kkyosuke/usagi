@@ -17,7 +17,7 @@ use super::{
     launch_system_prompt, paths, scoped_settings_json, user_env,
 };
 
-use usagi_core::infrastructure::git::{join_repository, workspace_repositories};
+use usagi_core::infrastructure::git::{join_repository, workspace_checkouts};
 
 mod agy;
 mod session_git;
@@ -709,20 +709,23 @@ pub(super) fn validate_root_git_common_dir_policy(
 }
 
 /// Every Git common directory a root launch must keep out of its writable
-/// areas: the workspace's own, or one per repository of a Multi-Repo workspace.
+/// areas: the workspace's own, or one per checkout of a Multi-Repo workspace.
 ///
-/// The repository set is the shared workspace enumeration, so the root gate
-/// protects exactly the repositories that sessions and teardown address. A
-/// workspace that holds no repository has no Git authority to protect and
-/// yields nothing; a root that is not a directory is refused.
+/// The checkout set is the shared workspace enumeration widened by the linked
+/// worktrees it skips for session effects. A linked worktree is the one checkout
+/// whose common directory lives outside the read-only workspace, so leaving it
+/// out would let a writable area hold the refs of a checkout this gate claims
+/// to protect. A workspace that holds no checkout has no Git authority to
+/// protect and yields nothing; a root that is not a directory is refused, and so
+/// is a checkout whose common directory cannot be resolved.
 pub(super) fn root_git_common_dirs(workspace_root: &Path) -> Result<Vec<PathBuf>, ()> {
     if !workspace_root.is_dir() {
         return Err(());
     }
     let mut commons = Vec::new();
-    for relative in workspace_repositories(workspace_root).or(Err(()))? {
-        let repository = join_repository(workspace_root, &relative);
-        commons.extend(session_git_common_dir(&repository)?);
+    for relative in workspace_checkouts(workspace_root).or(Err(()))? {
+        let checkout = join_repository(workspace_root, &relative);
+        commons.extend(session_git_common_dir(&checkout)?);
     }
     Ok(commons)
 }

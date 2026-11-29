@@ -30,11 +30,36 @@ pub fn workspace_repositories(workspace_root: &Path) -> std::io::Result<Vec<Path
         return Ok(vec![PathBuf::new()]);
     }
     let mut repositories = Vec::new();
-    collect(workspace_root, Path::new(""), &mut repositories)?;
+    collect(workspace_root, Path::new(""), false, &mut repositories)?;
     if repositories.is_empty() {
         repositories.push(PathBuf::new());
     }
     Ok(repositories)
+}
+
+/// Lists every Git checkout of `workspace_root`: the repositories
+/// [`workspace_repositories`] yields plus the linked worktrees that walk skips.
+///
+/// Session effects address repositories only, because a linked worktree's
+/// branches belong to a repository that lives elsewhere. A gate that protects
+/// Git authority cannot skip them: such a worktree keeps its Git common
+/// directory outside the workspace, which is exactly the directory a read-only
+/// workspace does not cover. Both views come from the same walk, so they agree
+/// on everything except the linked worktrees.
+///
+/// # Errors
+///
+/// Returns an error when a directory entry cannot be read.
+pub fn workspace_checkouts(workspace_root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if is_repo_root(workspace_root) {
+        return Ok(vec![PathBuf::new()]);
+    }
+    let mut checkouts = Vec::new();
+    collect(workspace_root, Path::new(""), true, &mut checkouts)?;
+    if checkouts.is_empty() {
+        checkouts.push(PathBuf::new());
+    }
+    Ok(checkouts)
 }
 
 /// Joins a path returned by [`workspace_repositories`] onto its base.
@@ -91,6 +116,7 @@ pub fn is_linked_worktree(path: &Path) -> bool {
 fn collect(
     directory: &Path,
     relative_prefix: &Path,
+    linked_worktrees: bool,
     repositories: &mut Vec<PathBuf>,
 ) -> std::io::Result<()> {
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -104,14 +130,14 @@ fn collect(
             continue;
         }
         let path = entry.path();
-        if !entry.file_type()?.is_dir() || is_linked_worktree(&path) {
+        if !entry.file_type()?.is_dir() || (!linked_worktrees && is_linked_worktree(&path)) {
             continue;
         }
         let relative = relative_prefix.join(&name);
         if is_repo_root(&path) {
             repositories.push(relative);
         } else {
-            collect(&path, &relative, repositories)?;
+            collect(&path, &relative, linked_worktrees, repositories)?;
         }
     }
     Ok(())
@@ -236,6 +262,18 @@ mod tests {
             workspace_repositories(&multi).unwrap(),
             vec![PathBuf::from("group/repo-a"), PathBuf::from("repo-b")]
         );
+        // The checkout view differs only by the linked worktree it keeps.
+        assert_eq!(
+            workspace_checkouts(&multi).unwrap(),
+            vec![
+                PathBuf::from("group/repo-a"),
+                PathBuf::from("linked"),
+                PathBuf::from("repo-b")
+            ]
+        );
+        for same in [&single, &non_git] {
+            assert_eq!(workspace_checkouts(same).unwrap(), vec![PathBuf::new()]);
+        }
     }
 
     #[test]

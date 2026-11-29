@@ -13059,6 +13059,14 @@ fn sandbox_tmpdir_ignores_system_temp_and_missing_directories() {
             "{ignored} must not become a sandbox writable root"
         );
     }
+    // A directory another user owns is never a private temp directory. Root
+    // owns `/usr` as well, so the claim only holds for an unprivileged run.
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(
+            secure_path::resolve_sandbox_tmpdir(Some(OsStr::new("/usr"))),
+            None
+        );
+    }
     std::fs::create_dir_all("target").unwrap();
     let owned = tempfile::tempdir_in("target").unwrap();
     assert_eq!(
@@ -13105,6 +13113,21 @@ fn root_git_common_dir_policy_covers_every_repository_of_a_multi_repo_workspace(
         format!("gitdir: {}\n", linked_admin.display()),
     )
     .unwrap();
+    // The backlink makes `group/infra` a valid linked worktree. Session effects
+    // skip it, but its common directory is the one outside the workspace.
+    let infra_marker = workspace
+        .path()
+        .join("group/infra/.git")
+        .canonicalize()
+        .unwrap();
+    std::fs::write(
+        linked_admin.join("gitdir"),
+        format!("{}\n", infra_marker.display()),
+    )
+    .unwrap();
+    assert!(usagi_core::infrastructure::git::is_linked_worktree(
+        &workspace.path().join("group/infra")
+    ));
     let core = workspace.path().join("core/.git").canonicalize().unwrap();
     let infra = external.path().canonicalize().unwrap();
     assert_eq!(
@@ -13271,6 +13294,52 @@ fn doctor_repair_retires_a_stale_record_and_a_locator_whose_endpoint_is_gone() {
 
     assert!(!current.exists());
     assert!(!record.exists());
+    // SAFETY: the listener was not moved or dropped; cleanup is idempotent.
+    unsafe { ManuallyDrop::drop(&mut listener) };
+}
+
+#[test]
+fn doctor_repair_reclaims_an_unobservable_record_under_the_instance_lock() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::TempDir::new_in("/tmp").unwrap();
+    let data = temp.path().join("data");
+    let daemon = data.join("daemon");
+    std::fs::create_dir_all(&daemon).unwrap();
+    for dir in [&data, &daemon] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = DaemonRecordStore::new(FsRecordFile {
+        path: daemon.join("daemon.json"),
+    });
+    // A legacy record carries no process start identity, so its pid cannot be
+    // tied to a process even though this one is running. No signal is sent; the
+    // instance lock repair holds is what proves no active daemon owns it.
+    store.save(&DaemonRecord::new(std::process::id())).unwrap();
+
+    repair_non_lifecycle_doctor_state(&data);
+
+    assert_eq!(store.load().unwrap(), None);
+}
+
+#[test]
+fn doctor_repair_retires_an_intact_locator_that_no_record_owns() {
+    use std::mem::ManuallyDrop;
+
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let data = directory.path();
+    let daemon = data.join("daemon");
+    let mut listener = ManuallyDrop::new(SecureUnixListener::bind(data, ipc_generation()).unwrap());
+    let socket = daemon.join(&listener.locator().endpoint);
+    // No daemon record exists, so stale recovery has no owner to reclaim. The
+    // readable locator is retired socket-first rather than removed on its own.
+    assert!(read_locator(&daemon).is_ok());
+    assert!(!daemon.join("daemon.json").exists());
+
+    repair_non_lifecycle_doctor_state(data);
+
+    assert!(!socket.exists());
+    assert!(!daemon.join("current.json").exists());
     // SAFETY: the listener was not moved or dropped; cleanup is idempotent.
     unsafe { ManuallyDrop::drop(&mut listener) };
 }

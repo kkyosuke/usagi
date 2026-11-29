@@ -1022,8 +1022,10 @@ Claude の live な起動経路は、常に次の 3 層を同時に配線する�
   したがって sibling session の作業ファイル、root の tracked source、daemon durable state は path の表記や
   symlink alias にかかわらず read-only である。root coordinator には起動固有 writable root を
   渡さず、project root・workspace の `.usagi`・Git common dir・usagi state を read-only に保つ。
-  mirror 構成の workspace では、root の policy gate が nested repository ごとの Git common dir を検査し、
-  いずれかが writable 領域と重なれば起動を拒否する。repository を持たない workspace には検査する Git common dir がない。
+  mirror 構成の workspace では、root の policy gate が nested repository と nested linked worktree ごとの
+  Git common dir を検査し、いずれかが writable 領域と重なるか解決できなければ起動を拒否する。linked worktree は
+  session の Git 操作の対象ではないが、Git common dir を workspace の外に持つため検査対象に含める。
+  repository も linked worktree も持たない workspace には検査する Git common dir がない。
 - **普遍領域**: launcher は、repository と重ならない普遍領域（`$TMPDIR` / `/tmp` / `/var/tmp`・
   [起動する agent CLI 自身の state](#agent-state-の-writable-root)と
   [global config](#agent-global-config-の-writable-prefix)・macOS の Keychain と
@@ -1080,6 +1082,8 @@ Claude の live な起動経路は、常に次の 3 層を同時に配線する�
   同じように渡す（agent child の環境変数は policy 解決に使わない）。bootstrap は `/tmp`・`/var/tmp`（macOS では
   `/private` 配下の実体）と、実行ユーザーが所有しない directory を追加の writable root にしない。前者は普遍領域として
   既に許可されており、どちらも所有者検査を通らないため、追加 root として渡すと全 launch が policy gate で拒否される。
+  agent child が継承する `TMPDIR` の値は変えないため、実行ユーザーが所有しない directory を指す `TMPDIR` は、
+  普遍領域の内側にない限り child から書き込めない。
 - **テスト専用 seam**: `usagi_core::usecase::claude_sandbox::passthrough_requested` は、環境変数
   `USAGI_CLAUDE_SANDBOX_PASSTHROUGH=1` を見たときだけ launcher が拘束を省いて product をそのまま exec する
   ことを許す。`bwrap` を持たない Linux CI でも live 配線（launcher・`--settings`・PTY ライフサイクル）を

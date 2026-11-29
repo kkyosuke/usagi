@@ -1132,12 +1132,14 @@ workspace の env binding から検査境界を上書きすることはできな
 | data directory と `daemon/` | `0700` へ戻す。owner の read / traverse を失った directory（mode `0000` や `0300`）も対象にする |
 | `settings.json` と `daemon/current.json` | `0600` へ戻す。owner の read を失った file も対象にする |
 | 残留した endpoint | 到達できる daemon が無く、`daemon.lock` を取得できた場合に限り、読めない・壊れた `current.json`、endpoint が消えた locator、live generation が所有しない generation socket を回収する |
-| `daemon.json` | 同じ条件で、壊れた record と、記録した process が既に居ないと確認できた record を削除する |
+| `daemon.json` | 同じ条件で、壊れた record と、記録した process の生存を確認できない record を削除する |
 
 mode を変える前に `lstat` で所有者と種別を確かめ、開いた descriptor が同じ device / inode を指すことを再確認してから
 descriptor 経由で mode を確定する。owner の read を失って開けない node だけは、symlink を辿らない `chmod` で先に mode を
-戻してから開き直し、同じ再確認を行う。`daemon.json` が記録する process が生存している場合と、生存を観測できない場合は、
-record・locator・socket のいずれも変更しない。
+戻してから開き直し、同じ再確認を行う。`daemon.json` が記録する process の生存を確認できた場合は、record・locator・socket の
+いずれも変更しない。process が既に居ない record と、start identity を持たないなど生存を観測できない record は、
+[daemon record の state](#daemon-process-lifecycle) の `stale` / `unverified` と同じ規則で回収する。process へ signal は送らず、
+`daemon.lock` の取得を active daemon の不在証明とする。
 
 ### Agent child の data home
 
