@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pty_system};
 
 use crate::usecase::terminal::{Geometry, PtyWriteError, PtyWriter};
+use usagi_core::domain::clock::MonotonicClock;
 
 /// A spawned daemon-owned shell terminal.
 pub struct PtyTerminal {
@@ -404,6 +405,7 @@ impl PtyTerminal {
             &mut || self.try_wait().map(|status| status.is_some()),
             PTY_EXIT_POLL,
             PTY_TERMINATE_REAP_TIMEOUT,
+            &PollClock::start(),
             &mut std::thread::sleep,
         )
     }
@@ -470,6 +472,7 @@ fn output_within(command: &mut std::process::Command, limit: Duration) -> Option
         &mut || child.try_wait().map(|status| status.is_some()),
         PS_POLL,
         limit,
+        &PollClock::start(),
         &mut std::thread::sleep,
     );
     if !matches!(exited, Ok(ReapOutcome::Reaped)) {
@@ -528,8 +531,33 @@ pub enum ReapOutcome {
     Pending,
 }
 
-/// Polls `exited` every `poll` until it reports `true` or `limit` has been
-/// slept away.
+/// The monotonic clock [`poll_exit_within`] measures its limit against in
+/// production: the time since the wait started.
+#[derive(Debug, Clone, Copy)]
+pub struct PollClock(Instant);
+
+impl PollClock {
+    /// A clock that starts now.
+    #[must_use]
+    pub fn start() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl MonotonicClock for PollClock {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Polls `exited` every `poll` until it reports `true` or `limit` has passed
+/// on `clock`.
+///
+/// The limit is elapsed time, not the sum of the sleeps asked for: a sleep
+/// that overruns, or a status query that is slow, uses the limit up as well,
+/// so a loaded machine cannot stretch the wait. The last sleep is cut to what
+/// is left of the limit. `exited` is asked once more after the limit, so a
+/// child that exited during the last sleep is still reaped.
 ///
 /// The callbacks are trait objects so the function has one instantiation:
 /// coverage would otherwise count a per-caller copy whose sleep never runs.
@@ -541,18 +569,20 @@ pub fn poll_exit_within(
     exited: &mut dyn FnMut() -> std::io::Result<bool>,
     poll: Duration,
     limit: Duration,
+    clock: &dyn MonotonicClock,
     sleep: &mut dyn FnMut(Duration),
 ) -> std::io::Result<ReapOutcome> {
-    let mut slept = Duration::ZERO;
+    let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+    let started = clock.now_ms();
     loop {
         if exited()? {
             return Ok(ReapOutcome::Reaped);
         }
-        if slept >= limit {
+        let elapsed = clock.now_ms().saturating_sub(started);
+        if elapsed >= limit_ms {
             return Ok(ReapOutcome::Pending);
         }
-        sleep(poll);
-        slept += poll;
+        sleep(poll.min(Duration::from_millis(limit_ms - elapsed)));
     }
 }
 
@@ -595,9 +625,10 @@ fn io_error_with_context(context: &str, error: impl std::fmt::Display) -> std::i
 #[cfg(test)]
 mod tests {
     use super::{
-        PS_PROGRAMS, PollReadiness, PtyTerminal, Readiness, ReadinessReader, ReapOutcome,
-        StallBoundedWriter, fcntl_outcome, only_process, output_within, poll_exit_within,
-        poll_outcome, processes_on_tty, reap_in_background, set_nonblocking, wait_for_exit,
+        MonotonicClock, PS_PROGRAMS, PollClock, PollReadiness, PtyTerminal, Readiness,
+        ReadinessReader, ReapOutcome, StallBoundedWriter, fcntl_outcome, only_process,
+        output_within, poll_exit_within, poll_outcome, processes_on_tty, reap_in_background,
+        set_nonblocking, wait_for_exit,
     };
     use crate::usecase::terminal::{Geometry, InputAck, InputRequest, PtyWriter, TerminalRegistry};
     use std::collections::VecDeque;
@@ -1465,8 +1496,37 @@ mod tests {
         });
     }
 
+    /// A clock the test moves: every sleep advances it by the time asked for
+    /// plus `overrun`, as a loaded machine would.
+    struct SteppedClock {
+        now_ms: std::cell::Cell<u64>,
+        overrun: Duration,
+    }
+
+    impl SteppedClock {
+        fn new(overrun: Duration) -> Self {
+            Self {
+                // Only differences matter, so the origin is arbitrary.
+                now_ms: std::cell::Cell::new(7_000),
+                overrun,
+            }
+        }
+
+        fn sleep(&self, poll: Duration) {
+            let step = u64::try_from((poll + self.overrun).as_millis()).unwrap();
+            self.now_ms.set(self.now_ms.get() + step);
+        }
+    }
+
+    impl MonotonicClock for SteppedClock {
+        fn now_ms(&self) -> u64 {
+            self.now_ms.get()
+        }
+    }
+
     #[test]
     fn polling_for_exit_reaps_a_child_that_exits_within_the_limit() {
+        let clock = SteppedClock::new(Duration::ZERO);
         let mut checks = 0;
         let mut slept = Vec::new();
         let outcome = poll_exit_within(
@@ -1476,7 +1536,11 @@ mod tests {
             },
             Duration::from_millis(50),
             Duration::from_secs(2),
-            &mut |poll| slept.push(poll),
+            &clock,
+            &mut |poll| {
+                slept.push(poll);
+                clock.sleep(poll);
+            },
         );
         assert_eq!(outcome.unwrap(), ReapOutcome::Reaped);
         assert_eq!(slept, vec![Duration::from_millis(50); 2]);
@@ -1484,20 +1548,66 @@ mod tests {
 
     #[test]
     fn polling_for_exit_leaves_a_child_that_never_exits_pending_at_the_limit() {
+        let clock = SteppedClock::new(Duration::ZERO);
         let mut checks = 0;
-        let mut slept = Duration::ZERO;
+        let mut slept = Vec::new();
+        let outcome = poll_exit_within(
+            &mut || {
+                checks += 1;
+                Ok(false)
+            },
+            Duration::from_millis(80),
+            Duration::from_millis(200),
+            &clock,
+            &mut |poll| {
+                slept.push(poll);
+                clock.sleep(poll);
+            },
+        );
+        assert_eq!(outcome.unwrap(), ReapOutcome::Pending);
+        // The last sleep is cut to what is left of the limit, and the child is
+        // asked once more after it.
+        assert_eq!(
+            slept,
+            vec![
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+                Duration::from_millis(40)
+            ]
+        );
+        assert_eq!(checks, 4);
+    }
+
+    #[test]
+    fn polling_for_exit_counts_elapsed_time_not_the_sleeps_it_asked_for() {
+        // Each 50 ms sleep takes 450 ms longer than asked, so the 2 s limit is
+        // over after four sleeps, not after the forty it would take to ask for
+        // 2 s of sleep.
+        let clock = SteppedClock::new(Duration::from_millis(450));
+        let mut checks = 0;
+        let mut sleeps = 0;
         let outcome = poll_exit_within(
             &mut || {
                 checks += 1;
                 Ok(false)
             },
             Duration::from_millis(50),
-            Duration::from_millis(200),
-            &mut |poll| slept += poll,
+            Duration::from_secs(2),
+            &clock,
+            &mut |poll| {
+                sleeps += 1;
+                clock.sleep(poll);
+            },
         );
         assert_eq!(outcome.unwrap(), ReapOutcome::Pending);
-        assert_eq!(slept, Duration::from_millis(200));
-        assert_eq!(checks, 5);
+        assert_eq!((sleeps, checks), (4, 5));
+    }
+
+    #[test]
+    fn the_production_poll_clock_never_runs_backwards() {
+        let clock = PollClock::start();
+        let first = clock.now_ms();
+        assert!(clock.now_ms() >= first);
     }
 
     #[test]
@@ -1508,6 +1618,7 @@ mod tests {
             &mut || Err(Error::other("status query failed")),
             Duration::from_millis(50),
             Duration::from_secs(2),
+            &SteppedClock::new(Duration::ZERO),
             &mut drop::<Duration>,
         );
         assert_eq!(outcome.unwrap_err().to_string(), "status query failed");
