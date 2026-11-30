@@ -17,6 +17,30 @@ use crate::usecase::clean::{
     managed_session_name,
 };
 
+/// Read what the adopted workspace `state` registers, as the cross-workspace
+/// branch protection needs it.
+///
+/// A missing document registers nothing. A document that cannot be read is
+/// marked [`DaemonWorkspaceData::unreadable`]: the planner then withholds the
+/// branches of every repository that workspace reaches, instead of treating
+/// the missing evidence as "no sessions". Whether the workspace root is still
+/// there is observed too, because a workspace that is gone has no session left
+/// to protect.
+#[must_use]
+pub fn workspace_lifecycle(state: &workspace_state::WorkspaceState) -> DaemonWorkspaceData {
+    let sessions = DaemonLifecycleStore::new(state.dir()).session_names();
+    DaemonWorkspaceData {
+        root: state.root().to_path_buf(),
+        dir: state.dir().to_path_buf(),
+        // Only a definite "not found" proves the root is gone. A broken
+        // symlink or an unreadable ancestor may still be a workspace.
+        root_exists: !std::fs::symlink_metadata(state.root())
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        unreadable: sessions.is_err(),
+        sessions: sessions.ok().flatten(),
+    }
+}
+
 /// Read the lifecycle of every other adopted workspace that can keep session
 /// branches in a repository of `workspace`, whose own state subtree is
 /// `state_dir`.
@@ -28,10 +52,6 @@ use crate::usecase::clean::{
 /// unread. The daemon feeds the result to the planner beside its own lifecycle,
 /// which is what keeps it from reclaiming a branch that a session of another
 /// workspace still owns — whether or not this daemon holds that workspace.
-///
-/// A document that is missing or cannot be read yields `sessions: None`. The
-/// planner then withholds the branches of every repository that workspace
-/// reaches, instead of treating the missing evidence as "no sessions".
 ///
 /// # Errors
 ///
@@ -46,17 +66,7 @@ pub fn related_workspace_lifecycles(
             state.root() != workspace
                 && (state.root().starts_with(workspace) || workspace.starts_with(state.root()))
         })
-        .map(|state| DaemonWorkspaceData {
-            root: state.root().to_path_buf(),
-            dir: state.dir().to_path_buf(),
-            // Only Git candidates are planned from this view, so whether the
-            // other root still exists is not observed here.
-            root_exists: true,
-            sessions: DaemonLifecycleStore::new(state.dir())
-                .session_names()
-                .ok()
-                .flatten(),
-        })
+        .map(|state| workspace_lifecycle(&state))
         .collect())
 }
 
@@ -233,17 +243,90 @@ mod tests {
         assert_eq!(
             related
                 .iter()
-                .map(|data| (data.root.to_str().unwrap(), data.sessions.clone()))
+                .map(|data| (
+                    data.root.to_str().unwrap(),
+                    data.sessions.clone(),
+                    data.unreadable
+                ))
                 .collect::<Vec<_>>(),
             [
-                ("/ws", names(&["live", "other"])),
-                ("/ws/alpha/corrupt", None),
-                ("/ws/alpha/missing", None),
-                ("/ws/alpha/sub", names(&[])),
+                ("/ws", names(&["live", "other"]), false),
+                ("/ws/alpha/corrupt", None, true),
+                // Absent is not unreadable: nothing was ever registered there.
+                ("/ws/alpha/missing", None, false),
+                ("/ws/alpha/sub", names(&[]), false),
             ]
         );
-        assert!(related.iter().all(|data| data.root_exists));
+        // None of these roots is on disk.
+        assert!(related.iter().all(|data| !data.root_exists));
         assert_eq!(related[1].dir, corrupt.dir());
+
+        // A root that is there — even as a symlink to nothing — still exists.
+        let present = daemon.path().join("present");
+        std::os::unix::fs::symlink(daemon.path().join("nowhere"), &present).unwrap();
+        let state = workspace_state::resolve(daemon.path(), &present).unwrap();
+        let data = super::workspace_lifecycle(&state);
+        assert!(data.root_exists && !data.unreadable && data.sessions.is_none());
+    }
+
+    struct RealGit;
+
+    impl crate::infrastructure::git::GitRunner for RealGit {
+        fn run(
+            &self,
+            repo: &Path,
+            args: &[&str],
+        ) -> anyhow::Result<crate::infrastructure::git::GitOutput> {
+            let output = crate::infrastructure::git::confined_git_command(repo)
+                .args(args)
+                .output()?;
+            Ok(crate::infrastructure::git::GitOutput {
+                success: output.status.success(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        }
+    }
+
+    /// A cache or vendored directory may carry an empty `.git` file or
+    /// directory. Git fails below the first and answers for the enclosing
+    /// repository below the second; neither is a repository of the workspace,
+    /// so the inventory holds only the real one.
+    #[test]
+    fn an_empty_git_marker_in_a_mirror_workspace_is_not_inventoried() {
+        use crate::infrastructure::git::GitRunner as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let enclosing = temp.path().canonicalize().unwrap();
+        let workspace = enclosing.join("ws");
+        let app = workspace.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        for repository in [&enclosing, &app] {
+            for args in [
+                &["init", "-q", "-b", "main"][..],
+                &["config", "user.name", "Clean"],
+                &["config", "user.email", "clean@example.com"],
+                &["config", "commit.gpgsign", "false"],
+                &["commit", "-q", "--allow-empty", "-m", "root"],
+                &["branch", "usagi/gone"],
+            ] {
+                let output = RealGit.run(repository, args).unwrap();
+                assert!(output.success, "git {args:?}: {}", output.stderr);
+            }
+        }
+        std::fs::create_dir_all(workspace.join("cache")).unwrap();
+        std::fs::write(workspace.join("cache/.git"), "").unwrap();
+        std::fs::create_dir_all(workspace.join("vendor/.git")).unwrap();
+
+        let observed = super::observe_workspace(&RealGit, &workspace).unwrap();
+        assert_eq!(
+            observed
+                .iter()
+                .map(|repository| repository.root.as_path())
+                .collect::<Vec<_>>(),
+            [app.as_path()]
+        );
+        assert_eq!(observed[0].branches.len(), 1);
     }
 
     fn adopted_elsewhere(daemon_dir: &Path) {

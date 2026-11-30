@@ -12,7 +12,8 @@ use usagi_core::infrastructure::bounded_process::{
 };
 use usagi_core::infrastructure::git::{
     GitOutput, GitRunner, add_worktree, confined_git_command, delete_branch, is_linked_worktree,
-    is_repo_root, is_unmirrored_entry, remove_worktree, resolve_repository, workspace_repositories,
+    is_repo_root, is_stray_git_marker, is_unmirrored_entry, nested_repository_refusal,
+    remove_worktree, workspace_repositories,
 };
 
 use crate::usecase::session_runtime::SessionWorktreeIo;
@@ -342,14 +343,25 @@ fn mirror_directory(
                 continue;
             }
             if io.is_repo_root(&source) {
-                // A `.git` entry Git does not accept makes it answer for a
-                // repository above the workspace; the session must not check
-                // that one out. Teardown skips such a directory for the same
-                // reason, so nothing may be created through it either.
-                if let Some(reason) = resolve_repository(git, &source)?.nested_refusal() {
+                // A `.git` entry Git does not accept either fails every command
+                // run there or makes Git answer for a repository above the
+                // workspace, which the session must not check out. Teardown
+                // skips such a directory for the same reason, so nothing is
+                // created through it either: an empty marker is left out of
+                // the session, and a damaged repository stops the create.
+                if let Some(reason) = nested_repository_refusal(git, &source)? {
+                    if is_stray_git_marker(&source) {
+                        (io.report)(&format!(
+                            "session create leaves out the nested directory {}: {reason}",
+                            source.display()
+                        ));
+                        continue;
+                    }
                     anyhow::bail!(
-                        "nested repository {} is unusable: {reason}",
-                        source.display()
+                        "nested repository {} is unusable: {reason}; repair it, or remove \
+                         {} if the directory is not meant to be a repository",
+                        source.display(),
+                        source.join(".git").display()
                     );
                 }
                 add_worktree(git, &source, &target, branch, base_ref)?;

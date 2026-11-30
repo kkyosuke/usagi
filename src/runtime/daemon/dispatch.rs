@@ -2098,9 +2098,13 @@ pub(super) fn clean_orphan_session_resources(
         delete_branch, related_workspace_lifecycles, remove_orphan_worktree,
     };
     use usagi_core::usecase::clean::{
-        CleanCandidate, CleanInventory, DaemonWorkspaceData, claimed_elsewhere, describe_withheld,
-        plan_with_withheld,
+        CleanCandidate, CleanInventory, DaemonWorkspaceData, ReportedOnce, claimed_elsewhere,
+        describe_withheld, plan_with_withheld,
     };
+
+    /// What the untargeted apply pass last logged as withheld, per workspace.
+    /// The pass repeats every few minutes; an unchanged condition is logged once.
+    static WITHHELD: std::sync::Mutex<ReportedOnce> = std::sync::Mutex::new(ReportedOnce::new());
 
     let lifecycle = || -> Result<(PathBuf, BTreeSet<String>), SessionRuntimeError> {
         let sessions = bound
@@ -2154,15 +2158,24 @@ pub(super) fn clean_orphan_session_resources(
         dir: PathBuf::new(),
         root_exists: true,
         sessions: Some(names),
+        unreadable: false,
     });
     let planned = plan_with_withheld(&CleanInventory {
         daemon_data,
         repositories,
         ..CleanInventory::default()
     });
-    if apply {
-        for line in describe_withheld(&planned.withheld) {
-            ErrorLog::record(&line);
+    // Withheld branches are part of every reply. Only the untargeted apply pass
+    // logs them: a targeted request is one step of a CLI run that prints them
+    // itself, and a dry run changes nothing.
+    let withheld = describe_withheld(&planned.withheld);
+    if apply && target.is_none() {
+        let changed = match WITHHELD.lock() {
+            Ok(mut reported) => reported.changed(&root, withheld.clone()),
+            Err(_) => withheld.clone(),
+        };
+        for line in &changed {
+            ErrorLog::record(line);
         }
     }
     let git_candidates = planned
@@ -2233,6 +2246,7 @@ pub(super) fn clean_orphan_session_resources(
             "mode": "dry_run",
             "target": target,
             "candidates": described,
+            "withheld": withheld,
             "removed": 0,
             "protected": git_candidates.iter().filter(|item| item.requires_force()).count()
                 + failed_reservations.len(),
@@ -2299,8 +2313,8 @@ pub(super) fn clean_orphan_session_resources(
             } => {
                 if claimed_elsewhere(&related()?, &root, repository, name) {
                     return Err(SessionRuntimeError::DurableFailure(format!(
-                        "orphan cleanup stopped because another workspace may own branch \
-                         \"{branch}\""
+                        "orphan cleanup stopped because another workspace now registers \
+                         branch \"{branch}\" or its lifecycle document can no longer be read"
                     )));
                 }
                 delete_branch(
@@ -2323,6 +2337,7 @@ pub(super) fn clean_orphan_session_resources(
         "mode": "apply",
         "target": target,
         "candidates": described,
+        "withheld": withheld,
         "removed": removed,
         "protected": protected,
     }))

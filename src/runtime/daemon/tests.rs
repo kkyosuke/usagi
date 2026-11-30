@@ -7219,7 +7219,21 @@ fn orphan_cleanup_keeps_a_branch_another_workspace_of_the_repository_registers()
         inventory["candidates"].as_array().unwrap().as_slice(),
         [] as [serde_json::Value; 0]
     );
+    let withheld = inventory["withheld"].as_array().unwrap();
+    assert_eq!(withheld.len(), 1, "{inventory}");
+    let line = withheld[0].as_str().unwrap();
+    assert!(
+        line.contains("(usagi/gone, usagi/live)") && line.contains(other.dir().to_str().unwrap()),
+        "{line}"
+    );
     assert_eq!(branches(), "main\nusagi/gone\nusagi/live\n");
+
+    // A document that does not exist registers no session: nothing is
+    // withheld, and both branches are ordinary candidates again.
+    std::fs::remove_file(store.state_path()).unwrap();
+    let inventory = clean_orphan_session_resources(&bound, None, false, false, None).unwrap();
+    assert_eq!(inventory["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(inventory["withheld"], serde_json::json!([]));
 }
 
 fn provision_context(session: Option<SessionId>) -> ProvisionContext {

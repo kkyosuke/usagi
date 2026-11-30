@@ -565,13 +565,13 @@ fn create_step_extractors_distinguish_completed_steps() {
 
 struct BranchExistsGit;
 
-/// Git's answer for a nested directory that is the top level of its own
-/// repository, which is what every fake repository of a Multi-Repo fixture is
-/// unless a test says otherwise.
+/// Git's answer for a nested directory whose `.git` entry is a repository,
+/// which is what every fake repository of a Multi-Repo fixture is unless a test
+/// says otherwise.
 fn nested_repository_probe_output(args: &[&str]) -> Option<GitOutput> {
-    (args == ["rev-parse", "--is-inside-work-tree", "--show-cdup"]).then(|| GitOutput {
+    (args == usagi_core::infrastructure::git::NESTED_REPOSITORY_PROBE).then(|| GitOutput {
         success: true,
-        stdout: "true\n\n".into(),
+        stdout: ".git\n".into(),
         stderr: String::new(),
     })
 }
@@ -6113,21 +6113,21 @@ impl TableGit {
 
 impl GitRunner for TableGit {
     fn run(&self, cwd: &Path, args: &[&str]) -> anyhow::Result<GitOutput> {
-        // A `probe` row scripts how Git resolves that nested directory; without
-        // one it is the top level of its own repository. The probe is not
+        // A `probe` row scripts Git's refusal of that nested directory's `.git`
+        // entry; without one the entry is a repository. The probe is not
         // recorded, so `calls` lists only what was then run in a repository.
-        if let Some(top_level) = nested_repository_probe_output(args) {
+        if let Some(accepted) = nested_repository_probe_output(args) {
             let scripted = self
                 .rows
                 .iter()
                 .find(|(repository, command, _)| cwd.ends_with(repository) && *command == "probe");
             return match scripted {
-                None => Ok(top_level),
+                None => Ok(accepted),
                 Some((_, _, None)) => anyhow::bail!("git could not be started"),
-                Some((_, _, Some(stdout))) => Ok(GitOutput {
-                    success: true,
-                    stdout: (*stdout).to_owned(),
-                    stderr: String::new(),
+                Some((_, _, Some(refusal))) => Ok(GitOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: (*refusal).to_owned(),
                 }),
             };
         }
@@ -6196,10 +6196,10 @@ fn multi_repo_removal_identity_carries_the_branch_head_of_every_repository() {
     );
 }
 
-/// The enumeration only sees a `.git` entry. When Git resolves that directory
-/// to an enclosing repository — or to none — nothing of the session lives
-/// there, and a command run in it would act on a repository outside the
-/// workspace. Every teardown step and the orphan inspection leave it alone.
+/// The enumeration only sees a `.git` entry. When Git does not accept that
+/// entry as a repository nothing of the session lives there, and a command run
+/// in it would fail or act on a repository outside the workspace. Every
+/// teardown step, the orphan inspection and the status read leave it alone.
 #[test]
 fn a_nested_directory_git_resolves_elsewhere_is_skipped_by_teardown_and_inspection() {
     let session_id = SessionId::new();
@@ -6223,10 +6223,14 @@ fn a_nested_directory_git_resolves_elsewhere_is_skipped_by_teardown_and_inspecti
     };
     assert!(inspect(&orphan).safe_to_remove());
 
-    for (probe, reason) in [
-        ("true\n../\n", "Git resolves it to an enclosing repository"),
-        ("false\n", "Git does not resolve it to a repository"),
+    for probe in [
+        "fatal: not a gitdir '.git'\n",
+        "fatal: invalid gitfile format: .git\n",
     ] {
+        let reason = format!(
+            "Git does not accept its .git entry as a repository ({})",
+            probe.trim()
+        );
         let mut rows = vec![
             ("svc-a", "probe", Some(probe)),
             // What the enclosing repository would answer, if it were asked.
@@ -6258,6 +6262,27 @@ fn a_nested_directory_git_resolves_elsewhere_is_skipped_by_teardown_and_inspecti
         let skipped =
             format!("session Git effects skip the nested repository /repo/svc-a: {reason}");
         assert_eq!(MULTI_REPO_REPORTS.take(), vec![skipped; 4]);
+
+        // A status read leaves the directory alone as well, and says nothing:
+        // it repeats on every poll.
+        let git = TableGit::new(rows.clone());
+        let plan = SessionStatusPlan {
+            state: WorkspaceLifecycleState::new(WorkspaceId::new(), Utc::now()),
+            repo_root: "/repo".into(),
+            data_home: "/data".into(),
+            io: Arc::new(MultiRepoIo { fail_repos: false }),
+        };
+        plan.observe(&git, &operation()).unwrap();
+        assert_eq!(
+            git.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(repo, _)| repo.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["/repo/svc-b"]
+        );
+        assert!(MULTI_REPO_REPORTS.with_borrow(Vec::is_empty));
     }
 
     // A probe that cannot be run fails the step rather than guessing either way.

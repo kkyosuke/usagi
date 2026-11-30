@@ -25,7 +25,7 @@ use usagi_core::domain::session_lifecycle::{
 use usagi_core::domain::workspace_layout::session_temporary_branch_directory;
 use usagi_core::infrastructure::git::worktree::repository_unresolved;
 use usagi_core::infrastructure::git::{
-    GitRunner, delete_branch, remove_locked_worktree, remove_worktree, resolve_repository,
+    GitRunner, delete_branch, nested_repository_refusal, remove_locked_worktree, remove_worktree,
 };
 use usagi_core::infrastructure::gitignore::migrate_usagi_ignore_rules;
 use usagi_core::infrastructure::ipc::ErrorCode;
@@ -496,9 +496,15 @@ impl SessionStatusPlan {
             &self.repo_root,
         )
         .ok();
+        // A nested directory Git does not accept as a repository holds no
+        // session worktree: a session is built without it and torn down
+        // without it, so it has no status to report either.
         let repositories = self
             .io
             .workspace_repositories(&self.repo_root)
+            .and_then(|enumerated| {
+                retain_owned_repositories(git, &self.repo_root, enumerated, &unreported)
+            })
             .map_err(|_| SessionRuntimeError::Storage)?;
         let base_branches = repositories
             .iter()
@@ -954,23 +960,26 @@ fn owned_workspace_repositories(
     workspace_root: &Path,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let enumerated = io.workspace_repositories(workspace_root)?;
-    retain_owned_repositories(git, io, workspace_root, enumerated)
+    retain_owned_repositories(git, workspace_root, enumerated, &|message| {
+        io.report_effect(message);
+    })
 }
 
-/// Drops every nested directory that Git does not resolve to a repository of
-/// its own.
+/// Drops every nested directory whose `.git` entry Git does not accept as a
+/// repository.
 ///
-/// The enumeration only sees a `.git` entry. For a broken one Git keeps looking
-/// upwards, so a command run there acts on whichever repository encloses the
-/// workspace — deleting *its* `usagi/<name>` branch, or releasing *its*
-/// worktree registration. Such a directory holds nothing of this session, so
-/// it is skipped and the reason recorded in the error log. The workspace root
-/// itself (the empty relative path) is addressed exactly as before.
+/// The enumeration only sees a `.git` entry. For an empty or damaged one Git
+/// either fails outright or keeps looking upwards, and a command run there
+/// then acts on whichever repository encloses the workspace — deleting *its*
+/// `usagi/<name>` branch, or releasing *its* worktree registration. Such a
+/// directory holds nothing of a session, so it is skipped and the reason handed
+/// to `report`. The workspace root itself (the empty relative path) is
+/// addressed exactly as before.
 fn retain_owned_repositories(
     git: &dyn GitRunner,
-    io: &dyn SessionWorktreeIo,
     workspace_root: &Path,
     enumerated: Vec<PathBuf>,
+    report: &dyn Fn(&str),
 ) -> anyhow::Result<Vec<PathBuf>> {
     let mut owned = Vec::with_capacity(enumerated.len());
     for relative in enumerated {
@@ -979,9 +988,9 @@ fn retain_owned_repositories(
             continue;
         }
         let repository = workspace_root.join(&relative);
-        match resolve_repository(git, &repository)?.nested_refusal() {
+        match nested_repository_refusal(git, &repository)? {
             None => owned.push(relative),
-            Some(reason) => io.report_effect(&format!(
+            Some(reason) => report(&format!(
                 "session Git effects skip the nested repository {}: {reason}",
                 repository.display()
             )),
@@ -989,6 +998,10 @@ fn retain_owned_repositories(
     }
     Ok(owned)
 }
+
+/// Says nothing: a status read repeats on every poll, and the effect that
+/// skips the same directory already left the record.
+fn unreported(_message: &str) {}
 
 fn join_relative(base: &Path, relative: &Path) -> PathBuf {
     if relative.as_os_str().is_empty() {
@@ -2652,7 +2665,10 @@ fn inspect_orphan_with(
     // The session is then reported like any entry that is not fully linked.
     let expected = enumerated.len();
     let repositories = if linked {
-        retain_owned_repositories(git, io, repo_root, enumerated).unwrap_or_default()
+        retain_owned_repositories(git, repo_root, enumerated, &|message| {
+            io.report_effect(message);
+        })
+        .unwrap_or_default()
     } else {
         Vec::new()
     };

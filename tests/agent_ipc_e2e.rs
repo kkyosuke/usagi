@@ -1048,6 +1048,46 @@ fn cli_clean_removes_orphan_branches_while_daemon_is_running() {
         String::from_utf8_lossy(&protected.stderr)
     );
     assert!(String::from_utf8_lossy(&protected.stdout).contains("removed 0, protected 1"));
+
+    // Another workspace inside the repository whose lifecycle document cannot
+    // be read may register any session. The branch is then withheld — shown
+    // with the state directory to repair, and kept even under `--force`.
+    let nested = repo.path().canonicalize().unwrap().join("nested-workspace");
+    fs::create_dir(&nested).unwrap();
+    let other =
+        usagi_core::infrastructure::workspace_state::resolve(&data_dir.join("daemon"), &nested)
+            .unwrap();
+    let document = other.dir().join("sessions.json");
+    fs::write(&document, "{ not json").unwrap();
+    for args in [
+        &["clean", "--dry-run"][..],
+        &["clean", "--apply", "--force"],
+    ] {
+        let withheld = run(args);
+        assert!(!withheld.status.success(), "an unreadable lifecycle fails");
+        let output = String::from_utf8_lossy(&withheld.stdout);
+        assert!(
+            output.contains("clean: orphan cleanup keeps 1 usagi/* branch(es)")
+                && output.contains("(usagi/orphan)")
+                && output.contains(other.dir().to_str().unwrap()),
+            "{output}"
+        );
+        assert!(!output.contains("  branch usagi/orphan"), "{output}");
+    }
+    git(
+        repo.path(),
+        &["rev-parse", "--verify", "refs/heads/usagi/orphan"],
+    );
+    // A document that does not exist registers nothing: the branch is a
+    // candidate again, though the inventory is still reported incomplete.
+    fs::remove_file(&document).unwrap();
+    let released = run(&["clean", "--dry-run"]);
+    assert!(!released.status.success());
+    let output = String::from_utf8_lossy(&released.stdout);
+    assert!(output.contains("  branch usagi/orphan"), "{output}");
+    assert!(!output.contains("orphan cleanup keeps"), "{output}");
+    fs::remove_dir_all(other.dir()).unwrap();
+
     let applied = run(&["clean", "--apply", "--force"]);
     assert!(
         applied.status.success(),

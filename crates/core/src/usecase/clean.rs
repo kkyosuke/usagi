@@ -30,6 +30,21 @@ pub struct DaemonWorkspaceData {
     /// subtree is never used to classify Git resources as orphaned, and its
     /// data is retained for repair rather than treated as disposable.
     pub sessions: Option<BTreeSet<String>>,
+    /// The lifecycle document exists but could not be read, so `sessions` is
+    /// `None` without saying that nothing is registered. A document that does
+    /// not exist registers no session; an unreadable one may register any.
+    pub unreadable: bool,
+}
+
+impl DaemonWorkspaceData {
+    /// Whether this workspace may register sessions nobody can enumerate.
+    ///
+    /// Only an unreadable document of a workspace that is still there counts. A
+    /// missing document registers nothing, and a workspace whose root is gone
+    /// has no session tree left for a session to live in.
+    const fn registers_unknown_sessions(&self) -> bool {
+        self.unreadable && self.root_exists
+    }
 }
 
 /// One capacity claim observed in the daemon's shared resource allocator.
@@ -347,8 +362,10 @@ pub struct WithheldBranch {
     /// The repository that holds the branch.
     pub root: PathBuf,
     pub name: String,
-    /// The workspace whose lifecycle document is missing or unreadable.
+    /// The workspace whose lifecycle document is unreadable.
     pub unreadable: PathBuf,
+    /// The state subtree that holds that document.
+    pub state_dir: PathBuf,
 }
 
 /// Build a stable cleanup plan from observations.
@@ -507,7 +524,8 @@ fn plan_repository(
             Some(workspace) => withheld.push(WithheldBranch {
                 root: repository.root.clone(),
                 name: branch.name.clone(),
-                unreadable: workspace.clone(),
+                unreadable: workspace.root.clone(),
+                state_dir: workspace.dir.clone(),
             }),
             None => candidates.push(candidate),
         }
@@ -520,14 +538,17 @@ fn plan_repository(
 /// It does when it contains the repository — a mirror workspace, or the
 /// repository opened as a workspace itself — and also when it lies inside it: a
 /// workspace root that is not a repository of its own makes Git answer for the
-/// repository that encloses it.
+/// repository that encloses it. A recorded root that is not absolute names no
+/// place on disk and reaches nothing.
 fn reaches(workspace: &Path, repository: &Path) -> bool {
-    repository.starts_with(workspace) || workspace.starts_with(repository)
+    workspace.is_absolute()
+        && (repository.starts_with(workspace) || workspace.starts_with(repository))
 }
 
 /// Whether a workspace other than `workspace` may own the `usagi/<session>`
 /// branch in `repository`: it reaches the repository and either registers the
-/// session or cannot say which sessions it registers.
+/// session or cannot say which sessions it registers
+/// ([`DaemonWorkspaceData::unreadable`]).
 ///
 /// This is the plan's own rule, for a caller that re-reads the lifecycle
 /// documents immediately before deleting a planned branch.
@@ -541,48 +562,84 @@ pub fn claimed_elsewhere(
     daemon_data
         .iter()
         .filter(|data| data.root != workspace && reaches(&data.root, repository))
-        .any(|data| {
-            data.sessions
-                .as_ref()
-                .is_none_or(|sessions| sessions.contains(session))
+        .any(|data| match &data.sessions {
+            Some(sessions) => sessions.contains(session),
+            None => data.registers_unknown_sessions(),
         })
 }
 
-/// One line per repository and unreadable workspace, saying how many branches
-/// the plan kept for want of that workspace's lifecycle document.
+/// One line per repository and unreadable workspace, naming the branches the
+/// plan kept for want of that workspace's lifecycle document and the state
+/// subtree an operator has to repair or remove to release them.
 #[must_use]
 pub fn describe_withheld(withheld: &[WithheldBranch]) -> Vec<String> {
-    let mut kept = BTreeMap::<(&Path, &Path), usize>::new();
+    let mut kept = BTreeMap::<(&Path, &Path, &Path), Vec<&str>>::new();
     for branch in withheld {
-        *kept.entry((&branch.root, &branch.unreadable)).or_default() += 1;
+        kept.entry((&branch.root, &branch.unreadable, &branch.state_dir))
+            .or_default()
+            .push(&branch.name);
     }
     kept.into_iter()
-        .map(|((root, unreadable), count)| {
+        .map(|((root, unreadable, state_dir), names)| {
             format!(
-                "orphan cleanup keeps {count} usagi/* branch(es) in {}: the lifecycle of \
-                 workspace {}, which shares the repository, could not be read",
+                "orphan cleanup keeps {} usagi/* branch(es) in {} ({}): workspace {} shares \
+                 the repository and its lifecycle document in {} could not be read; repair \
+                 that document, or remove the directory if the workspace is no longer used",
+                names.len(),
                 root.display(),
-                unreadable.display()
+                names.join(", "),
+                unreadable.display(),
+                state_dir.display()
             )
         })
         .collect()
 }
 
+/// Remembers what a periodic pass last reported for each workspace, so an
+/// unchanged condition is logged once instead of on every pass.
+#[derive(Debug, Default)]
+pub struct ReportedOnce {
+    last: BTreeMap<PathBuf, Vec<String>>,
+}
+
+impl ReportedOnce {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            last: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `lines` when they differ from what was last reported for
+    /// `workspace`, and nothing when they repeat it. A condition that clears
+    /// and comes back is reported again.
+    pub fn changed(&mut self, workspace: &Path, lines: Vec<String>) -> Vec<String> {
+        if self.last.get(workspace).map_or(&[][..], Vec::as_slice) == lines.as_slice() {
+            return Vec::new();
+        }
+        if lines.is_empty() {
+            self.last.remove(workspace);
+        } else {
+            self.last.insert(workspace.to_path_buf(), lines.clone());
+        }
+        lines
+    }
+}
+
 /// The first workspace, other than the repository's own, that reaches
-/// `repository` without a readable lifecycle document.
+/// `repository` and may register sessions nobody can enumerate.
 ///
 /// Such a workspace may register any session name, so its presence withholds
 /// every branch of the repository rather than contributing no protection.
 fn unreadable_elsewhere<'a>(
     daemon_data: &'a [DaemonWorkspaceData],
     repository: &RepositoryInventory,
-) -> Option<&'a PathBuf> {
+) -> Option<&'a DaemonWorkspaceData> {
     daemon_data
         .iter()
-        .filter(|data| data.sessions.is_none() && data.root != repository.workspace)
-        .map(|data| &data.root)
-        .filter(|root| reaches(root, &repository.root))
-        .min()
+        .filter(|data| data.registers_unknown_sessions() && data.root != repository.workspace)
+        .filter(|data| reaches(&data.root, &repository.root))
+        .min_by(|left, right| left.root.cmp(&right.root))
 }
 
 /// The sessions other workspaces register for `repository`.
@@ -1068,6 +1125,7 @@ mod tests {
                 dir: "/data/a".into(),
                 root_exists: true,
                 sessions: Some(BTreeSet::new()),
+                unreadable: false,
             }],
             repositories: vec![RepositoryInventory {
                 root: "/a".into(),
@@ -1125,12 +1183,14 @@ mod tests {
                     dir: "/data/gone".into(),
                     root_exists: false,
                     sessions: Some(BTreeSet::new()),
+                    unreadable: false,
                 },
                 DaemonWorkspaceData {
                     root: "/a".into(),
                     dir: "/data/a".into(),
                     root_exists: true,
                     sessions: Some(set(&["live"])),
+                    unreadable: false,
                 },
             ],
             repositories: vec![RepositoryInventory {
@@ -1203,6 +1263,7 @@ mod tests {
                 dir: "/data/repo".into(),
                 root_exists: false,
                 sessions: None,
+                unreadable: false,
             }],
             repositories: vec![RepositoryInventory {
                 root: "/repo".into(),
@@ -1232,6 +1293,7 @@ mod tests {
                 dir: "/data/repo".into(),
                 root_exists: true,
                 sessions: Some(BTreeSet::new()),
+                unreadable: false,
             }],
             repositories: vec![RepositoryInventory {
                 root: "/repo".into(),
@@ -1267,6 +1329,7 @@ mod tests {
                 dir: "/data".into(),
                 root_exists: true,
                 sessions: Some(BTreeSet::from(["active".into()])),
+                unreadable: false,
             }],
             repositories: vec![RepositoryInventory {
                 root: "/repo".into(),
@@ -1318,12 +1381,14 @@ mod tests {
                     dir: "/data/b".into(),
                     root_exists: true,
                     sessions: Some(BTreeSet::new()),
+                    unreadable: false,
                 },
                 DaemonWorkspaceData {
                     root: "/a".into(),
                     dir: "/data/a".into(),
                     root_exists: true,
                     sessions: Some(BTreeSet::new()),
+                    unreadable: false,
                 },
             ],
             repositories: vec![
@@ -1408,6 +1473,7 @@ mod tests {
                 dir: "/data/ws".into(),
                 root_exists: true,
                 sessions: Some(set(&["live"])),
+                unreadable: false,
             }],
             repositories: vec![
                 RepositoryInventory {
@@ -1492,6 +1558,7 @@ mod tests {
                 dir: "/data/alpha".into(),
                 root_exists: true,
                 sessions: Some(set(&["leaked", "own"])),
+                unreadable: false,
             },
             // Unrelated to either repository: it does not contain them.
             DaemonWorkspaceData {
@@ -1499,6 +1566,7 @@ mod tests {
                 dir: "/data/other".into(),
                 root_exists: true,
                 sessions: Some(set(&["stale"])),
+                unreadable: false,
             },
         ]);
         inventory.repositories.push(RepositoryInventory {
@@ -1548,28 +1616,47 @@ mod tests {
     #[test]
     fn an_unreadable_lifecycle_that_reaches_the_repository_withholds_its_branches() {
         let mut inventory = mirror_inventory();
+        let unknown = |root: &str, dir: &str| DaemonWorkspaceData {
+            root: root.into(),
+            dir: dir.into(),
+            root_exists: true,
+            sessions: None,
+            unreadable: true,
+        };
         inventory.daemon_data.extend([
-            DaemonWorkspaceData {
-                root: "/ws/group/beta".into(),
-                dir: "/data/beta".into(),
-                root_exists: true,
-                sessions: None,
-            },
+            unknown("/ws/group/beta", "/data/beta"),
             // The later of two unreadable workspaces is not the one reported.
+            unknown("/ws/group/beta/sub", "/data/beta-sub"),
+            // A relative root reaches nothing, and neither does an empty one,
+            // which every path would otherwise start with.
+            unknown("ws", "/data/relative"),
+            unknown("", "/data/empty"),
+            // A document that does not exist registers no session at all.
             DaemonWorkspaceData {
-                root: "/ws/group/beta/sub".into(),
-                dir: "/data/beta-sub".into(),
-                root_exists: true,
-                sessions: None,
+                unreadable: false,
+                ..unknown("/ws/alpha/absent", "/data/absent")
             },
-            // A relative root reaches nothing.
+            // A workspace that is gone has no session tree for a session to
+            // live in, whatever its document would have said.
             DaemonWorkspaceData {
-                root: "ws".into(),
-                dir: "/data/relative".into(),
-                root_exists: true,
-                sessions: None,
+                root_exists: false,
+                ..unknown("/ws/alpha/gone", "/data/gone")
             },
         ]);
+        for session in ["leaked", "anything"] {
+            assert!(!claimed_elsewhere(
+                &inventory.daemon_data,
+                Path::new("/ws"),
+                Path::new("/ws/alpha"),
+                session
+            ));
+            assert!(claimed_elsewhere(
+                &inventory.daemon_data,
+                Path::new("/ws"),
+                Path::new("/ws/group/beta"),
+                session
+            ));
+        }
         let plan = plan_with_withheld(&inventory);
         assert_eq!(plan.candidates, super::plan(&inventory));
         assert_eq!(
@@ -1595,6 +1682,7 @@ mod tests {
                 root: "/ws/group/beta".into(),
                 name: name.into(),
                 unreadable: "/ws/group/beta".into(),
+                state_dir: "/data/beta".into(),
             })
         );
         // `usagi/live` is registered and `usagi/moved` is checked out by a
@@ -1622,6 +1710,7 @@ mod tests {
             dir: PathBuf::new(),
             root_exists: true,
             sessions: sessions.map(set),
+            unreadable: false,
         };
         let mut inventory = CleanInventory {
             daemon_data: vec![
@@ -1655,7 +1744,13 @@ mod tests {
         assert!(claimed(&inventory, "nested"));
         assert!(!claimed(&inventory, "gone") && !claimed(&inventory, "live"));
 
+        // A missing document registers nothing: the branches stay candidates.
         inventory.daemon_data[1].sessions = None;
+        assert_eq!(names(&inventory), ["gone", "nested"]);
+        assert!(!claimed(&inventory, "nested"));
+
+        inventory.daemon_data[1].unreadable = true;
+        inventory.daemon_data[1].dir = "/data/sub".into();
         let plan = plan_with_withheld(&inventory);
         assert_eq!(plan.candidates, [] as [CleanCandidate; 0]);
         assert_eq!(plan.withheld.len(), 2);
@@ -1664,11 +1759,35 @@ mod tests {
         assert_eq!(
             describe_withheld(&plan.withheld),
             [
-                "orphan cleanup keeps 2 usagi/* branch(es) in /repo: the lifecycle of \
-                 workspace /repo/sub, which shares the repository, could not be read"
+                "orphan cleanup keeps 2 usagi/* branch(es) in /repo (usagi/gone, usagi/nested): \
+                 workspace /repo/sub shares the repository and its lifecycle document in \
+                 /data/sub could not be read; repair that document, or remove the directory \
+                 if the workspace is no longer used"
             ]
         );
         assert_eq!(describe_withheld(&[]), [] as [String; 0]);
+    }
+
+    /// A periodic pass reports a condition when it appears or changes, not on
+    /// every pass that still sees it.
+    #[test]
+    fn an_unchanged_report_is_made_once_per_workspace() {
+        let mut reported = ReportedOnce::new();
+        let lines = |text: &str| vec![text.to_owned()];
+        let none = Vec::<String>::new();
+        assert_eq!(reported.changed(Path::new("/ws"), none.clone()), none);
+        assert_eq!(reported.changed(Path::new("/ws"), lines("a")), lines("a"));
+        assert_eq!(reported.changed(Path::new("/ws"), lines("a")), none);
+        // Another workspace has its own memory.
+        assert_eq!(
+            reported.changed(Path::new("/other"), lines("a")),
+            lines("a")
+        );
+        assert_eq!(reported.changed(Path::new("/ws"), lines("b")), lines("b"));
+        // Cleared, then back: reported again.
+        assert_eq!(reported.changed(Path::new("/ws"), none.clone()), none);
+        assert_eq!(reported.changed(Path::new("/ws"), lines("b")), lines("b"));
+        assert!(format!("{:?}", ReportedOnce::default()).contains("ReportedOnce"));
     }
 
     /// The branch name alone selects every repository that holds it; the

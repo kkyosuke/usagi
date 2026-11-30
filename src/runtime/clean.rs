@@ -50,7 +50,9 @@ pub(crate) fn run(
     for warning in &discovery.warnings {
         writeln!(err, "clean: incomplete inventory: {warning}")?;
     }
-    let candidates = usagi_core::usecase::clean::plan(&discovery.inventory);
+    let planned = usagi_core::usecase::clean::plan_with_withheld(&discovery.inventory);
+    let candidates = planned.candidates;
+    let withheld = usagi_core::usecase::clean::describe_withheld(&planned.withheld);
     let kept = usagi_core::usecase::clean::kept_claims(&discovery.inventory);
     if candidates.is_empty() {
         if discovery.warnings.is_empty() {
@@ -61,6 +63,7 @@ pub(crate) fn run(
                 "clean: no removable resources found; inventory was incomplete"
             )?;
         }
+        report_withheld(out, &withheld)?;
         report_kept_claims(out, &kept)?;
         return Ok(clean_exit_code(discovery.warnings.len()));
     }
@@ -74,6 +77,7 @@ pub(crate) fn run(
     for candidate in &candidates {
         writeln!(out, "  {}", describe(candidate))?;
     }
+    report_withheld(out, &withheld)?;
     report_kept_claims(out, &kept)?;
     if !apply {
         writeln!(out, "run `usagi clean --apply` to remove safe candidates")?;
@@ -109,6 +113,19 @@ pub(crate) fn run(
         "clean: removed {removed}, protected {protected}, failed {failed}"
     )?;
     Ok(clean_exit_code(failed))
+}
+
+/// Say which branches the plan held back because a workspace sharing their
+/// repository has an unreadable lifecycle document, and what releases them.
+///
+/// They are not candidates and are never removed, with or without `--force`:
+/// printing them in the dry-run is what tells an operator why a branch that
+/// looks unlinked stays.
+fn report_withheld(out: &mut dyn Write, withheld: &[String]) -> io::Result<()> {
+    for line in withheld {
+        writeln!(out, "clean: {line}")?;
+    }
+    Ok(())
 }
 
 /// Say which capacity claims the plan left alone, and why.
@@ -190,6 +207,7 @@ fn discover() -> io::Result<Discovery> {
         let trusted_repository = state.root().is_absolute()
             && state.root().is_dir()
             && std::fs::canonicalize(state.root()).is_ok_and(|root| root == state.root());
+        let mut unreadable = false;
         let mut sessions = match DaemonLifecycleStore::new(state.dir()).session_names() {
             Ok(Some(names)) => Some(names),
             Ok(None) => {
@@ -204,6 +222,7 @@ fn discover() -> io::Result<Discovery> {
                     "{} lifecycle could not be read: {error}",
                     state.root().display()
                 ));
+                unreadable = true;
                 None
             }
         };
@@ -219,6 +238,7 @@ fn discover() -> io::Result<Discovery> {
             dir: state.dir().to_path_buf(),
             root_exists,
             sessions,
+            unreadable,
         });
         if root_exists && !trusted_repository {
             warnings.push(format!(
@@ -727,19 +747,12 @@ fn ensure_unlinked(root: &Path, name: &str, branch_repository: Option<&Path>) ->
     if let Some(repository) = branch_repository {
         let lifecycles = states
             .iter()
-            .map(|state| DaemonWorkspaceData {
-                root: state.root().to_path_buf(),
-                dir: state.dir().to_path_buf(),
-                root_exists: true,
-                sessions: DaemonLifecycleStore::new(state.dir())
-                    .session_names()
-                    .ok()
-                    .flatten(),
-            })
+            .map(usagi_core::infrastructure::git::workspace_lifecycle)
             .collect::<Vec<_>>();
         if usagi_core::usecase::clean::claimed_elsewhere(&lifecycles, root, repository, name) {
             return Err(io::Error::other(
-                "another workspace of the repository may own the branch",
+                "another workspace of the repository registers the session, or its \
+                 lifecycle document can no longer be read",
             ));
         }
     }
@@ -1931,6 +1944,18 @@ not a process line
 
     /// A kept claim holds a slot nothing will release, so the plan has to say
     /// that it saw it and why it will not touch it.
+    #[test]
+    fn withheld_branches_are_printed_one_line_each() {
+        let mut out = Vec::new();
+        super::report_withheld(&mut out, &[]).unwrap();
+        assert_eq!(out, Vec::<u8>::new());
+        super::report_withheld(&mut out, &["keeps one".into(), "keeps two".into()]).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "clean: keeps one\nclean: keeps two\n"
+        );
+    }
+
     #[test]
     fn kept_capacity_claims_are_reported_with_their_reason() {
         use usagi_core::usecase::capacity_claim::KeepReason;

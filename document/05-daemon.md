@@ -1667,27 +1667,37 @@ teardown は自分の HEAD がその中にある repository の branch だけを
 
 #### nested directory を Git が repository と認めない場合
 
-列挙は directory が `.git` entry を持つことだけを見る。`.git` が壊れている directory では、Git は上位へ探索を続け、
-workspace を囲む別の repository（workspace の外にあり得る）を答える。そこで Git を実行すると、その上位 repository の
-`usagi/<name>` branch や worktree 登録に作用してしまう。そのため、列挙した nested directory で Git を実行する前に
-`git rev-parse --is-inside-work-tree --show-cdup` で解決先を確認する。
+列挙は directory が `.git` entry を持つことだけを見る。`.git` が空または壊れている directory では、Git はその場で
+失敗するか（内容が gitfile として読めない file）、上位へ探索を続けて workspace を囲む別の repository（workspace の
+外にあり得る）を答える（空の directory など）。後者で Git を実行すると、その上位 repository の `usagi/<name>` branch や
+worktree 登録に作用してしまう。そのため、列挙した nested directory で session の Git effect を実行する前に
+`git rev-parse --resolve-git-dir .git` で、その `.git` entry 自体が repository を指すことを確認する。この probe は
+上位を探索しないため、通常の repository、linked worktree、submodule の checkout、`.git` が指す bare repository は
+いずれも受理され、それ以外は拒否される。
 
 | probe の結果 | 扱い |
 |---|---|
-| 作業ツリー内で、top-level がその directory 自身 | その directory で Git を実行する |
-| 作業ツリー内だが、top-level が上位にある | 実行せず skip し、`session Git effects skip the nested repository <path>: <理由>` を error log に記録する |
-| 作業ツリーとして解決できない | 同上 |
-| probe 自体を実行できない | teardown と branch HEAD の読み取りは失敗にする（teardown は次の drain で再試行する）。orphan 診断は診断不能とする |
+| `.git` entry が repository を指す | その directory で Git を実行する |
+| Git が `.git` entry を repository と認めない | 実行せず skip する |
+| probe 自体を実行できない | teardown と branch HEAD の読み取りは失敗にする（teardown は次の drain で再試行する）。orphan 診断は診断不能とし、session status は失敗を返す |
 
-この確認は、worktree の登録回収、`usagi/<name>` branch と一時 branch の削除、squash merge の証明に使う branch HEAD の
-読み取り、orphan session の診断に適用する。orphan 診断は、skip した directory が 1 つでもあれば全体を診断不能
-（登録済み worktree でない entry と同じ扱い）とし、安全な回収を許可しない。workspace root 自身が repository である
-場合、および workspace root を直接 Git に渡す場合には適用せず、従来どおりである。
+この確認は次の処理に適用する。workspace root 自身が repository である場合、および workspace root を直接 Git に渡す
+場合には適用せず、従来どおりである。
 
-session create の mirror も同じ probe を使う。top-level と認められない nested directory が 1 つでもあれば、
-`nested repository <path> is unusable: <理由>` で create を失敗にし、作成済みの worktree・branch と session tree を
-補償処理で取り消す。上位 repository の worktree を session tree に作らないためであり、teardown が回収できない
-resource を create が作らないためでもある。
+| 処理 | skip したときの扱い |
+|---|---|
+| teardown の worktree 登録回収、`usagi/<name>` branch と一時 branch の削除、squash merge の証明に使う branch HEAD の読み取り | `session Git effects skip the nested repository <path>: <理由>` を error log に記録し、残りの repository で続行する |
+| orphan session の診断 | 同じ行を記録し、skip が 1 つでもあれば全体を診断不能（登録済み worktree でない entry と同じ扱い）として安全な回収を許可しない |
+| session status の観測 | その directory を status に含めない。status は繰り返し読まれるため error log には記録しない |
+| session create の mirror | 下記 |
+
+session create は、拒否された nested directory の `.git` entry の中身で扱いを分ける。どちらの場合も上位 repository の
+worktree を session tree に作らず、teardown が回収できない resource を残さない。
+
+| `.git` entry | create の扱い |
+|---|---|
+| 空の file（空白のみを含む）または空の directory | cache や vendored tree に tool が置く marker とみなし、その directory を session tree に含めずに続行する。`session create leaves out the nested directory <path>: <理由>` を error log に記録する |
+| それ以外（中身のある壊れた repository） | `nested repository <path> is unusable: <理由>; repair it, or remove <path>/.git …` で create を失敗にし、作成済みの worktree・branch と session tree を補償処理で取り消す |
 
 ## terminal ownership
 
@@ -3256,9 +3266,11 @@ repository に残した branch を回収する。lifecycle は workspace 単位�
 worktree はどの nested repository でも候補にしない。merged の判定はその nested repository の `HEAD` に対して行う。
 候補は repository の path とともに報告する。
 
-列挙した nested directory を Git が repository の top-level と認めない場合（`.git` が壊れていて、Git が workspace の
-外側にある上位 repository を答える場合）は、その directory を棚卸ししない。上位 repository は workspace の一部ではない。
-判定は [teardown の nested repository の扱い](#nested-directory-を-git-が-repository-と認めない場合)と同じ probe を使う。
+棚卸しは、列挙した nested directory ごとに `git rev-parse --is-inside-work-tree --show-cdup` で、その directory 自身が
+work tree の top-level であることを確認する。`.git` が空または壊れていて Git が失敗する directory、Git が workspace の
+外側にある上位 repository を答える directory、work tree を持たない bare repository は棚卸ししない。上位 repository は
+workspace の一部ではない。session の Git effect 側の扱いは
+[nested directory を Git が repository と認めない場合](#nested-directory-を-git-が-repository-と認めない場合)を参照する。
 
 1 つの repository を複数の workspace が使うことがある。次のどちらかを満たす workspace は、その repository に
 session の `usagi/<name>` branch を置く。
@@ -3271,12 +3283,29 @@ session の `usagi/<name>` branch を置く。
 `usagi clean` と daemon（周期処理・`SessionAction::Clean`）は、どちらも data home が採用済みとして記録する
 workspace のうち上表に該当するものすべての lifecycle を照合し、そのどれかが登録している session の branch を
 候補にしない。daemon は自身が保持していない workspace の lifecycle も、自分の state subtree と同じ container に
-ある lifecycle document から読む。該当する workspace の lifecycle document が存在しない、または読めない場合は、
-その workspace が到達する repository の branch を 1 つも候補にしない（fail closed）。読めない lifecycle は
-「session が無い」ことの証拠にならないためである。このとき daemon は apply の実行ごとに
-`orphan cleanup keeps <件数> usagi/* branch(es) in <repository>: …` を error log に記録し、`usagi clean` は
-incomplete inventory として警告して失敗の exit code を返す。採用済み workspace の列挙自体に失敗した場合、
-daemon の棚卸しは失敗として何も削除しない。
+ある lifecycle document から読む。該当する workspace の lifecycle document の状態による扱いは次のとおりである。
+
+| 他 workspace の lifecycle document | その workspace が到達する repository の branch |
+|---|---|
+| 読める | 登録している session の branch だけを候補から外す |
+| 存在しない | 何も外さない。session は lifecycle document にしか登録されないため、document が無い workspace は session を持たない |
+| 存在するが読めず、workspace root が存在する | 1 つも候補にせず withheld とする（fail closed）。読めない document は「session が無い」ことの証拠にならない |
+| 存在するが読めず、workspace root が存在しない | 何も外さない。session tree を置く場所が無く、保護すべき session が存在し得ない |
+
+記録された root が絶対 path でない workspace はどの repository にも到達しない。withheld は候補ではなく、`--force` でも
+削除しない。`usagi clean` は dry-run と apply の両方で、daemon は `SessionAction::Clean` の応答の `withheld` で、
+次の 1 行を repository と読めない workspace の組ごとに示す。state subtree の document を修復するか、使っていない
+workspace であればその directory を削除すると解消する。
+
+```text
+orphan cleanup keeps <件数> usagi/* branch(es) in <repository> (<branch 名>): workspace <root> shares the
+repository and its lifecycle document in <state subtree> could not be read; repair that document, or remove
+the directory if the workspace is no longer used
+```
+
+daemon の周期処理は同じ行を error log に記録する。記録は workspace ごとに内容が変わったときだけ行い、同じ状態が
+続く間は繰り返さない。`usagi clean` は読めない・存在しない lifecycle document を incomplete inventory として警告し、
+失敗の exit code を返す。採用済み workspace の列挙自体に失敗した場合、daemon の棚卸しは失敗として何も削除しない。
 
 branch の削除直前には、CLI・daemon とも同じ条件を lifecycle document から読み直して再確認し、他の workspace が
 登録した、または読めなくなった場合は削除しない。worktree は自 workspace の `.usagi/sessions/` 配下にあるため、
