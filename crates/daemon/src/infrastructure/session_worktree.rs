@@ -93,29 +93,33 @@ fn bounded_git_output(
     })
 }
 
-/// Where [`SystemSessionWorktreeIo`] reports what a forced removal overrode.
+/// Where [`SystemSessionWorktreeIo`] reports what a session effect did that its
+/// result does not show: what a forced removal overrode, and which nested
+/// directory an effect left alone because Git does not accept it as a
+/// repository.
 ///
 /// The composition root wires the persistent error log. Nothing in this crate
 /// does, so a test that drives the real filesystem boundary cannot append to the
 /// log of whoever runs it.
-pub type ForcedRemovalReport = Arc<dyn Fn(&str) + Send + Sync>;
+pub type SessionEffectReport = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Filesystem boundary used by the daemon composition root.
 pub struct SystemSessionWorktreeIo {
-    report: ForcedRemovalReport,
+    report: SessionEffectReport,
 }
 
 impl SystemSessionWorktreeIo {
-    /// Reports every forced removal to `report`.
+    /// Reports every overridden refusal and skipped directory to `report`.
     #[must_use]
-    pub fn new(report: ForcedRemovalReport) -> Self {
+    pub fn new(report: SessionEffectReport) -> Self {
         Self { report }
     }
 
-    /// Drops the reports. Only for callers that cannot reach a forced removal
+    /// Drops the reports. Only for callers that cannot reach a session effect
     /// (repository enumeration) and for tests and fixtures that need just the
-    /// filesystem effects. A boundary that may remove a session tree must be
-    /// built with [`Self::new`], or the override it performs leaves no record.
+    /// filesystem effects. A boundary that may build or remove a session tree
+    /// must be built with [`Self::new`], or what it overrides or skips leaves
+    /// no record.
     #[must_use]
     pub fn unreported() -> Self {
         Self::new(Arc::new(drop_report))
@@ -273,7 +277,7 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
         }
     }
 
-    fn report_forced_removal(&self, message: &str) {
+    fn report_effect(&self, message: &str) {
         (self.report)(message);
     }
 }
@@ -873,14 +877,14 @@ mod tests {
             let reports = Arc::clone(&reports);
             move |message: &str| reports.lock().unwrap().push(message.to_owned())
         }));
-        io.report_forced_removal("forced session removal overrides git for /session");
+        io.report_effect("forced session removal overrides git for /session");
         assert_eq!(
             *reports.lock().unwrap(),
             ["forced session removal overrides git for /session"]
         );
 
         // The reportless boundary accepts the same call and tells nobody.
-        SystemSessionWorktreeIo::unreported().report_forced_removal("dropped");
+        SystemSessionWorktreeIo::unreported().report_effect("dropped");
         assert_eq!(reports.lock().unwrap().len(), 1);
     }
 

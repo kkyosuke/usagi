@@ -5856,16 +5856,16 @@ impl SessionWorktreeIo for MultiRepoIo {
     fn remove_session_tree(&self, _: &dyn GitRunner, _: &Path, _: bool) -> anyhow::Result<()> {
         Ok(())
     }
-    fn report_forced_removal(&self, message: &str) {
-        MULTI_REPO_FORCED_REPORTS.with_borrow_mut(|reports| reports.push(message.to_owned()));
+    fn report_effect(&self, message: &str) {
+        MULTI_REPO_REPORTS.with_borrow_mut(|reports| reports.push(message.to_owned()));
     }
 }
 
 thread_local! {
-    /// What [`MultiRepoIo`] was told a forced removal overrode. The teardown
+    /// What [`MultiRepoIo`] was told a session effect overrode or skipped. The teardown
     /// reports on the thread that runs it, so each test reads only its own
     /// reports however many tests share the fake.
-    static MULTI_REPO_FORCED_REPORTS: std::cell::RefCell<Vec<String>> =
+    static MULTI_REPO_REPORTS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -5941,7 +5941,7 @@ fn a_forced_teardown_overrides_a_locked_registration() {
         git.removals(),
         [removal("/repo/svc-a", &[], &format!("{session}/svc-a"))]
     );
-    assert!(MULTI_REPO_FORCED_REPORTS.with_borrow(Vec::is_empty));
+    assert!(MULTI_REPO_REPORTS.with_borrow(Vec::is_empty));
 
     // Forced, every repository of the mirror gets the same override.
     teardown.force = true;
@@ -5954,7 +5954,7 @@ fn a_forced_teardown_overrides_a_locked_registration() {
         expected.push(removal(&repo, &["--force", "--force"], &worktree));
     }
     assert_eq!(git.removals(), expected);
-    let reports = MULTI_REPO_FORCED_REPORTS.take();
+    let reports = MULTI_REPO_REPORTS.take();
     assert_eq!(
         reports,
         ["svc-a", "svc-b"].map(|name| format!(
@@ -6257,7 +6257,7 @@ fn a_nested_directory_git_resolves_elsewhere_is_skipped_by_teardown_and_inspecti
 
         let skipped =
             format!("session Git effects skip the nested repository /repo/svc-a: {reason}");
-        assert_eq!(MULTI_REPO_FORCED_REPORTS.take(), vec![skipped; 4]);
+        assert_eq!(MULTI_REPO_REPORTS.take(), vec![skipped; 4]);
     }
 
     // A probe that cannot be run fails the step rather than guessing either way.
@@ -6271,7 +6271,7 @@ fn a_nested_directory_git_resolves_elsewhere_is_skipped_by_teardown_and_inspecti
     assert!(delete_teardown_branch(&git, &io, &teardown).is_err());
     assert!(git.calls.lock().unwrap().is_empty());
     assert!(!inspect(&[unrunnable, orphan].concat()).safe_to_remove());
-    assert!(MULTI_REPO_FORCED_REPORTS.with_borrow(Vec::is_empty));
+    assert!(MULTI_REPO_REPORTS.with_borrow(Vec::is_empty));
 }
 
 #[test]

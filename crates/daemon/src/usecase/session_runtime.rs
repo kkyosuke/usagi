@@ -297,9 +297,10 @@ pub trait SessionWorktreeIo {
         session_root: &Path,
         force: bool,
     ) -> anyhow::Result<()>;
-    /// Records what a forced removal overrode, for the operator who reads the
-    /// error log afterwards. The teardown result does not depend on it.
-    fn report_forced_removal(&self, _message: &str) {}
+    /// Records what a session effect did that its result does not show — what
+    /// a forced removal overrode, which nested directory was left alone — for
+    /// the operator who reads the error log afterwards. No result depends on it.
+    fn report_effect(&self, _message: &str) {}
 }
 
 #[derive(Clone)]
@@ -980,7 +981,7 @@ fn retain_owned_repositories(
         let repository = workspace_root.join(&relative);
         match resolve_repository(git, &repository)?.nested_refusal() {
             None => owned.push(relative),
-            Some(reason) => io.report_forced_removal(&format!(
+            Some(reason) => io.report_effect(&format!(
                 "session Git effects skip the nested repository {}: {reason}",
                 repository.display()
             )),
@@ -1023,7 +1024,7 @@ fn remove_teardown_tree(
             if !teardown.force {
                 return Err(error.to_string());
             }
-            io.report_forced_removal(&format!(
+            io.report_effect(&format!(
                 "forced session removal overrides git for {}: {error}",
                 worktree.display()
             ));

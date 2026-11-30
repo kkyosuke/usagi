@@ -329,7 +329,7 @@ fn a_broken_nested_git_directory_stops_the_session_from_being_built() {
     fs::create_dir_all(workspace.join("broken/.git")).unwrap();
 
     let session = fixture.teardown.session_container.join("next");
-    let error = SystemSessionWorktreeIo
+    let error = SystemSessionWorktreeIo::unreported()
         .build_session_tree(&SystemGit, workspace, &session, "usagi/next", None)
         .unwrap_err()
         .to_string();
