@@ -45,7 +45,7 @@ fn a_hostile_git_environment_cannot_redirect_a_session_worktree_effect() {
     install_hostile_environment(&decoy, &hostile_index, &hostile_objects, &hostile_hooks);
 
     let git = SystemGit;
-    let io = SystemSessionWorktreeIo;
+    let io = SystemSessionWorktreeIo::unreported();
 
     // The scope of a command is the path it names, not the inherited GIT_DIR.
     let toplevel = ok(&git, &target, &["rev-parse", "--show-toplevel"]);

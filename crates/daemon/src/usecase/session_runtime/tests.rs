@@ -66,7 +66,7 @@ fn director_membership_survives_removing_ancestors_and_restart_for_old_and_new_r
             &tmp.path().join("daemon"),
             DaemonGeneration::new(),
             FakeSessionGit::ok(),
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         )
         .unwrap();
         let state = restored.state().unwrap();
@@ -130,7 +130,7 @@ fn artifact_preparation_failure_can_be_removed_and_release_the_session_name() {
             &data,
             DaemonGeneration::new(),
             SystemGit,
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         )
         .unwrap(),
     ));
@@ -153,7 +153,7 @@ fn artifact_preparation_failure_can_be_removed_and_release_the_session_name() {
     .unwrap();
     let reports = drain_pending_teardowns(
         &SharedSessionTeardown::new(Arc::clone(&runtime)),
-        &WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo),
+        &WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported()),
         &|| false,
     );
     assert_eq!(reports.len(), 1);
@@ -766,7 +766,7 @@ fn runtime(git: FakeSessionGit) -> (TempDir, SessionRuntime) {
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
         git,
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     (tmp, runtime)
@@ -819,7 +819,7 @@ fn a_branch_preserving_teardown_skips_git_branch_deletion() {
     assert_eq!(
         delete_teardown_branch(
             &FakeSessionGit::ok(),
-            &SystemSessionWorktreeIo,
+            &SystemSessionWorktreeIo::unreported(),
             &confined_teardown(),
         ),
         Ok(())
@@ -857,7 +857,7 @@ fn a_stored_conventional_branch_is_deleted_only_once() {
     teardown.delete_branch = true;
     teardown.branch_name = Some("usagi/one".into());
 
-    delete_teardown_branch(&git, &SystemSessionWorktreeIo, &teardown).unwrap();
+    delete_teardown_branch(&git, &SystemSessionWorktreeIo::unreported(), &teardown).unwrap();
 
     assert_eq!(
         calls.lock().unwrap().as_slice(),
@@ -907,7 +907,7 @@ fn an_exact_merged_pr_head_force_deletes_only_that_squash_merged_branch() {
                 head,
                 calls: Arc::clone(&calls),
             },
-            &SystemSessionWorktreeIo,
+            &SystemSessionWorktreeIo::unreported(),
             &teardown,
         )
         .unwrap();
@@ -958,7 +958,7 @@ fn merged_pr_head_is_durable_across_teardown_worker_handoff() {
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     let state = reopened.state().unwrap();
@@ -1458,7 +1458,7 @@ fn reports_a_reusable_session_name_when_its_branch_already_exists() {
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
         BranchExistsGit,
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
 
@@ -1501,7 +1501,7 @@ fn reports_a_reusable_session_name_when_its_workspace_already_exists() {
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
         WorkspaceExistsGit,
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
 
@@ -1641,7 +1641,7 @@ fn synchronous_failed_session_removal_records_a_branch_deletion_failure() {
                 stderr: "branch is locked",
             },
         ]),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     runtime
@@ -1683,7 +1683,7 @@ fn adopts_a_non_worktree_stale_workspace_before_create_without_invoking_git() {
         CountingGit {
             calls: Arc::clone(&calls),
         },
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
 
@@ -1724,7 +1724,7 @@ fn remove_forwards_force_to_the_worktree_removal() {
         RecordingGit {
             calls: Arc::clone(&calls),
         },
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     runtime
@@ -1874,7 +1874,7 @@ fn creator_conversation_survives_agent_reuse_restart_and_history_retention() {
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     assert_eq!(restored.session_conversations().unwrap(), expected);
@@ -2424,7 +2424,7 @@ fn replaying_a_successful_create_after_daemon_restart_does_not_create_twice() {
         CountingGit {
             calls: Arc::clone(&first_calls),
         },
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
 
@@ -2444,7 +2444,7 @@ fn replaying_a_successful_create_after_daemon_restart_does_not_create_twice() {
         CountingGit {
             calls: Arc::clone(&replay_calls),
         },
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     let replayed = restarted
@@ -2471,7 +2471,7 @@ fn failed_create_replays_the_same_failure_without_repeating_the_effect() {
             succeeds: false,
             calls: Arc::clone(&first_calls),
         },
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
 
@@ -2506,7 +2506,7 @@ fn failed_create_replays_the_same_failure_without_repeating_the_effect() {
             succeeds: true,
             calls: Arc::clone(&restart_calls),
         },
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     let reopened = restarted
@@ -2514,6 +2514,26 @@ fn failed_create_replays_the_same_failure_without_repeating_the_effect() {
         .unwrap_err();
     assert_eq!(reopened.safe_message(), failed.safe_message());
     assert_eq!(restart_calls.load(Ordering::SeqCst), 0);
+}
+
+/// The real filesystem boundary with a reporter the test can read, so a forced
+/// removal is asserted on rather than appended to anybody's error log.
+fn recording_worktree_io() -> (SystemSessionWorktreeIo, Arc<Mutex<Vec<String>>>) {
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let io = SystemSessionWorktreeIo::new(Arc::new({
+        let reports = Arc::clone(&reports);
+        move |message: &str| reports.lock().unwrap().push(message.to_owned())
+    }));
+    (io, reports)
+}
+
+/// One report for the worktree deleted inside the tree without Git, then one
+/// for the registration the owning repository refused to release.
+fn assert_tree_then_registration_override_reported(reports: &[String]) {
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert!(reports[0].starts_with("forced session removal deletes "));
+    assert!(reports[0].contains(" without git: "));
+    assert!(reports[1].starts_with("forced session removal overrides git for "));
 }
 
 #[test]
@@ -2529,7 +2549,7 @@ fn failed_remove_replays_the_same_failure_without_repeating_the_effect() {
             succeeds: true,
             calls: Arc::clone(&create_calls),
         },
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     creator
@@ -2542,6 +2562,7 @@ fn failed_remove_replays_the_same_failure_without_repeating_the_effect() {
 
     let operation = operation();
     let first_calls = Arc::new(AtomicUsize::new(0));
+    let (io, reports) = recording_worktree_io();
     let mut first = SessionRuntime::open(
         tmp.path().to_path_buf(),
         &state_dir,
@@ -2550,7 +2571,7 @@ fn failed_remove_replays_the_same_failure_without_repeating_the_effect() {
             succeeds: false,
             calls: Arc::clone(&first_calls),
         },
-        SystemSessionWorktreeIo,
+        io,
     )
     .unwrap();
     let failed = first
@@ -2584,6 +2605,9 @@ fn failed_remove_replays_the_same_failure_without_repeating_the_effect() {
     // too, which is what fails the teardown. Neither replay runs Git again.
     assert_eq!(first_calls.load(Ordering::SeqCst), 3);
     assert!(!session_root.exists());
+    // Both overrides reach the injected reporter, and only once each: the
+    // replays report nothing more.
+    assert_tree_then_registration_override_reported(&reports.lock().unwrap());
     assert_eq!(
         first.state().unwrap().operations[1].status,
         OperationStatus::Failed
@@ -2599,7 +2623,7 @@ fn failed_remove_replays_the_same_failure_without_repeating_the_effect() {
             succeeds: true,
             calls: Arc::clone(&restart_calls),
         },
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     let reopened = restarted
@@ -2670,7 +2694,7 @@ fn resolver_requires_complete_available_scope_and_restart_reconciles_interrupted
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     // Both the completed `Available` session and the interrupted work,
@@ -2738,7 +2762,7 @@ fn open_repairs_a_legacy_failed_session_and_replays_failure() {
             &tmp.path().join("daemon"),
             DaemonGeneration::new(),
             FakeSessionGit::ok(),
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         )
         .err()
         .expect("legacy repair must persist before startup succeeds")
@@ -2751,7 +2775,7 @@ fn open_repairs_a_legacy_failed_session_and_replays_failure() {
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     let repaired = reopened.state().unwrap();
@@ -2783,7 +2807,7 @@ fn restart_from_another_directory_uses_the_shared_session_state_and_root() {
         &state_dir,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     first
@@ -2796,7 +2820,7 @@ fn restart_from_another_directory_uses_the_shared_session_state_and_root() {
         &state_dir,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
 
@@ -2834,7 +2858,7 @@ fn first_shared_start_migrates_legacy_repository_session_state() {
         &state_dir,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
 
@@ -2863,7 +2887,7 @@ fn create_recursively_mirrors_plain_entries_and_adds_a_worktree_per_nested_repos
     std::fs::write(workspace.join("docs/guide.md"), "guide").unwrap();
 
     let git = RecordingGit::new();
-    SystemSessionWorktreeIo
+    SystemSessionWorktreeIo::unreported()
         .build_session_tree(
             &git,
             &workspace,
@@ -2929,7 +2953,7 @@ fn opening_a_repository_migrates_v1_usagi_ignore_rules() {
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
 
@@ -2963,7 +2987,7 @@ fn bound_workspace_root_predicts_the_root_open_binds() {
         &state_dir,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     assert_eq!(runtime.repository_root(), first);
@@ -2981,7 +3005,7 @@ fn bound_workspace_root_predicts_the_root_open_binds() {
         &state_dir,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     assert_eq!(reopened.repository_root(), first);
@@ -3627,7 +3651,7 @@ fn compensating_a_delegated_create_undoes_the_branch_and_frees_the_name() {
     let calls = Arc::clone(&git.calls);
     let reports = drain_pending_teardowns(
         &SharedSessionTeardown::new(Arc::clone(&runtime)),
-        &WorktreeTeardown::new(git, SystemSessionWorktreeIo),
+        &WorktreeTeardown::new(git, SystemSessionWorktreeIo::unreported()),
         &|| false,
     );
     assert_eq!(reports[0].effect_error, None);
@@ -3681,7 +3705,7 @@ fn removing_an_available_session_safely_deletes_its_branch() {
     let calls = Arc::clone(&git.calls);
     drain_pending_teardowns(
         &SharedSessionTeardown::new(Arc::clone(&runtime)),
-        &WorktreeTeardown::new(git, SystemSessionWorktreeIo),
+        &WorktreeTeardown::new(git, SystemSessionWorktreeIo::unreported()),
         &|| false,
     );
     assert!(calls.lock().unwrap().iter().any(|(repo, args)| {
@@ -3739,7 +3763,7 @@ fn removing_a_session_with_unmerged_commits_keeps_the_branch_and_failed_name() {
             UnmergedBranchGit {
                 calls: Arc::clone(&calls),
             },
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         ),
         &|| false,
     );
@@ -3785,7 +3809,7 @@ fn removing_a_session_with_unmerged_commits_keeps_the_branch_and_failed_name() {
             UnmergedBranchGit {
                 calls: Arc::clone(&calls),
             },
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         ),
         &|| false,
     );
@@ -3867,7 +3891,7 @@ fn removing_a_failed_session_deletes_its_branch() {
     let calls = Arc::clone(&git.calls);
     let reports = drain_pending_teardowns(
         &SharedSessionTeardown::new(Arc::clone(&runtime)),
-        &WorktreeTeardown::new(git, SystemSessionWorktreeIo),
+        &WorktreeTeardown::new(git, SystemSessionWorktreeIo::unreported()),
         &|| false,
     );
 
@@ -3904,7 +3928,7 @@ fn a_failed_branch_deletion_fails_the_compensating_teardown() {
     std::fs::create_dir_all(&session_root).unwrap();
     let data_home = tmp.path().join("daemon");
     std::fs::create_dir_all(&data_home).unwrap();
-    let error = WorktreeTeardown::new(BranchLockedGit, SystemSessionWorktreeIo)
+    let error = WorktreeTeardown::new(BranchLockedGit, SystemSessionWorktreeIo::unreported())
         .tear_down(&PendingTeardown {
             delete_branch: true,
             branch_scope: SessionBranchScope::SessionOnly,
@@ -3962,7 +3986,7 @@ fn perform_remove_accepts_without_touching_the_worktree_and_hands_it_to_the_work
             CountingGit {
                 calls: Arc::clone(&calls),
             },
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         ),
         &|| false,
     );
@@ -4026,7 +4050,7 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
                 &state_dir,
                 DaemonGeneration::new(),
                 FakeSessionGit::ok(),
-                SystemSessionWorktreeIo,
+                SystemSessionWorktreeIo::unreported(),
             )
             .unwrap(),
         ));
@@ -4072,7 +4096,7 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
                 &state_dir,
                 DaemonGeneration::new(),
                 FakeSessionGit::ok(),
-                SystemSessionWorktreeIo,
+                SystemSessionWorktreeIo::unreported(),
             )
             .unwrap(),
         ));
@@ -4100,7 +4124,7 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
                 CountingGit {
                     calls: Arc::clone(&calls),
                 },
-                SystemSessionWorktreeIo,
+                SystemSessionWorktreeIo::unreported(),
             ),
             &|| false,
         );
@@ -4120,7 +4144,7 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
                 CountingGit {
                     calls: Arc::clone(&calls),
                 },
-                SystemSessionWorktreeIo,
+                SystemSessionWorktreeIo::unreported(),
             )
             .unwrap(),
         ));
@@ -4187,7 +4211,7 @@ fn legacy_remove_keys_replay_only_while_the_delete_plan_proves_the_intent() {
             &state_dir,
             DaemonGeneration::new(),
             FakeSessionGit::ok(),
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         )
         .unwrap(),
     ));
@@ -4195,7 +4219,7 @@ fn legacy_remove_keys_replay_only_while_the_delete_plan_proves_the_intent() {
 
     drain_pending_teardowns(
         &SharedSessionTeardown::new(Arc::clone(&restarted)),
-        &WorktreeTeardown::new(FakeSessionGit::ok(), SystemSessionWorktreeIo),
+        &WorktreeTeardown::new(FakeSessionGit::ok(), SystemSessionWorktreeIo::unreported()),
         &|| false,
     );
     // Success retires the session and its plan. The legacy key can no longer
@@ -4379,7 +4403,7 @@ fn a_teardown_failure_records_the_reason_on_a_failed_row_and_frees_the_name_afte
     perform_remove(&runtime, &signal, &operation(), &json!({"name":"one"})).unwrap();
     drain_pending_teardowns(
         &SharedSessionTeardown::new(Arc::clone(&runtime)),
-        &WorktreeTeardown::new(FakeSessionGit::ok(), SystemSessionWorktreeIo),
+        &WorktreeTeardown::new(FakeSessionGit::ok(), SystemSessionWorktreeIo::unreported()),
         &|| false,
     );
     assert!(
@@ -4405,7 +4429,7 @@ fn an_interrupted_teardown_is_resumed_after_restart_instead_of_failing() {
             &state_dir,
             DaemonGeneration::new(),
             FakeSessionGit::ok(),
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         )
         .unwrap(),
     ));
@@ -4430,7 +4454,7 @@ fn an_interrupted_teardown_is_resumed_after_restart_instead_of_failing() {
             &state_dir,
             DaemonGeneration::new(),
             FakeSessionGit::ok(),
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         )
         .unwrap(),
     ));
@@ -4445,7 +4469,7 @@ fn an_interrupted_teardown_is_resumed_after_restart_instead_of_failing() {
     // generation journaled.
     drain_pending_teardowns(
         &SharedSessionTeardown::new(Arc::clone(&restarted)),
-        &WorktreeTeardown::new(FakeSessionGit::ok(), SystemSessionWorktreeIo),
+        &WorktreeTeardown::new(FakeSessionGit::ok(), SystemSessionWorktreeIo::unreported()),
         &|| false,
     );
     assert!(!session_root.exists());
@@ -4501,7 +4525,7 @@ fn restart_rejects_persisted_path_names_without_touching_a_sentinel() {
             CountingGit {
                 calls: Arc::clone(&git_calls),
             },
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         );
 
         assert!(matches!(reopened, Err(SessionRuntimeError::Storage)));
@@ -4547,7 +4571,7 @@ fn real_teardown_rejects_a_symlinked_session_ancestor_with_zero_effect() {
         CountingGit {
             calls: Arc::clone(&git_calls),
         },
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .tear_down(&teardown);
 
@@ -4773,7 +4797,7 @@ fn perform_create_and_remove_replay_a_completed_operation_under_the_lock() {
     perform_remove(&runtime, &signal, &remove_op, &json!({"name":"one"})).unwrap();
     drain_pending_teardowns(
         &SharedSessionTeardown::new(Arc::clone(&runtime)),
-        &WorktreeTeardown::new(FakeSessionGit::ok(), SystemSessionWorktreeIo),
+        &WorktreeTeardown::new(FakeSessionGit::ok(), SystemSessionWorktreeIo::unreported()),
         &|| false,
     );
     let replayed_remove =
@@ -5254,7 +5278,7 @@ fn unowned_reconcile_is_a_noop() {
         &state_dir,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     let mut state = runtime.state().unwrap();
@@ -5540,7 +5564,7 @@ fn startup_refuses_corrupt_current_state_without_replacing_its_bytes() {
         &temp.path().join("daemon"),
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .err()
     .expect("corrupt current state must not be replaced by an empty workspace");
@@ -5598,7 +5622,7 @@ fn startup_refuses_corrupt_legacy_state_without_creating_a_replacement() {
         &daemon,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .err()
     .expect("corrupt legacy state must not be replaced by an empty workspace");
@@ -5630,7 +5654,7 @@ fn startup_refuses_unreadable_repository_metadata_without_rewriting_sessions() {
             &temp.path().join("daemon"),
             DaemonGeneration::new(),
             FakeSessionGit::ok(),
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         )
         .err()
         .expect("unreadable repository metadata must fail startup");
@@ -5651,7 +5675,7 @@ fn startup_requires_a_writable_lock_for_initialization_and_root_identity() {
         &daemon,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .err()
     .expect("initialization must obtain the lifecycle write lock");
@@ -5663,7 +5687,7 @@ fn startup_requires_a_writable_lock_for_initialization_and_root_identity() {
         &daemon,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     let error = with_lifecycle_writes_blocked(&mut runtime, |_| {
@@ -5672,7 +5696,7 @@ fn startup_requires_a_writable_lock_for_initialization_and_root_identity() {
             &daemon,
             DaemonGeneration::new(),
             FakeSessionGit::ok(),
-            SystemSessionWorktreeIo,
+            SystemSessionWorktreeIo::unreported(),
         )
         .err()
         .expect("root identity must be checked under the lifecycle write lock")
@@ -6166,7 +6190,7 @@ fn orphan_inspection_of_a_multi_repo_session_aggregates_every_repository() {
     let inspect = |rows: Vec<GitRow>| {
         inspect_orphan_with(
             &TableGit::new(rows),
-            &SystemSessionWorktreeIo,
+            &SystemSessionWorktreeIo::unreported(),
             workspace,
             "orphan",
         )

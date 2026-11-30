@@ -479,7 +479,10 @@ pub(super) fn start_session_teardown_worker(
         AgentAndWorktreeTeardown {
             agent,
             terminal,
-            worktree: WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo),
+            worktree: WorktreeTeardown::new(
+                SystemGit,
+                SystemSessionWorktreeIo::new(Arc::new(ErrorLog::record)),
+            ),
         },
         Arc::clone(&signal),
         shutdown,

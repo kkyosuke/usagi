@@ -3,14 +3,13 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use usagi_core::infrastructure::bounded_process::{
     ChildCommandOutput, ChildOutputError, ChildPolicy, execute_command_output,
     execute_command_output_without_timeout,
 };
-use usagi_core::infrastructure::error_log::ErrorLog;
-
 use usagi_core::infrastructure::git::{
     GitOutput, GitRunner, add_worktree, confined_git_command, delete_branch, is_linked_worktree,
     is_repo_root, is_unmirrored_entry, remove_worktree, workspace_repositories,
@@ -94,8 +93,36 @@ fn bounded_git_output(
     })
 }
 
+/// Where [`SystemSessionWorktreeIo`] reports what a forced removal overrode.
+///
+/// The composition root wires the persistent error log. Nothing in this crate
+/// does, so a test that drives the real filesystem boundary cannot append to the
+/// log of whoever runs it.
+pub type ForcedRemovalReport = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Filesystem boundary used by the daemon composition root.
-pub struct SystemSessionWorktreeIo;
+pub struct SystemSessionWorktreeIo {
+    report: ForcedRemovalReport,
+}
+
+impl SystemSessionWorktreeIo {
+    /// Reports every forced removal to `report`.
+    #[must_use]
+    pub fn new(report: ForcedRemovalReport) -> Self {
+        Self { report }
+    }
+
+    /// Drops the reports. Only for callers that cannot reach a forced removal
+    /// (repository enumeration) and for tests and fixtures that need just the
+    /// filesystem effects. A boundary that may remove a session tree must be
+    /// built with [`Self::new`], or the override it performs leaves no record.
+    #[must_use]
+    pub fn unreported() -> Self {
+        Self::new(Arc::new(drop_report))
+    }
+}
+
+fn drop_report(_message: &str) {}
 
 impl SessionWorktreeIo for SystemSessionWorktreeIo {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=session_runtime_fake_fs_contract
@@ -229,7 +256,7 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
         usagi_core::infrastructure::artifacts::archive_before_removal(
             session_root,
             force,
-            &ErrorLog::record,
+            &*self.report,
         )?;
         let mut worktrees = Vec::new();
         if collect_session_worktrees(self, session_root, &mut worktrees).is_err() {
@@ -238,7 +265,7 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
             collect_session_worktrees(self, session_root, &mut worktrees)?;
         }
         worktrees.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-        remove_linked_worktrees(git, &worktrees, force, &ErrorLog::record)?;
+        remove_linked_worktrees(git, &worktrees, force, &*self.report)?;
         match remove_tree(session_root) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -246,9 +273,8 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
         }
     }
 
-    #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=a_forced_teardown_overrides_a_locked_registration
     fn report_forced_removal(&self, message: &str) {
-        ErrorLog::record(message);
+        (self.report)(message);
     }
 }
 
@@ -556,11 +582,13 @@ mod tests {
         std::fs::write(container.join("marker"), b"not a worktree").unwrap();
 
         assert_eq!(
-            SystemSessionWorktreeIo.session_entries(&container).unwrap(),
+            SystemSessionWorktreeIo::unreported()
+                .session_entries(&container)
+                .unwrap(),
             ["alpha", "marker", "zeta"]
         );
         assert_eq!(
-            SystemSessionWorktreeIo
+            SystemSessionWorktreeIo::unreported()
                 .session_entries(&tmp.path().join("missing"))
                 .unwrap(),
             [] as [std::string::String; 0]
@@ -570,7 +598,7 @@ mod tests {
     #[test]
     fn setup_commands_run_in_the_session_root_and_report_failure() {
         let session = tempfile::tempdir().unwrap();
-        SystemSessionWorktreeIo
+        SystemSessionWorktreeIo::unreported()
             .run_setup_command(session.path(), "printf ready > setup-marker")
             .unwrap();
         assert_eq!(
@@ -578,7 +606,7 @@ mod tests {
             "ready"
         );
         assert!(
-            SystemSessionWorktreeIo
+            SystemSessionWorktreeIo::unreported()
                 .run_setup_command(session.path(), "exit 7")
                 .unwrap_err()
                 .to_string()
@@ -606,7 +634,7 @@ mod tests {
                 assert!(SystemGit.run(root, &args).unwrap().success);
             }
             let session = root.join(".usagi/sessions/test");
-            SystemSessionWorktreeIo
+            SystemSessionWorktreeIo::unreported()
                 .build_session_tree(&SystemGit, root, &session, "usagi/test", None)
                 .unwrap();
             assert!(session.join("artifacts/.gitignore").is_file());
@@ -628,7 +656,7 @@ mod tests {
             if force {
                 std::fs::write(session.join("untracked.txt"), "discard").unwrap();
             }
-            SystemSessionWorktreeIo
+            SystemSessionWorktreeIo::unreported()
                 .remove_session_tree(&SystemGit, &session, force)
                 .unwrap();
             assert!(!session.exists());
@@ -639,7 +667,7 @@ mod tests {
                 "retained result"
             );
             // Idempotent teardown after the worktree has already gone.
-            SystemSessionWorktreeIo
+            SystemSessionWorktreeIo::unreported()
                 .remove_session_tree(&SystemGit, &session, force)
                 .unwrap();
         }
@@ -671,7 +699,7 @@ mod tests {
             assert!(SystemGit.run(&repository, &args).unwrap().success);
         }
         let session = root.join(".usagi/sessions/mirror");
-        SystemSessionWorktreeIo
+        SystemSessionWorktreeIo::unreported()
             .build_session_tree(&SystemGit, root, &session, "usagi/mirror", None)
             .unwrap();
         assert_eq!(
@@ -684,7 +712,7 @@ mod tests {
         );
         assert!(session.join("repositories/outputs/.git").is_file());
         assert!(session.join("artifacts/.gitignore").is_file());
-        SystemSessionWorktreeIo
+        SystemSessionWorktreeIo::unreported()
             .remove_session_tree(&SystemGit, &session, false)
             .unwrap();
         assert!(!session.exists());
@@ -705,7 +733,8 @@ mod tests {
             let outside = temp.path().join("sentinel");
             std::fs::write(&outside, "keep outside").unwrap();
             std::os::unix::fs::symlink(&outside, session.join("artifacts/link")).unwrap();
-            let result = SystemSessionWorktreeIo.remove_session_tree(&SystemGit, &session, force);
+            let result = SystemSessionWorktreeIo::unreported()
+                .remove_session_tree(&SystemGit, &session, force);
             assert_eq!(result.is_ok(), force);
             assert_eq!(session.join("artifacts/report.md").exists(), !force);
             assert_eq!(session.exists(), !force);
@@ -743,7 +772,7 @@ mod tests {
             }
             let session = root.join(".usagi/sessions/blocked");
             assert!(
-                SystemSessionWorktreeIo
+                SystemSessionWorktreeIo::unreported()
                     .build_session_tree(&SystemGit, root, &session, "usagi/blocked", None)
                     .is_err()
             );
@@ -793,10 +822,10 @@ mod tests {
                         .success
                 );
             }
-            SystemSessionWorktreeIo
+            SystemSessionWorktreeIo::unreported()
                 .build_session_tree(&SystemGit, root, &session, "usagi/blocked", None)
                 .unwrap();
-            SystemSessionWorktreeIo
+            SystemSessionWorktreeIo::unreported()
                 .remove_session_tree(&SystemGit, &session, false)
                 .unwrap();
         }
@@ -825,6 +854,24 @@ mod tests {
                 },
             })
         }
+    }
+
+    #[test]
+    fn forced_removal_reports_go_to_the_injected_reporter_only() {
+        let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let io = SystemSessionWorktreeIo::new(Arc::new({
+            let reports = Arc::clone(&reports);
+            move |message: &str| reports.lock().unwrap().push(message.to_owned())
+        }));
+        io.report_forced_removal("forced session removal overrides git for /session");
+        assert_eq!(
+            *reports.lock().unwrap(),
+            ["forced session removal overrides git for /session"]
+        );
+
+        // The reportless boundary accepts the same call and tells nobody.
+        SystemSessionWorktreeIo::unreported().report_forced_removal("dropped");
+        assert_eq!(reports.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1036,13 +1083,13 @@ mod bounded_git_tests {
         std::fs::create_dir_all(multi.join("group/repo-a/.git")).unwrap();
         std::fs::create_dir_all(multi.join("repo-b/.git")).unwrap();
         assert_eq!(
-            SystemSessionWorktreeIo
+            SystemSessionWorktreeIo::unreported()
                 .workspace_repositories(&multi)
                 .unwrap(),
             vec![PathBuf::from("group/repo-a"), PathBuf::from("repo-b")]
         );
         assert_eq!(
-            SystemSessionWorktreeIo
+            SystemSessionWorktreeIo::unreported()
                 .workspace_repositories(&multi.join("repo-b"))
                 .unwrap(),
             vec![PathBuf::new()]

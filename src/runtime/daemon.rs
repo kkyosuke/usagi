@@ -1419,7 +1419,7 @@ fn open_session_runtime(
         data_home,
         generation,
         SystemGit,
-        SystemSessionWorktreeIo,
+        SystemSessionWorktreeIo::new(Arc::new(ErrorLog::record)),
     )
     .map(|runtime| Arc::new(Mutex::new(runtime)))
     .map_err(|error| std::io::Error::other(error.safe_message()))

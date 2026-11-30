@@ -34,7 +34,7 @@ impl Fixture {
         }
         let container = repository.join(".usagi/sessions");
         let session = container.join("refactor");
-        SystemSessionWorktreeIo
+        SystemSessionWorktreeIo::unreported()
             .build_session_tree(&SystemGit, &repository, &session, "usagi/refactor", None)
             .unwrap();
 
@@ -45,7 +45,7 @@ impl Fixture {
             (&sibling, "usagi/refactor-other"),
             (&stale, "usagi/unrelated-stale"),
         ] {
-            SystemSessionWorktreeIo
+            SystemSessionWorktreeIo::unreported()
                 .build_session_tree(&SystemGit, &repository, path, branch, None)
                 .unwrap();
         }
@@ -91,7 +91,7 @@ impl Fixture {
     }
 
     fn assert_recovered(&self) {
-        let effect = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo);
+        let effect = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported());
         effect.tear_down(&self.teardown).unwrap();
         assert!(!self.teardown.session_root.exists());
         assert!(!self.branch_exists());
@@ -134,7 +134,7 @@ fn stale_owner_gitfile_is_terminal_for_temporary_branch_cleanup() {
     // Simulate an owner checkout whose worktree metadata has already gone.
     fs::remove_dir_all(root.join(".git")).unwrap();
     fs::write(root.join(".git"), "gitdir: missing-owner-metadata\n").unwrap();
-    WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo)
+    WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported())
         .tear_down(&fixture.teardown)
         .unwrap();
     assert!(!fixture.teardown.session_root.exists());
@@ -148,7 +148,7 @@ fn registration_recovery_still_protects_unmerged_commits() {
         &["commit", "-q", "--allow-empty", "-m", "unmerged work"],
     );
     fs::remove_dir_all(&fixture.teardown.session_root).unwrap();
-    let effect = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo);
+    let effect = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported());
     let error = effect.tear_down(&fixture.teardown).unwrap_err();
     assert!(error.contains("not fully merged"), "{error}");
     assert!(fixture.branch_exists());
@@ -167,7 +167,7 @@ fn registration_failure_keeps_the_branch_until_retry_can_remove_it() {
     git_ok(repository, &["worktree", "lock", "--", session]);
     fs::remove_dir_all(&fixture.teardown.session_root).unwrap();
 
-    let error = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo)
+    let error = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported())
         .tear_down(&fixture.teardown)
         .unwrap_err();
     assert!(error.contains("git worktree remove failed"), "{error}");
@@ -221,7 +221,7 @@ fn temporary_branch_retry_protects_unmerged_work_and_other_checkouts() {
             .to_owned(),
     );
 
-    let effect = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo);
+    let effect = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported());
     assert!(
         effect
             .tear_down(&fixture.teardown)
