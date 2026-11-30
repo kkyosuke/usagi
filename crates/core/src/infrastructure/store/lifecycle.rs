@@ -52,6 +52,21 @@ impl DaemonLifecycleStore {
     pub fn load(&self) -> Result<Option<WorkspaceLifecycleState>> {
         Ok(self.load_persisted()?.map(|persisted| persisted.state))
     }
+    /// The names of every session the document registers, for a reader that
+    /// only has to know which `usagi/<name>` branches are spoken for. `None`
+    /// means the document does not exist.
+    ///
+    /// # Errors
+    /// Returns an error when the durable state cannot be read.
+    pub fn session_names(&self) -> Result<Option<std::collections::BTreeSet<String>>> {
+        Ok(self.load()?.map(|state| {
+            state
+                .sessions
+                .into_iter()
+                .map(|session| session.name)
+                .collect()
+        }))
+    }
     /// # Errors
     /// Returns an error when the shared lifecycle record cannot be read.
     pub fn load_with_workspace(&self) -> Result<Option<(PathBuf, WorkspaceLifecycleState)>> {
@@ -209,6 +224,12 @@ mod tests {
             .unwrap();
         assert_eq!(saved.state_revision, 1);
         assert_eq!(store.load().unwrap().unwrap(), saved);
+        assert_eq!(
+            store.session_names().unwrap(),
+            Some(["one".to_owned()].into())
+        );
+        let absent = DaemonLifecycleStore::new(&tmp.path().join("absent"));
+        assert_eq!(absent.session_names().unwrap(), None);
     }
     #[test]
     fn another_daemon_cannot_accept_an_operation() {

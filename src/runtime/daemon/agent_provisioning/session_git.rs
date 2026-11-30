@@ -69,8 +69,8 @@ fn multi_repo_session_git_policy(
     workspace_root: &Path,
     session_root: &Path,
 ) -> Result<Option<SessionGitPolicy>, ()> {
-    // Only enumerates repositories: nothing here removes a session, so there is
-    // no forced removal to report.
+    // Only enumerates repositories: nothing here builds or removes a session,
+    // so there is no session effect to report.
     let io = SystemSessionWorktreeIo::unreported();
     let repositories = io.workspace_repositories(workspace_root).map_err(|_| ())?;
     let mut policy = SessionGitPolicy {

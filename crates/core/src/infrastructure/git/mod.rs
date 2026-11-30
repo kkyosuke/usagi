@@ -21,18 +21,19 @@ pub mod runner;
 pub mod workspace_repositories;
 pub mod worktree;
 
-pub use clean::observe_workspace;
+pub use clean::{observe_workspace, related_workspace_lifecycles, workspace_lifecycle};
 pub use clone::clone;
 pub use diff::{DiffStatus, diff_status};
 pub use environment::confined_git_command;
 pub use runner::{GitOutput, GitRunner};
 pub use workspace_repositories::{
-    is_linked_worktree, is_repo_root, is_unmirrored_entry, join_repository, workspace_checkouts,
-    workspace_repositories,
+    NESTED_REPOSITORY_PROBE, RepositoryResolution, is_linked_worktree, is_repo_root,
+    is_stray_git_marker, is_unmirrored_entry, join_repository, nested_repository_refusal,
+    resolve_repository, workspace_checkouts, workspace_repositories,
 };
 pub use worktree::{
     WorktreeInfo, add_worktree, delete_branch, list_worktrees, remove_locked_worktree,
-    remove_worktree,
+    remove_orphan_worktree, remove_worktree,
 };
 
 #[cfg(test)]

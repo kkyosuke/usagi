@@ -12,7 +12,8 @@ use usagi_core::domain::daemon::DaemonRecord;
 use usagi_core::domain::id::DaemonGeneration;
 use usagi_core::infrastructure::error_log::ErrorLog;
 use usagi_core::infrastructure::git::{
-    GitOutput, GitRunner, confined_git_command, delete_branch, list_worktrees, remove_worktree,
+    GitOutput, GitRunner, confined_git_command, delete_branch, list_worktrees,
+    remove_orphan_worktree,
 };
 use usagi_core::infrastructure::paths;
 use usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore;
@@ -49,7 +50,9 @@ pub(crate) fn run(
     for warning in &discovery.warnings {
         writeln!(err, "clean: incomplete inventory: {warning}")?;
     }
-    let candidates = usagi_core::usecase::clean::plan(&discovery.inventory);
+    let planned = usagi_core::usecase::clean::plan_with_withheld(&discovery.inventory);
+    let candidates = planned.candidates;
+    let withheld = usagi_core::usecase::clean::describe_withheld(&planned.withheld);
     let kept = usagi_core::usecase::clean::kept_claims(&discovery.inventory);
     if candidates.is_empty() {
         if discovery.warnings.is_empty() {
@@ -60,6 +63,7 @@ pub(crate) fn run(
                 "clean: no removable resources found; inventory was incomplete"
             )?;
         }
+        report_withheld(out, &withheld)?;
         report_kept_claims(out, &kept)?;
         return Ok(clean_exit_code(discovery.warnings.len()));
     }
@@ -73,6 +77,7 @@ pub(crate) fn run(
     for candidate in &candidates {
         writeln!(out, "  {}", describe(candidate))?;
     }
+    report_withheld(out, &withheld)?;
     report_kept_claims(out, &kept)?;
     if !apply {
         writeln!(out, "run `usagi clean --apply` to remove safe candidates")?;
@@ -108,6 +113,19 @@ pub(crate) fn run(
         "clean: removed {removed}, protected {protected}, failed {failed}"
     )?;
     Ok(clean_exit_code(failed))
+}
+
+/// Say which branches the plan held back because a workspace sharing their
+/// repository has an unreadable lifecycle document, and what releases them.
+///
+/// They are not candidates and are never removed, with or without `--force`:
+/// printing them in the dry-run is what tells an operator why a branch that
+/// looks unlinked stays.
+fn report_withheld(out: &mut dyn Write, withheld: &[String]) -> io::Result<()> {
+    for line in withheld {
+        writeln!(out, "clean: {line}")?;
+    }
+    Ok(())
 }
 
 /// Say which capacity claims the plan left alone, and why.
@@ -189,14 +207,9 @@ fn discover() -> io::Result<Discovery> {
         let trusted_repository = state.root().is_absolute()
             && state.root().is_dir()
             && std::fs::canonicalize(state.root()).is_ok_and(|root| root == state.root());
-        let mut sessions = match DaemonLifecycleStore::new(state.dir()).load() {
-            Ok(Some(lifecycle)) => Some(
-                lifecycle
-                    .sessions
-                    .into_iter()
-                    .map(|session| session.name)
-                    .collect::<BTreeSet<_>>(),
-            ),
+        let mut unreadable = false;
+        let mut sessions = match DaemonLifecycleStore::new(state.dir()).session_names() {
+            Ok(Some(names)) => Some(names),
             Ok(None) => {
                 warnings.push(format!(
                     "{} has no lifecycle document",
@@ -209,6 +222,7 @@ fn discover() -> io::Result<Discovery> {
                     "{} lifecycle could not be read: {error}",
                     state.root().display()
                 ));
+                unreadable = true;
                 None
             }
         };
@@ -224,6 +238,7 @@ fn discover() -> io::Result<Discovery> {
             dir: state.dir().to_path_buf(),
             root_exists,
             sessions,
+            unreadable,
         });
         if root_exists && !trusted_repository {
             warnings.push(format!(
@@ -293,7 +308,7 @@ fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -
             let name = candidate
                 .session_name()
                 .ok_or_else(|| io::Error::other("worktree has no canonical session name"))?;
-            ensure_unlinked(workspace, name)?;
+            ensure_unlinked(workspace, name, None)?;
             ensure_managed_worktree(&SystemGit, root, path, name)?;
             // A worktree nested in a mirrored session tree leaves the session's
             // artifacts where they are, so there is nothing to archive.
@@ -304,7 +319,10 @@ fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -
                     &ErrorLog::record,
                 )?;
             }
-            remove_worktree(&SystemGit, root, path, force).map_err(io::Error::other)
+            // Git keeps a locked registration through a single `--force`. Only
+            // `--force` overrides it, as a forced session teardown does.
+            remove_orphan_worktree(&SystemGit, root, path, force, &ErrorLog::record)
+                .map_err(io::Error::other)
         }
         CleanCandidate::Branch {
             root,
@@ -322,7 +340,7 @@ fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -
             let session = candidate
                 .session_name()
                 .ok_or_else(|| io::Error::other("branch is outside the usagi namespace"))?;
-            ensure_unlinked(workspace, session)?;
+            ensure_unlinked(workspace, session, Some(root))?;
             delete_branch(&SystemGit, root, name, force).map_err(io::Error::other)
         }
         CleanCandidate::Capacity {
@@ -717,11 +735,28 @@ fn remove_daemon_data(container: &Path, dir: &Path) -> io::Result<()> {
     std::fs::remove_dir_all(dir)
 }
 
+/// Re-read the lifecycle documents immediately before a planned removal.
+///
+/// `branch_repository` is the repository holding a planned branch. A branch is
+/// shared by every workspace that reaches its repository, so it is re-checked
+/// against all of them; a worktree belongs to its own workspace alone.
 #[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=clean_planner_classifies_all_effects
-fn ensure_unlinked(root: &Path, name: &str) -> io::Result<()> {
+fn ensure_unlinked(root: &Path, name: &str, branch_repository: Option<&Path>) -> io::Result<()> {
     let daemon_dir = paths::data_dir().map_err(io::Error::other)?.join("daemon");
-    let state = workspace_state::adopted(&daemon_dir)
-        .map_err(io::Error::other)?
+    let states = workspace_state::adopted(&daemon_dir).map_err(io::Error::other)?;
+    if let Some(repository) = branch_repository {
+        let lifecycles = states
+            .iter()
+            .map(usagi_core::infrastructure::git::workspace_lifecycle)
+            .collect::<Vec<_>>();
+        if usagi_core::usecase::clean::claimed_elsewhere(&lifecycles, root, repository, name) {
+            return Err(io::Error::other(
+                "another workspace of the repository registers the session, or its \
+                 lifecycle document can no longer be read",
+            ));
+        }
+    }
+    let state = states
         .into_iter()
         .find(|state| state.root() == root)
         .ok_or_else(|| io::Error::other("workspace lifecycle state is unavailable"))?;
@@ -1909,6 +1944,18 @@ not a process line
 
     /// A kept claim holds a slot nothing will release, so the plan has to say
     /// that it saw it and why it will not touch it.
+    #[test]
+    fn withheld_branches_are_printed_one_line_each() {
+        let mut out = Vec::new();
+        super::report_withheld(&mut out, &[]).unwrap();
+        assert_eq!(out, Vec::<u8>::new());
+        super::report_withheld(&mut out, &["keeps one".into(), "keeps two".into()]).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "clean: keeps one\nclean: keeps two\n"
+        );
+    }
+
     #[test]
     fn kept_capacity_claims_are_reported_with_their_reason() {
         use usagi_core::usecase::capacity_claim::KeepReason;

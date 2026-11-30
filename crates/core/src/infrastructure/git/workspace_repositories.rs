@@ -11,7 +11,103 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use super::GitRunner;
 use crate::domain::workspace_layout::STATE_DIR;
+
+/// How Git resolves the work tree of a directory the walk enumerated as a
+/// repository, for the cleanup inventory.
+///
+/// The walk only sees that a directory carries a `.git` entry. Git does not have
+/// to agree that the entry is a repository: for a broken one it keeps looking
+/// upwards and answers for whichever repository encloses the directory, which
+/// may lie outside the workspace altogether.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepositoryResolution {
+    /// The directory is the top level of its own work tree.
+    TopLevel,
+    /// Git answers for a work tree whose top level is above the directory.
+    Enclosed,
+    /// Git finds no work tree here at all.
+    Unresolved,
+}
+
+/// Asks Git how it resolves the work tree of `directory`
+/// ([`RepositoryResolution`]).
+///
+/// # Errors
+///
+/// Returns an error when the `git` process cannot be run. A Git that runs and
+/// refuses is an answer, not an error.
+pub fn resolve_repository(
+    git: &dyn GitRunner,
+    directory: &Path,
+) -> anyhow::Result<RepositoryResolution> {
+    let probe = git.run(
+        directory,
+        &["rev-parse", "--is-inside-work-tree", "--show-cdup"],
+    )?;
+    let mut answers = probe.stdout.lines().map(str::trim);
+    if !probe.success || answers.next() != Some("true") {
+        return Ok(RepositoryResolution::Unresolved);
+    }
+    if answers.next().is_some_and(|cdup| !cdup.is_empty()) {
+        return Ok(RepositoryResolution::Enclosed);
+    }
+    Ok(RepositoryResolution::TopLevel)
+}
+
+/// The arguments of the probe behind [`nested_repository_refusal`].
+pub const NESTED_REPOSITORY_PROBE: [&str; 3] = ["rev-parse", "--resolve-git-dir", ".git"];
+
+/// Why Git must not act for a workspace in the nested `directory`, or `None`
+/// when its `.git` entry designates a repository of its own.
+///
+/// Every caller that is about to run a session effect in an enumerated nested
+/// directory asks this first. `--resolve-git-dir` validates exactly the entry
+/// the walk saw and never looks upwards, so a repository, a linked worktree, a
+/// submodule checkout and a bare repository behind a gitfile are all accepted,
+/// while an empty or damaged `.git` is refused whether Git would then have
+/// answered for an enclosing repository or for none.
+///
+/// # Errors
+///
+/// Returns an error when the `git` process cannot be run. A Git that runs and
+/// refuses is an answer, not an error.
+pub fn nested_repository_refusal(
+    git: &dyn GitRunner,
+    directory: &Path,
+) -> anyhow::Result<Option<String>> {
+    let probe = git.run(directory, &NESTED_REPOSITORY_PROBE)?;
+    if probe.success {
+        return Ok(None);
+    }
+    let detail = probe.stderr.lines().next().unwrap_or_default().trim();
+    Ok(Some(format!(
+        "Git does not accept its .git entry as a repository ({detail})"
+    )))
+}
+
+/// Whether the `.git` entry of `directory` is a marker that cannot have been
+/// meant as a repository: an empty file, or an empty directory.
+///
+/// Tools leave such markers in cache and vendored directories to stop Git from
+/// looking further up. A session leaves a directory that carries one out; any
+/// other `.git` entry Git refuses is a damaged repository, which is reported
+/// rather than silently dropped from the session.
+#[must_use]
+pub fn is_stray_git_marker(directory: &Path) -> bool {
+    let marker = directory.join(".git");
+    match std::fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            metadata.len() <= 16 * 1024
+                && std::fs::read_to_string(&marker).is_ok_and(|text| text.trim().is_empty())
+        }
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            std::fs::read_dir(&marker).is_ok_and(|mut entries| entries.next().is_none())
+        }
+        _ => false,
+    }
+}
 
 /// Lists the repositories of `workspace_root` as paths relative to it.
 ///
@@ -274,6 +370,97 @@ mod tests {
         for same in [&single, &non_git] {
             assert_eq!(workspace_checkouts(same).unwrap(), vec![PathBuf::new()]);
         }
+    }
+
+    struct Unrunnable;
+
+    impl GitRunner for Unrunnable {
+        fn run(&self, _repo: &Path, _args: &[&str]) -> anyhow::Result<super::super::GitOutput> {
+            anyhow::bail!("git could not be started")
+        }
+    }
+
+    #[test]
+    fn git_decides_whether_an_enumerated_directory_is_its_own_repository() {
+        use crate::infrastructure::git::testkit::{FakeGitRunner, fail, ok};
+
+        let resolve = |output| {
+            let git = FakeGitRunner::new(vec![output]);
+            let resolution = resolve_repository(&git, Path::new("/ws/alpha")).unwrap();
+            assert_eq!(
+                git.calls.borrow().as_slice(),
+                [["rev-parse", "--is-inside-work-tree", "--show-cdup"]]
+            );
+            resolution
+        };
+        assert_eq!(resolve(ok("true\n\n")), RepositoryResolution::TopLevel);
+        assert_eq!(resolve(ok("true")), RepositoryResolution::TopLevel);
+        assert_eq!(resolve(ok("true\n../\n")), RepositoryResolution::Enclosed);
+        assert_eq!(resolve(ok("false\n")), RepositoryResolution::Unresolved);
+        assert_eq!(
+            resolve(fail("fatal: not a git repository")),
+            RepositoryResolution::Unresolved
+        );
+        assert!(resolve_repository(&Unrunnable, Path::new("/ws/alpha")).is_err());
+    }
+
+    #[test]
+    fn a_nested_directory_is_refused_unless_its_git_entry_is_a_repository() {
+        use crate::infrastructure::git::testkit::{FakeGitRunner, fail, ok};
+
+        let accepted = FakeGitRunner::new(vec![ok(".git\n")]);
+        assert_eq!(
+            nested_repository_refusal(&accepted, Path::new("/ws/alpha")).unwrap(),
+            None
+        );
+        assert_eq!(
+            accepted.calls.borrow().as_slice(),
+            [["rev-parse", "--resolve-git-dir", ".git"]]
+        );
+
+        let refused = FakeGitRunner::new(vec![fail(
+            "fatal: invalid gitfile format: .git\nhint: ignored\n",
+        )]);
+        assert_eq!(
+            nested_repository_refusal(&refused, Path::new("/ws/alpha")).unwrap(),
+            Some(
+                "Git does not accept its .git entry as a repository \
+                 (fatal: invalid gitfile format: .git)"
+                    .to_owned()
+            )
+        );
+        assert!(nested_repository_refusal(&Unrunnable, Path::new("/ws/alpha")).is_err());
+    }
+
+    #[test]
+    fn only_an_empty_git_file_or_directory_is_a_stray_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let marker = directory.join(".git");
+        // Nothing there at all.
+        assert!(!is_stray_git_marker(directory));
+
+        std::fs::write(&marker, "").unwrap();
+        assert!(is_stray_git_marker(directory));
+        std::fs::write(&marker, " \n").unwrap();
+        assert!(is_stray_git_marker(directory));
+        std::fs::write(&marker, "gitdir: ../elsewhere\n").unwrap();
+        assert!(!is_stray_git_marker(directory));
+        std::fs::write(&marker, vec![b' '; 16 * 1024 + 1]).unwrap();
+        assert!(!is_stray_git_marker(directory));
+        std::fs::write(&marker, [0xff, 0xfe]).unwrap();
+        assert!(!is_stray_git_marker(directory));
+        std::fs::remove_file(&marker).unwrap();
+
+        std::fs::create_dir(&marker).unwrap();
+        assert!(is_stray_git_marker(directory));
+        std::fs::write(marker.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(!is_stray_git_marker(directory));
+        std::fs::remove_dir_all(&marker).unwrap();
+
+        // A symlink is neither: whatever it points at was put there on purpose.
+        std::os::unix::fs::symlink(directory.join("missing"), &marker).unwrap();
+        assert!(!is_stray_git_marker(directory));
     }
 
     #[test]

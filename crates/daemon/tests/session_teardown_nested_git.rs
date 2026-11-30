@@ -279,3 +279,200 @@ fn a_forced_removal_reclaims_a_locked_registration_whose_tree_is_gone_in_a_mirro
 fn a_forced_removal_reclaims_a_locked_registration_whose_tree_is_gone_in_a_single_repository() {
     forced_removal_reclaims_a_locked_registration_whose_tree_is_gone(&Fixture::single_repository());
 }
+
+/// A nested directory whose `.git` is not a repository makes Git answer for
+/// whichever repository encloses the workspace. That repository is not part of
+/// the workspace, so tearing a session down must leave its branches alone —
+/// including one that happens to carry the session's name.
+#[test]
+fn a_broken_nested_git_directory_does_not_reach_the_enclosing_repository() {
+    let fixture = Fixture::new();
+    let workspace = &fixture.teardown.repository_root;
+    let enclosing = workspace.parent().unwrap();
+    init_repository(enclosing);
+    for branch in ["usagi/lp", "usagi-tmp/lp/scratch"] {
+        git_ok(enclosing, &["branch", branch]);
+    }
+    let broken = workspace.join("broken");
+    fs::create_dir_all(broken.join(".git")).unwrap();
+    // The premise: Git, run in the broken directory, answers for the enclosing
+    // repository rather than failing.
+    let top = SystemGit
+        .run(&broken, &["rev-parse", "--show-toplevel"])
+        .unwrap();
+    assert_eq!(Path::new(top.stdout.trim()), enclosing, "{}", top.stderr);
+
+    for force in [false, true] {
+        fixture.tear_down(force).unwrap();
+        fixture.assert_removed();
+        let branches = SystemGit
+            .run(
+                enclosing,
+                &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+            )
+            .unwrap();
+        assert_eq!(
+            branches.stdout.lines().collect::<Vec<_>>(),
+            ["main", "usagi-tmp/lp/scratch", "usagi/lp"]
+        );
+    }
+}
+
+/// The same holds for the marker a tool drops to stop Git from looking further
+/// up: an empty `.git` file makes every Git command below it fail, which must
+/// not fail the teardown of a session that never had anything there.
+#[test]
+fn an_empty_git_file_in_the_workspace_does_not_stop_a_teardown() {
+    let fixture = Fixture::new();
+    write_empty_git_marker(&fixture.teardown.repository_root.join("cache"));
+    fixture.tear_down(false).unwrap();
+    fixture.assert_removed();
+}
+
+/// Builds the session `next` beside the fixture's own and returns what the
+/// build reported.
+fn build_next(fixture: &Fixture) -> (anyhow::Result<()>, Vec<String>, PathBuf) {
+    let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let io = SystemSessionWorktreeIo::new(std::sync::Arc::new({
+        let reports = std::sync::Arc::clone(&reports);
+        move |message: &str| reports.lock().unwrap().push(message.to_owned())
+    }));
+    let session = fixture.teardown.session_container.join("next");
+    let result = io.build_session_tree(
+        &SystemGit,
+        &fixture.teardown.repository_root,
+        &session,
+        "usagi/next",
+        None,
+    );
+    let reports = reports.lock().unwrap().clone();
+    (result, reports, session)
+}
+
+fn branch_exists(repository: &Path, branch: &str) -> bool {
+    SystemGit
+        .run(
+            repository,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .unwrap()
+        .success
+}
+
+/// Creating a session must not check the enclosing repository out either: a
+/// teardown would then have nothing it is allowed to reclaim there. A `.git`
+/// with something in it was meant to be a repository, so the create stops and
+/// says what to repair instead of silently building a session without it.
+#[test]
+fn a_damaged_nested_repository_stops_the_session_from_being_built() {
+    let fixture = Fixture::new();
+    let workspace = &fixture.teardown.repository_root;
+    let enclosing = workspace.parent().unwrap();
+    init_repository(enclosing);
+    fs::create_dir_all(workspace.join("broken/.git")).unwrap();
+    fs::write(workspace.join("broken/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    let (result, reports, session) = build_next(&fixture);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("is unusable: Git does not accept its .git entry as a repository")
+            && error.contains("repair it, or remove")
+            && error.contains("broken/.git"),
+        "{error}"
+    );
+    assert_eq!(reports, [] as [String; 0]);
+    // The half-built tree is compensated in the repository that is usable, and
+    // the enclosing repository was never touched.
+    assert!(!session.exists());
+    for repository in [enclosing, fixture.repository.as_path()] {
+        assert!(
+            !branch_exists(repository, "usagi/next"),
+            "{}",
+            repository.display()
+        );
+    }
+    let registered = list_worktrees(&SystemGit, enclosing).unwrap();
+    assert_eq!(registered.len(), 1);
+}
+
+/// An empty `.git` file or directory is a marker, not a repository: a cache or
+/// a vendored tree carries one. It must not make every session create fail.
+/// The directory is left out of the session and the create says so; the
+/// enclosing repository Git would have answered for is never checked out.
+#[test]
+fn an_empty_git_marker_is_left_out_of_the_session_instead_of_failing_the_create() {
+    let fixture = Fixture::new();
+    let workspace = &fixture.teardown.repository_root;
+    let enclosing = workspace.parent().unwrap();
+    init_repository(enclosing);
+    write_empty_git_marker(&workspace.join("cache"));
+    fs::create_dir_all(workspace.join("vendor/.git")).unwrap();
+    fs::write(workspace.join("vendor/file"), "content").unwrap();
+
+    let (result, reports, session) = build_next(&fixture);
+    result.unwrap();
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    for (report, directory) in reports.iter().zip(["cache", "vendor"]) {
+        assert!(
+            report.starts_with(&format!(
+                "session create leaves out the nested directory {}: Git does not accept",
+                workspace.join(directory).display()
+            )),
+            "{report}"
+        );
+    }
+    assert!(session.join("app/.git").is_file());
+    assert!(!session.join("cache").exists() && !session.join("vendor").exists());
+    assert!(branch_exists(&fixture.repository, "usagi/next"));
+    assert!(!branch_exists(enclosing, "usagi/next"));
+    assert_eq!(list_worktrees(&SystemGit, enclosing).unwrap().len(), 1);
+
+    // The session built around the markers is torn down around them too.
+    let teardown = PendingTeardown {
+        name: "next".into(),
+        session_root: session.clone(),
+        ..fixture.teardown.clone()
+    };
+    WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported())
+        .tear_down(&teardown)
+        .unwrap();
+    assert!(!session.exists());
+    assert!(!branch_exists(&fixture.repository, "usagi/next"));
+}
+
+/// A bare repository behind a `.git` entry has no work tree of its own, but it
+/// is a repository: sessions check it out and tear it down like any other.
+#[test]
+fn a_nested_bare_repository_is_still_a_repository_of_the_workspace() {
+    let fixture = Fixture::new();
+    let workspace = &fixture.teardown.repository_root;
+    let bare = workspace.join("bare");
+    fs::create_dir(&bare).unwrap();
+    git_ok(
+        workspace,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            fixture.repository.to_str().unwrap(),
+            bare.join(".git").to_str().unwrap(),
+        ],
+    );
+
+    let (result, reports, session) = build_next(&fixture);
+    result.unwrap();
+    assert_eq!(reports, [] as [String; 0]);
+    assert!(session.join("bare/.git").is_file());
+    assert!(branch_exists(&bare, "usagi/next"));
+
+    let teardown = PendingTeardown {
+        name: "next".into(),
+        session_root: session.clone(),
+        ..fixture.teardown.clone()
+    };
+    WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported())
+        .tear_down(&teardown)
+        .unwrap();
+    assert!(!session.exists());
+    assert!(!branch_exists(&bare, "usagi/next"));
+}

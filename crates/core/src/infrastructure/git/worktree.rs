@@ -341,6 +341,39 @@ pub fn remove_locked_worktree(runner: &dyn GitRunner, repo: &Path, worktree: &Pa
     run_worktree_remove(runner, repo, worktree, &["--force", "--force"])
 }
 
+/// Remove a worktree that cleanup proved to be an orphan.
+///
+/// The first attempt is the one `force` asks for, so an unforced cleanup keeps
+/// every refusal Git gives — a lock included — and never unlocks anything. A
+/// forced cleanup has already been told to discard the worktree, and Git still
+/// keeps a locked registration through a single `--force`: only then is the
+/// refusal reported through `report` and the removal repeated with
+/// [`remove_locked_worktree`], exactly as a forced session teardown does.
+///
+/// # Errors
+///
+/// Returns the refusal of the unforced removal, or of the lock-overriding one
+/// when that is refused as well.
+pub fn remove_orphan_worktree(
+    runner: &dyn GitRunner,
+    repo: &Path,
+    worktree: &Path,
+    force: bool,
+    report: &dyn Fn(&str),
+) -> Result<()> {
+    let Err(error) = remove_worktree(runner, repo, worktree, force) else {
+        return Ok(());
+    };
+    if !force {
+        return Err(error);
+    }
+    report(&format!(
+        "forced cleanup overrides git for {}: {error}",
+        worktree.display()
+    ));
+    remove_locked_worktree(runner, repo, worktree)
+}
+
 fn run_worktree_remove(
     runner: &dyn GitRunner,
     repo: &Path,
@@ -445,7 +478,7 @@ fn parse_porcelain(text: &str) -> Vec<WorktreeInfo> {
 mod tests {
     use super::{
         WorktreeInfo, add_worktree, delete_branch, line_enables_checkout_filter, list_worktrees,
-        remove_locked_worktree, remove_worktree,
+        remove_locked_worktree, remove_orphan_worktree, remove_worktree,
     };
     use crate::infrastructure::git::testkit::{FakeGitRunner, fail, ok};
     use crate::infrastructure::git::{GitOutput, GitRunner};
@@ -804,6 +837,55 @@ mod tests {
             git.calls.borrow()[0],
             vec!["worktree", "remove", "--force", "--force", "--", "/dest"]
         );
+    }
+
+    #[test]
+    fn only_a_forced_cleanup_overrides_a_refused_orphan_worktree_removal() {
+        let locked = "fatal: cannot remove a locked working tree";
+        let reports = RefCell::new(Vec::new());
+        let report = |message: &str| reports.borrow_mut().push(message.to_owned());
+        let remove = |git: &FakeGitRunner, force| {
+            remove_orphan_worktree(git, Path::new("/repo"), Path::new("/dest"), force, &report)
+        };
+
+        // Unforced: the refusal stands, nothing is retried and nothing unlocked.
+        let unforced = FakeGitRunner::new(vec![fail(locked)]);
+        let error = remove(&unforced, false).unwrap_err().to_string();
+        assert!(error.contains("locked working tree"), "{error}");
+        assert_eq!(
+            unforced.calls.borrow().as_slice(),
+            [["worktree", "remove", "--", "/dest"]]
+        );
+        assert!(reports.borrow().is_empty());
+
+        // A removal Git accepts is never escalated.
+        let accepted = FakeGitRunner::new(vec![ok("")]);
+        remove(&accepted, true).unwrap();
+        assert_eq!(accepted.calls.borrow().len(), 1);
+        assert!(reports.borrow().is_empty());
+
+        // Forced: the refusal is reported and the lock overridden.
+        let forced = FakeGitRunner::new(vec![fail(locked), ok("")]);
+        remove(&forced, true).unwrap();
+        assert_eq!(
+            forced.calls.borrow().as_slice(),
+            [
+                vec!["worktree", "remove", "--force", "--", "/dest"],
+                vec!["worktree", "remove", "--force", "--force", "--", "/dest"],
+            ]
+        );
+        assert_eq!(
+            reports.borrow().as_slice(),
+            [
+                "forced cleanup overrides git for /dest: git worktree remove failed: \
+              fatal: cannot remove a locked working tree"
+            ]
+        );
+
+        // A refusal that survives the override is still a failure.
+        let refused = FakeGitRunner::new(vec![fail(locked), fail("fatal: validation failed")]);
+        let error = remove(&refused, true).unwrap_err().to_string();
+        assert!(error.contains("validation failed"), "{error}");
     }
 
     #[test]

@@ -564,7 +564,22 @@ fn create_step_extractors_distinguish_completed_steps() {
 }
 
 struct BranchExistsGit;
+
+/// Git's answer for a nested directory whose `.git` entry is a repository,
+/// which is what every fake repository of a Multi-Repo fixture is unless a test
+/// says otherwise.
+fn nested_repository_probe_output(args: &[&str]) -> Option<GitOutput> {
+    (args == usagi_core::infrastructure::git::NESTED_REPOSITORY_PROBE).then(|| GitOutput {
+        success: true,
+        stdout: ".git\n".into(),
+        stderr: String::new(),
+    })
+}
+
 fn checkout_validation_output(args: &[&str]) -> Option<GitOutput> {
+    if let Some(probe) = nested_repository_probe_output(args) {
+        return Some(probe);
+    }
     if matches!(
         args,
         ["rev-parse", "--verify", "--end-of-options", expression]
@@ -709,6 +724,10 @@ impl RecordingGit {
 }
 impl GitRunner for RecordingGit {
     fn run(&self, repo: &Path, args: &[&str]) -> anyhow::Result<GitOutput> {
+        // The probe only decides where Git may run; `calls` lists what ran.
+        if let Some(probe) = nested_repository_probe_output(args) {
+            return Ok(probe);
+        }
         materialize_fake_worktree(args, true)?;
         self.calls.lock().unwrap().push((
             repo.into(),
@@ -5802,8 +5821,9 @@ impl SessionWorktreeIo for MultiRepoIo {
     fn canonical_path(&self, path: &Path) -> Option<PathBuf> {
         Some(path.to_path_buf())
     }
-    fn path_occupied(&self, _: &Path) -> bool {
-        false
+    /// Only the session an orphan inspection is pointed at exists on disk.
+    fn path_occupied(&self, path: &Path) -> bool {
+        path.ends_with(".usagi/sessions/orphan")
     }
     fn is_repo_root(&self, path: &Path) -> bool {
         matches!(
@@ -5836,16 +5856,16 @@ impl SessionWorktreeIo for MultiRepoIo {
     fn remove_session_tree(&self, _: &dyn GitRunner, _: &Path, _: bool) -> anyhow::Result<()> {
         Ok(())
     }
-    fn report_forced_removal(&self, message: &str) {
-        MULTI_REPO_FORCED_REPORTS.with_borrow_mut(|reports| reports.push(message.to_owned()));
+    fn report_effect(&self, message: &str) {
+        MULTI_REPO_REPORTS.with_borrow_mut(|reports| reports.push(message.to_owned()));
     }
 }
 
 thread_local! {
-    /// What [`MultiRepoIo`] was told a forced removal overrode. The teardown
+    /// What [`MultiRepoIo`] was told a session effect overrode or skipped. The teardown
     /// reports on the thread that runs it, so each test reads only its own
     /// reports however many tests share the fake.
-    static MULTI_REPO_FORCED_REPORTS: std::cell::RefCell<Vec<String>> =
+    static MULTI_REPO_REPORTS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -5871,6 +5891,9 @@ impl LockedWorktreeGit {
 
 impl GitRunner for LockedWorktreeGit {
     fn run(&self, repo: &Path, args: &[&str]) -> anyhow::Result<GitOutput> {
+        if let Some(probe) = nested_repository_probe_output(args) {
+            return Ok(probe);
+        }
         self.calls.lock().unwrap().push((
             repo.into(),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -5918,7 +5941,7 @@ fn a_forced_teardown_overrides_a_locked_registration() {
         git.removals(),
         [removal("/repo/svc-a", &[], &format!("{session}/svc-a"))]
     );
-    assert!(MULTI_REPO_FORCED_REPORTS.with_borrow(Vec::is_empty));
+    assert!(MULTI_REPO_REPORTS.with_borrow(Vec::is_empty));
 
     // Forced, every repository of the mirror gets the same override.
     teardown.force = true;
@@ -5931,7 +5954,7 @@ fn a_forced_teardown_overrides_a_locked_registration() {
         expected.push(removal(&repo, &["--force", "--force"], &worktree));
     }
     assert_eq!(git.removals(), expected);
-    let reports = MULTI_REPO_FORCED_REPORTS.take();
+    let reports = MULTI_REPO_REPORTS.take();
     assert_eq!(
         reports,
         ["svc-a", "svc-b"].map(|name| format!(
@@ -6090,6 +6113,24 @@ impl TableGit {
 
 impl GitRunner for TableGit {
     fn run(&self, cwd: &Path, args: &[&str]) -> anyhow::Result<GitOutput> {
+        // A `probe` row scripts Git's refusal of that nested directory's `.git`
+        // entry; without one the entry is a repository. The probe is not
+        // recorded, so `calls` lists only what was then run in a repository.
+        if let Some(accepted) = nested_repository_probe_output(args) {
+            let scripted = self
+                .rows
+                .iter()
+                .find(|(repository, command, _)| cwd.ends_with(repository) && *command == "probe");
+            return match scripted {
+                None => Ok(accepted),
+                Some((_, _, None)) => anyhow::bail!("git could not be started"),
+                Some((_, _, Some(refusal))) => Ok(GitOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: (*refusal).to_owned(),
+                }),
+            };
+        }
         self.calls.lock().unwrap().push((
             cwd.into(),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -6153,6 +6194,109 @@ fn multi_repo_removal_identity_carries_the_branch_head_of_every_repository() {
         ),
         Err(SessionRuntimeError::Storage)
     );
+}
+
+/// The enumeration only sees a `.git` entry. When Git does not accept that
+/// entry as a repository nothing of the session lives there, and a command run
+/// in it would fail or act on a repository outside the workspace. Every
+/// teardown step, the orphan inspection and the status read leave it alone.
+#[test]
+fn a_nested_directory_git_resolves_elsewhere_is_skipped_by_teardown_and_inspection() {
+    let session_id = SessionId::new();
+    let io = MultiRepoIo { fail_repos: false };
+    let mut teardown = confined_teardown();
+    teardown.delete_branch = true;
+    teardown.branch_scope = SessionBranchScope::IncludeTemporary;
+    let orphan: Vec<GitRow> = vec![
+        ("svc-a", "symbolic-ref", Some("usagi/orphan\n")),
+        ("svc-b", "symbolic-ref", Some("usagi/orphan\n")),
+        ("svc-a", "rev-list", Some("0\n")),
+        ("svc-b", "rev-list", Some("0\n")),
+    ];
+    let inspect = |rows: &[GitRow]| {
+        inspect_orphan_with(
+            &TableGit::new(rows.to_vec()),
+            &io,
+            Path::new("/repo"),
+            "orphan",
+        )
+    };
+    assert!(inspect(&orphan).safe_to_remove());
+
+    for probe in [
+        "fatal: not a gitdir '.git'\n",
+        "fatal: invalid gitfile format: .git\n",
+    ] {
+        let reason = format!(
+            "Git does not accept its .git entry as a repository ({})",
+            probe.trim()
+        );
+        let mut rows = vec![
+            ("svc-a", "probe", Some(probe)),
+            // What the enclosing repository would answer, if it were asked.
+            ("svc-a", "rev-parse", Some("outer\n")),
+            ("svc-b", "rev-parse", Some("bbb\n")),
+        ];
+        let git = TableGit::new(rows.clone());
+        assert_eq!(
+            resolve_removal_branch_head(&git, &io, Path::new("/repo"), session_id, "one"),
+            Ok((session_id, Some("bbb".to_owned())))
+        );
+        remove_teardown_tree(&git, &io, &teardown).unwrap();
+        delete_teardown_branch(&git, &io, &teardown).unwrap();
+        let calls = git.calls.lock().unwrap();
+        assert!(calls.iter().any(|(_, args)| args[0] == "branch"));
+        assert!(
+            calls
+                .iter()
+                .all(|(repo, _)| repo == Path::new("/repo/svc-b"))
+        );
+        drop(calls);
+
+        // An inspection that cannot see every repository diagnoses nothing.
+        rows.extend(orphan.iter().copied());
+        let diagnosis = inspect(&rows);
+        assert!(diagnosis.path_present && !diagnosis.linked_worktree);
+        assert!(!diagnosis.safe_to_remove());
+
+        let skipped =
+            format!("session Git effects skip the nested repository /repo/svc-a: {reason}");
+        assert_eq!(MULTI_REPO_REPORTS.take(), vec![skipped; 4]);
+
+        // A status read leaves the directory alone as well, and says nothing:
+        // it repeats on every poll.
+        let git = TableGit::new(rows.clone());
+        let plan = SessionStatusPlan {
+            state: WorkspaceLifecycleState::new(WorkspaceId::new(), Utc::now()),
+            repo_root: "/repo".into(),
+            data_home: "/data".into(),
+            io: Arc::new(MultiRepoIo { fail_repos: false }),
+        };
+        plan.observe(&git, &operation()).unwrap();
+        assert_eq!(
+            git.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(repo, _)| repo.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["/repo/svc-b"]
+        );
+        assert!(MULTI_REPO_REPORTS.with_borrow(Vec::is_empty));
+    }
+
+    // A probe that cannot be run fails the step rather than guessing either way.
+    let unrunnable: Vec<GitRow> = vec![("svc-a", "probe", None)];
+    let git = TableGit::new(unrunnable.clone());
+    assert_eq!(
+        resolve_removal_branch_head(&git, &io, Path::new("/repo"), session_id, "one"),
+        Err(SessionRuntimeError::Storage)
+    );
+    assert!(remove_teardown_tree(&git, &io, &teardown).is_err());
+    assert!(delete_teardown_branch(&git, &io, &teardown).is_err());
+    assert!(git.calls.lock().unwrap().is_empty());
+    assert!(!inspect(&[unrunnable, orphan].concat()).safe_to_remove());
+    assert!(MULTI_REPO_REPORTS.with_borrow(Vec::is_empty));
 }
 
 #[test]
