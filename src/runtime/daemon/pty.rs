@@ -421,6 +421,13 @@ impl PtyWriter for AgentPty {
     fn select_terminal(&mut self, terminal: &TerminalRef) {
         self.selected = Some(terminal.terminal_id.as_str());
     }
+    fn pause_before_submit(&mut self) {
+        // A heuristic, not a guarantee: `write_all` returns when the kernel
+        // accepts the bytes, not when the provider reads them. 150ms is long
+        // enough for a provider TUI to close its paste-detection window in
+        // practice and short enough to keep the runtime lock's hold negligible.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
     fn resize(&mut self, terminal: &TerminalRef, geometry: Geometry) -> Result<(), PtyWriteError> {
         let Some(entry) = self
             .terminals

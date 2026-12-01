@@ -395,6 +395,10 @@ pub trait PtyWriter {
     ///
     /// Returns the number of bytes that may have reached the PTY on failure.
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), PtyWriteError>;
+    /// Separates a programmatic prompt's text from its submitting carriage
+    /// return, so the provider reads them as typed text followed by Enter
+    /// rather than one pasted burst. Fake writers need no real-time gap.
+    fn pause_before_submit(&mut self) {}
 }
 
 /// A write failure, including a prefix which may already have reached the PTY.

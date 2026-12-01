@@ -198,21 +198,25 @@ impl AgentRuntime {
     /// Writes one complete prompt submission to a live Agent. All prompt paths
     /// use this boundary so none can leave text in the provider's input editor
     /// without the same carriage return emitted by the TUI Enter key.
+    ///
+    /// The text and the carriage return are separate writes with the writer's
+    /// submit pause between them. Provider TUIs treat one burst of input as a
+    /// paste, so a carriage return in the same burst becomes a newline in the
+    /// input editor and the prompt is left unsubmitted.
     pub(super) fn submit_live_prompt(
         &mut self,
         terminal: &TerminalRef,
         prompt: &str,
     ) -> Result<(), ProtocolError> {
-        let mut bytes = prompt.as_bytes().to_vec();
-        bytes.push(b'\r');
+        let failed = |_| ProtocolError::new(ErrorCode::Unavailable, "live prompt delivery failed");
         // A prompt on its way is activity before the provider's hook reports it.
         if let Some(runtime) = self.coordinator.runtime_for_terminal(terminal) {
             self.note_activity(runtime.agent_runtime_id);
         }
         self.pty.select_terminal(terminal);
-        self.pty
-            .write_all(&bytes)
-            .map_err(|_| ProtocolError::new(ErrorCode::Unavailable, "live prompt delivery failed"))
+        self.pty.write_all(prompt.as_bytes()).map_err(failed)?;
+        self.pty.pause_before_submit();
+        self.pty.write_all(b"\r").map_err(failed)
     }
 
     /// Persists a prompt for the next launch even while a runtime is still
