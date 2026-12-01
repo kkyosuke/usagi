@@ -918,7 +918,7 @@ fn answered_decision_never_wakes_a_finished_or_unrelated_conversation() {
 }
 
 #[test]
-fn a_failed_wake_reports_false_and_keeps_the_answer_for_polling() {
+fn a_failed_wake_reports_that_no_prompt_was_submitted() {
     use usagi_core::domain::id::UserDecisionId;
     let mut conversation = Conversation::delegated();
     let owner = conversation.owner();
@@ -927,5 +927,51 @@ fn a_failed_wake_reports_false_and_keeps_the_answer_for_polling() {
         !conversation
             .agent
             .wake_user_decision_owner(&owner, UserDecisionId::new())
+    );
+}
+
+#[test]
+fn answered_decision_never_wakes_a_fresh_conversation_on_the_same_agent() {
+    use usagi_core::domain::id::UserDecisionId;
+    let mut conversation = Conversation::delegated();
+    let previous = conversation.owner();
+    let worker = conversation
+        .agent
+        .dispatch
+        .binding(conversation.operation())
+        .unwrap()
+        .unwrap()
+        .worker;
+    conversation.finish();
+    conversation.current = conversation
+        .agent
+        .dispatch(
+            &OperationId::new().to_string(),
+            &DispatchIntent {
+                workspace: previous.workspace_id,
+                session_name: "worker".into(),
+                caller: conversation.caller.clone(),
+                agent: DispatchAgentIntent::Existing {
+                    agent_id: worker.agent_id,
+                },
+                prompt: "a separate conversation".into(),
+            },
+            worker.session_id.unwrap(),
+            &conversation.scope,
+        )
+        .unwrap();
+    let before = written(&conversation);
+    assert!(
+        !conversation
+            .agent
+            .wake_user_decision_owner(&previous, UserDecisionId::new())
+    );
+    assert_eq!(written(&conversation), before);
+    // The fresh conversation's own owner is still woken.
+    let current = conversation.owner();
+    assert!(
+        conversation
+            .agent
+            .wake_user_decision_owner(&current, UserDecisionId::new())
     );
 }

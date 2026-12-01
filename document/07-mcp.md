@@ -170,7 +170,7 @@ trusted root、daemon は登録済み workspace root を権威にする。この
 | `session_create` | daemon IPC を通じて session lifecycle store と worktree を操作する。認証済み Agent による作成では exact caller を durable な creator として固定する |
 | `session_remove` | 認証済み Agent では自身が作成した session だけ、削除を **受理**して返す。worktree の撤去は daemon の teardown worker が完了させる（[session lifecycle の受理契約](#session-lifecycle-の受理契約)） |
 | `session_list` / `session_status` | 認証済み Agent では自身が作成した session だけを lifecycle snapshot から返す。`session_status` は agent phase と worktree の branch/status/dirty/merged も投影する |
-| `session_prompt` | 認証済み Agent が作成した session の live PTY または durable queue にだけ配送する。`live`（既定）は handshake で fence した対象 PTY へ prompt と Enter キーを配送して即時実行し、live Agent が無ければ失敗する。`queue` は次回 Agent launch まで待たせることを明示した場合だけ使う。停止中の Agent を起動する入口は `session_dispatch` とする |
+| `session_prompt` | 認証済み Agent が作成した session の live PTY または durable queue にだけ配送する。`live`（既定）は handshake で fence した対象 PTY へ prompt と Enter キーを配送して即時実行し、live Agent が無ければ失敗する。prompt 本文と Enter は別の書き込みに分けて間を空け、provider が貼り付けの一部として Enter を改行扱いしないようにする（daemon が live Agent へ送る通知 prompt はすべてこの配送を使う）。`queue` は次回 Agent launch まで待たせることを明示した場合だけ使う。停止中の Agent を起動する入口は `session_dispatch` とする |
 | `agent_resume_inventory` | 認証済み Agent が作成した session の Agent inventory から provider ID を含まない safe metadata と opaque な exact resume target を列挙する |
 | `session_resume` | `agent_resume_inventory` が返した、自身が作成した session の exact target を受け取り、新しい daemon-owned Agent runtime を明示的に起動する。AGY は optional な `headless_prompt`（非空・NUL 不可）で新しい turn を headless 実行する。省略時は対話再開。`usagi session` の subcommand 名 `resume-inventory` / `resume-exact` とは wire 名が異なる |
 | `session_delegate_issue` | session 作成と durable prompt queue 投入を 1 回の daemon request で完了する |
@@ -240,8 +240,7 @@ ACK は owner / exact resume の継承 owner だけに許可し、保持中の�
 `resolve` は回答と delivery outbox を atomic に保存する。TUI から回答が確定すると、daemon は質問元の会話
 （元の run、または owner を引き継いだ exact resume）の live Agent PTY へ、decision ID と `get` / `ack` の後に
 回答に従って作業を続けるよう促す prompt を送信する。回答本文は PTY に書かず、Agent は `get` で取得する。
-送信は本文と Enter を別の書き込みに分けて間を空け、provider が貼り付けの一部として Enter を改行扱いしないようにする
-（`session_prompt` の live 配送も同じ境界を使う）。同じ Agent の新規会話や別 session の Agent は起こさない。
+送信は [`session_prompt` の live 配送](#tool-面)と同じ境界を使う。同じ Agent の新規会話や別 session の Agent は起こさない。
 live Agent が無い、または送信に失敗した場合も回答と未 ACK の outbox は保持し、
 認証済み owner の `get` / `list` と明示 ACK で回収する。
 作成応答を失って `decision_id` が分からない場合も、再 request の前に `list` から質問と未 ACK の回答を回収できる。
