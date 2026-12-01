@@ -237,8 +237,13 @@ clientとdaemonの両方が [IPC revision 4のdecision契約](04-ipc.md#frame-�
 caller は同じ credential と `decision_id` で `get` を polling する。`get` は read-only で、応答を失っても回答と
 outbox は残る。`resolved` の回答を受信・保存した後、`user_decision_ack {"decision_id":"..."}` で明示的に受信確認する。
 ACK は owner / exact resume の継承 owner だけに許可し、保持中の同じ回答への重複 ACK は成功する。
-`resolve` は回答と delivery outbox を atomic に保存する。Agent PTY への自動配送は行わず、接続が切れても
-未 ACK の回答を保持し、認証済み owner の `get` / `list` と明示 ACK で回収する。
+`resolve` は回答と delivery outbox を atomic に保存する。TUI から回答が確定すると、daemon は質問元の会話
+（元の run、または owner を引き継いだ exact resume）の live Agent PTY へ、decision ID と `get` / `ack` の後に
+回答に従って作業を続けるよう促す prompt を送信する。回答本文は PTY に書かず、Agent は `get` で取得する。
+送信は本文と Enter を別の書き込みに分けて間を空け、provider が貼り付けの一部として Enter を改行扱いしないようにする
+（`session_prompt` の live 配送も同じ境界を使う）。同じ Agent の新規会話や別 session の Agent は起こさない。
+live Agent が無い、または送信に失敗した場合も回答と未 ACK の outbox は保持し、
+認証済み owner の `get` / `list` と明示 ACK で回収する。
 作成応答を失って `decision_id` が分からない場合も、再 request の前に `list` から質問と未 ACK の回答を回収できる。
 `user_decision_list` は認証済み owner 集合（exact resume の継承分を含む）の pending と未 ACK の resolved を IPC frame 上限内の
 ページに分けて返す。最初は `{}`、応答の `next_cursor` が `null` になるまではその値を `cursor` に渡して次ページを取得する。

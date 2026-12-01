@@ -828,3 +828,104 @@ fn hydrate_refuses_a_replacement_that_changed_its_decision_authority() {
         );
     }
 }
+
+fn written(conversation: &Conversation) -> String {
+    String::from_utf8(pty(&conversation.agent).writes.clone()).unwrap()
+}
+
+#[test]
+fn answered_decision_wakes_the_live_owner_with_a_submitted_prompt() {
+    use usagi_core::domain::id::UserDecisionId;
+    let mut conversation = Conversation::delegated();
+    let owner = conversation.owner();
+    let decision = UserDecisionId::new();
+    pty_mut(&mut conversation.agent).chunks.clear();
+
+    assert!(
+        conversation
+            .agent
+            .wake_user_decision_owner(&owner, decision)
+    );
+    let chunks = &pty(&conversation.agent).chunks;
+    assert_eq!(chunks.len(), 2, "text and Enter are separate writes");
+    let text = String::from_utf8(chunks[0].1.clone()).unwrap();
+    assert!(text.contains(&decision.to_string()));
+    assert!(text.contains("user_decision_get"));
+    assert!(text.contains("user_decision_ack"));
+    assert!(!text.contains('\r'));
+    assert_eq!(chunks[1].1, b"\r");
+    for (terminal, _) in chunks {
+        assert_eq!(terminal.as_ref(), Some(&conversation.current.terminal));
+    }
+}
+
+#[test]
+fn answered_decision_follows_the_exact_resume_of_its_conversation() {
+    use usagi_core::domain::id::UserDecisionId;
+    let mut conversation = Conversation::delegated();
+    let owner = conversation.owner();
+    conversation.finish();
+    conversation.resume();
+    assert_ne!(conversation.operation(), owner.run_id);
+    pty_mut(&mut conversation.agent).chunks.clear();
+
+    assert!(
+        conversation
+            .agent
+            .wake_user_decision_owner(&owner, UserDecisionId::new())
+    );
+    let chunks = &pty(&conversation.agent).chunks;
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[1].0.as_ref(), Some(&conversation.current.terminal));
+}
+
+#[test]
+fn answered_decision_never_wakes_a_finished_or_unrelated_conversation() {
+    use usagi_core::domain::id::UserDecisionId;
+    let mut conversation = Conversation::delegated();
+    let owner = conversation.owner();
+    let before = written(&conversation);
+
+    // Another conversation's owner in the same session is not this runtime's.
+    let stranger = UserDecisionOwner {
+        run_id: OperationId::new(),
+        ..owner.clone()
+    };
+    assert!(
+        !conversation
+            .agent
+            .wake_user_decision_owner(&stranger, UserDecisionId::new())
+    );
+    // Another session never matches even with the same run.
+    let elsewhere = UserDecisionOwner {
+        session_id: Some(SessionId::new()),
+        ..owner.clone()
+    };
+    assert!(
+        !conversation
+            .agent
+            .wake_user_decision_owner(&elsewhere, UserDecisionId::new())
+    );
+    assert_eq!(written(&conversation), before);
+
+    conversation.finish();
+    assert!(
+        !conversation
+            .agent
+            .wake_user_decision_owner(&owner, UserDecisionId::new())
+    );
+    assert_eq!(written(&conversation), before);
+}
+
+#[test]
+fn a_failed_wake_reports_false_and_keeps_the_answer_for_polling() {
+    use usagi_core::domain::id::UserDecisionId;
+    let mut conversation = Conversation::delegated();
+    let owner = conversation.owner();
+    pty_mut(&mut conversation.agent).write_failure = true;
+    assert!(
+        !conversation
+            .agent
+            .wake_user_decision_owner(&owner, UserDecisionId::new())
+    );
+}

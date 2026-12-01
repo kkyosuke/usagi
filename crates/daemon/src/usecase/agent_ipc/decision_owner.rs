@@ -5,7 +5,8 @@ use super::{
     UserDecisionOwner, dispatch_binding_unavailable, map_dispatch_storage_error,
     unknown_caller_provenance,
 };
-use crate::usecase::runtime::DurableRuntimeRecord;
+use crate::usecase::runtime::{DurableRuntimeRecord, RuntimeState};
+use usagi_core::domain::id::UserDecisionId;
 
 pub(super) struct ConversationDecisionAuthority {
     pub owner: UserDecisionOwner,
@@ -80,6 +81,49 @@ impl AgentRuntime {
             )
         }?;
         Ok(authority.into_owners())
+    }
+
+    /// Wakes the live Agent whose conversation owns a just-answered decision,
+    /// so it reads the answer and continues instead of idling at its prompt.
+    ///
+    /// Only a running runtime of the owner's exact conversation (the original
+    /// run, or an exact resume that inherited the owner) is woken; a fresh
+    /// conversation on the same Agent never receives the late answer. The
+    /// prompt carries only the decision ID: the answer itself stays in the
+    /// store, so untrusted human text never becomes PTY input. Returns whether
+    /// a prompt was submitted. Failure is not fatal because the answer remains
+    /// durable and reachable through `user_decision_get` / `user_decision_list`.
+    pub fn wake_user_decision_owner(
+        &mut self,
+        owner: &UserDecisionOwner,
+        decision_id: UserDecisionId,
+    ) -> bool {
+        let terminal = {
+            let records = self.coordinator.records().collect::<Vec<_>>();
+            records
+                .iter()
+                .filter(|record| {
+                    record.state == RuntimeState::Running
+                        && record.runtime.terminal.workspace_id == owner.workspace_id
+                        && record.runtime.session_id == owner.session_id
+                })
+                .find(|record| {
+                    record.operation.operation_id == owner.run_id
+                        || self
+                            .user_decision_authority_for_record(record, &records)
+                            .is_ok_and(|authority| {
+                                authority.owner == *owner || authority.aliases.contains(owner)
+                            })
+                })
+                .map(|record| record.runtime.terminal.clone())
+        };
+        let Some(terminal) = terminal else {
+            return false;
+        };
+        let prompt = format!(
+            "The user answered user decision {decision_id}. Read the answer with user_decision_get, acknowledge it with user_decision_ack, and continue the task according to the answer."
+        );
+        self.submit_live_prompt(&terminal, &prompt).is_ok()
     }
 
     /// Legacy records have no anchor. Follow only the retained, fully fenced

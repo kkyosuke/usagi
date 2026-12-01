@@ -139,6 +139,8 @@ impl OutputJournal for Journal {
 #[derive(Default)]
 struct Pty {
     writes: Vec<u8>,
+    /// Each `write_all` separately, to observe write boundaries.
+    chunks: Vec<(Option<TerminalRef>, Vec<u8>)>,
     selected: Option<TerminalRef>,
     spawn: Option<SpawnFailure>,
     resized: Vec<(TerminalRef, Geometry)>,
@@ -205,6 +207,7 @@ impl PtyWriter for Pty {
             return Err(PtyWriteError { applied_prefix: 0 });
         }
         self.writes.extend_from_slice(bytes);
+        self.chunks.push((self.selected.clone(), bytes.to_vec()));
         Ok(())
     }
     fn release(&mut self, terminal: &TerminalRef) -> bool {
@@ -2222,6 +2225,16 @@ fn queued_prompt_is_explicitly_consumed_by_launch_and_live_only_delivers_live() 
         .unwrap();
     assert_eq!(live.delivered_to, "live");
     assert_eq!(pty(&runtime).writes, b"follow up\r");
+    // Text and Enter are separate writes so the provider does not read the
+    // carriage return as part of a pasted burst.
+    assert_eq!(
+        pty(&runtime)
+            .chunks
+            .iter()
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect::<Vec<_>>(),
+        [b"follow up".as_slice(), b"\r".as_slice()]
+    );
     let fenced = runtime.prompt_run(operation, "decision\nanswer\n").unwrap();
     assert_eq!(fenced.delivered_to, "live");
     assert_eq!(pty(&runtime).writes, b"follow up\rdecision\nanswer\n\r");

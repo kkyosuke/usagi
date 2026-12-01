@@ -1167,6 +1167,12 @@ pub(super) fn dispatch_user_decision(
                     let decision = store
                         .resolve(workspace, input.decision_id, input.answer, now)
                         .map_err(|_| UserDecisionError::Terminal)??;
+                    if tui_access && let Ok(mut runtime) = agent.lock() {
+                        // A human answer is the asking Agent's cue to continue.
+                        // The answer is already durable, so a failed wake only
+                        // leaves it for the Agent's next get / list.
+                        runtime.wake_user_decision_owner(&decision.owner, decision.decision_id);
+                    }
                     render(&decision)
                 }
                 DispatchToolAction::UserDecisionCancel | DispatchToolAction::UserDecisionExpire => {
