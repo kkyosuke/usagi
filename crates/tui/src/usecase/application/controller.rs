@@ -394,6 +394,7 @@ impl CreateSessionForm {
 
     /// submit（Enter）時の検証。空名はここで初めて error になる。
     fn request(&mut self) -> Result<SessionCreateIntent, Notice> {
+        let role_id = self.selected_role().map(|role| role.id.clone());
         if let Some(parsed) =
             usagi_core::domain::github_source::GitHubSourceRef::parse_inline(&self.name)
         {
@@ -407,7 +408,7 @@ impl CreateSessionForm {
                 base_ref,
                 profile: None,
                 model: None,
-                role_id: self.selected_role().map(|role| role.id.clone()),
+                role_id,
                 github_source: Some(source),
             });
         }
@@ -422,7 +423,7 @@ impl CreateSessionForm {
             base_ref: self.selected_branch().map(|branch| branch.refname.clone()),
             profile: None,
             model: None,
-            role_id: self.selected_role().map(|role| role.id.clone()),
+            role_id,
             github_source: None,
         })
     }

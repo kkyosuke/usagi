@@ -56,8 +56,8 @@ mod action_io {
 
     use super::{
         AppInfo, ClientPolicy, DaemonClient, EntryScreen, ExitCode, LauncherPolicyInputs,
-        McpDaemonRoute, RunOutcome, TuiRequest, Write, claude_sandbox, clean, daemon,
-        doctor_exit_code, execute_self_update, exit_code, guard_workspace,
+        McpDaemonRoute, RunOutcome, TuiRequest, Write, claude_sandbox, clean, cli_request_policy,
+        daemon, doctor_exit_code, execute_self_update, exit_code, guard_workspace,
         managed_update_sync_exit_code, mcp_daemon_route, resolve_mcp_child_claim, tui,
         write_client_error, write_daemon_outcome,
     };
@@ -335,7 +335,8 @@ mod action_io {
                 err,
             ),
             RunOutcome::DaemonRequest(request) => {
-                match daemon::policy_client(ClientPolicy::cli()) {
+                let policy = cli_request_policy(&request);
+                match daemon::policy_client(policy) {
                     Ok(mut client) => write_daemon_outcome(client.request(request), out, err),
                     Err(error) => {
                         write_client_error(err, "daemon unavailable", &error)?;
@@ -345,6 +346,15 @@ mod action_io {
             }
             RunOutcome::SelfUpdate(request) => execute_self_update(&request, out, err),
         }
+    }
+}
+
+fn cli_request_policy(request: &usagi_core::infrastructure::ipc::DaemonRequest) -> ClientPolicy {
+    match request {
+        usagi_core::infrastructure::ipc::DaemonRequest::Session { action, .. } => {
+            ClientPolicy::cli_session(*action)
+        }
+        _ => ClientPolicy::cli(),
     }
 }
 
@@ -1570,5 +1580,32 @@ mod tests {
         let transport_err =
             resolve_mcp_child_claim(Err(ClientError::Unavailable("offline".to_owned())));
         assert!(transport_err.is_err());
+    }
+
+    #[test]
+    fn cli_request_policy_extends_budget_for_session_create() {
+        use usagi_core::infrastructure::client::ClientPolicy;
+        use usagi_core::infrastructure::ipc::{DaemonRequest, SessionAction};
+
+        assert_eq!(
+            super::cli_request_policy(&DaemonRequest::Session {
+                action: SessionAction::Create,
+                operation_id: "op".into(),
+                payload: serde_json::json!({}),
+            }),
+            ClientPolicy::cli_session(SessionAction::Create)
+        );
+        assert_eq!(
+            super::cli_request_policy(&DaemonRequest::Session {
+                action: SessionAction::List,
+                operation_id: "op".into(),
+                payload: serde_json::json!({}),
+            }),
+            ClientPolicy::cli()
+        );
+        assert_eq!(
+            super::cli_request_policy(&DaemonRequest::McpChildClaim),
+            ClientPolicy::cli()
+        );
     }
 }

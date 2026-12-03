@@ -235,9 +235,9 @@ scratchpad、次の run にも再利用する知見は memory と使い分ける
 
 ## session を作成する
 
-`session_create` は session 名と任意の `base_ref` を受け取り、daemon が lifecycle operation として処理する。
+`session_create` は session 名（`name`）または GitHub PR / Issue 参照（`pr` / `issue` のいずれか。`name` 省略時はタイトルから自動導出）と任意の `base_ref`（`pr` とは併用不可）を受け取り、daemon が lifecycle operation として処理する。
 `base_ref` は `refs/heads/<name>` または `refs/remotes/<remote>/<name>` の fully-qualified ref で、
-省略時は workspace の `HEAD` を使う。
+省略時は workspace の `HEAD`（`pr` 指定時は取得した PR head ref）を使う。
 optional `role` は effective role catalog の ID である。省略時の default 解決と scope 検証は daemon が行い、
 既存 session では保存済み role と同一なら冪等、不一致なら conflict になる。role instruction 本文は wire に載らない。
 workspace root の `.usagi/config.toml` に `[session].setup_commands` があれば、daemon は作成した worktree を cwd に

@@ -2810,18 +2810,6 @@ fn one_published_generation_routes_to_the_same_endpoint_and_refuses_an_unknown_o
 fn setup_pr_origin_repo(roots: &Path) -> PathBuf {
     let origin = roots.join("origin.git");
     let work = roots.join("repo");
-    let git = |cwd: &Path, args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .current_dir(cwd)
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
     git(roots, &["init", "--bare", origin.to_str().unwrap()]);
     git(
         roots,
@@ -2857,11 +2845,14 @@ fn install_stub_gh_cli(roots: &Path) -> PathBuf {
     std::fs::write(
         &gh_stub,
         r#"#!/bin/sh
-case "$1" in
-  pr)
+if [ "$2" != "view" ]; then
+  exit 2
+fi
+case "$1:$3" in
+  pr:42)
     printf '%s\n' '{"number":42,"title":"Fix diff viewer","url":"https://github.com/kkyosuke/usagi/pull/42","body":"PR description line","headRefName":"pr-branch","baseRefName":"main","author":{"login":"kkyosuke"}}'
     ;;
-  issue)
+  issue:9)
     printf '%s\n' '{"number":9,"title":"Track crash","url":"https://github.com/kkyosuke/usagi/issues/9","body":"Issue repro steps","author":{"login":"alice"}}'
     ;;
   *)
@@ -2879,8 +2870,10 @@ esac
 #[test]
 fn cli_session_create_from_pr_and_issue_fetches_branch_and_seeds_memo() {
     let _guard = daemon_fixture::heavy_e2e_lock();
-    let home = short_home();
+    // Declare `roots` before `home` and `_daemon` so drop order always stops
+    // and reaps the daemon before deleting the fixture repository.
     let roots = tempfile::tempdir().unwrap();
+    let home = short_home();
     let work = setup_pr_origin_repo(roots.path());
     let stub_bin = install_stub_gh_cli(roots.path());
 
@@ -2889,17 +2882,8 @@ fn cli_session_create_from_pr_and_issue_fetches_branch_and_seeds_memo() {
         stub_bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut serve = home.command_at(
-        Channel::Local,
-        &work,
-        &["daemon".as_ref(), "serve".as_ref()],
-    );
-    serve
-        .env("PATH", &custom_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let mut daemon_child = serve.spawn().expect("spawn daemon serve");
+    let _daemon =
+        home.spawn_serve_in_at_with_env(Channel::Local, &work, &[("PATH", custom_path.as_str())]);
     let daemon_dir = home.data_dir().join("daemon");
     assert!(
         wait_until(Duration::from_secs(15), || {
@@ -2955,9 +2939,4 @@ fn cli_session_create_from_pr_and_issue_fetches_branch_and_seeds_memo() {
                 && memo.contains("Issue repro steps")),
         "missing Issue seeded memo: {memos:?}"
     );
-
-    let _ = home
-        .command_at(Channel::Local, &work, &["daemon".as_ref(), "stop".as_ref()])
-        .output();
-    let _ = daemon_child.wait();
 }

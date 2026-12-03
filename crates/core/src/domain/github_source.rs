@@ -186,6 +186,26 @@ pub struct GitHubSourceMetadata {
     pub base_ref: Option<String>,
 }
 
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Derive a deterministic, schema-valid session name from a GitHub PR or Issue.
 ///
 /// Format is `pr-<number>-<slug>` or `issue-<number>-<slug>` (omitting the slug
@@ -194,9 +214,10 @@ pub struct GitHubSourceMetadata {
 #[must_use]
 pub fn derive_session_name(kind: GitHubSourceKind, number: u64, title: &str) -> String {
     let prefix = format!("{}-{number}", kind.name_prefix());
+    let clean_title = strip_ansi_escapes(title);
     let mut slug = String::new();
     let mut prev_hyphen = true;
-    for ch in title.chars() {
+    for ch in clean_title.chars() {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch.to_ascii_lowercase());
             prev_hyphen = false;
@@ -295,8 +316,12 @@ fn parse_positive_number(digits: &str) -> Result<u64, GitHubSourceParseError> {
     Ok(number)
 }
 
-fn valid_repo_segment(segment: &str) -> bool {
+const MAX_GITHUB_OWNER_LEN: usize = 39;
+const MAX_GITHUB_REPO_LEN: usize = 100;
+
+fn valid_repo_segment(segment: &str, max_len: usize) -> bool {
     !segment.is_empty()
+        && segment.len() <= max_len
         && segment != "."
         && segment != ".."
         && segment
@@ -304,8 +329,63 @@ fn valid_repo_segment(segment: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+fn strip_github_https_prefix(input: &str) -> Option<&str> {
+    let rest = input
+        .strip_prefix("https://")
+        .or_else(|| input.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    host.eq_ignore_ascii_case("github.com").then_some(path)
+}
+
+/// Parse a Git remote URL pointing at `github.com` into `owner/repo`.
+///
+/// Accepts HTTPS/HTTP (`https://github.com/owner/repo[.git]`), SCP-style SSH
+/// (`git@github.com:owner/repo[.git]`), and `ssh://` URLs
+/// (`ssh://git@github.com/owner/repo[.git]`). Returns `None` for non-GitHub
+/// remotes or malformed paths.
+#[must_use]
+pub fn parse_github_remote_repository(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let path = if let Some(rest) = strip_github_https_prefix(trimmed) {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.strip_prefix("git@").unwrap_or(authority);
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path
+    } else if let Some((authority, path)) = trimmed.split_once(':') {
+        let host = authority.strip_prefix("git@")?;
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path
+    } else {
+        return None;
+    };
+
+    let cleaned = path.trim_end_matches('/');
+    let mut parts = cleaned.split('/');
+    let owner = parts.next()?;
+    let raw_repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+    if !valid_repo_segment(owner, MAX_GITHUB_OWNER_LEN)
+        || !valid_repo_segment(repo, MAX_GITHUB_REPO_LEN)
+    {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
 fn parse_github_url(input: &str) -> Result<Option<GitHubSourceRef>, GitHubSourceParseError> {
-    let Some(rest) = input.strip_prefix("https://github.com/") else {
+    let Some(rest) = input.strip_prefix("https://").and_then(|after_scheme| {
+        let (host, path) = after_scheme.split_once('/')?;
+        host.eq_ignore_ascii_case("github.com").then_some(path)
+    }) else {
         if input.contains("://") {
             return Err(GitHubSourceParseError::InvalidReference);
         }
@@ -320,7 +400,9 @@ fn parse_github_url(input: &str) -> Result<Option<GitHubSourceRef>, GitHubSource
     let [owner, repo, segment, raw_number, trailing @ ..] = parts.as_slice() else {
         return Err(GitHubSourceParseError::InvalidReference);
     };
-    if !valid_repo_segment(owner) || !valid_repo_segment(repo) {
+    if !valid_repo_segment(owner, MAX_GITHUB_OWNER_LEN)
+        || !valid_repo_segment(repo, MAX_GITHUB_REPO_LEN)
+    {
         return Err(GitHubSourceParseError::InvalidReference);
     }
     let kind = match *segment {
@@ -529,5 +611,112 @@ mod tests {
             base_ref: None,
         };
         assert_eq!(build_initial_memo(&minimal_issue), "# Issue #5: Short bug");
+    }
+
+    #[test]
+    fn parses_github_remote_urls_and_enforces_owner_repo_limits() {
+        for (url, expected) in [
+            (
+                "https://github.com/kkyosuke/usagi.git",
+                Some("kkyosuke/usagi"),
+            ),
+            ("https://GITHUB.COM/kkyosuke/usagi/", Some("kkyosuke/usagi")),
+            (
+                "http://github.com/org-1/repo_2.js.git",
+                Some("org-1/repo_2.js"),
+            ),
+            ("git@github.com:kkyosuke/usagi.git", Some("kkyosuke/usagi")),
+            ("git@GITHUB.COM:owner/repo", Some("owner/repo")),
+            (
+                "ssh://git@github.com/kkyosuke/usagi.git",
+                Some("kkyosuke/usagi"),
+            ),
+            ("ssh://github.com/kkyosuke/usagi", Some("kkyosuke/usagi")),
+            ("https://gitlab.com/kkyosuke/usagi.git", None),
+            ("git@gitlab.com:kkyosuke/usagi.git", None),
+            ("ssh://git@gitlab.com/kkyosuke/usagi.git", None),
+            ("https://github.com/kkyosuke/usagi/extra", None),
+            ("https://github.com/only-owner", None),
+            ("https://github.com/../repo.git", None),
+            ("https://github.com/owner/..", None),
+            ("/tmp/local-bare-origin.git", None),
+            ("file:///tmp/origin.git", None),
+        ] {
+            assert_eq!(
+                parse_github_remote_repository(url).as_deref(),
+                expected,
+                "unexpected remote parse for {url}"
+            );
+        }
+
+        // Case-insensitive host accepted on PR/Issue URLs too.
+        assert_eq!(
+            GitHubSourceRef::parse(
+                GitHubSourceKind::PullRequest,
+                "https://GitHub.com/kkyosuke/usagi/pull/42"
+            )
+            .unwrap()
+            .repository
+            .as_deref(),
+            Some("kkyosuke/usagi")
+        );
+
+        // Enforce GitHub owner (39) and repo (100) segment length bounds.
+        let max_owner = "a".repeat(MAX_GITHUB_OWNER_LEN);
+        let too_long_owner = "a".repeat(MAX_GITHUB_OWNER_LEN + 1);
+        let max_repo = "b".repeat(MAX_GITHUB_REPO_LEN);
+        let too_long_repo = "b".repeat(MAX_GITHUB_REPO_LEN + 1);
+        assert!(
+            parse_github_remote_repository(&format!(
+                "https://github.com/{max_owner}/{max_repo}.git"
+            ))
+            .is_some()
+        );
+        assert!(
+            parse_github_remote_repository(&format!(
+                "https://github.com/{too_long_owner}/repo.git"
+            ))
+            .is_none()
+        );
+        assert!(
+            parse_github_remote_repository(&format!(
+                "https://github.com/owner/{too_long_repo}.git"
+            ))
+            .is_none()
+        );
+        assert!(
+            GitHubSourceRef::parse(
+                GitHubSourceKind::PullRequest,
+                &format!("https://github.com/{too_long_owner}/repo/pull/1")
+            )
+            .is_err()
+        );
+        assert!(
+            GitHubSourceRef::parse(
+                GitHubSourceKind::Issue,
+                &format!("https://github.com/owner/{too_long_repo}/issues/1")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn derive_session_name_strips_ansi_escape_sequences() {
+        assert_eq!(
+            derive_session_name(
+                GitHubSourceKind::PullRequest,
+                42,
+                "Fix\x1b[31m diff\x1b[0m modal"
+            ),
+            "pr-42-fix-diff-modal"
+        );
+        assert_eq!(
+            derive_session_name(GitHubSourceKind::Issue, 7, "Fix\x1b modal"),
+            "issue-7-fix-modal"
+        );
+        assert_eq!(
+            derive_session_name(GitHubSourceKind::Issue, 8, "Fix\x1b[31"),
+            "issue-8-fix"
+        );
     }
 }

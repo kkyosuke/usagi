@@ -652,6 +652,43 @@ fn lock_runtime(
     runtime.lock().map_err(|_| SessionRuntimeError::Storage)
 }
 
+/// Serializes a direct create by `operation_id` and replays any already-journaled
+/// outcome matching `expected_source_key` before running `prepare`.
+///
+/// This prevents a client retry while attempt 1 is still fetching a GitHub
+/// PR/Issue from running concurrent `git fetch` commands on the same ref, and
+/// avoids re-querying `gh` (or colliding if the PR title changed) when replaying
+/// an already-completed operation.
+///
+/// # Errors
+///
+/// Returns `IdempotencyConflict` if `operation_id` was already journaled under a
+/// different request, or any admission/prepare/storage error.
+pub fn perform_create_with_prepare<T, F>(
+    runtime: &Mutex<SessionRuntime>,
+    git: &dyn GitRunner,
+    operation_id: &str,
+    expected_source_key: &str,
+    prepare: F,
+) -> Result<(SessionReply, Option<String>, Option<T>), SessionRuntimeError>
+where
+    F: FnOnce() -> Result<(Value, T), SessionRuntimeError>,
+{
+    let id = OperationId::parse(operation_id).map_err(|_| SessionRuntimeError::InvalidOperation)?;
+    let create_lock = lock_runtime(runtime)?.create_lock(id);
+    let _create = create_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((reply, session_name)) =
+        lock_runtime(runtime)?.replay_prepared_create(id, expected_source_key)?
+    {
+        return Ok((reply, session_name, None));
+    }
+    let (payload, prepared) = prepare()?;
+    let reply = perform_create_locked(runtime, git, CreateOrigin::Direct, operation_id, &payload)?;
+    Ok((reply, None, Some(prepared)))
+}
+
 fn perform_create_from(
     runtime: &Mutex<SessionRuntime>,
     git: &dyn GitRunner,
@@ -666,6 +703,16 @@ fn perform_create_from(
     let _create = create_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    perform_create_locked(runtime, git, origin, operation_id, payload)
+}
+
+fn perform_create_locked(
+    runtime: &Mutex<SessionRuntime>,
+    git: &dyn GitRunner,
+    origin: CreateOrigin,
+    operation_id: &str,
+    payload: &Value,
+) -> Result<SessionReply, SessionRuntimeError> {
     let pre_orphan = pre_inspect_create_orphan(runtime, git, payload)?;
     let step = lock_runtime(runtime)?.begin_create_with_orphan(
         origin,
@@ -1829,8 +1876,9 @@ impl SessionRuntime {
         let setup_commands = WorkspaceSessionConfig::read(&self.repo_root)
             .setup_commands()
             .to_vec();
+        let github_source_key = payload.get("github_source_key").and_then(Value::as_str);
         let request_key = |continuation| {
-            create_semantic_key(
+            let key = create_semantic_key(
                 origin,
                 &name,
                 role_id.as_ref(),
@@ -1838,7 +1886,11 @@ impl SessionRuntime {
                 creator_agent_id,
                 continuation,
                 base_ref.as_deref(),
-            )
+            );
+            match github_source_key {
+                Some(source_key) => format!("{key}:github={source_key}"),
+                None => key,
+            }
         };
         let semantic_key = request_key(creator_continuation);
         if let Some(existing) = before
@@ -2480,6 +2532,33 @@ impl SessionRuntime {
             revision: operation.progress_revision,
             body: snapshot(state, self.root_worktree_id),
         })
+    }
+
+    fn replay_prepared_create(
+        &self,
+        operation_id: OperationId,
+        expected_source_key: &str,
+    ) -> Result<Option<(SessionReply, Option<String>)>, SessionRuntimeError> {
+        let before = self.state()?;
+        let Some(existing) = before
+            .operations
+            .iter()
+            .find(|op| op.operation_id == operation_id)
+        else {
+            return Ok(None);
+        };
+        let suffix = format!(":github={expected_source_key}");
+        if !existing.semantic_key.ends_with(&suffix) {
+            return Err(SessionRuntimeError::IdempotencyConflict);
+        }
+        let reply = self.replay(&before, existing)?;
+        let session_name = existing
+            .semantic_key
+            .strip_prefix("create:")
+            .and_then(|rest| rest.split(':').next())
+            .filter(|name| before.sessions.iter().any(|session| session.name == *name))
+            .map(str::to_owned);
+        Ok(Some((reply, session_name)))
     }
 
     fn create_lock(&mut self, id: OperationId) -> Arc<Mutex<()>> {

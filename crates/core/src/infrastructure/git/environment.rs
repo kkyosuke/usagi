@@ -118,6 +118,13 @@ fn confine(command: &mut Command, inherited: &[OsString]) {
     }
 }
 
+/// Apply the confined `GIT_*` environment policy to a subprocess that invokes
+/// `git` internally (such as `gh`), without adding `git`-specific CLI flags.
+pub fn confine_git_environment(command: &mut Command) {
+    let inherited: Vec<OsString> = std::env::vars_os().map(|(name, _)| name).collect();
+    confine(command, &inherited);
+}
+
 /// A `git` command scoped to `repo`, with the environment confined to it.
 ///
 /// This is the only way this workspace builds a `git` command: `-C repo` names
@@ -127,8 +134,7 @@ fn confine(command: &mut Command, inherited: &[OsString]) {
 pub fn confined_git_command(repo: &Path) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(repo);
-    let inherited: Vec<OsString> = std::env::vars_os().map(|(name, _)| name).collect();
-    confine(&mut command, &inherited);
+    confine_git_environment(&mut command);
     command
 }
 

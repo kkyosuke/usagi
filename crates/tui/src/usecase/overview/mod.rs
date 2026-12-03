@@ -171,7 +171,7 @@ const DEFINITIONS: &[CommandDefinition] = &[
         info: CommandInfo {
             name: "session",
             description: "Create, list, resume, select, sleep, clean up, or remove sessions",
-            usage: "session [cleanup|create|list|overview|remove|resume|sleep] <name>",
+            usage: "session [cleanup|create|list|overview|remove|resume|sleep] [<name>|--pr <ref>|--issue <ref>]",
             long_description: "Manage the sessions that belong to this workspace.",
         },
         factory: |arguments| Command::Session { arguments },
@@ -324,8 +324,12 @@ fn parse_create(arguments: &str) -> Result<SessionCommand, &'static str> {
         match token {
             "--pr" => {
                 let raw = tokens.next().ok_or("missing value for --pr")?;
-                if github_source.is_some() {
-                    return Err("cannot specify both --pr and --issue");
+                if let Some(existing) = &github_source {
+                    return Err(if existing.kind == GitHubSourceKind::PullRequest {
+                        "duplicate --pr option"
+                    } else {
+                        "cannot specify both --pr and --issue"
+                    });
                 }
                 let parsed = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, raw)
                     .map_err(|_| "invalid GitHub PR reference")?;
@@ -333,8 +337,12 @@ fn parse_create(arguments: &str) -> Result<SessionCommand, &'static str> {
             }
             "--issue" => {
                 let raw = tokens.next().ok_or("missing value for --issue")?;
-                if github_source.is_some() {
-                    return Err("cannot specify both --pr and --issue");
+                if let Some(existing) = &github_source {
+                    return Err(if existing.kind == GitHubSourceKind::Issue {
+                        "duplicate --issue option"
+                    } else {
+                        "cannot specify both --pr and --issue"
+                    });
                 }
                 let parsed = GitHubSourceRef::parse(GitHubSourceKind::Issue, raw)
                     .map_err(|_| "invalid GitHub Issue reference")?;
@@ -686,6 +694,8 @@ mod tests {
                 "create --issue 2 --pr 1",
                 "cannot specify both --pr and --issue",
             ),
+            ("create --pr 1 --pr 2", "duplicate --pr option"),
+            ("create --issue 1 --issue 2", "duplicate --issue option"),
             ("create --pr bad", "invalid GitHub PR reference"),
             ("create --issue bad", "invalid GitHub Issue reference"),
             ("create --role BAD!", "invalid role id"),

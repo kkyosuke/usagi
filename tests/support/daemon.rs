@@ -275,6 +275,16 @@ impl DaemonHome {
         self.spawn_role(channel, Role::Active)
     }
 
+    /// 指定 channel・cwd・追加環境変数で `daemon serve` を、この fixture が所有する子プロセスとして起動する。
+    pub fn spawn_serve_in_at_with_env(
+        &self,
+        channel: Channel,
+        cwd: &Path,
+        envs: &[(&str, &str)],
+    ) -> OwnedDaemon {
+        self.spawn_role_at_with_env(channel, Role::Active, cwd, envs)
+    }
+
     /// production channel の `daemon serve --standby` を、この fixture が所有する子プロセスと
     /// して起動する。
     ///
@@ -285,11 +295,24 @@ impl DaemonHome {
     }
 
     fn spawn_role(&self, channel: Channel, role: Role) -> OwnedDaemon {
+        self.spawn_role_at_with_env(channel, role, self.workspace(), &[])
+    }
+
+    fn spawn_role_at_with_env(
+        &self,
+        channel: Channel,
+        role: Role,
+        cwd: &Path,
+        envs: &[(&str, &str)],
+    ) -> OwnedDaemon {
         let mut args = vec![OsStr::new("daemon"), OsStr::new("serve")];
         if role == Role::Standby {
             args.push(OsStr::new("--standby"));
         }
-        let mut command = self.command_at(channel, self.workspace(), &args);
+        let mut command = self.command_at(channel, cwd, &args);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

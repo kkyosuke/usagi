@@ -3769,6 +3769,31 @@ fn record_lifecycle_snapshot_error(result: &Result<LifecycleSnapshot, String>) {
     }
 }
 
+fn create_session_payload(
+    name: &str,
+    role_id: Option<&usagi_core::domain::role::RoleId>,
+    base_ref: Option<&str>,
+    github_source: Option<&usagi_core::domain::github_source::GitHubSourceRef>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({"role": role_id});
+    if !name.is_empty() {
+        payload["name"] = serde_json::json!(name);
+    }
+    if let Some(base_ref) = base_ref {
+        payload["base_ref"] = serde_json::json!(base_ref);
+    }
+    if let Some(source) = github_source {
+        payload[source.kind.as_str()] = serde_json::json!(source.wire_value());
+    }
+    payload
+}
+
+fn extract_created_session(body: &serde_json::Value) -> Option<String> {
+    body.get("created_session")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
 #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=production_session_completion_contract
 impl SessionCommandPort for DaemonSessionCommandPort {
     fn rename(
@@ -3794,19 +3819,15 @@ impl SessionCommandPort for DaemonSessionCommandPort {
                 role_id,
                 base_ref,
                 github_source,
-            } => {
-                let mut payload = serde_json::json!({"role": role_id});
-                if !name.is_empty() {
-                    payload["name"] = serde_json::json!(name);
-                }
-                if let Some(base_ref) = base_ref {
-                    payload["base_ref"] = serde_json::json!(base_ref);
-                }
-                if let Some(source) = github_source {
-                    payload[source.kind.as_str()] = serde_json::json!(source.wire_value());
-                }
-                (SessionAction::Create, payload)
-            }
+            } => (
+                SessionAction::Create,
+                create_session_payload(
+                    &name,
+                    role_id.as_ref(),
+                    base_ref.as_deref(),
+                    github_source.as_ref(),
+                ),
+            ),
             SessionCommand::List => (SessionAction::List, serde_json::json!({})),
             SessionCommand::Overview => (SessionAction::Overview, serde_json::json!({})),
             SessionCommand::Resume { .. } => {
@@ -3862,10 +3883,7 @@ impl SessionCommandPort for DaemonSessionCommandPort {
                     workspace,
                 )?;
                 if action == SessionAction::Create {
-                    result.created_session = body
-                        .get("created_session")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned);
+                    result.created_session = extract_created_session(&body);
                 }
                 Ok(result)
             }
@@ -10422,5 +10440,46 @@ mod tests {
             None,
         );
         assert!(frame.join("\n").contains('\u{f249}'));
+    }
+
+    #[test]
+    fn create_session_payload_and_extract_created_session_cover_pr_issue_and_named_paths() {
+        use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
+        use usagi_core::domain::role::RoleId;
+
+        let role = RoleId::new("worker").unwrap();
+        let pr = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#42").unwrap();
+        let pr_payload = super::create_session_payload("", Some(&role), None, Some(&pr));
+        assert_eq!(
+            pr_payload,
+            serde_json::json!({"role": "worker", "pr": "42"})
+        );
+
+        let issue = GitHubSourceRef::parse(
+            GitHubSourceKind::Issue,
+            "https://github.com/kkyosuke/usagi/issues/9",
+        )
+        .unwrap();
+        let issue_payload =
+            super::create_session_payload("custom", None, Some("refs/heads/main"), Some(&issue));
+        assert_eq!(
+            issue_payload,
+            serde_json::json!({
+                "role": null,
+                "name": "custom",
+                "base_ref": "refs/heads/main",
+                "issue": "https://github.com/kkyosuke/usagi/issues/9",
+            })
+        );
+
+        assert_eq!(
+            super::create_session_payload("plain", None, None, None),
+            serde_json::json!({"role": null, "name": "plain"})
+        );
+        assert_eq!(
+            super::extract_created_session(&serde_json::json!({"created_session": "pr-42-fix"})),
+            Some("pr-42-fix".to_owned())
+        );
+        assert_eq!(super::extract_created_session(&serde_json::json!({})), None);
     }
 }

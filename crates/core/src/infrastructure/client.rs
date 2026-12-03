@@ -676,12 +676,13 @@ impl ClientPolicy {
             reconnect_attempts: 3,
         }
     }
-    /// Session creation waits for the daemon to finish building a worktree.
+    /// Session creation waits for the daemon to resolve an optional GitHub
+    /// PR/Issue (bounded `gh` + `git fetch`) and build the worktree.
     #[must_use]
     pub const fn tui_session(action: SessionAction) -> Self {
         match action {
             SessionAction::Create => Self {
-                timeout_ms: 10_000,
+                timeout_ms: 60_000,
                 ..Self::tui()
             },
             _ => Self::tui(),
@@ -695,11 +696,23 @@ impl ClientPolicy {
             reconnect_attempts: 1,
         }
     }
+    /// CLI session creation waits for optional GitHub PR/Issue fetch and
+    /// worktree creation, exceeding the general 10 s CLI request budget.
+    #[must_use]
+    pub const fn cli_session(action: SessionAction) -> Self {
+        match action {
+            SessionAction::Create => Self {
+                timeout_ms: 60_000,
+                ..Self::cli()
+            },
+            _ => Self::cli(),
+        }
+    }
     #[must_use]
     pub const fn mcp() -> Self {
         Self {
             surface: crate::domain::agent::AgentClientSurface::Mcp,
-            timeout_ms: 30_000,
+            timeout_ms: 60_000,
             reconnect_attempts: 1,
         }
     }
@@ -1846,11 +1859,18 @@ mod tests {
     fn policies_are_surface_specific() {
         assert!(ClientPolicy::tui().timeout_ms < ClientPolicy::cli().timeout_ms);
         assert!(ClientPolicy::mcp().timeout_ms > ClientPolicy::cli().timeout_ms);
+        assert_eq!(ClientPolicy::mcp().timeout_ms, 60_000);
         let create = ClientPolicy::tui_session(SessionAction::Create);
-        assert_eq!(create.timeout_ms, 10_000);
+        assert_eq!(create.timeout_ms, 60_000);
         assert_eq!(
             create.reconnect_attempts,
             ClientPolicy::tui().reconnect_attempts
+        );
+        let cli_create = ClientPolicy::cli_session(SessionAction::Create);
+        assert_eq!(cli_create.timeout_ms, 60_000);
+        assert_eq!(
+            cli_create.reconnect_attempts,
+            ClientPolicy::cli().reconnect_attempts
         );
         for action in [
             SessionAction::List,
@@ -1858,6 +1878,7 @@ mod tests {
             SessionAction::Remove,
         ] {
             assert_eq!(ClientPolicy::tui_session(action), ClientPolicy::tui());
+            assert_eq!(ClientPolicy::cli_session(action), ClientPolicy::cli());
         }
         assert!(ClientPolicy::pane_launch().timeout_ms > ClientPolicy::mcp().timeout_ms);
         assert_eq!(ClientPolicy::pane_launch().reconnect_attempts, 1);
