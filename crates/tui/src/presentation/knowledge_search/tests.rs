@@ -211,3 +211,27 @@ fn knowledge_search_worker_cancels_stale_queries_close_and_drop_then_joins() {
         assert_eq!(receiver.try_recv().unwrap().token, (1, 0));
     }
 }
+
+#[test]
+fn request_and_editable_memory_derive_debug_clone_and_eq() {
+    let mem = sample_memory("demo");
+    let mem_clone = mem.clone();
+    assert_eq!(mem, mem_clone);
+    assert!(format!("{mem:?}").contains("demo"));
+
+    let requests = [
+        Request::Search("q".into()),
+        Request::Read(".usagi/memory/demo.md".into()),
+        Request::Load(".usagi/memory/demo.md".into()),
+        Request::Save {
+            memory: mem,
+            overwrite: true,
+        },
+        Request::Delete(".usagi/memory/demo.md".into()),
+    ];
+    for request in &requests {
+        assert_eq!(request.clone(), *request);
+        assert_ne!(format!("{request:?}"), "");
+    }
+    assert_ne!(requests[0], requests[1]);
+}

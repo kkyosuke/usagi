@@ -671,3 +671,95 @@ fn knowledge_search_editor_cycles_kind_backwards_and_highlights_only_active_fiel
             .any(|l| l.contains("two") && l.contains('\u{1b}'))
     );
 }
+
+#[test]
+fn knowledge_search_body_input_preserves_tabs_graphemes_and_zwj_cursor_invariant() {
+    // Multi-byte / combining truncation must stop at the cap without splicing trailing ASCII
+    // or splitting a combining cluster.
+    let mut near_cap = editor::BodyInput::new(&"a".repeat(MAX_MEMORY_BODY_BYTES - 2));
+    near_cap.edit(&Key::Paste("日本語ab".into()));
+    assert_eq!(near_cap.value().len(), MAX_MEMORY_BODY_BYTES - 2);
+    near_cap.edit(&Key::Paste("e\u{301}x".into()));
+    assert_eq!(near_cap.value().len(), MAX_MEMORY_BODY_BYTES - 2);
+    near_cap.edit(&Key::Paste("xy".into()));
+    assert_eq!(near_cap.value().len(), MAX_MEMORY_BODY_BYTES);
+    assert!(near_cap.value().ends_with("xy"));
+
+    // Inserting ZWJ between two emojis merges them into one grapheme cluster and snaps the cursor
+    // to a valid grapheme boundary so backspace deletes the whole cluster cleanly.
+    let mut zwj = editor::BodyInput::new("👩💻");
+    zwj.edit(&Key::Left);
+    zwj.edit(&Key::Paste("\u{200d}".into()));
+    assert_eq!(zwj.value(), "👩\u{200d}💻");
+    assert_eq!(zwj.caret_line_and_offset(), (0, "👩\u{200d}💻".len()));
+    zwj.edit(&Key::Backspace);
+    assert_eq!(zwj.value(), "");
+
+    // Tabs are preserved in the buffer and rendered safely as spaces on both active and plain lines.
+    let mut ed = editor::Editor::new_memory();
+    ed.body = editor::BodyInput::new("\tindented\n\tsecond");
+    assert_eq!(ed.body.value(), "\tindented\n\tsecond");
+    ed.field = editor::EditorField::Body;
+    let mut rendered = Vec::new();
+    ed.render_lines(&mut rendered, 80, 6);
+    assert!(rendered.iter().all(|line| !line.contains('\t')));
+    assert!(rendered.iter().any(|line| line.contains("indented")));
+    assert!(rendered.iter().any(|line| line.contains("second")));
+}
+
+#[test]
+fn knowledge_search_modes_derives_notice_stale_clear_and_confirm_delete_refresh_guard() {
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let (t, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(t, Response::Search(results())));
+
+    // List mode derive coverage + guard predicates.
+    assert!(!deck.overlay_mutation_in_flight());
+    assert!(!deck.has_unsaved_overlay_draft());
+    assert_eq!(search(&deck).mode.clone(), search(&deck).mode);
+    assert!(format!("{:?}", search(&deck).mode).contains("List"));
+
+    // Read mode derive coverage.
+    deck.handle_overlay_key(&Key::Enter);
+    let (t, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(t, Response::Read(Ok(vec!["line".into()]))));
+    assert_eq!(search(&deck).mode.clone(), search(&deck).mode);
+    assert!(format!("{:?}", search(&deck).mode).contains("Read"));
+
+    // ConfirmDelete mode: Ctrl-O m preserves confirmation, derive coverage, in-flight guard, and stale clear on completion.
+    deck.handle_overlay_key(&Key::CtrlX);
+    assert_eq!(search(&deck).mode.clone(), search(&deck).mode);
+    assert!(format!("{:?}", search(&deck).mode).contains("ConfirmDelete"));
+    deck.open_knowledge_search();
+    deck.handle_overlay_key(&Key::Live(LiveTerminalAction::OpenKnowledgeSearch));
+    assert!(matches!(search(&deck).mode, Mode::ConfirmDelete { .. }));
+    assert!(deck.take_knowledge_request().is_none());
+
+    deck.handle_overlay_key(&Key::Char('y'));
+    assert!(deck.overlay_mutation_in_flight());
+    let (del_token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(del_token, Response::Deleted(Ok(true))));
+    assert!(!deck.overlay_mutation_in_flight());
+    // Stale rows are cleared immediately while refresh search is in flight.
+    assert_eq!(search(&deck).rows(), Vec::<&Document>::new());
+    assert_eq!(search(&deck).cursor, 0);
+
+    // Edit mode derive coverage, draft guard, saving guard, and deck notice display.
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    assert!(deck.has_unsaved_overlay_draft());
+    assert!(!deck.overlay_mutation_in_flight());
+    assert_eq!(search(&deck).mode.clone(), search(&deck).mode);
+    assert!(format!("{:?}", search(&deck).mode).contains("Edit"));
+    deck.set_notice("Save or cancel the current draft before switching.");
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("Save or cancel the current draft before switching.")
+    );
+    deck.handle_overlay_key(&Key::Paste("note".into()));
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Paste("title".into()));
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    assert!(deck.overlay_mutation_in_flight());
+}

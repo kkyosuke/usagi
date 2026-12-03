@@ -509,3 +509,80 @@ fn knowledge_search_load_and_delete_reject_invalid_noncanonical_oversized_and_sy
         "Invalid Memory source"
     );
 }
+
+#[test]
+fn knowledge_search_preread_rejects_nonregular_oversized_dir_symlinks_and_allows_long_name_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store_port = KnowledgeSearch::new(tmp.path());
+
+    // Non-regular target (directory named `dir.md`) is rejected upfront.
+    fs::create_dir_all(tmp.path().join(".usagi/memory/dir.md")).unwrap();
+    assert_eq!(
+        store_port.load_memory(".usagi/memory/dir.md").unwrap_err(),
+        "Failed to load memory"
+    );
+
+    // Raw files at exact MAX_MEMORY_FILE_BYTES reach parser ("Failed to load memory"),
+    // while files above MAX_MEMORY_FILE_BYTES are rejected upfront before parsing.
+    let exact_bytes = usize::try_from(MAX_MEMORY_FILE_BYTES).unwrap();
+    fs::write(
+        tmp.path().join(".usagi/memory/exact-raw.md"),
+        "x".repeat(exact_bytes),
+    )
+    .unwrap();
+    assert_eq!(
+        store_port
+            .load_memory(".usagi/memory/exact-raw.md")
+            .unwrap_err(),
+        "Failed to load memory"
+    );
+    fs::write(
+        tmp.path().join(".usagi/memory/huge.md"),
+        "x".repeat(exact_bytes + 1),
+    )
+    .unwrap();
+    assert!(
+        store_port
+            .load_memory(".usagi/memory/huge.md")
+            .unwrap_err()
+            .contains("256 KiB")
+    );
+
+    // Editing an existing memory with a >128-char name succeeds under overwrite=true.
+    let long_name = "m".repeat(MAX_MEMORY_NAME_CHARS + 5);
+    memory(tmp.path(), &format!("{long_name}.md"), &long_name, "old");
+    let loaded_long = store_port
+        .load_memory(&format!(".usagi/memory/{long_name}.md"))
+        .unwrap();
+    let updated_long = store_port
+        .save_memory(
+            &EditableMemory {
+                title: "Updated".into(),
+                ..loaded_long
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(updated_long.name, long_name);
+
+    // Symlink on `.usagi` or `.usagi/memory` is rejected upfront.
+    let sym_root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), sym_root.path().join(".usagi")).unwrap();
+    let mut sym_port = KnowledgeSearch::new(sym_root.path());
+    assert_eq!(
+        sym_port.load_memory(".usagi/memory/note.md").unwrap_err(),
+        "Failed to load memory"
+    );
+
+    let sym_mem_root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(sym_mem_root.path().join(".usagi")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), sym_mem_root.path().join(".usagi/memory")).unwrap();
+    let mut sym_mem_port = KnowledgeSearch::new(sym_mem_root.path());
+    assert_eq!(
+        sym_mem_port
+            .load_memory(".usagi/memory/note.md")
+            .unwrap_err(),
+        "Failed to load memory"
+    );
+}

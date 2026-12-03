@@ -489,6 +489,16 @@ impl WorkspaceDeck {
         self.overlay.is_some()
     }
 
+    #[must_use]
+    pub(crate) fn overlay_mutation_in_flight(&self) -> bool {
+        matches!(&self.overlay, Some(DeckOverlay::Knowledge(search)) if search.is_mutating())
+    }
+
+    #[must_use]
+    pub(crate) fn has_unsaved_overlay_draft(&self) -> bool {
+        matches!(&self.overlay, Some(DeckOverlay::Knowledge(search)) if search.has_unsaved_draft())
+    }
+
     pub fn close_overlay(&mut self) {
         self.overlay = None;
         self.notice = None;

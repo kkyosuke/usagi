@@ -43,14 +43,18 @@ fn render_kinds(active: MemoryType) -> String {
 }
 
 fn sanitize_bounded(text: &str, max_bytes: usize) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let filtered = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|ch| *ch == '\n' || *ch == '\t' || presentation_character_is_safe(*ch))
+        .collect::<String>();
     let mut out = String::new();
-    for ch in normalized.chars() {
-        if (ch == '\n' || presentation_character_is_safe(ch))
-            && out.len() + ch.len_utf8() <= max_bytes
-        {
-            out.push(ch);
+    for grapheme in filtered.graphemes(true) {
+        if out.len() + grapheme.len() > max_bytes {
+            break;
         }
+        out.push_str(grapheme);
     }
     out
 }
@@ -72,11 +76,19 @@ impl BodyInput {
         &self.value
     }
 
+    fn boundary_at_or_after(&self, byte_offset: usize) -> usize {
+        self.value
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .find(|index| *index >= byte_offset)
+            .unwrap_or(self.value.len())
+    }
+
     fn insert_text(&mut self, text: &str) {
         let remaining = MAX_MEMORY_BODY_BYTES.saturating_sub(self.value.len());
         let clean = sanitize_bounded(text, remaining);
         self.value.insert_str(self.cursor, &clean);
-        self.cursor += clean.len();
+        self.cursor = self.boundary_at_or_after(self.cursor + clean.len());
     }
 
     fn backspace(&mut self) {
@@ -363,9 +375,15 @@ impl Editor {
         let (start, end) = modal::list_window(lines.len(), caret_line, body_rows);
         for (index, line) in lines.iter().enumerate().take(end).skip(start) {
             if self.field == EditorField::Body && index == caret_line {
+                let sanitized = sanitize_presentation_line(line);
                 out.push(format!(
                     "    {}",
-                    block_caret_with_selection(line, caret_offset, None, &Role::Accent.style())
+                    block_caret_with_selection(
+                        &sanitized,
+                        caret_offset,
+                        None,
+                        &Role::Accent.style()
+                    )
                 ));
             } else {
                 out.push(format!("    {}", sanitize_presentation_line(line)));

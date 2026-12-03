@@ -1741,6 +1741,9 @@ pub(super) fn drive_workspace_controller(
         };
         let key = adjust_project_bar_pointer(raw_key);
 
+        if deck.overlay_mutation_in_flight() {
+            continue;
+        }
         // Process shortcuts and the remaining project-bar clicks win over the
         // unobscured workspace surface, including a focused live PTY. Foreground
         // overlays/drawers retain ownership through the target resolver below.
@@ -1755,6 +1758,25 @@ pub(super) fn drive_workspace_controller(
         };
         let opens_add = matches!(key, Key::Live(LiveTerminalAction::OpenWorkspace))
             || matches!(bar_target, Some(ProjectBarTarget::Add));
+        let opens_other_overlay = opens_add
+            || matches!(
+                key,
+                Key::Live(
+                    LiveTerminalAction::OpenAttention
+                        | LiveTerminalAction::OpenUnifiedSearch
+                        | LiveTerminalAction::OpenOutputSearch
+                        | LiveTerminalAction::OpenCommandPalette
+                        | LiveTerminalAction::OpenWorkspaceSwitcher
+                )
+            )
+            || matches!(bar_target, Some(ProjectBarTarget::Attention));
+        if opens_other_overlay && deck.has_unsaved_overlay_draft() {
+            deck.set_notice("Save or cancel the current draft before switching.");
+            drawn_material = None;
+            frame_source_key = None;
+            frame_material_key = None;
+            continue;
+        }
         if opens_add {
             deck.open_add(&registry);
             registry_refresh_due = std::time::Duration::ZERO;
@@ -1817,6 +1839,13 @@ pub(super) fn drive_workspace_controller(
         }
         if let Some(path) = direct_target {
             if path == deck.active_path() {
+                continue;
+            }
+            if deck.has_unsaved_overlay_draft() {
+                deck.set_notice("Save or cancel the current draft before switching.");
+                drawn_material = None;
+                frame_source_key = None;
+                frame_material_key = None;
                 continue;
             }
             if workspace_has_unsaved_surface(&runtime) {

@@ -74,9 +74,13 @@ impl Search {
         self.results.documents.iter().collect()
     }
 
-    fn is_mutating(&self) -> bool {
+    pub(super) fn is_mutating(&self) -> bool {
         matches!(&self.mode, Mode::Edit(editor) if editor.saving)
             || matches!(&self.mode, Mode::ConfirmDelete { deleting: true, .. })
+    }
+
+    pub(super) fn has_unsaved_draft(&self) -> bool {
+        matches!(self.mode, Mode::Edit(_))
     }
 
     fn is_editing_or_deleting(&self) -> bool {
@@ -170,6 +174,8 @@ impl Search {
     }
 
     fn finish_mutation(&mut self, feedback: String) {
+        self.results = Results::default();
+        self.cursor = 0;
         self.mode = Mode::List;
         self.feedback = Some(feedback);
         self.has_results = false;
@@ -482,6 +488,12 @@ pub(super) fn render(
         sanitize_presentation_line(&format!("Workspace: {}", deck.active_path().display())),
         sanitize_presentation_line(&search.status),
     ];
+    if let Some(notice) = deck.notice() {
+        body.push(modal::error_line(
+            &sanitize_presentation_line(notice),
+            inner,
+        ));
+    }
     let visible = height.saturating_sub(14).clamp(1, 25);
     let title = match &search.mode {
         Mode::Read {

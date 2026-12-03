@@ -53,6 +53,34 @@ pub(crate) fn memory_source_stem(path: &str) -> Result<&str, String> {
         .ok_or_else(|| "Invalid Memory source".to_owned())
 }
 
+/// Upfront regular-file size cap (256 KiB body + 64 KiB frontmatter headroom)
+/// before loading bytes into memory for editing.
+const MAX_MEMORY_FILE_BYTES: u64 = 327_680;
+
+fn ensure_dir_not_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err("Failed to load memory".to_owned()),
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+fn validate_memory_file_for_load(root: &Path, stem: &str) -> Result<(), String> {
+    let usagi_dir = root.join(".usagi");
+    let memory_dir = usagi_dir.join("memory");
+    ensure_dir_not_symlink(&usagi_dir)?;
+    ensure_dir_not_symlink(&memory_dir)?;
+    let target = memory_dir.join(format!("{stem}.md"));
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if !meta.is_file() {
+            return Err("Failed to load memory".to_owned());
+        }
+        if meta.len() > MAX_MEMORY_FILE_BYTES {
+            return Err("Memory body is too large to edit (max 256 KiB)".to_owned());
+        }
+    }
+    Ok(())
+}
+
 impl KnowledgeSearchPort for KnowledgeSearch {
     fn search(&mut self, query: &str, cancelled: Arc<AtomicBool>) -> Results {
         let mut result = Results::default();
@@ -99,6 +127,7 @@ impl KnowledgeSearchPort for KnowledgeSearch {
 
     fn load_memory(&mut self, path: &str) -> Result<EditableMemory, String> {
         let stem = memory_source_stem(path)?;
+        validate_memory_file_for_load(self.active_root(), stem)?;
         let memory = MemoryStore::new(self.active_root())
             .read(stem)
             .map_err(|_| "Failed to load memory".to_owned())?
@@ -126,7 +155,7 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         if trimmed_name.is_empty() {
             return Err("Memory name is required".to_owned());
         }
-        if trimmed_name.chars().count() > MAX_MEMORY_NAME_CHARS {
+        if !overwrite && trimmed_name.chars().count() > MAX_MEMORY_NAME_CHARS {
             return Err(format!(
                 "Memory name is too long (max {MAX_MEMORY_NAME_CHARS} chars)"
             ));
