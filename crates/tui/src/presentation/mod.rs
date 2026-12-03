@@ -1067,6 +1067,17 @@ enum SessionBackendCompletion {
         before: Vec<SessionId>,
         completions: Completions,
     },
+    SleepAll {
+        before: Vec<SessionId>,
+        completions: Completions,
+    },
+    KeepAlive {
+        before: Vec<SessionId>,
+        completions: Completions,
+    },
+    Cache {
+        completions: Completions,
+    },
 }
 
 /// Pending pane launches admitted beyond the one worker that owns the launch
@@ -1149,6 +1160,8 @@ fn config_help_context(config: &Config) -> KeyHelpContext {
         KeyHelpContext::TeamPicker
     } else if config.is_editing_setup_commands() {
         KeyHelpContext::SessionSetupEditor
+    } else if config.is_editing_cache_cleanup() {
+        KeyHelpContext::CacheCleanupEditor
     } else if config.is_editing_environment() {
         KeyHelpContext::EnvironmentEditor
     } else {

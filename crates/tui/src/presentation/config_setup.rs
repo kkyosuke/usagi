@@ -26,6 +26,24 @@ pub(super) fn save_setup_commands_responsive(
     form.finish_setup_commands_save(commands, result)
 }
 
+pub(super) fn save_cache_cleanup_responsive(
+    term: &mut dyn Terminal,
+    form: &mut Config,
+    settings: &mut dyn SettingsPort,
+) -> bool {
+    let Some(policy) = form.cache_cleanup_save_request() else {
+        return false;
+    };
+    let result = if settings.background_operations() {
+        run_workspace_loading(term, "Saving cache cleanup…", false, || {
+            settings.save_workspace_cache_cleanup(&policy)
+        })
+    } else {
+        settings.save_workspace_cache_cleanup(&policy)
+    };
+    form.finish_cache_cleanup_save(policy, result)
+}
+
 pub(super) fn save_config_source_responsive(
     term: &mut dyn Terminal,
     form: &mut Config,
@@ -33,6 +51,8 @@ pub(super) fn save_config_source_responsive(
 ) -> bool {
     if form.is_editing_setup_commands() {
         save_setup_commands_responsive(term, form, settings)
+    } else if form.is_editing_cache_cleanup() {
+        save_cache_cleanup_responsive(term, form, settings)
     } else {
         save_environment_responsive(term, form, settings)
     }
@@ -52,6 +72,24 @@ pub(super) fn step_setup_commands_editor(
         }
         Key::Escape => config.cancel_setup_commands(),
         _ => config.edit_setup_commands(key),
+    }
+    ConfigStep::Stay
+}
+
+pub(super) fn step_cache_cleanup_editor(
+    config: &mut Config,
+    key: Key,
+    settings: &mut dyn SettingsPort,
+) -> ConfigStep {
+    match key {
+        Key::Enter if config.is_cache_cleanup_save_focused() => {
+            if settings.background_operations() {
+                return ConfigStep::SaveSource;
+            }
+            config.save_cache_cleanup(settings);
+        }
+        Key::Escape => config.cancel_cache_cleanup(),
+        _ => config.edit_cache_cleanup(key),
     }
     ConfigStep::Stay
 }

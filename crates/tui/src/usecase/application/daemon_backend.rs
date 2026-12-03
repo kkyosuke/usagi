@@ -101,6 +101,22 @@ pub struct SleepSessionRequest {
     pub session: SessionId,
 }
 
+/// A per-session keep-alive toggle request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepAliveSessionRequest {
+    pub workspace: WorkspaceId,
+    pub session: SessionId,
+    pub keep_alive: bool,
+}
+
+/// A workspace session-cache dry-run, apply, or status request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCacheRequest {
+    pub workspace: WorkspaceId,
+    pub apply: bool,
+    pub status: bool,
+}
+
 /// An Agent-launch request derived from [`Effect::LaunchAgent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchAgentRequest {
@@ -167,6 +183,12 @@ pub trait SessionLifecyclePort {
     fn remove(&mut self, request: RemoveSessionRequest, completions: Completions);
     /// Sleep resumable idle Agents and keep the session/worktree intact.
     fn sleep(&mut self, _request: SleepSessionRequest, _completions: Completions) {}
+    /// Sleep resumable idle Agents across all non-keep-alive available sessions.
+    fn sleep_all(&mut self, _workspace: WorkspaceId, _completions: Completions) {}
+    /// Pin or unpin a session against automatic idle sleep / terminal close.
+    fn set_keep_alive(&mut self, _request: KeepAliveSessionRequest, _completions: Completions) {}
+    /// Run a session cache dry-run, apply, or status query for the workspace.
+    fn session_cache(&mut self, _request: SessionCacheRequest, _completions: Completions) {}
 }
 
 /// Agent / generic-terminal / tab operations for the active workspace panes.
@@ -653,6 +675,33 @@ impl DaemonBackend {
             ),
             Effect::SleepSession { workspace, session } => self.sessions.sleep(
                 SleepSessionRequest { workspace, session },
+                self.completions(),
+            ),
+            Effect::SleepAllSessions { workspace } => {
+                self.sessions.sleep_all(workspace, self.completions());
+            }
+            Effect::SetSessionKeepAlive {
+                workspace,
+                session,
+                keep_alive,
+            } => self.sessions.set_keep_alive(
+                KeepAliveSessionRequest {
+                    workspace,
+                    session,
+                    keep_alive,
+                },
+                self.completions(),
+            ),
+            Effect::RunSessionCache {
+                workspace,
+                apply,
+                status,
+            } => self.sessions.session_cache(
+                SessionCacheRequest {
+                    workspace,
+                    apply,
+                    status,
+                },
                 self.completions(),
             ),
             Effect::LaunchAgent {
@@ -1881,5 +1930,34 @@ mod tests {
                 error,
             }) if *t == target && *r == request_id && error.error_id == "diff-unavailable"
         ));
+    }
+
+    #[test]
+    fn default_session_port_handles_sleep_all_keep_alive_and_cache_effects() {
+        let mut backend = backend();
+        let workspace = WorkspaceId::new();
+        let session = SessionId::new();
+        assert_eq!(
+            backend.dispatch(Effect::SleepAllSessions { workspace }),
+            Flow::Continue
+        );
+        assert_eq!(
+            backend.dispatch(Effect::SetSessionKeepAlive {
+                workspace,
+                session,
+                keep_alive: true,
+            }),
+            Flow::Continue
+        );
+        assert_eq!(
+            backend.dispatch(Effect::RunSessionCache {
+                workspace,
+                apply: false,
+                status: true,
+            }),
+            Flow::Continue
+        );
+        let events = backend.drain_events();
+        assert_eq!(events, []);
     }
 }

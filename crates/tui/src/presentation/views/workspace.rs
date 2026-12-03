@@ -168,6 +168,7 @@ pub fn terminal_viewport(raw_height: usize, raw_width: usize) -> (usize, usize) 
 /// `id` が selection / active と照合する唯一の identity である。`label` は表示専用で、
 /// 同名・変更・並び替えがあっても target の同一性には使わない。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // Independent display flags projected from daemon/workspace state.
 pub struct ProjectedSession {
     /// Managed branch derived from the canonical record name, not its display label.
     pub branch: String,
@@ -211,6 +212,8 @@ pub struct ProjectedSession {
     pub organization_depth: usize,
     /// User-owned favorite marker; independent of lifecycle and role.
     pub favorite: bool,
+    /// Daemon-authoritative keep-alive pin protecting idle Agents/terminals.
+    pub keep_alive: bool,
 }
 
 /// Keep the common one-digit badge column stable even before a PR is detected.
@@ -243,15 +246,23 @@ impl ProjectedSession {
             parent_session_id: None,
             organization_depth: 0,
             favorite: false,
+            keep_alive: false,
         }
     }
 }
 
 fn organization_label(session: &ProjectedSession) -> String {
-    let label = if session.favorite {
-        format!("★ {}", session.label)
-    } else {
+    let mut prefix = String::new();
+    if session.favorite {
+        prefix.push_str("★ ");
+    }
+    if session.keep_alive {
+        prefix.push_str("∞ ");
+    }
+    let label = if prefix.is_empty() {
         session.label.clone()
+    } else {
+        format!("{prefix}{}", session.label)
     };
     if session.organization_depth == 0 {
         return label;
@@ -263,19 +274,26 @@ fn organization_label(session: &ProjectedSession) -> String {
     )
 }
 
-/// Paint the favorite marker independently, restoring the row style after it.
+/// Paint favorite and keep-alive markers independently, restoring row style after each.
 fn paint_organization_label(session: &ProjectedSession, label: &str, style: Style) -> String {
+    let mut out = String::new();
+    let mut remaining = label;
     if session.favorite
-        && let Some((prefix, suffix)) = label.split_once('★')
+        && let Some((prefix, suffix)) = remaining.split_once('★')
     {
-        return format!(
-            "{}{}{}",
-            style.paint(prefix),
-            style.fg(Role::Favorite.color()).paint("★"),
-            style.paint(suffix),
-        );
+        out.push_str(&style.paint(prefix));
+        out.push_str(&style.fg(Role::Favorite.color()).paint("★"));
+        remaining = suffix;
     }
-    style.paint(label)
+    if session.keep_alive
+        && let Some((prefix, suffix)) = remaining.split_once('∞')
+    {
+        out.push_str(&style.paint(prefix));
+        out.push_str(&style.fg(Role::Info.color()).paint("∞"));
+        remaining = suffix;
+    }
+    out.push_str(&style.paint(remaining));
+    out
 }
 
 pub(crate) fn role_identity(role: &str) -> String {
@@ -370,6 +388,9 @@ pub struct HomeProjection {
     /// `DaemonMetrics` にも controller state にも別の情報源を作らない。
     session_states: SessionStateCounts,
     feedback: Option<Feedback>,
+    /// Safe controller notice surfaced in the Home notice banner when no unread
+    /// decision banner occupies that row.
+    notice: Option<String>,
     mascot_tick: u64,
     /// 最新の daemon observation。毎フレーム外部から与える描画素材で、controller
     /// state（reducer）には持たせない。`None` は metrics 導入前と同じ静かな mascot を保つ。
@@ -726,6 +747,7 @@ pub(crate) fn project_sessions(
         .filter_map(|id| {
             let mut session = (*snapshot_by_id.get(id)?).clone();
             session.favorite = state.is_favorite(*id);
+            session.keep_alive = state.is_keep_alive(*id);
             if let Some(prs) = state.session_prs(*id) {
                 session.pr_count = visible_pr_entries(prs);
             }
@@ -841,6 +863,7 @@ impl HomeProjection {
             }),
             session_states,
             feedback: state.feedback().cloned(),
+            notice: state.notice().map(clone_notice_message),
             mascot_tick: state.mascot_tick(),
             metrics: None,
             client_build: None,
@@ -1576,6 +1599,8 @@ pub struct Workspace {
     session_lifecycles: BTreeMap<SessionId, SessionLifecycleProjection>,
     /// Non-persistent safe role metadata from the daemon snapshot.
     session_roles: BTreeMap<SessionId, SessionRoleProjection>,
+    /// Daemon-authoritative sessions pinned with keep-alive.
+    session_keep_alives: BTreeSet<SessionId>,
     /// Monotonic generation of daemon-derived row material. It is a cache key,
     /// never an authority; the records and stable IDs above remain the `SSoT`.
     material_revision: u64,
@@ -1605,6 +1630,7 @@ impl Workspace {
             session_ids,
             session_lifecycles: BTreeMap::new(),
             session_roles: BTreeMap::new(),
+            session_keep_alives: BTreeSet::new(),
             material_revision: 0,
         }
     }
@@ -1708,6 +1734,19 @@ impl Workspace {
     #[must_use]
     pub fn session_roles(&self) -> &BTreeMap<SessionId, SessionRoleProjection> {
         &self.session_roles
+    }
+
+    /// Replace the daemon-authoritative set of keep-alive pinned sessions.
+    pub fn set_session_keep_alives(&mut self, keep_alives: BTreeSet<SessionId>) {
+        if self.session_keep_alives != keep_alives {
+            self.session_keep_alives = keep_alives;
+            self.material_revision = self.material_revision.saturating_add(1);
+        }
+    }
+
+    #[must_use]
+    pub fn session_keep_alives(&self) -> &BTreeSet<SessionId> {
+        &self.session_keep_alives
     }
 
     #[must_use]
@@ -2841,6 +2880,14 @@ fn home_notice_banner(width: usize, home: &HomeProjection) -> String {
                 decision_modal::owner_label(decision, &home.decision_owners),
                 decision.title
             )),
+            width,
+        );
+    }
+    if let Some(notice) = home.notice.as_deref() {
+        return widgets::pad_to_width(
+            &Style::new()
+                .dim()
+                .paint(&widgets::clip_to_width(&format!("  {notice}"), width)),
             width,
         );
     }
@@ -4482,6 +4529,7 @@ mod tests {
             parent_session_id: None,
             organization_depth: 0,
             favorite: false,
+            keep_alive: false,
         }
     }
 
@@ -5551,6 +5599,22 @@ mod tests {
         assert!(text_banner.contains("click Reply needed"));
         // The decision notice is highlighted in the warning color (yellow).
         assert!(home_notice_banner(100, &home).contains("\u{1b}[33m"));
+
+        // When no unread decision occupies the row, a safe controller notice is surfaced.
+        let mut noticed_state = AppState::home(workspace, Vec::new());
+        let _ = update(
+            &mut noticed_state,
+            AppEvent::Backend(BackendEvent::Notice(
+                crate::usecase::application::controller::Notice::new("Session cache: idle"),
+            )),
+        );
+        let noticed_home = HomeProjection::from_state(&noticed_state, "work", &[]);
+        let noticed_banner = strip(&home_notice_banner(100, &noticed_home));
+        assert!(
+            noticed_banner.contains("Session cache: idle"),
+            "{noticed_banner}"
+        );
+        assert_eq!(display_width(&noticed_banner), 100);
 
         let layout = home_header_layout(100, &home);
         assert_eq!(display_width(&layout.line), 100);
@@ -10207,5 +10271,47 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(out_unresumable.contains("unresumable shell"));
+    }
+
+    #[test]
+    fn keep_alive_badge_renders_in_organization_label_and_sidebar() {
+        let workspace = WorkspaceId::new();
+        let id = SessionId::new();
+        let mut session = projected_session(id, "alpha", "/work/alpha");
+        assert_eq!(super::organization_label(&session), "alpha");
+        let literal_plain = super::paint_organization_label(&session, "★ ∞ alpha", Style::new());
+        assert_eq!(literal_plain, "★ ∞ alpha");
+
+        session.keep_alive = true;
+        let label = super::organization_label(&session);
+        assert_eq!(label, "∞ alpha");
+        let painted = super::paint_organization_label(&session, &label, Style::new());
+        assert_eq!(strip(&painted), "∞ alpha");
+        assert_ne!(painted, "∞ alpha");
+
+        session.favorite = true;
+        session.organization_depth = 1;
+        let nested = super::organization_label(&session);
+        assert_eq!(nested, "└─ ★ ∞ alpha");
+        let painted_nested = super::paint_organization_label(&session, &nested, Style::new());
+        assert_eq!(strip(&painted_nested), "└─ ★ ∞ alpha");
+        assert_ne!(painted_nested, "└─ ★ ∞ alpha");
+
+        let mut state = AppState::home(workspace, vec![id]);
+        let _ = crate::usecase::application::controller::update(
+            &mut state,
+            crate::usecase::application::controller::AppEvent::Backend(
+                crate::usecase::application::controller::BackendEvent::SessionKeepAlives(
+                    BTreeSet::from([id]),
+                ),
+            ),
+        );
+        let projection = HomeProjection::from_state(&state, "repo", &[session]);
+        let rendered = render_home_at(24, 100, &projection, now())
+            .into_iter()
+            .map(|line| strip(&line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("∞ alpha"), "{rendered}");
     }
 }

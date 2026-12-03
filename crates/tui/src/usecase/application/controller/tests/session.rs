@@ -1543,6 +1543,194 @@ fn overview_session_commands_use_typed_lifecycle_effects() {
 }
 
 #[test]
+fn switch_keep_alive_and_sleep_shortcuts_and_overview_commands_emit_typed_effects() {
+    let (workspace, session, second) = ids();
+    let mut state = AppState::home(workspace, vec![session, second]);
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::SessionNames(vec![
+            "alpha".into(),
+            "beta".into(),
+        ])),
+    );
+
+    // Switch `k` toggles keep-alive on the selected available session.
+    assert!(!state.is_keep_alive(session));
+    let rev0 = state.session_keep_alives_revision();
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('k'))),
+        vec![Effect::SetSessionKeepAlive {
+            workspace,
+            session,
+            keep_alive: true,
+        }]
+    );
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::SessionKeepAlives(
+            std::collections::BTreeSet::from([session]),
+        )),
+    );
+    assert!(state.is_keep_alive(session));
+    assert_eq!(state.keep_alive_sessions().len(), 1);
+    assert!(state.session_keep_alives_revision() > rev0);
+    // Applying the identical set does not bump revision.
+    let rev1 = state.session_keep_alives_revision();
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::SessionKeepAlives(
+            std::collections::BTreeSet::from([session]),
+        )),
+    );
+    assert_eq!(state.session_keep_alives_revision(), rev1);
+
+    // Pressing `k` again requests disabling keep-alive.
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('k'))),
+        vec![Effect::SetSessionKeepAlive {
+            workspace,
+            session,
+            keep_alive: false,
+        }]
+    );
+
+    // Switch `s` puts the selected available session's idle Agent to sleep.
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('s'))),
+        vec![Effect::SleepSession { workspace, session }]
+    );
+
+    // Non-available session refuses both `k` and `s` safely.
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::SessionLifecycles(
+            std::collections::BTreeMap::from([(
+                session,
+                usagi_core::domain::session_lifecycle::SessionLifecycleProjection {
+                    lifecycle: usagi_core::domain::session_lifecycle::SessionLifecycle::Failed,
+                    failure_stage: None,
+                    failure_summary: None,
+                },
+            )]),
+        )),
+    );
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('k'))),
+        [] as [Effect; 0]
+    );
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('s'))),
+        [] as [Effect; 0]
+    );
+
+    // Pruning sessions drops keep-alive state for removed sessions.
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::Sessions(vec![second])),
+    );
+    assert!(!state.is_keep_alive(session));
+}
+
+#[test]
+fn overview_keep_alive_sleep_all_and_cache_commands_emit_typed_effects() {
+    let (workspace, session, second) = ids();
+    let mut state = AppState::home(workspace, vec![session, second]);
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::SessionNames(vec![
+            "alpha".into(),
+            "beta".into(),
+        ])),
+    );
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::SessionLifecycles(
+            std::collections::BTreeMap::from([(
+                session,
+                usagi_core::domain::session_lifecycle::SessionLifecycleProjection {
+                    lifecycle: usagi_core::domain::session_lifecycle::SessionLifecycle::Failed,
+                    failure_stage: None,
+                    failure_summary: None,
+                },
+            )]),
+        )),
+    );
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitOverview("session keep-alive alpha".into())),
+        ),
+        [] as [Effect; 0]
+    );
+    assert_eq!(
+        state.notice().map(|notice| notice.message.as_str()),
+        Some("session is not available")
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitOverview("session keep-alive missing".into())),
+        ),
+        [] as [Effect; 0]
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitOverview("session keep-alive beta".into())),
+        ),
+        vec![Effect::SetSessionKeepAlive {
+            workspace,
+            session: second,
+            keep_alive: true,
+        }]
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitOverview(
+                "session keep-alive beta --off".into()
+            )),
+        ),
+        vec![Effect::SetSessionKeepAlive {
+            workspace,
+            session: second,
+            keep_alive: false,
+        }]
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitOverview("session sleep --all".into())),
+        ),
+        vec![Effect::SleepAllSessions { workspace }]
+    );
+    for (command, apply, status) in [
+        ("session cache", false, false),
+        ("session cache --apply", true, false),
+        ("session cache --status", false, true),
+    ] {
+        let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
+        assert_eq!(
+            update(
+                &mut state,
+                AppEvent::Key(AppKey::SubmitOverview(command.into())),
+            ),
+            vec![Effect::RunSessionCache {
+                workspace,
+                apply,
+                status,
+            }]
+        );
+    }
+}
+
+#[test]
 fn closeup_registry_dispatches_agent_and_validated_session_remove() {
     let (workspace, session, _) = ids();
     let mut state = AppState::home(workspace, vec![session]);
@@ -2715,4 +2903,59 @@ fn inbox_question_failures_and_cancellation_do_not_open_other_questions() {
         AppEvent::Backend(BackendEvent::DecisionsUnavailable { workspace }),
     );
     assert!(state.notice().is_some());
+}
+
+#[test]
+fn switch_keep_alive_sleep_shortcuts_and_overview_lookup_handle_missing_and_unavailable_sessions() {
+    let (workspace, first, _) = ids();
+
+    // Switch `k` and `s` on a workspace with no session selected (Selection::NewSession) are no-ops.
+    let mut empty = AppState::home(workspace, Vec::new());
+    assert_eq!(
+        update(&mut empty, AppEvent::Key(AppKey::Char('k'))),
+        [] as [Effect; 0]
+    );
+    assert_eq!(
+        update(&mut empty, AppEvent::Key(AppKey::Char('s'))),
+        [] as [Effect; 0]
+    );
+
+    // Extra orphan entry in `session_names` beyond `sessions.len()` does not panic and reports not found.
+    let mut state = AppState::home(workspace, vec![first]);
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::SessionNames(vec![
+            "alpha".to_owned(),
+            "orphan-worktree".to_owned(),
+        ])),
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitOverview(
+                "session keep-alive orphan-worktree".to_owned()
+            )),
+        ),
+        [] as [Effect; 0]
+    );
+    assert_eq!(state.notice().unwrap().message, "session was not found");
+
+    // Overview `session sleep` refuses a session whose lifecycle is not usable (e.g. Deleting).
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::SessionLifecycles(BTreeMap::from([(
+            first,
+            lifecycle(SessionLifecycle::Deleting),
+        )]))),
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitOverview("session sleep alpha".to_owned())),
+        ),
+        [] as [Effect; 0]
+    );
+    assert_eq!(state.notice().unwrap().message, "session is not available");
 }

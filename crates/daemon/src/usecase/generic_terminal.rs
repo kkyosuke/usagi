@@ -1144,6 +1144,18 @@ impl GenericTerminalCoordinator {
         store: &mut dyn TerminalStore,
         spawner: &mut dyn GenericPtySpawner,
     ) -> IdleTerminalCloseReport {
+        self.close_idle_terminals_excluding(threshold, &BTreeSet::new(), store, spawner)
+    }
+
+    /// Runs [`Self::close_idle_terminals`] while skipping any terminal whose
+    /// owning session is listed in `excluded_sessions` (keep-alive).
+    pub fn close_idle_terminals_excluding(
+        &mut self,
+        threshold: Option<Duration>,
+        excluded_sessions: &BTreeSet<SessionId>,
+        store: &mut dyn TerminalStore,
+        spawner: &mut dyn GenericPtySpawner,
+    ) -> IdleTerminalCloseReport {
         let mut report = IdleTerminalCloseReport::default();
         self.finish_unsaved_closes(store, spawner);
         let Some(threshold) = threshold else {
@@ -1151,6 +1163,12 @@ impl GenericTerminalCoordinator {
         };
         let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
         for (terminal, idle_ms) in self.count_idle_time() {
+            if terminal
+                .session_id
+                .is_some_and(|session_id| excluded_sessions.contains(&session_id))
+            {
+                continue;
+            }
             if idle_ms < threshold_ms {
                 continue;
             }

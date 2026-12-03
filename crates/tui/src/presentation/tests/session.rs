@@ -74,6 +74,7 @@ fn session_refresh_discovers_an_agent_started_after_its_session_was_observed() {
                 agent_resumes: None,
                 session_lifecycles: None,
                 session_roles: None,
+                session_keep_alives: None,
                 revision: Some(7),
                 notes_updated_at: None,
                 created_session: None,
@@ -290,6 +291,7 @@ fn daemon_session_change_invalidates_the_joined_material_and_redraws() {
         agent_resumes: None,
         session_lifecycles: None,
         session_roles: None,
+        session_keep_alives: None,
         revision: Some(1),
         notes_updated_at: None,
         created_session: None,
@@ -359,6 +361,7 @@ fn a_session_created_after_entry_re_aims_the_resident_pr_lane() {
         agent_resumes: None,
         session_lifecycles: None,
         session_roles: None,
+        session_keep_alives: None,
         revision: Some(1),
         notes_updated_at: None,
         created_session: None,
@@ -441,6 +444,7 @@ fn preview_roots_follow_only_current_snapshots_including_same_named_recreation()
         agent_resumes: None,
         session_lifecycles: None,
         session_roles: None,
+        session_keep_alives: None,
         notes_updated_at: None,
         created_session: None,
     };
@@ -558,6 +562,7 @@ fn malformed_session_identity_refreshes_clear_rows_ids_and_agent_targets() {
             &mut ui,
             Some(records.clone()),
             invalid_ids,
+            None,
             None,
             None,
             None,
@@ -1207,6 +1212,7 @@ fn stale_session_completion_does_not_replace_a_newer_snapshot() {
                 agent_resumes: None,
                 session_lifecycles: None,
                 session_roles: None,
+                session_keep_alives: None,
                 revision: Some(2),
                 notes_updated_at: None,
                 created_session: None,
@@ -1235,6 +1241,7 @@ fn stale_session_completion_does_not_replace_a_newer_snapshot() {
                 agent_resumes: None,
                 session_lifecycles: None,
                 session_roles: None,
+                session_keep_alives: None,
                 revision: Some(1),
                 notes_updated_at: None,
                 created_session: None,
@@ -1313,6 +1320,7 @@ fn drain_session_completions_refluxes_create_success_with_created_identity() {
         agent_resumes: None,
         session_lifecycles: None,
         session_roles: None,
+        session_keep_alives: None,
         revision: None,
         notes_updated_at: None,
         created_session: None,
@@ -1396,6 +1404,10 @@ fn session_snapshot_completion_preserves_fallback_and_reports_failure_once() {
     assert!(matches!(
         receiver.recv().unwrap(),
         AppEvent::Backend(BackendEvent::Sessions(sessions)) if sessions == [existing]
+    ));
+    assert!(matches!(
+        receiver.recv().unwrap(),
+        AppEvent::Backend(BackendEvent::Notice(notice)) if notice.message == "slept"
     ));
 
     let (completions, receiver) =
@@ -1601,6 +1613,7 @@ fn session_snapshot_adapter_preserves_reconciliation_boundary_for_pointer_state(
         agent_resumes: None,
         session_lifecycles: None,
         session_roles: None,
+        session_keep_alives: None,
         revision: None,
         notes_updated_at: None,
         created_session: None,
@@ -2587,5 +2600,259 @@ fn carried_outcome_resolves_auto_named_github_create_and_errors() {
             name: String::new(),
             error: Some("gh lookup failed".to_owned()),
         })
+    );
+}
+
+#[test]
+fn sleep_all_keep_alive_and_cache_host_actions_and_completions() {
+    use crate::usecase::application::daemon_backend::{
+        Completions, KeepAliveSessionRequest, SessionCacheRequest, SessionLifecyclePort as _,
+    };
+
+    let workspace = WorkspaceId::new();
+    let session = SessionId::new();
+    let (mut host, actions) = crate::presentation::ControllerHost::channel();
+    let (c1, rx1) = Completions::channel();
+    host.sleep_all(workspace, c1);
+    let (c2, rx2) = Completions::channel();
+    host.set_keep_alive(
+        KeepAliveSessionRequest {
+            workspace,
+            session,
+            keep_alive: true,
+        },
+        c2,
+    );
+    let (c3, rx3) = Completions::channel();
+    host.session_cache(
+        SessionCacheRequest {
+            workspace,
+            apply: false,
+            status: true,
+        },
+        c3,
+    );
+    let mut observed = Vec::new();
+    while let Ok(action) = actions.try_recv() {
+        observed.push(action);
+    }
+    assert_eq!(observed.len(), 3);
+
+    let result = SessionCommandResult {
+        session_ids: Some(vec![session]),
+        session_keep_alives: Some(std::collections::BTreeSet::from([session])),
+        ..SessionCommandResult::message("Keep-alive enabled for alpha")
+    };
+    let (comp_a, rx_a) = Completions::channel();
+    super::super::session_commands::emit_session_command_result(
+        &Ok(result.clone()),
+        &crate::presentation::SessionBackendCompletion::KeepAlive {
+            before: vec![session],
+            completions: comp_a,
+        },
+    );
+    assert!(matches!(
+        rx_a.try_recv().unwrap(),
+        AppEvent::Backend(BackendEvent::Sessions(ids)) if ids == vec![session]
+    ));
+    assert!(matches!(
+        rx_a.try_recv().unwrap(),
+        AppEvent::Backend(BackendEvent::Notice(notice)) if notice.message == "Keep-alive enabled for alpha"
+    ));
+
+    let (comp_b, rx_b) = Completions::channel();
+    super::super::session_commands::emit_session_command_result(
+        &Ok(SessionCommandResult::message("Session cache: idle")),
+        &crate::presentation::SessionBackendCompletion::Cache {
+            completions: comp_b,
+        },
+    );
+    assert!(matches!(
+        rx_b.try_recv().unwrap(),
+        AppEvent::Backend(BackendEvent::Notice(notice)) if notice.message == "Session cache: idle"
+    ));
+
+    let (comp_err, rx_err) = Completions::channel();
+    super::super::session_commands::emit_session_command_result(
+        &Err("daemon unavailable".to_owned()),
+        &crate::presentation::SessionBackendCompletion::SleepAll {
+            before: vec![session],
+            completions: comp_err,
+        },
+    );
+    assert!(matches!(
+        rx_err.try_recv().unwrap(),
+        AppEvent::Backend(BackendEvent::Notice(_))
+    ));
+    drop((rx1, rx2, rx3));
+}
+
+#[test]
+fn disconnected_controller_host_emits_unavailable_notices() {
+    use crate::usecase::application::daemon_backend::{
+        Completions, KeepAliveSessionRequest, SessionCacheRequest, SessionLifecyclePort as _,
+    };
+
+    let workspace = WorkspaceId::new();
+    let session = SessionId::new();
+    let (mut disconnected_host, dead_rx) = crate::presentation::ControllerHost::channel();
+    drop(dead_rx);
+    for make in [
+        Box::new(move |h: &mut crate::presentation::ControllerHost, c| h.sleep_all(workspace, c))
+            as Box<dyn FnOnce(&mut crate::presentation::ControllerHost, Completions)>,
+        Box::new(move |h: &mut crate::presentation::ControllerHost, c| {
+            h.set_keep_alive(
+                KeepAliveSessionRequest {
+                    workspace,
+                    session,
+                    keep_alive: true,
+                },
+                c,
+            );
+        }),
+        Box::new(move |h: &mut crate::presentation::ControllerHost, c| {
+            h.session_cache(
+                SessionCacheRequest {
+                    workspace,
+                    apply: false,
+                    status: true,
+                },
+                c,
+            );
+        }),
+    ] {
+        let (comp, rx) = Completions::channel();
+        make(&mut disconnected_host, comp);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AppEvent::Backend(BackendEvent::Notice(notice))
+                if notice.message == "session command host is unavailable"
+        ));
+    }
+}
+
+struct QueueSessionPort(Mutex<std::collections::VecDeque<Result<SessionCommandResult, String>>>);
+
+impl SessionCommandPort for QueueSessionPort {
+    fn execute(
+        &self,
+        _: &Workspace,
+        _: Option<&SessionRecord>,
+        _: SessionCommand,
+    ) -> Result<SessionCommandResult, String> {
+        self.0.lock().unwrap().pop_front().expect("queued response")
+    }
+}
+
+#[test]
+fn drain_host_actions_routes_keep_alive_sleep_all_and_cache_and_syncs_runtime() {
+    use crate::usecase::application::daemon_backend::{
+        Completions, KeepAliveSessionRequest, SessionCacheRequest, SessionLifecyclePort as _,
+    };
+
+    let snap = snapshot("demo");
+    let (ws, existing) = (snap.workspace_id, snap.session_ids[0]);
+    let (mut host, actions) = crate::presentation::ControllerHost::channel();
+    let mut lane = SessionCommandLane::new();
+    let port = QueueSessionPort(Mutex::new(std::collections::VecDeque::from([
+        Ok(SessionCommandResult {
+            sessions: Some(snap.state.sessions.clone()),
+            session_ids: Some(vec![existing]),
+            session_keep_alives: Some(std::collections::BTreeSet::from([existing])),
+            ..SessionCommandResult::message("Keep-alive enabled for alpha")
+        }),
+        Ok(SessionCommandResult {
+            sessions: Some(snap.state.sessions.clone()),
+            session_ids: Some(vec![existing]),
+            ..SessionCommandResult::message("Slept 0 idle Agents")
+        }),
+        Ok(SessionCommandResult::message("Session cache: idle")),
+    ])));
+    let view = WorkspaceView::with_runtime_ids(snap.workspace, snap.state, snap.session_ids);
+    let mut ui = io_runtime_on(&lane, view, Box::new(port));
+    let mut runtime = WorkspaceRuntime::new(ws, vec![existing]);
+    let mut pending_targets = std::collections::HashMap::new();
+    let timeout = std::time::Duration::from_secs(1);
+
+    // Unknown session KeepAlive emits immediate unavailability notice without queuing a command.
+    let (missing_comp, missing_rx) = Completions::channel();
+    host.set_keep_alive(
+        KeepAliveSessionRequest {
+            workspace: ws,
+            session: SessionId::new(),
+            keep_alive: true,
+        },
+        missing_comp,
+    );
+    drain_host_actions(
+        &actions,
+        &mut ui,
+        &mut lane,
+        &mut runtime,
+        &mut pending_targets,
+    );
+    assert!(matches!(
+        missing_rx.try_recv().unwrap(),
+        AppEvent::Backend(BackendEvent::Notice(n)) if n.message == "selected session is no longer available"
+    ));
+
+    let mut pump =
+        |ui: &mut WorkspaceIoRuntime, lane: &mut SessionCommandLane, rt: &mut WorkspaceRuntime| {
+            drain_host_actions(&actions, ui, lane, rt, &mut pending_targets);
+            for _ in 0..500 {
+                drain_session_completions(ui, lane);
+                if ui.active_session_command.is_none() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("session command did not complete");
+        };
+
+    // Known session KeepAlive -> updates ui.workspace.session_keep_alives and syncs runtime state.
+    let (ka_comp, ka_rx) = Completions::channel();
+    host.set_keep_alive(
+        KeepAliveSessionRequest {
+            workspace: ws,
+            session: existing,
+            keep_alive: true,
+        },
+        ka_comp,
+    );
+    pump(&mut ui, &mut lane, &mut runtime);
+    let _ = super::super::session_commands::sync_runtime_sessions(&mut runtime, &ui, &[]);
+    assert!(runtime.state().keep_alive_sessions().contains(&existing));
+    assert!(
+        matches!(ka_rx.recv_timeout(timeout).unwrap(), AppEvent::Backend(BackendEvent::Sessions(ids)) if ids == vec![existing])
+    );
+    assert!(
+        matches!(ka_rx.recv_timeout(timeout).unwrap(), AppEvent::Backend(BackendEvent::Notice(n)) if n.message == "Keep-alive enabled for alpha")
+    );
+
+    // SleepAll through drain_host_actions.
+    let (sleep_comp, sleep_rx) = Completions::channel();
+    host.sleep_all(ws, sleep_comp);
+    pump(&mut ui, &mut lane, &mut runtime);
+    assert!(matches!(
+        sleep_rx.recv_timeout(timeout).unwrap(),
+        AppEvent::Backend(BackendEvent::Sessions(_))
+    ));
+    assert!(
+        matches!(sleep_rx.recv_timeout(timeout).unwrap(), AppEvent::Backend(BackendEvent::Notice(n)) if n.message == "Slept 0 idle Agents")
+    );
+
+    // Session cache through drain_host_actions.
+    let (cache_comp, cache_rx) = Completions::channel();
+    host.session_cache(
+        SessionCacheRequest {
+            workspace: ws,
+            apply: false,
+            status: true,
+        },
+        cache_comp,
+    );
+    pump(&mut ui, &mut lane, &mut runtime);
+    assert!(
+        matches!(cache_rx.recv_timeout(timeout).unwrap(), AppEvent::Backend(BackendEvent::Notice(n)) if n.message == "Session cache: idle")
     );
 }

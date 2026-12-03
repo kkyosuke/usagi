@@ -1439,6 +1439,7 @@ impl SessionRuntime {
             | SessionAction::Clean
             | SessionAction::Cache
             | SessionAction::Sleep
+            | SessionAction::KeepAlive
             | SessionAction::Prompt
             | SessionAction::Complete
             | SessionAction::Pr
@@ -1465,6 +1466,71 @@ impl SessionRuntime {
 
     fn status(&self, operation_id: &str) -> Result<SessionReply, SessionRuntimeError> {
         self.status_plan()?.observe(&self.git, operation_id)
+    }
+
+    /// Persist a session's keep-alive exemption for automatic idle sleep/close.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionRuntimeError::Rejected`] when the session is absent,
+    /// not `Available`, or persistence fails.
+    pub fn set_keep_alive(
+        &mut self,
+        session_id: SessionId,
+        keep_alive: bool,
+    ) -> Result<u64, SessionRuntimeError> {
+        let updated = self
+            .store
+            .apply(
+                self.generation,
+                LifecycleEvent::SetKeepAlive {
+                    session_id,
+                    keep_alive,
+                },
+                Utc::now(),
+            )
+            .map_err(|_| SessionRuntimeError::Rejected)?;
+        Ok(updated.state_revision)
+    }
+
+    /// Available sessions exempted from automatic idle Agent sleep and idle
+    /// Terminal close passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when durable lifecycle state cannot be read.
+    pub fn kept_alive_sessions(&self) -> Result<BTreeSet<SessionId>, SessionRuntimeError> {
+        Ok(self
+            .state()?
+            .sessions
+            .into_iter()
+            .filter(|session| {
+                session.keep_alive
+                    && session.lifecycle
+                        == usagi_core::domain::session_lifecycle::SessionLifecycle::Available
+            })
+            .map(|session| session.session_id)
+            .collect())
+    }
+
+    /// Available sessions eligible for bulk `session sleep --all` (excluding
+    /// sessions marked keep-alive).
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when durable lifecycle state cannot be read.
+    pub fn sleepable_sessions(&self) -> Result<Vec<(SessionId, String)>, SessionRuntimeError> {
+        Ok(self
+            .state()?
+            .sessions
+            .into_iter()
+            .filter(|session| {
+                !session.keep_alive
+                    && session.lifecycle
+                        == usagi_core::domain::session_lifecycle::SessionLifecycle::Available
+            })
+            .map(|session| (session.session_id, session.name))
+            .collect())
     }
 
     /// Resolves an available session by its public name to its stable identity.

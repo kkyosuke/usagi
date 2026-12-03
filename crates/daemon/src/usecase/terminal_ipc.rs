@@ -347,8 +347,26 @@ impl<R, S, P, Q> GenericTerminalRuntime<R, S, P, Q> {
         S: TerminalStore,
         P: GenericPtySpawner,
     {
-        self.coordinator
-            .close_idle_terminals(threshold, &mut self.store, &mut self.pty)
+        self.close_idle_terminals_excluding(threshold, &std::collections::BTreeSet::new())
+    }
+
+    /// Runs [`Self::close_idle_terminals`] while skipping sessions in
+    /// `excluded_sessions` (keep-alive).
+    pub fn close_idle_terminals_excluding(
+        &mut self,
+        threshold: Option<std::time::Duration>,
+        excluded_sessions: &std::collections::BTreeSet<usagi_core::domain::id::SessionId>,
+    ) -> super::generic_terminal::IdleTerminalCloseReport
+    where
+        S: TerminalStore,
+        P: GenericPtySpawner,
+    {
+        self.coordinator.close_idle_terminals_excluding(
+            threshold,
+            excluded_sessions,
+            &mut self.store,
+            &mut self.pty,
+        )
     }
 
     /// Runs one bounded retention collection pass and applies its decisions to

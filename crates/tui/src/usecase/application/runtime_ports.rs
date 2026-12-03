@@ -157,6 +157,8 @@ pub struct SessionCommandResult {
     /// Daemon-confirmed session name created by `SessionAction::Create`, used
     /// when the client omitted a manual name (for example PR/Issue-seeded sessions).
     pub created_session: Option<String>,
+    /// Daemon-authoritative sessions currently pinned with `keep_alive`.
+    pub session_keep_alives: Option<std::collections::BTreeSet<SessionId>>,
 }
 
 impl SessionCommandResult {
@@ -173,6 +175,7 @@ impl SessionCommandResult {
             revision: None,
             notes_updated_at: None,
             created_session: None,
+            session_keep_alives: None,
         }
     }
 }

@@ -314,6 +314,10 @@ pub struct ManagedSession {
     pub delete_plan: Option<DeletePlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+    /// When true, automatic daemon idle sleep (Agents) and idle close (Terminals)
+    /// skip this session until keep-alive is turned off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_alive: bool,
 }
 
 impl ManagedSession {
@@ -375,6 +379,7 @@ impl ManagedSession {
             setup_plan: None,
             delete_plan: None,
             failure: None,
+            keep_alive: false,
         }
     }
 
@@ -399,6 +404,7 @@ impl ManagedSession {
             setup_plan: None,
             delete_plan: None,
             failure: None,
+            keep_alive: false,
         }
     }
 
@@ -426,6 +432,7 @@ impl ManagedSession {
             setup_plan: None,
             delete_plan: None,
             failure: Some(failure),
+            keep_alive: false,
         }
     }
 }
@@ -663,6 +670,10 @@ pub enum LifecycleEvent {
     RequestCancel {
         operation_id: OperationId,
     },
+    SetKeepAlive {
+        session_id: SessionId,
+        keep_alive: bool,
+    },
 }
 
 /// Applies one lifecycle event. A stale completion is a no-op error, never a name lookup.
@@ -760,7 +771,33 @@ pub fn reduce(
             state.changed(now);
             Ok(())
         }
+        LifecycleEvent::SetKeepAlive {
+            session_id,
+            keep_alive,
+        } => set_keep_alive(state, session_id, keep_alive, now),
     }
+}
+
+fn set_keep_alive(
+    state: &mut WorkspaceLifecycleState,
+    session_id: SessionId,
+    keep_alive: bool,
+    now: DateTime<Utc>,
+) -> Result<(), LifecycleError> {
+    let session = state
+        .sessions
+        .iter_mut()
+        .find(|session| session.session_id == session_id)
+        .ok_or(LifecycleError::MissingSession)?;
+    if session.lifecycle != SessionLifecycle::Available {
+        return Err(LifecycleError::InvalidTransition);
+    }
+    if session.keep_alive != keep_alive {
+        session.keep_alive = keep_alive;
+        session.changed_at = now;
+        state.changed(now);
+    }
+    Ok(())
 }
 
 fn begin_remove(
@@ -1909,5 +1946,92 @@ mod tests {
             ),
             Err(LifecycleError::StaleCompletion)
         );
+    }
+
+    #[test]
+    fn set_keep_alive_toggles_available_sessions_and_rejects_non_available_or_missing() {
+        let t0 = now();
+        let t1 = t0 + chrono::Duration::seconds(10);
+        let t2 = t0 + chrono::Duration::seconds(20);
+        let mut state = WorkspaceLifecycleState::new(WorkspaceId::new(), t0);
+        let avail = ManagedSession::adopt_available("avail".into(), t0);
+        let avail_id = avail.session_id;
+        let creating = ManagedSession::new_creating("creating".into(), OperationId::new(), t0);
+        let creating_id = creating.session_id;
+        state.sessions.push(avail);
+        state.sessions.push(creating);
+
+        // Default keep_alive=false is omitted in JSON and round-trips to false.
+        let json_off = serde_json::to_string(&state.sessions[0]).unwrap();
+        assert!(!json_off.contains("keep_alive"));
+        let decoded_off: ManagedSession = serde_json::from_str(&json_off).unwrap();
+        assert!(!decoded_off.keep_alive);
+
+        // Missing or non-available sessions fail closed.
+        assert_eq!(
+            reduce(
+                &mut state,
+                LifecycleEvent::SetKeepAlive {
+                    session_id: SessionId::new(),
+                    keep_alive: true,
+                },
+                t1,
+            ),
+            Err(LifecycleError::MissingSession)
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                LifecycleEvent::SetKeepAlive {
+                    session_id: creating_id,
+                    keep_alive: true,
+                },
+                t1,
+            ),
+            Err(LifecycleError::InvalidTransition)
+        );
+
+        // Toggle on -> revision advances, JSON includes keep_alive: true.
+        reduce(
+            &mut state,
+            LifecycleEvent::SetKeepAlive {
+                session_id: avail_id,
+                keep_alive: true,
+            },
+            t1,
+        )
+        .unwrap();
+        assert!(state.sessions[0].keep_alive);
+        assert_eq!(state.state_revision, 1);
+        assert_eq!(state.sessions[0].changed_at, t1);
+        let json_on = serde_json::to_string(&state.sessions[0]).unwrap();
+        assert!(json_on.contains("\"keep_alive\":true"));
+
+        // Setting the same value again is an idempotent no-op without bumping revision.
+        reduce(
+            &mut state,
+            LifecycleEvent::SetKeepAlive {
+                session_id: avail_id,
+                keep_alive: true,
+            },
+            t2,
+        )
+        .unwrap();
+        assert_eq!(state.state_revision, 1);
+        assert_eq!(state.sessions[0].changed_at, t1);
+
+        // Toggle back off -> revision advances.
+        reduce(
+            &mut state,
+            LifecycleEvent::SetKeepAlive {
+                session_id: avail_id,
+                keep_alive: false,
+            },
+            t2,
+        )
+        .unwrap();
+        assert!(!state.sessions[0].keep_alive);
+        assert_eq!(state.state_revision, 2);
+        assert_eq!(state.sessions[0].changed_at, t2);
     }
 }

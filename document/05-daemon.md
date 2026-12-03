@@ -1851,6 +1851,7 @@ shell は Agent と違って再開できないため、対象は保守的に選�
 | 誰も見ていない | どの client も attach していない |
 | foreground job が無い | PTY の foreground process group が shell 自身である |
 | 他の process が無い | その PTY を制御端末とする process が shell だけである |
+| keep-alive 保護外 | 所属 session に durable `keep_alive` flag が設定されていない（root terminal は session を持たないため従来どおり対象） |
 
 判定に使う観測のどれか 1 つでも得られない場合は、job があるものとして扱い、閉じない。
 
@@ -2508,6 +2509,7 @@ active daemon は、長時間使われていない Agent を再開可能な形�
 | idle な報告 | その runtime 自身が最後に報告した phase が `ready` または `ended`（[Agent phase の投影](#agent-phase-の投影)） |
 | 経過時間 | 最後の活動からしきい値以上が経過している |
 | 再開可能 | exact provider resume metadata を持ち、現在の profile が resume に対応する |
+| keep-alive 保護外 | 所属 session に durable `keep_alive` flag が設定されていない（`usagi session keep-alive <name>` または Switch の `k` で切り替え） |
 
 `running` / `waiting` を報告中の runtime、phase を一度も報告していない runtime、再開情報を持たない runtime は止めない。
 session 単位の一致は要求しないため、同じ session の busy な Agent は動かしたまま idle な Agent だけを sleep へ移す。

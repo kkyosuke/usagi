@@ -252,6 +252,85 @@ impl WorkspaceSessionConfig {
         json_file::write_text_atomic(&path, &document.to_string())
     }
 
+    /// Atomically replaces only `[session.cache_cleanup]`, preserving all other
+    /// TOML values, ordering, and comments in the workspace config.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `policy` fails validation, exceeds TOML signed
+    /// 64-bit integer range, when the config is unreadable or malformed, when
+    /// `[session]` or `[session.cache_cleanup]` is not a table, or when the
+    /// locked atomic write fails.
+    pub fn save_cache_cleanup(
+        workspace: &Path,
+        policy: &crate::domain::session_cache::SessionCachePolicy,
+    ) -> anyhow::Result<()> {
+        policy.validate().map_err(anyhow::Error::msg)?;
+        let max_age_hours = policy
+            .max_age_hours
+            .map(|hours| {
+                i64::try_from(hours)
+                    .map_err(|_| anyhow::anyhow!("cache_cleanup max_age_hours is out of range"))
+            })
+            .transpose()?;
+        let max_bytes = policy
+            .max_bytes
+            .map(|bytes| {
+                i64::try_from(bytes)
+                    .map_err(|_| anyhow::anyhow!("cache_cleanup max_bytes is out of range"))
+            })
+            .transpose()?;
+        let path = workspace.join(CONFIG_PATH);
+        let _lock = StoreLock::acquire(&workspace.join(".usagi"))?;
+        let mut document = match fs::read_to_string(&path) {
+            Ok(text) => text
+                .parse::<DocumentMut>()
+                .context(format!("failed to parse {}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DocumentMut::new(),
+            Err(error) => {
+                return Err(anyhow::Error::new(error))
+                    .context(format!("failed to read {}", path.display()));
+            }
+        };
+        if !document.contains_key("session") {
+            document["session"] = Item::Table(Table::new());
+        }
+        let session = document["session"]
+            .as_table_mut()
+            .context("workspace config [session] must be a table")?;
+        if policy.paths.is_empty() && max_age_hours.is_none() && max_bytes.is_none() {
+            session.remove("cache_cleanup");
+            return json_file::write_text_atomic(&path, &document.to_string());
+        }
+        if !session.contains_key("cache_cleanup") {
+            session["cache_cleanup"] = Item::Table(Table::new());
+        }
+        let cache_cleanup = session["cache_cleanup"]
+            .as_table_mut()
+            .context("workspace config [session.cache_cleanup] must be a table")?;
+        let mut paths = Array::new();
+        for entry in &policy.paths {
+            let text = entry
+                .to_str()
+                .context("cache_cleanup paths must be valid UTF-8")?;
+            paths.push(text);
+        }
+        cache_cleanup["paths"] = value(paths);
+        match max_age_hours {
+            Some(hours) => cache_cleanup["max_age_hours"] = value(hours),
+            None => {
+                cache_cleanup.remove("max_age_hours");
+            }
+        }
+        match max_bytes {
+            Some(bytes) => cache_cleanup["max_bytes"] = value(bytes),
+            None => {
+                cache_cleanup.remove("max_bytes");
+            }
+        }
+        json_file::write_text_atomic(&path, &document.to_string())
+    }
+
     /// Shell command lines run in order after a managed session worktree is built.
     #[must_use]
     pub fn setup_commands(&self) -> &[String] {
@@ -530,6 +609,158 @@ mod tests {
 
         unsafe {
             std::env::set_var("PATH", previous_path);
+        }
+    }
+
+    #[test]
+    fn save_cache_cleanup_preserves_other_toml_and_validates_bounds() {
+        use crate::domain::session_cache::SessionCachePolicy;
+
+        let workspace = tempdir().unwrap();
+        let policy = SessionCachePolicy {
+            paths: vec!["target".into(), "node_modules".into()],
+            max_age_hours: Some(168),
+            max_bytes: Some(10_737_418_240),
+        };
+        WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &policy).unwrap();
+        assert_eq!(
+            WorkspaceSessionConfig::load(workspace.path())
+                .unwrap()
+                .cache_cleanup(),
+            &policy
+        );
+
+        // Existing comments, [agents], and setup_commands survive cache_cleanup edits.
+        let path = workspace.path().join(".usagi/config.toml");
+        std::fs::write(
+            &path,
+            "# keep comment\n[agents.claude]\nmodels = ['claude-sonnet-4-6']\n\n[session]\nsetup_commands = ['cargo fetch']\n",
+        )
+        .unwrap();
+        let age_only = SessionCachePolicy {
+            paths: vec!["target".into()],
+            max_age_hours: Some(72),
+            max_bytes: None,
+        };
+        WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &age_only).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# keep comment"));
+        let loaded = WorkspaceSessionConfig::load(workspace.path()).unwrap();
+        assert_eq!(loaded.setup_commands(), &["cargo fetch"]);
+        assert_eq!(loaded.cache_cleanup(), &age_only);
+
+        // Switching from max_age_hours to max_bytes clears max_age_hours.
+        let bytes_only = SessionCachePolicy {
+            paths: vec!["target".into()],
+            max_age_hours: None,
+            max_bytes: Some(500),
+        };
+        WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &bytes_only).unwrap();
+        assert_eq!(
+            WorkspaceSessionConfig::load(workspace.path())
+                .unwrap()
+                .cache_cleanup(),
+            &bytes_only
+        );
+
+        // Empty paths with a threshold still persists the threshold rather than clearing the table.
+        let threshold_only = SessionCachePolicy {
+            paths: Vec::new(),
+            max_age_hours: Some(24),
+            max_bytes: None,
+        };
+        WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &threshold_only).unwrap();
+        assert_eq!(
+            WorkspaceSessionConfig::load(workspace.path())
+                .unwrap()
+                .cache_cleanup(),
+            &threshold_only
+        );
+
+        // Saving default empty policy removes [session.cache_cleanup] cleanly.
+        WorkspaceSessionConfig::save_cache_cleanup(
+            workspace.path(),
+            &SessionCachePolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            WorkspaceSessionConfig::load(workspace.path())
+                .unwrap()
+                .cache_cleanup(),
+            &SessionCachePolicy::default()
+        );
+    }
+
+    #[test]
+    fn save_cache_cleanup_rejects_invalid_overflow_and_malformed_toml() {
+        use crate::domain::session_cache::SessionCachePolicy;
+
+        let workspace = tempdir().unwrap();
+        let path = workspace.path().join(".usagi/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let age_only = SessionCachePolicy {
+            paths: vec!["target".into()],
+            max_age_hours: Some(72),
+            max_bytes: None,
+        };
+
+        // Invalid policy & TOML i64 overflow are rejected before modifying config.
+        let invalid = SessionCachePolicy {
+            paths: vec!["../outside".into()],
+            max_age_hours: Some(24),
+            max_bytes: None,
+        };
+        assert!(WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &invalid).is_err());
+        let overflow_age = SessionCachePolicy {
+            paths: vec!["target".into()],
+            max_age_hours: Some(u64::MAX),
+            max_bytes: None,
+        };
+        assert!(
+            WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &overflow_age).is_err()
+        );
+        let overflow_bytes = SessionCachePolicy {
+            paths: vec!["target".into()],
+            max_age_hours: None,
+            max_bytes: Some(u64::MAX),
+        };
+        assert!(
+            WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &overflow_bytes).is_err()
+        );
+
+        // Malformed TOML or non-table [session] / [session.cache_cleanup] fail closed.
+        for bad_source in [
+            "session = [\n",
+            "session = 'not-a-table'\n",
+            "[session]\ncache_cleanup = 'not-a-table'\n",
+        ] {
+            std::fs::write(&path, bad_source).unwrap();
+            assert!(
+                WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &age_only).is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad_source);
+        }
+
+        // Unreadable config path (directory instead of file) fails closed at read time.
+        let dir_ws = tempdir().unwrap();
+        std::fs::create_dir_all(dir_ws.path().join(".usagi/config.toml")).unwrap();
+        let read_err = WorkspaceSessionConfig::save_cache_cleanup(dir_ws.path(), &age_only)
+            .unwrap_err()
+            .to_string();
+        assert!(read_err.contains("failed to read"), "{read_err}");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bad_utf8 = SessionCachePolicy {
+                paths: vec![std::path::PathBuf::from(OsStr::from_bytes(b"cache-\xff"))],
+                max_age_hours: Some(24),
+                max_bytes: None,
+            };
+            assert!(
+                WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &bad_utf8).is_err()
+            );
         }
     }
 }

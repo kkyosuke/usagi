@@ -75,6 +75,8 @@ pub struct SessionListLifecycle {
     pub delete_plan: Option<DeletePlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_alive: bool,
 }
 
 impl From<ManagedSession> for SessionListLifecycle {
@@ -92,6 +94,7 @@ impl From<ManagedSession> for SessionListLifecycle {
             setup_plan: session.setup_plan,
             delete_plan: session.delete_plan,
             failure: session.failure,
+            keep_alive: session.keep_alive,
         }
     }
 }
@@ -114,6 +117,7 @@ impl From<SessionListLifecycle> for ManagedSession {
             setup_plan: session.setup_plan,
             delete_plan: session.delete_plan,
             failure: session.failure,
+            keep_alive: session.keep_alive,
         }
     }
 }

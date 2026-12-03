@@ -646,6 +646,9 @@ pub enum SessionAction {
     /// Stop quiescent Agents in the session while retaining exact provider
     /// resume metadata and the worktree.
     Sleep,
+    /// Exempt or re-enable a session for automatic idle Agent sleep and idle
+    /// Terminal close passes.
+    KeepAlive,
     /// Inspect or remove Git resources absent from daemon lifecycle state.
     Clean,
     /// Inspect or reclaim configured regenerable directories without removing sessions.

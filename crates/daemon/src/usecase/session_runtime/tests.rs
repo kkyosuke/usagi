@@ -6696,3 +6696,78 @@ fn replay_prepared_create_enforces_mcp_caller_ownership() {
         );
     }
 }
+
+#[test]
+fn set_keep_alive_persists_excludes_from_sleepable_and_rejects_unavailable_sessions() {
+    let (_tmp, mut runtime) = runtime(FakeSessionGit::ok());
+    runtime
+        .handle(SessionAction::Create, &operation(), &json!({"name": "one"}))
+        .unwrap();
+    runtime
+        .handle(SessionAction::Create, &operation(), &json!({"name": "two"}))
+        .unwrap();
+
+    let state = runtime.state().unwrap();
+    let one_id = state
+        .sessions
+        .iter()
+        .find(|s| s.name == "one")
+        .unwrap()
+        .session_id;
+    let two_id = state
+        .sessions
+        .iter()
+        .find(|s| s.name == "two")
+        .unwrap()
+        .session_id;
+    assert!(runtime.kept_alive_sessions().unwrap().is_empty());
+    assert_eq!(runtime.sleepable_sessions().unwrap().len(), 2);
+
+    // Enable keep-alive on "one" and verify projection + sleepable exclusion.
+    let rev_on = runtime.set_keep_alive(one_id, true).unwrap();
+    assert!(rev_on > state.state_revision);
+    assert_eq!(
+        runtime.kept_alive_sessions().unwrap(),
+        std::collections::BTreeSet::from([one_id])
+    );
+    assert_eq!(
+        runtime.sleepable_sessions().unwrap(),
+        vec![(two_id, "two".to_owned())]
+    );
+    let listed = runtime
+        .handle(SessionAction::List, &operation(), &json!({}))
+        .unwrap();
+    let sessions = listed.body["sessions"].as_array().unwrap();
+    assert!(
+        sessions
+            .iter()
+            .any(|row| row["name"] == "one" && row["keep_alive"] == true)
+    );
+
+    // Disable keep-alive restores "one" to sleepable_sessions.
+    let _ = runtime.set_keep_alive(one_id, false).unwrap();
+    assert!(runtime.kept_alive_sessions().unwrap().is_empty());
+    assert_eq!(runtime.sleepable_sessions().unwrap().len(), 2);
+
+    // Unknown session -> Rejected.
+    assert_eq!(
+        runtime.set_keep_alive(SessionId::new(), true).unwrap_err(),
+        SessionRuntimeError::Rejected
+    );
+
+    // Non-available session rejects set_keep_alive and is excluded from kept_alive & sleepable.
+    let mut state = runtime.state().unwrap();
+    let rev = state.state_revision;
+    state.sessions[0].lifecycle = SessionLifecycle::Failed;
+    state.sessions[0].keep_alive = true;
+    runtime.store.replace_if_revision(rev, &state).unwrap();
+    assert_eq!(
+        runtime.set_keep_alive(one_id, false).unwrap_err(),
+        SessionRuntimeError::Rejected
+    );
+    assert!(runtime.kept_alive_sessions().unwrap().is_empty());
+    assert_eq!(
+        runtime.sleepable_sessions().unwrap(),
+        vec![(two_id, "two".to_owned())]
+    );
+}

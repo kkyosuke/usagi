@@ -102,7 +102,8 @@ TUI の cleanup と自動回収は [3. TUI](03-tui.md) を参照する。
 |---|---|
 | `usagi session create [name] [--role <id>] [--base <ref>] [--pr <ref> \| --issue <ref>]` | managed session を作る。`--pr` / `--issue` 指定時は `name` 省略可（PR/Issue から命名・初期メモ投入、`--pr` は `origin` から PR head を取得して base にする） |
 | `usagi session remove <name> [--force [--purge-orphan]]` | managed session の削除を daemon に要求する。診断済み integrity orphan の破棄には両 flag が必要 |
-| `usagi session sleep <name>` | 再開可能で idle な Agent の process / PTY を止め、session と会話履歴を保持する |
+| `usagi session sleep <name> \| --all` | 再開可能で idle な Agent の process / PTY を止め、session と会話履歴を保持する。`--all` は keep-alive 保護中を除く全 available session の対象 Agent をまとめて sleep する |
+| `usagi session keep-alive <name> [--off]` | 対象 session の keep-alive 保護を設定・解除する。保護中の session は自動 sleep / 自動 close と `session sleep --all` の対象外になる |
 | `usagi session agents` | 現在の workspace の Agent runtime を session 名・状態・作成元・起動履歴とともに JSON で列挙する |
 | `usagi session cache [--apply \| --status]` | 成果物の計測・回収を背景処理に渡す。`--status` で進捗・容量・回収候補・完了結果を確認する |
 | `usagi session resume-inventory <workspace-id>` | root / session の再開候補を列挙する |

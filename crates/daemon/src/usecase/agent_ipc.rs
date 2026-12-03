@@ -1292,6 +1292,30 @@ impl AgentRuntime {
         Ok(slept)
     }
 
+    /// Sleeps every quiescent resumable Agent across `sessions`, skipping any
+    /// session without live Agents or whose Agents are busy/unresumable.
+    pub fn sleep_sessions(
+        &mut self,
+        sessions: &[SessionId],
+    ) -> Result<(usize, usize, usize), ProtocolError> {
+        let mut slept_agents = 0;
+        let mut slept_sessions = 0;
+        let mut skipped_sessions = 0;
+        for &session in sessions {
+            match self.sleep_session(session) {
+                Ok(count) => {
+                    slept_agents += count;
+                    slept_sessions += 1;
+                }
+                Err(error) if matches!(error.code, ErrorCode::Unavailable | ErrorCode::Busy) => {
+                    skipped_sessions += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((slept_agents, slept_sessions, skipped_sessions))
+    }
+
     /// Sleeps every Agent that stayed idle for at least `threshold`.
     ///
     /// Idle means the runtime is live, its own last report is `ready` or
@@ -1299,6 +1323,16 @@ impl AgentRuntime {
     /// exists. Selection is per runtime: a busy peer in the same session keeps
     /// running, and an Agent that cannot be resumed is never stopped.
     pub fn sleep_idle_agents(&mut self, threshold: Duration) -> Result<usize, ProtocolError> {
+        self.sleep_idle_agents_excluding(threshold, &BTreeSet::new())
+    }
+
+    /// Sleeps every idle resumable Agent except those belonging to a session in
+    /// `excluded_sessions` (keep-alive).
+    pub fn sleep_idle_agents_excluding(
+        &mut self,
+        threshold: Duration,
+        excluded_sessions: &BTreeSet<SessionId>,
+    ) -> Result<usize, ProtocolError> {
         let now = self.coordinator.retention().now_ms();
         let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
         let reported = &self.reported_phases;
@@ -1307,6 +1341,13 @@ impl AgentRuntime {
         let records = self.coordinator.records().collect::<Vec<_>>();
         let mut idle = BTreeSet::new();
         for record in &records {
+            if record
+                .runtime
+                .session_id
+                .is_some_and(|session_id| excluded_sessions.contains(&session_id))
+            {
+                continue;
+            }
             let runtime = record.runtime.agent_runtime_id;
             if record.state != super::runtime::RuntimeState::Running
                 || !matches!(
