@@ -56,8 +56,8 @@ fn slugify_lowercases_and_collapses() {
 
 #[test]
 fn slugify_falls_back_when_empty() {
-    assert_eq!(slugify("!!!"), "memory");
-    assert_eq!(slugify(""), "memory");
+    assert_eq!(slugify("!!!"), "note");
+    assert_eq!(slugify(""), "note");
 }
 
 #[test]

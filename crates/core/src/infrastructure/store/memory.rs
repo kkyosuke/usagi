@@ -106,8 +106,9 @@ impl MarkdownEntry for MemoryEntry {
 /// single safe path component so a name can never escape the memory directory.
 fn memory_file_name(name: &str) -> Result<String> {
     let mut components = Path::new(name).components();
-    let single_component =
-        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+    let single_component = !name.contains(['/', '\\'])
+        && matches!(components.next(), Some(Component::Normal(component)) if component == name)
+        && components.next().is_none();
     if !single_component {
         anyhow::bail!(
             "refusing to use {name:?} as a memory name: it must be a single path \
@@ -115,7 +116,7 @@ fn memory_file_name(name: &str) -> Result<String> {
         );
     }
     let file = format!("{name}.md");
-    if file == TOC_FILE {
+    if file.eq_ignore_ascii_case(TOC_FILE) {
         anyhow::bail!(
             "refusing to use {name:?} as a memory name: {TOC_FILE} is reserved for the table of contents"
         );
@@ -214,6 +215,7 @@ impl MemoryStore {
     /// Returns an error when the lock cannot be acquired, the name is unsafe, or
     /// source cannot be committed. A derived refresh failure is in the outcome.
     pub fn write(&self, memory: &Memory) -> Result<MutationOutcome<()>> {
+        let _ = memory_file_name(&memory.name)?;
         let lock = self.lock()?;
         self.write_locked(&lock, memory)
     }
@@ -226,6 +228,9 @@ impl MemoryStore {
     /// Returns an error when the name is unsafe, source cannot be committed, or
     /// the dirty marker cannot be scheduled.
     pub fn write_locked(&self, _lock: &StoreLock, memory: &Memory) -> Result<MutationOutcome<()>> {
+        crate::infrastructure::persistence::markdown_store::ensure_not_symlink(self.dir())?;
+        let target = self.dir().join(memory_file_name(&memory.name)?);
+        crate::infrastructure::persistence::markdown_store::ensure_not_symlink(&target)?;
         self.inner.mark_derived_dirty()?;
         self.inner.write_markdown(memory)?;
         let refresh = self.inner.rebuild_derived().map(|_| ());
@@ -250,9 +255,10 @@ impl MemoryStore {
     ///
     /// Returns an error only before the source removal commits.
     pub fn remove_with_outcome(&self, name: &str) -> Result<MutationOutcome<bool>> {
+        let file = memory_file_name(name)?;
         let _lock = self.lock()?;
         crate::infrastructure::persistence::markdown_store::ensure_not_symlink(self.dir())?;
-        let path = self.dir().join(memory_file_name(name)?);
+        let path = self.dir().join(file);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -266,6 +272,11 @@ impl MemoryStore {
         anyhow::ensure!(
             !metadata.file_type().is_symlink(),
             "failed to remove {}: refusing to remove symlink",
+            path.display()
+        );
+        anyhow::ensure!(
+            metadata.is_file(),
+            "failed to remove {}: not a regular file",
             path.display()
         );
         self.inner.mark_derived_dirty()?;
@@ -369,7 +380,10 @@ fn render_toc(summaries: &[MemorySummary]) -> String {
 /// contents).
 fn is_memory_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()) == Some("md")
-        && path.file_name().and_then(|n| n.to_str()) != Some(TOC_FILE)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| !name.eq_ignore_ascii_case(TOC_FILE))
 }
 
 #[cfg(test)]
@@ -1227,5 +1241,94 @@ mod tests {
         fs::remove_file(store.index_path()).unwrap();
         symlink(&target, store.index_path()).unwrap();
         assert!(store.summaries().is_err());
+    }
+
+    #[test]
+    fn rejects_trailing_separators_and_case_insensitive_toc_names_without_creating_lock_or_dirty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(tmp.path());
+        for bad in ["sub/", "sub/.", "a\\b", "memory", "Memory", "MeMoRy"] {
+            assert!(store.write(&memory(bad, "bad")).is_err(), "{bad:?}");
+            assert!(store.read(bad).is_err(), "{bad:?}");
+            assert!(store.remove(bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            !store.dir().exists(),
+            "rejected names must not create the store directory or lock file"
+        );
+
+        // An existing lowercase `memory.md` is ignored by source scans like `MEMORY.md`.
+        store.write(&memory("keep", "Keep")).unwrap();
+        fs::write(
+            store.dir().join("memory.md"),
+            memory("keep-shadow", "Shadow").to_markdown(),
+        )
+        .unwrap();
+        let names: Vec<String> = store
+            .summaries()
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.name)
+            .collect();
+        assert_eq!(names, vec!["keep"]);
+
+        // Removing a non-regular entry fails before scheduling a dirty rebuild.
+        fs::create_dir(store.dir().join("dir-entry.md")).unwrap();
+        assert!(store.remove("dir-entry").is_err());
+        assert!(!store.inner.derived_is_dirty());
+    }
+
+    #[test]
+    fn summaries_rebuild_waits_for_store_lock_and_reuses_fresh_index_after_acquiring() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(tmp.path());
+        store.write(&memory("one", "One")).unwrap();
+        fs::remove_file(store.index_path()).unwrap();
+
+        let lock = store.lock().unwrap();
+        let reader_root = tmp.path().to_path_buf();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let reader_store = MemoryStore::new(&reader_root);
+            started_tx.send(()).unwrap();
+            reader_store.summaries().unwrap()
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // While holding the lock, rebuild the index with a cached title so we can
+        // observe that the waiting reader re-checks `load_fresh_index` under the
+        // lock instead of performing a redundant rebuild.
+        let mut cached = memory("one", "One").summary("one.md");
+        cached.title = "Built Under Lock".to_string();
+        store.inner.write_index(&[cached]).unwrap();
+        drop(lock);
+
+        let summaries = reader.join().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].title, "Built Under Lock");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_locked_and_lock_reject_symlink_targets_without_leaving_dirty_marker() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(tmp.path());
+        fs::create_dir_all(store.dir()).unwrap();
+        let outside = tmp.path().join("outside.md");
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, store.dir().join("linked.md")).unwrap();
+
+        assert!(store.write(&memory("linked", "Linked")).is_err());
+        assert!(!store.inner.derived_is_dirty());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+
+        let linked_root = tmp.path().join("linked-repo");
+        let linked_store = MemoryStore::new(&linked_root);
+        fs::create_dir_all(linked_store.dir().parent().unwrap()).unwrap();
+        symlink(store.dir(), linked_store.dir()).unwrap();
+        assert!(linked_store.lock().is_err());
     }
 }
