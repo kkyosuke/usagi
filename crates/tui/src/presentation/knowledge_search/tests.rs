@@ -1,10 +1,20 @@
 use super::*;
-use crate::usecase::application::knowledge_search::UnavailableKnowledgeSearch;
+use crate::usecase::application::knowledge_search::{EditableMemory, UnavailableKnowledgeSearch};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
+use usagi_core::domain::memory::MemoryType;
+
+fn sample_memory(name: &str) -> EditableMemory {
+    EditableMemory {
+        name: name.into(),
+        title: "Sample".into(),
+        kind: MemoryType::Project,
+        body: "body".into(),
+    }
+}
 
 struct Port {
     entered: Sender<()>,
@@ -20,9 +30,32 @@ impl KnowledgeSearchPort for Port {
     fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
         panic!("unavailable");
     }
+    fn load_memory(&mut self, path: &str) -> Result<EditableMemory, String> {
+        assert_ne!(path, "panic");
+        Ok(sample_memory("loaded"))
+    }
+    fn save_memory(
+        &mut self,
+        memory: &EditableMemory,
+        overwrite: bool,
+    ) -> Result<EditableMemory, String> {
+        assert_ne!(memory.name, "panic");
+        Ok(EditableMemory {
+            name: if overwrite {
+                format!("{}-updated", memory.name)
+            } else {
+                memory.name.clone()
+            },
+            ..memory.clone()
+        })
+    }
+    fn delete_memory(&mut self, path: &str) -> Result<bool, String> {
+        assert_ne!(path, "panic");
+        Ok(true)
+    }
 }
 #[test]
-fn knowledge_search_worker_returns_port_and_contains_read_and_search_panics() {
+fn knowledge_search_worker_returns_port_and_contains_read_search_and_crud_panics() {
     let (entered, calls) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let (sender, receiver) = mpsc::channel();
@@ -48,15 +81,82 @@ fn knowledge_search_worker_returns_port_and_contains_read_and_search_panics() {
         assert_eq!(result.errors.is_empty(), query == "normal");
         port = completion.port;
     }
-    let job = spawn(port, (2, 0), Request::Read("path".into()), sender);
+    let job = spawn(port, (2, 0), Request::Read("path".into()), sender.clone());
     let completion = receiver
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
     drop(job);
     assert!(matches!(completion.response, Response::Read(Err(_))));
+    port = completion.port;
+
+    for (path, expect_ok) in [(".usagi/memory/a.md", true), ("panic", false)] {
+        let job = spawn(port, (3, 0), Request::Load(path.into()), sender.clone());
+        let completion = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(job);
+        let Response::Loaded(result) = completion.response else {
+            panic!()
+        };
+        assert_eq!(result.is_ok(), expect_ok);
+        port = completion.port;
+    }
+
+    for (name, overwrite, expect_name) in [
+        ("note", false, Some("note")),
+        ("note", true, Some("note-updated")),
+        ("panic", false, None),
+    ] {
+        let job = spawn(
+            port,
+            (4, 0),
+            Request::Save {
+                memory: sample_memory(name),
+                overwrite,
+            },
+            sender.clone(),
+        );
+        let completion = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(job);
+        let Response::Saved(result) = completion.response else {
+            panic!()
+        };
+        assert_eq!(
+            result.ok().map(|saved| saved.name),
+            expect_name.map(str::to_owned)
+        );
+        port = completion.port;
+    }
+
+    for (path, expect_ok) in [(".usagi/memory/a.md", true), ("panic", false)] {
+        let job = spawn(port, (5, 0), Request::Delete(path.into()), sender.clone());
+        let completion = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(job);
+        let Response::Deleted(result) = completion.response else {
+            panic!()
+        };
+        assert_eq!(
+            result,
+            if expect_ok {
+                Ok(true)
+            } else {
+                Err("Failed to delete memory".into())
+            }
+        );
+        port = completion.port;
+    }
+    drop(port);
+
     let mut fallback = UnavailableKnowledgeSearch;
     assert_eq!(fallback.search("", Arc::default()).errors.len(), 1);
     assert!(fallback.read("missing").is_err());
+    assert!(fallback.load_memory("missing").is_err());
+    assert!(fallback.save_memory(&sample_memory("a"), false).is_err());
+    assert!(fallback.delete_memory("missing").is_err());
 }
 
 struct CancellablePort {
@@ -73,6 +173,15 @@ impl KnowledgeSearchPort for CancellablePort {
         Results::default()
     }
     fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
+        unreachable!("this fixture only searches")
+    }
+    fn load_memory(&mut self, _: &str) -> Result<EditableMemory, String> {
+        unreachable!("this fixture only searches")
+    }
+    fn save_memory(&mut self, _: &EditableMemory, _: bool) -> Result<EditableMemory, String> {
+        unreachable!("this fixture only searches")
+    }
+    fn delete_memory(&mut self, _: &str) -> Result<bool, String> {
         unreachable!("this fixture only searches")
     }
 }
@@ -101,4 +210,28 @@ fn knowledge_search_worker_cancels_stale_queries_close_and_drop_then_joins() {
         );
         assert_eq!(receiver.try_recv().unwrap().token, (1, 0));
     }
+}
+
+#[test]
+fn request_and_editable_memory_derive_debug_clone_and_eq() {
+    let mem = sample_memory("demo");
+    let mem_clone = mem.clone();
+    assert_eq!(mem, mem_clone);
+    assert!(format!("{mem:?}").contains("demo"));
+
+    let requests = [
+        Request::Search("q".into()),
+        Request::Read(".usagi/memory/demo.md".into()),
+        Request::Load(".usagi/memory/demo.md".into()),
+        Request::Save {
+            memory: mem,
+            overwrite: true,
+        },
+        Request::Delete(".usagi/memory/demo.md".into()),
+    ];
+    for request in &requests {
+        assert_eq!(request.clone(), *request);
+        assert_ne!(format!("{request:?}"), "");
+    }
+    assert_ne!(requests[0], requests[1]);
 }

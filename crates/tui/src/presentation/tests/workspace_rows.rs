@@ -2666,7 +2666,9 @@ fn knowledge_search_frame_owns_queries_and_refresh_preserves_the_query() {
 
 mod knowledge_cancellation {
     use super::*;
-    use crate::usecase::application::knowledge_search::{KnowledgeSearchPort, Results};
+    use crate::usecase::application::knowledge_search::{
+        EditableMemory, KnowledgeSearchPort, Results,
+    };
     use std::sync::{atomic::AtomicBool, mpsc};
     use std::time::{Duration, Instant};
     struct Port(mpsc::Sender<String>);
@@ -2689,6 +2691,15 @@ mod knowledge_cancellation {
         }
         fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
             unreachable!("no document is selected")
+        }
+        fn load_memory(&mut self, _: &str) -> Result<EditableMemory, String> {
+            unreachable!("no memory is edited")
+        }
+        fn save_memory(&mut self, _: &EditableMemory, _: bool) -> Result<EditableMemory, String> {
+            unreachable!("no memory is saved")
+        }
+        fn delete_memory(&mut self, _: &str) -> Result<bool, String> {
+            unreachable!("no memory is deleted")
         }
     }
     struct Factory(CountingBackendFactory, mpsc::Sender<String>);
@@ -3340,4 +3351,181 @@ fn workspace_unsaved_surface_covers_session_rename_and_decision_drafts() {
     assert!(!workspace_has_unsaved_surface(&decision_runtime));
     let _ = decision_runtime.apply_event(AppEvent::Key(AppKey::Escape));
     assert!(!workspace_has_unsaved_surface(&decision_runtime));
+}
+
+mod knowledge_save_guard {
+    use super::*;
+    use crate::usecase::application::knowledge_search::{
+        EditableMemory, KnowledgeSearchPort, Results,
+    };
+    use std::sync::{Arc, atomic::AtomicBool, mpsc};
+    use std::time::{Duration, Instant};
+
+    struct BlockingSavePort {
+        save_started: mpsc::Sender<()>,
+        release_save: Arc<std::sync::Mutex<mpsc::Receiver<()>>>,
+    }
+    impl KnowledgeSearchPort for BlockingSavePort {
+        fn search(&mut self, _: &str, _: Arc<AtomicBool>) -> Results {
+            Results::default()
+        }
+        fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
+            unreachable!("no document read")
+        }
+        fn load_memory(&mut self, _: &str) -> Result<EditableMemory, String> {
+            unreachable!("no memory load")
+        }
+        fn save_memory(
+            &mut self,
+            memory: &EditableMemory,
+            _: bool,
+        ) -> Result<EditableMemory, String> {
+            self.save_started.send(()).unwrap();
+            self.release_save.lock().unwrap().recv().unwrap();
+            Ok(memory.clone())
+        }
+        fn delete_memory(&mut self, _: &str) -> Result<bool, String> {
+            unreachable!("no memory delete")
+        }
+    }
+    struct Factory {
+        inner: CountingBackendFactory,
+        save_started: mpsc::Sender<()>,
+        release_save: Arc<std::sync::Mutex<mpsc::Receiver<()>>>,
+    }
+    impl ControllerBackendFactory for Factory {
+        fn create(
+            &mut self,
+            snapshot: &WorkspaceSnapshot,
+            host: ControllerHost,
+        ) -> ControllerBackendComposition {
+            self.inner.create(snapshot, host)
+        }
+        fn knowledge_search(&self, _: &std::path::Path) -> Box<dyn KnowledgeSearchPort> {
+            Box::new(BlockingSavePort {
+                save_started: self.save_started.clone(),
+                release_save: Arc::clone(&self.release_save),
+            })
+        }
+    }
+    struct GuardTerminal {
+        inner: FakeTerminal,
+        save_started: mpsc::Receiver<()>,
+        release_save: Option<mpsc::Sender<()>>,
+        saw_save_started: bool,
+        saw_saved_frame: bool,
+        deadline: Instant,
+    }
+    impl Terminal for GuardTerminal {
+        fn size(&mut self) -> io::Result<(usize, usize)> {
+            self.inner.size()
+        }
+        fn draw(&mut self, frame: &[String]) -> io::Result<()> {
+            if frame
+                .iter()
+                .any(|line| line.contains("Saved memory 'guarded-note'"))
+            {
+                self.saw_saved_frame = true;
+            }
+            self.inner.draw(frame)
+        }
+        fn wait(&mut self, duration: Duration) -> io::Result<()> {
+            self.inner.wait(duration)
+        }
+        fn read_key(&mut self) -> io::Result<Key> {
+            if !self.saw_save_started && self.inner.keys.front() == Some(&Key::Other) {
+                if self.save_started.try_recv().is_ok() {
+                    self.saw_save_started = true;
+                    self.inner.keys.pop_front();
+                } else {
+                    assert!(Instant::now() < self.deadline, "save did not start");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return Ok(Key::Other);
+            }
+            if self.saw_save_started && self.inner.keys.front() == Some(&Key::Other) {
+                if let Some(release) = self.release_save.take() {
+                    release.send(()).unwrap();
+                }
+                if self.saw_saved_frame {
+                    self.inner.keys.pop_front();
+                } else {
+                    assert!(Instant::now() < self.deadline, "save completion never drew");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return Ok(Key::Other);
+            }
+            self.inner.read_key()
+        }
+    }
+
+    #[test]
+    fn knowledge_edit_and_inflight_save_guard_global_shortcuts_and_workspace_switches() {
+        let first = snapshot("knowledge-guard-a");
+        let second = snapshot("knowledge-guard-b");
+        let mut deck = WorkspaceDeck::new(&first);
+        deck.append_snapshots(&[second]);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut factory = Factory {
+            inner: CountingBackendFactory::new(),
+            save_started: started_tx,
+            release_save: Arc::new(std::sync::Mutex::new(release_rx)),
+        };
+        let mut inner = FakeTerminal::with_keys(&[
+            Key::Live(LiveTerminalAction::OpenKnowledgeSearch),
+            Key::Char('\u{e}'), // Open New Memory draft
+            Key::Paste("guarded-note".into()),
+            // Unsaved draft must block other overlays and workspace switches with a notice.
+            Key::Live(LiveTerminalAction::OpenCommandPalette),
+            Key::Live(LiveTerminalAction::ActivateWorkspace(2)),
+            Key::Tab,
+            Key::Paste("Guarded Title".into()),
+            Key::Char('\u{13}'), // Start in-flight Save
+            Key::Other,          // Wait for save_memory worker to start
+            // Global overlay switches, workspace switches, and project bar clicks are suppressed mid-save.
+            Key::Live(LiveTerminalAction::OpenCommandPalette),
+            Key::Live(LiveTerminalAction::OpenWorkspace),
+            Key::Live(LiveTerminalAction::ActivateWorkspace(2)),
+            Key::Click { column: 0, row: 0 },
+            Key::Escape,
+            Key::Other, // Release save and wait for "Saved guarded-note"
+            Key::Escape,
+            Key::CtrlQ,
+            Key::Char('y'),
+        ]);
+        inner.size = Some((28, 120));
+        let mut term = GuardTerminal {
+            inner,
+            save_started: started_rx,
+            release_save: Some(release_tx),
+            saw_save_started: false,
+            saw_saved_frame: false,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let step = crate::presentation::frame_loop::drive_workspace_controller(
+            &mut term,
+            first,
+            &mut deck,
+            &mut SessionCommandLane::new(),
+            &[],
+            None,
+            &mut factory,
+            usagi_core::domain::settings::ModalSelectionMode::Action,
+            usagi_core::domain::settings::PrAutoOpen::default(),
+            WorkspaceEntryPolicy::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(step, WorkspaceStep::Quit));
+        assert!(
+            term.inner.frames.iter().any(|frame| {
+                let text = frame.join("\n");
+                text.contains("New Memory")
+                    && text.contains("Save or cancel the current draft before switching.")
+            }),
+            "expected unsaved-draft guard notice inside New Memory"
+        );
+        assert!(term.saw_saved_frame);
+    }
 }

@@ -1,84 +1,201 @@
-//! Memory picker and exact-source reader, with stale response fences.
+//! Memory picker, exact-source reader, and CRUD editor, with stale response fences.
+mod editor;
+
 use super::{DeckOverlay, Key, OverlayIntent, WorkspaceDeck, modal};
 use crate::presentation::knowledge_search::{Request, Response};
 use crate::presentation::widgets::TextInput;
+use crate::usecase::application::controller::AppKey;
 use crate::usecase::application::knowledge_search::{Document, QUERY_LIMIT, Results};
 use crate::usecase::terminal_input::LiveTerminalAction;
+use editor::Editor;
 use usagi_core::domain::presentation_text::sanitize_presentation_line;
+
+const MAX_HORIZONTAL_OFFSET: usize = 524_288;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    List,
+    Read {
+        document: Document,
+        lines: Vec<String>,
+        scroll: usize,
+        horizontal: usize,
+    },
+    Edit(Box<Editor>),
+    ConfirmDelete {
+        document: Document,
+        return_to_read: bool,
+        deleting: bool,
+        error: Option<String>,
+    },
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Search {
     input: TextInput,
     epoch: u64,
     revision: u64,
-    requested: Option<u64>,
+    pending: Option<Request>,
+    has_results: bool,
     results: Results,
     cursor: usize,
-    document: Option<Document>,
-    lines: Vec<String>,
-    scroll: usize,
-    horizontal: usize,
+    mode: Mode,
     status: String,
+    feedback: Option<String>,
+}
+
+fn is_ctrl_n(key: &Key) -> bool {
+    matches!(key, Key::Char('\u{e}'))
+        || matches!(key, Key::Passthrough(bytes) if bytes.as_slice() == [0x0e])
+}
+
+fn is_ctrl_s(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Management {
+            action: AppKey::SaveRoles,
+            ..
+        } | Key::Char('\u{13}')
+    ) || matches!(key, Key::Passthrough(bytes) if bytes.as_slice() == [0x13])
 }
 
 impl Search {
+    fn opened(epoch: u64) -> Self {
+        Self {
+            epoch,
+            pending: Some(Request::Search(String::new())),
+            status: "Searching…".into(),
+            ..Self::default()
+        }
+    }
+
     fn rows(&self) -> Vec<&Document> {
         self.results.documents.iter().collect()
     }
 
-    fn refresh(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
-        self.results = Results::default();
-        self.document = None;
-        self.lines.clear();
-        self.cursor = 0;
-        self.status = "Searching…".into();
+    pub(super) fn is_mutating(&self) -> bool {
+        matches!(&self.mode, Mode::Edit(editor) if editor.saving)
+            || matches!(&self.mode, Mode::ConfirmDelete { deleting: true, .. })
     }
 
-    pub(super) fn handle(&mut self, key: &Key) -> OverlayIntent {
-        if matches!(key, Key::Live(LiveTerminalAction::OpenKnowledgeSearch)) {
-            self.refresh();
-            return OverlayIntent::Stay;
+    pub(super) fn has_unsaved_draft(&self) -> bool {
+        matches!(self.mode, Mode::Edit(_))
+    }
+
+    fn is_editing_or_deleting(&self) -> bool {
+        matches!(self.mode, Mode::Edit(_) | Mode::ConfirmDelete { .. })
+    }
+
+    fn queue(&mut self, request: Request) {
+        self.revision = self.revision.wrapping_add(1);
+        self.pending = Some(request);
+    }
+
+    fn fence(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.pending = None;
+    }
+
+    fn refresh(&mut self) {
+        self.results = Results::default();
+        self.has_results = false;
+        self.mode = Mode::List;
+        self.cursor = 0;
+        self.feedback = None;
+        self.status = "Searching…".into();
+        self.queue(Request::Search(self.input.value().to_owned()));
+    }
+
+    fn open_new_editor(&mut self) {
+        self.fence();
+        self.feedback = None;
+        self.mode = Mode::Edit(Box::new(Editor::new_memory()));
+        self.status = "New memory".into();
+    }
+
+    fn open_reader(&mut self, document: Document) {
+        let path = document.path.clone();
+        self.feedback = None;
+        self.mode = Mode::Read {
+            document,
+            lines: Vec::new(),
+            scroll: 0,
+            horizontal: 0,
+        };
+        self.status = "Loading document…".into();
+        self.queue(Request::Read(path));
+    }
+
+    fn open_delete_confirmation(&mut self, document: Document, return_to_read: bool) {
+        let path = document.path.clone();
+        self.fence();
+        self.feedback = None;
+        self.mode = Mode::ConfirmDelete {
+            document,
+            return_to_read,
+            deleting: false,
+            error: None,
+        };
+        self.status = format!("Delete {path}?");
+    }
+
+    fn cancel_to_origin(&mut self, origin: Option<Document>) {
+        if let Some(document) = origin {
+            self.open_reader(document);
+        } else {
+            self.mode = Mode::List;
+            self.fence();
+            self.status = self.summary();
         }
-        if self.document.is_some() {
-            match key {
-                Key::Escape => {
-                    self.document = None;
-                    self.lines.clear();
-                    self.revision = self.revision.wrapping_add(1);
-                    self.requested = Some(self.revision);
-                    self.status = self.summary();
-                }
-                Key::Quit => return OverlayIntent::Cancel,
-                Key::Up | Key::PageUp => {
-                    self.scroll =
-                        self.scroll
-                            .saturating_sub(if matches!(key, Key::Up) { 1 } else { 10 });
-                }
-                Key::Down | Key::PageDown => {
-                    self.scroll = self
-                        .scroll
-                        .saturating_add(if matches!(key, Key::Down) { 1 } else { 10 })
-                        .min(self.lines.len().saturating_sub(1));
-                }
-                Key::Home => self.scroll = 0,
-                Key::End => self.scroll = self.lines.len().saturating_sub(1),
-                Key::Left => self.horizontal = self.horizontal.saturating_sub(10),
-                Key::Right => self.horizontal = self.horizontal.saturating_add(10).min(512 * 1024),
-                _ => {}
+    }
+
+    fn handle_read_navigation(
+        lines: &[String],
+        scroll: &mut usize,
+        horizontal: &mut usize,
+        key: &Key,
+    ) {
+        match key {
+            Key::Up | Key::PageUp => {
+                *scroll = scroll.saturating_sub(if matches!(key, Key::Up) { 1 } else { 10 });
             }
-            return OverlayIntent::Stay;
+            Key::Down | Key::PageDown => {
+                *scroll = scroll
+                    .saturating_add(if matches!(key, Key::Down) { 1 } else { 10 })
+                    .min(lines.len().saturating_sub(1));
+            }
+            Key::Home => *scroll = 0,
+            Key::End => *scroll = lines.len().saturating_sub(1),
+            Key::Left => *horizontal = horizontal.saturating_sub(10),
+            Key::Right => *horizontal = horizontal.saturating_add(10).min(MAX_HORIZONTAL_OFFSET),
+            _ => {}
         }
+    }
+
+    fn finish_mutation(&mut self, feedback: String) {
+        self.results = Results::default();
+        self.cursor = 0;
+        self.mode = Mode::List;
+        self.feedback = Some(feedback);
+        self.has_results = false;
+        self.status = "Searching…".into();
+        self.queue(Request::Search(self.input.value().to_owned()));
+    }
+
+    fn handle_list_key(&mut self, key: &Key) -> OverlayIntent {
         let mut query_changed = false;
         match key {
             Key::Escape | Key::Quit => return OverlayIntent::Cancel,
+            key if is_ctrl_n(key) => self.open_new_editor(),
+            Key::CtrlX => {
+                if let Some(document) = self.rows().get(self.cursor).copied().cloned() {
+                    self.open_delete_confirmation(document, false);
+                }
+            }
             Key::Enter => {
-                if let Some(document) = self.rows().get(self.cursor) {
-                    self.document = Some((*document).clone());
-                    self.revision = self.revision.wrapping_add(1);
-                    self.scroll = 0;
-                    self.horizontal = 0;
-                    self.status = "Loading document…".into();
+                if let Some(document) = self.rows().get(self.cursor).copied().cloned() {
+                    self.open_reader(document);
                 }
             }
             Key::Up | Key::PageUp => {
@@ -100,6 +217,91 @@ impl Search {
         OverlayIntent::Stay
     }
 
+    pub(super) fn handle(&mut self, key: &Key) -> OverlayIntent {
+        if self.is_mutating() {
+            return OverlayIntent::Stay;
+        }
+        if matches!(key, Key::Live(LiveTerminalAction::OpenKnowledgeSearch)) {
+            if !self.is_editing_or_deleting() {
+                self.refresh();
+            }
+            return OverlayIntent::Stay;
+        }
+        match &mut self.mode {
+            Mode::Edit(editor) => match key {
+                Key::Escape => {
+                    let origin = editor.origin.take();
+                    self.cancel_to_origin(origin);
+                    OverlayIntent::Stay
+                }
+                Key::Quit => OverlayIntent::Cancel,
+                _ => {
+                    if is_ctrl_s(key) || editor.handle_field_key(key) {
+                        match editor.validate() {
+                            Ok(memory) => {
+                                let overwrite = editor.overwrite;
+                                editor.error = None;
+                                editor.saving = true;
+                                self.status = "Saving memory…".into();
+                                self.queue(Request::Save { memory, overwrite });
+                            }
+                            Err(message) => editor.error = Some(message),
+                        }
+                    }
+                    OverlayIntent::Stay
+                }
+            },
+            Mode::ConfirmDelete {
+                document,
+                return_to_read,
+                deleting,
+                error,
+            } => match key {
+                Key::Char('y' | 'Y') | Key::Enter => {
+                    let path = document.path.clone();
+                    *deleting = true;
+                    *error = None;
+                    self.status = "Deleting memory…".into();
+                    self.queue(Request::Delete(path));
+                    OverlayIntent::Stay
+                }
+                Key::Char('n' | 'N') | Key::Escape => {
+                    let origin = (*return_to_read).then(|| document.clone());
+                    self.cancel_to_origin(origin);
+                    OverlayIntent::Stay
+                }
+                Key::Quit => OverlayIntent::Cancel,
+                _ => OverlayIntent::Stay,
+            },
+            Mode::Read {
+                document,
+                lines,
+                scroll,
+                horizontal,
+            } => {
+                match key {
+                    Key::Escape => self.cancel_to_origin(None),
+                    Key::Quit => return OverlayIntent::Cancel,
+                    Key::Char('e' | 'E') => {
+                        let path = document.path.clone();
+                        self.status = "Loading memory for edit…".into();
+                        self.queue(Request::Load(path));
+                    }
+                    key if matches!(key, Key::Char('n' | 'N')) || is_ctrl_n(key) => {
+                        self.open_new_editor();
+                    }
+                    Key::CtrlX => {
+                        let document = document.clone();
+                        self.open_delete_confirmation(document, true);
+                    }
+                    _ => Self::handle_read_navigation(lines, scroll, horizontal, key),
+                }
+                OverlayIntent::Stay
+            }
+            Mode::List => self.handle_list_key(key),
+        }
+    }
+
     fn summary(&self) -> String {
         format!(
             "{} results · {} omitted · {} unavailable (max 100)",
@@ -108,21 +310,26 @@ impl Search {
             self.results.errors.len()
         )
     }
+
+    fn status_with_feedback(&self) -> String {
+        match &self.feedback {
+            Some(feedback) => format!("{feedback} · {}", self.summary()),
+            None => self.summary(),
+        }
+    }
 }
 
 impl WorkspaceDeck {
     pub(crate) fn open_knowledge_search(&mut self) {
         self.notice = None;
         if let Some(DeckOverlay::Knowledge(search)) = &mut self.overlay {
-            search.refresh();
+            if !search.is_editing_or_deleting() {
+                search.refresh();
+            }
             return;
         }
         self.knowledge_epoch = self.knowledge_epoch.wrapping_add(1);
-        self.overlay = Some(DeckOverlay::Knowledge(Search {
-            epoch: self.knowledge_epoch,
-            status: "Searching…".into(),
-            ..Search::default()
-        }));
+        self.overlay = Some(DeckOverlay::Knowledge(Search::opened(self.knowledge_epoch)));
     }
 
     pub(crate) fn knowledge_search_token(&self) -> Option<(u64, u64)> {
@@ -136,14 +343,7 @@ impl WorkspaceDeck {
         let Some(DeckOverlay::Knowledge(search)) = &mut self.overlay else {
             return None;
         };
-        if search.requested == Some(search.revision) {
-            return None;
-        }
-        search.requested = Some(search.revision);
-        let request = search.document.as_ref().map_or_else(
-            || Request::Search(search.input.value().to_owned()),
-            |document| Request::Read(document.path.clone()),
-        );
+        let request = search.pending.take()?;
         Some(((search.epoch, search.revision), request))
     }
 
@@ -159,27 +359,121 @@ impl WorkspaceDeck {
             return false;
         }
         match response {
-            Response::Search(results) if search.document.is_none() => {
+            Response::Search(results) if matches!(search.mode, Mode::List) => {
                 search.results = results;
+                search.has_results = true;
                 search.cursor = search.cursor.min(search.rows().len().saturating_sub(1));
-                search.status = search.summary();
+                search.status = search.status_with_feedback();
             }
-            Response::Read(result) if search.document.is_some() => match result {
-                Ok(lines) => {
-                    let needle = search.input.value().to_lowercase();
-                    search.scroll = lines
-                        .iter()
-                        .position(|line| line.to_lowercase().contains(&needle))
-                        .unwrap_or(0);
-                    search.status = format!("{} lines · current file (max 512 KiB)", lines.len());
-                    search.lines = lines;
+            Response::Read(result) => {
+                let Mode::Read { lines, scroll, .. } = &mut search.mode else {
+                    return false;
+                };
+                match result {
+                    Ok(read_lines) => {
+                        let needle = search.input.value().to_lowercase();
+                        *scroll = read_lines
+                            .iter()
+                            .position(|line| line.to_lowercase().contains(&needle))
+                            .unwrap_or(0);
+                        search.status =
+                            format!("{} lines · current file (max 512 KiB)", read_lines.len());
+                        *lines = read_lines;
+                    }
+                    Err(error) => search.status = error,
                 }
-                Err(error) => search.status = error,
-            },
-            _ => return false,
+            }
+            Response::Loaded(result) => {
+                let Mode::Read { document, .. } = &search.mode else {
+                    return false;
+                };
+                match result {
+                    Ok(memory) => {
+                        let origin = document.clone();
+                        search.status = format!("Editing {}", memory.name);
+                        search.mode = Mode::Edit(Box::new(Editor::existing(memory, origin)));
+                    }
+                    Err(error) => search.status = error,
+                }
+            }
+            Response::Saved(result) => {
+                let Mode::Edit(editor) = &mut search.mode else {
+                    return false;
+                };
+                match result {
+                    Ok(saved) => search.finish_mutation(format!("Saved memory '{}'", saved.name)),
+                    Err(error) => {
+                        editor.saving = false;
+                        editor.error = Some(error);
+                        search.status = "Save failed".into();
+                    }
+                }
+            }
+            Response::Deleted(result) => {
+                let Mode::ConfirmDelete {
+                    document,
+                    deleting,
+                    error,
+                    ..
+                } = &mut search.mode
+                else {
+                    return false;
+                };
+                match result {
+                    Ok(removed) => {
+                        let path = document.path.clone();
+                        search.finish_mutation(if removed {
+                            format!("Deleted {path}")
+                        } else {
+                            format!("Memory already absent: {path}")
+                        });
+                    }
+                    Err(err) => {
+                        *deleting = false;
+                        *error = Some(err);
+                        search.status = "Delete failed".into();
+                    }
+                }
+            }
+            Response::Search(_) => return false,
         }
         true
     }
+}
+
+fn render_list(search: &Search, inner: usize, visible: usize, body: &mut Vec<String>) {
+    body.push(modal::filter_line(
+        search.input.value(),
+        search.input.cursor(),
+        search.input.selection(),
+    ));
+    body.push("Memory · Ctrl-O m refresh".to_owned());
+    body.extend(
+        search
+            .results
+            .errors
+            .iter()
+            .map(|error| modal::error_line(&sanitize_presentation_line(error), inner)),
+    );
+    let rows = search.rows();
+    let (start, end) = modal::list_window(rows.len(), search.cursor, visible);
+    if rows.is_empty() && search.has_results && search.pending.is_none() {
+        body.push("No matching memories".into());
+    }
+    for (index, document) in rows.iter().enumerate().take(end).skip(start) {
+        body.push(format!(
+            "{} {} · {}",
+            modal::selection_marker(index == search.cursor),
+            sanitize_presentation_line(&document.title),
+            sanitize_presentation_line(&document.detail)
+        ));
+    }
+    if let Some(document) = rows.get(search.cursor) {
+        body.push(sanitize_presentation_line(&document.path));
+    }
+    body.push(modal::footer(
+        "Enter read · Ctrl-N new · Ctrl-X delete · Esc close · ↑↓ select",
+    ));
 }
 
 pub(super) fn render(
@@ -194,18 +488,24 @@ pub(super) fn render(
         sanitize_presentation_line(&format!("Workspace: {}", deck.active_path().display())),
         sanitize_presentation_line(&search.status),
     ];
+    if let Some(notice) = deck.notice() {
+        body.push(modal::error_line(
+            &sanitize_presentation_line(notice),
+            inner,
+        ));
+    }
     let visible = height.saturating_sub(14).clamp(1, 25);
-    if let Some(document) = &search.document {
-        body.push(sanitize_presentation_line(&document.title));
-        body.push(sanitize_presentation_line(&document.path));
-        body.extend(
-            search
-                .lines
-                .iter()
-                .enumerate()
-                .skip(search.scroll)
-                .take(visible)
-                .map(|(index, line)| {
+    let title = match &search.mode {
+        Mode::Read {
+            document,
+            lines,
+            scroll,
+            horizontal,
+        } => {
+            body.push(sanitize_presentation_line(&document.title));
+            body.push(sanitize_presentation_line(&document.path));
+            body.extend(lines.iter().enumerate().skip(*scroll).take(visible).map(
+                |(index, line)| {
                     format!(
                         "{}: {}",
                         index + 1,
@@ -213,60 +513,56 @@ pub(super) fn render(
                             sanitize_presentation_line(line).as_str(),
                             true
                         )
-                        .skip(search.horizontal)
+                        .skip(*horizontal)
                         .collect::<String>()
                     )
-                }),
-        );
-        body.push(modal::footer(
-            "Esc results · ↑↓ / PgUp PgDn scroll · ←→ pan · Ctrl-O m refresh",
-        ));
-    } else {
-        body.push(modal::filter_line(
-            search.input.value(),
-            search.input.cursor(),
-            search.input.selection(),
-        ));
-        body.push("Memory · Ctrl-O m refresh".to_owned());
-        body.extend(
-            search
-                .results
-                .errors
-                .iter()
-                .map(|error| modal::error_line(&sanitize_presentation_line(error), inner)),
-        );
-        let rows = search.rows();
-        let (start, end) = modal::list_window(rows.len(), search.cursor, visible);
-        if rows.is_empty()
-            && search.requested == Some(search.revision)
-            && search.status != "Searching…"
-        {
-            body.push("No matching memories".into());
+                },
+            ));
+            body.push(modal::footer(
+                "e edit · n new · Ctrl-X delete · Esc results · ↑↓ scroll · ←→ pan",
+            ));
+            "Search Memory"
         }
-        for (index, document) in rows.iter().enumerate().take(end).skip(start) {
+        Mode::Edit(editor) => {
+            let body_rows = height.saturating_sub(17).clamp(1, 14);
+            editor.render_lines(&mut body, inner, body_rows);
+            if editor.overwrite {
+                "Edit Memory"
+            } else {
+                "New Memory"
+            }
+        }
+        Mode::ConfirmDelete {
+            document,
+            deleting,
+            error,
+            ..
+        } => {
+            if let Some(err) = error {
+                body.push(modal::error_line(&sanitize_presentation_line(err), inner));
+            }
             body.push(sanitize_presentation_line(&format!(
-                "{} {} · {}",
-                modal::selection_marker(index == search.cursor),
-                document.title,
-                document.detail
+                "Delete memory \"{}\"?",
+                document.title
             )));
-        }
-        if let Some(document) = rows.get(search.cursor) {
             body.push(sanitize_presentation_line(&document.path));
+            body.push(
+                if *deleting {
+                    "Deleting memory…"
+                } else {
+                    "This removes the markdown file and updates MEMORY.md."
+                }
+                .into(),
+            );
+            body.push(modal::footer("y / Enter delete · n / Esc cancel"));
+            "Delete Memory"
         }
-        body.push(modal::footer(
-            "Enter read · Esc close · ↑↓ / PgUp PgDn select",
-        ));
-    }
-    modal::render_body_over(
-        height,
-        width,
-        base,
-        "Search Memory",
-        inner,
-        body.len(),
-        body,
-    )
+        Mode::List => {
+            render_list(search, inner, visible, &mut body);
+            "Search Memory"
+        }
+    };
+    modal::render_body_over(height, width, base, title, inner, body.len(), body)
 }
 
 #[cfg(test)]
