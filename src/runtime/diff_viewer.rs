@@ -67,12 +67,31 @@ pub(crate) fn load_diff(root: &Path, mode: DiffMode) -> Result<DiffDocument, Dif
 
 fn run_git(root: &Path, arguments: &[&str]) -> ChildOutputObservation {
     let mut command = confined_git_command(root);
+    command.args(["-c", "core.quotePath=false"]);
     command.args(arguments);
     observe_command_output(command, DIFF_GIT_POLICY)
 }
 
 type GitRunner<'a> = &'a mut dyn FnMut(&Path, &[&str]) -> ChildOutputObservation;
 type UntrackedReader<'a> = &'a mut dyn FnMut(&Path, &str) -> Result<Vec<String>, FilePreviewError>;
+
+const DIFF_BASE_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--unified=3",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+fn run_git_diff(root: &Path, extra: &[&str], run: GitRunner<'_>) -> ChildOutputObservation {
+    let mut args = Vec::with_capacity(DIFF_BASE_ARGS.len() + extra.len() + 1);
+    args.extend_from_slice(DIFF_BASE_ARGS);
+    args.extend_from_slice(extra);
+    args.push("--");
+    run(root, &args)
+}
 
 fn load_diff_with(
     root: &Path,
@@ -82,65 +101,14 @@ fn load_diff_with(
 ) -> Result<DiffDocument, DiffViewerError> {
     let has_head = probe_head_commit(root, run)?;
     let (base_label, diff_observation) = match (mode, has_head) {
-        (_, false) => (
-            "index".to_owned(),
-            run(
-                root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    "--unified=3",
-                    "--cached",
-                    "--",
-                ],
-            ),
-        ),
-        (DiffMode::WorkingTree, true) => (
-            "HEAD".to_owned(),
-            run(
-                root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    "--unified=3",
-                    "HEAD",
-                    "--",
-                ],
-            ),
-        ),
+        (_, false) => ("index".to_owned(), run_git_diff(root, &["--cached"], run)),
+        (DiffMode::WorkingTree, true) => ("HEAD".to_owned(), run_git_diff(root, &["HEAD"], run)),
         (DiffMode::VsBase, true) => {
             let base = resolve_integration_base(root, run)?;
             let obs = if base == "HEAD" {
-                run(
-                    root,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--no-color",
-                        "--unified=3",
-                        "HEAD",
-                        "--",
-                    ],
-                )
+                run_git_diff(root, &["HEAD"], run)
             } else {
-                run(
-                    root,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--no-color",
-                        "--unified=3",
-                        "--merge-base",
-                        base,
-                        "--",
-                    ],
-                )
+                run_git_diff(root, &["--merge-base", base], run)
             };
             (base.to_owned(), obs)
         }
@@ -189,7 +157,8 @@ fn probe_head_commit(
         ChildOutputObservation::ExitFailure => {
             match run(root, &["symbolic-ref", "--quiet", "HEAD"]) {
                 ChildOutputObservation::Success { .. } => Ok(false),
-                _ => Err(DiffViewerError::NotGitRepository),
+                ChildOutputObservation::ExitFailure => Err(DiffViewerError::NotGitRepository),
+                _ => Err(DiffViewerError::Unavailable),
             }
         }
         _ => Err(DiffViewerError::Unavailable),
@@ -218,10 +187,10 @@ fn list_untracked_files(
     root: &Path,
     run: &mut dyn FnMut(&Path, &[&str]) -> ChildOutputObservation,
 ) -> Result<Vec<String>, DiffViewerError> {
-    let ChildOutputObservation::Success { stdout, .. } =
-        run(root, &["ls-files", "-z", "--others", "--exclude-standard"])
-    else {
-        return Err(DiffViewerError::Unavailable);
+    let stdout = match run(root, &["ls-files", "-z", "--others", "--exclude-standard"]) {
+        ChildOutputObservation::Success { stdout, .. } => stdout,
+        ChildOutputObservation::OutputTooLarge => return Err(DiffViewerError::TooLarge),
+        _ => return Err(DiffViewerError::Unavailable),
     };
     let mut paths = stdout
         .split(|byte| *byte == 0)
@@ -304,7 +273,7 @@ pub(crate) fn parse_unified_diff(text: &str) -> (Vec<DiffFile>, bool) {
 
     for raw_line in text.lines() {
         let line = sanitize_presentation_line(raw_line);
-        if let Some(rest) = line.strip_prefix("diff --git ") {
+        if let Some(raw_rest) = raw_line.strip_prefix("diff --git ") {
             if let Some(finished) = current.take() {
                 files.push(finished);
             }
@@ -314,7 +283,7 @@ pub(crate) fn parse_unified_diff(text: &str) -> (Vec<DiffFile>, bool) {
             }
             in_hunk = false;
             current = Some(DiffFile {
-                path: extract_diff_path(rest),
+                path: extract_diff_path(raw_rest),
                 status: DiffFileStatus::Modified,
                 additions: 0,
                 deletions: 0,
@@ -330,16 +299,18 @@ pub(crate) fn parse_unified_diff(text: &str) -> (Vec<DiffFile>, bool) {
             continue;
         };
         if !in_hunk {
-            if line.starts_with("new file mode ") {
+            if raw_line.starts_with("new file mode ") {
                 file.status = DiffFileStatus::Added;
-            } else if line.starts_with("deleted file mode ") {
+            } else if raw_line.starts_with("deleted file mode ") {
                 file.status = DiffFileStatus::Deleted;
-            } else if let Some(target) = line.strip_prefix("rename to ") {
+            } else if let Some(target) = raw_line.strip_prefix("rename to ") {
                 file.status = DiffFileStatus::Renamed;
-                file.path = unquote_git_path(target);
-            } else if let Some(target) = line.strip_prefix("+++ b/") {
-                file.path = unquote_git_path(target);
-            } else if line.starts_with("@@ ") {
+                file.path = sanitize_presentation_line(&decode_git_path(target));
+            } else if let Some(target) = raw_line.strip_prefix("+++ ") {
+                if let Some(path) = parse_plus_header_path(target) {
+                    file.path = path;
+                }
+            } else if raw_line.starts_with("@@ ") {
                 in_hunk = true;
             }
         }
@@ -378,18 +349,65 @@ fn classify_diff_line(line: &str, in_hunk: bool) -> DiffLineKind {
     }
 }
 
-fn extract_diff_path(header_rest: &str) -> String {
-    if let Some((_, b_part)) = header_rest.rsplit_once(" b/") {
-        return unquote_git_path(b_part);
+fn parse_plus_header_path(raw_target: &str) -> Option<String> {
+    let trimmed = raw_target.strip_suffix('\t').unwrap_or(raw_target);
+    if trimmed == "/dev/null" {
+        return None;
     }
-    unquote_git_path(header_rest)
+    let decoded = decode_git_path(trimmed);
+    let stripped = decoded.strip_prefix("b/").unwrap_or(&decoded);
+    Some(sanitize_presentation_line(stripped))
 }
 
-fn unquote_git_path(raw: &str) -> String {
-    raw.strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-        .unwrap_or(raw)
-        .to_owned()
+fn extract_diff_path(raw_rest: &str) -> String {
+    let candidate = if let Some((_, quoted_b)) = raw_rest.rsplit_once(" \"b/") {
+        format!("\"b/{quoted_b}")
+    } else if let Some((_, b_part)) = raw_rest.rsplit_once(" b/") {
+        format!("b/{b_part}")
+    } else {
+        raw_rest.to_owned()
+    };
+    let decoded = decode_git_path(&candidate);
+    let stripped = decoded.strip_prefix("b/").unwrap_or(&decoded);
+    sanitize_presentation_line(stripped)
+}
+
+fn decode_git_path(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return raw.to_owned();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if (b'0'..=b'3').contains(&next)
+                && i + 3 < bytes.len()
+                && (b'0'..=b'7').contains(&bytes[i + 2])
+                && (b'0'..=b'7').contains(&bytes[i + 3])
+            {
+                let value = (next - b'0') * 64 + (bytes[i + 2] - b'0') * 8 + (bytes[i + 3] - b'0');
+                out.push(value);
+                i += 4;
+                continue;
+            }
+            let escaped = match next {
+                b'\\' => b'\\',
+                b'"' => b'"',
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                other => other,
+            };
+            out.push(escaped);
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -443,6 +461,8 @@ new file mode 100644
 +pub const A: usize = 1;
 diff --git a/removed.rs b/removed.rs
 deleted file mode 100644
+--- a/removed.rs
++++ /dev/null
 @@ -1,1 +0,0 @@
 -gone
 diff --git weird_header
@@ -457,6 +477,7 @@ diff --git weird_header
         assert_eq!(files[1].path, "new.rs");
         assert_eq!(files[1].status, DiffFileStatus::Renamed);
         assert_eq!(files[2].status, DiffFileStatus::Added);
+        assert_eq!(files[3].path, "removed.rs");
         assert_eq!(files[3].status, DiffFileStatus::Deleted);
         assert_eq!(files[4].path, "weird_header");
 
@@ -477,6 +498,33 @@ diff --git weird_header
         let (big, big_truncated) = parse_unified_diff(&long_file);
         assert_eq!(big[0].lines.len(), MAX_DIFF_LINES_PER_FILE);
         assert!(big_truncated);
+    }
+
+    #[test]
+    fn parse_unified_diff_decodes_quoted_non_ascii_spaces_and_neutralizes_escapes() {
+        let sample = "\
+diff --git \"a/\\346\\227\\245\\346\\234\\254\\350\\252\\236.txt\" \"b/\\346\\227\\245\\346\\234\\254\\350\\252\\236.txt\"
++++ \"b/\\346\\227\\245\\346\\234\\254\\350\\252\\236.txt\"
+@@ -0,0 +1,1 @@
++\x1b[31mred\x1b]0;title\x07\u{202e}bidi
+diff --git a/my file.txt b/my file.txt
++++ b/my file.txt\t
+@@ -0,0 +1,1 @@
++spaced
+diff --git \"a/esc.txt\" \"b/dir\\\\quote\\\"\\n\\r\\t\\x.txt\"
+";
+        let (files, truncated) = parse_unified_diff(sample);
+        assert!(!truncated);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].path, "日本語.txt");
+        assert!(!files[0].lines[3].text.contains('\x1b'));
+        assert!(!files[0].lines[3].text.contains('\x07'));
+        assert!(!files[0].lines[3].text.contains('\u{202e}'));
+        assert_eq!(files[1].path, "my file.txt");
+        assert!(files[2].path.starts_with("dir\\quote\""));
+        assert!(files[2].path.ends_with("x.txt"));
+        assert!(!files[2].path.contains('\n'));
+        assert!(!files[2].path.contains('\r'));
     }
 
     fn stub_untracked_reader(_: &Path, path: &str) -> Result<Vec<String>, FilePreviewError> {
@@ -502,21 +550,40 @@ diff --git weird_header
             Err(DiffViewerError::NotGitRepository)
         );
 
-        // Probe timeout returns Unavailable.
+        // Probe timeout returns Unavailable (both rev-parse and symbolic-ref).
         let mut timed_out = |_: &Path, _: &[&str]| ChildOutputObservation::TimedOut;
         assert_eq!(
             load_diff_with(root, DiffMode::WorkingTree, &mut timed_out, &mut reader),
             Err(DiffViewerError::Unavailable)
         );
+        let mut symref_timeout = |_: &Path, args: &[&str]| match args {
+            ["rev-parse", ..] => ChildOutputObservation::ExitFailure,
+            _ => ChildOutputObservation::TimedOut,
+        };
+        assert_eq!(
+            load_diff_with(
+                root,
+                DiffMode::WorkingTree,
+                &mut symref_timeout,
+                &mut reader
+            ),
+            Err(DiffViewerError::Unavailable)
+        );
 
-        // Orphan branch with cached diff + untracked binary & large text file.
-        let mut orphan_git = |_: &Path, args: &[&str]| match args {
+        // Orphan branch with cached diff + untracked binary, large, and unsafe paths.
+        let mut orphan_git = |_: &Path, args: &[&str]| {
+            match args {
             ["symbolic-ref", ..] => ok_stdout("refs/heads/main\n"),
             ["diff", ..] => ok_stdout(
                 "diff --git a/staged.rs b/staged.rs\nnew file mode 100644\n@@ -0,0 +1,1 @@\n+hi\n",
             ),
-            ["ls-files", ..] => ok_stdout("staged.rs\0empty.txt\0bin.dat\0long.txt\0ok.txt\0"),
+            ["ls-files", ..] => ChildOutputObservation::Success {
+                stdout: b"staged.rs\0../outside\0/abs\0\xffinvalid\0bad\x1bpath\0empty.txt\0bin.dat\0long.txt\0ok.txt\0"
+                    .to_vec(),
+                stderr: Vec::new(),
+            },
             _ => ChildOutputObservation::ExitFailure,
+        }
         };
         let doc = load_diff_with(root, DiffMode::WorkingTree, &mut orphan_git, &mut reader)
             .expect("orphan diff");
@@ -575,6 +642,16 @@ diff --git weird_header
             Err(DiffViewerError::Unavailable)
         );
 
+        let mut ls_too_large = |_: &Path, args: &[&str]| match args {
+            ["rev-parse", ..] => ok_stdout("abc\n"),
+            ["diff", ..] => ok_stdout(""),
+            _ => ChildOutputObservation::OutputTooLarge,
+        };
+        assert_eq!(
+            load_diff_with(root, DiffMode::WorkingTree, &mut ls_too_large, &mut reader),
+            Err(DiffViewerError::TooLarge)
+        );
+
         // Untracked file cap marks truncated.
         let many_untracked = (0..=MAX_DIFF_FILES)
             .map(|i| format!("u{i}.txt"))
@@ -606,8 +683,12 @@ diff --git weird_header
         git(&["init", "-b", "main"]);
         git(&["config", "user.name", "Test"]);
         git(&["config", "user.email", "test@example.com"]);
+        // Verify repo config overrides cannot break path parsing.
+        git(&["config", "diff.noprefix", "true"]);
+        git(&["config", "core.quotePath", "true"]);
         fs::write(root.join("tracked.txt"), "one\ntwo\n").unwrap();
-        git(&["add", "tracked.txt"]);
+        fs::write(root.join("日本語 file.txt"), "初回\n").unwrap();
+        git(&["add", "tracked.txt", "日本語 file.txt"]);
         git(&["commit", "-m", "initial"]);
 
         git(&["checkout", "-b", "feature"]);
@@ -628,13 +709,20 @@ diff --git weird_header
             (1, 1)
         );
 
-        // Add working tree edit + untracked file.
+        // Add working tree edits (including non-ASCII + space filename) + untracked file.
         fs::write(root.join("tracked.txt"), "one\nchanged\nworking\n").unwrap();
+        fs::write(root.join("日本語 file.txt"), "初回\n変更\n").unwrap();
         fs::write(root.join("notes.txt"), "fresh line\n").unwrap();
         let dirty_wt = load_diff(root, DiffMode::WorkingTree).unwrap();
-        assert_eq!(dirty_wt.files.len(), 2);
-        assert_eq!(dirty_wt.files[0].path, "tracked.txt");
-        assert_eq!(dirty_wt.files[1].path, "notes.txt");
-        assert_eq!(dirty_wt.files[1].status, DiffFileStatus::Untracked);
+        assert_eq!(dirty_wt.files.len(), 3);
+        let paths = dirty_wt
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>();
+        assert!(paths.contains(&"tracked.txt"));
+        assert!(paths.contains(&"日本語 file.txt"));
+        assert!(paths.contains(&"notes.txt"));
+        assert_eq!(dirty_wt.files[2].status, DiffFileStatus::Untracked);
     }
 }

@@ -1436,6 +1436,7 @@ impl HomeProjection {
             && self.overview_modal.is_none()
             && self.pr_overlay.is_none()
             && self.preview_overlay.is_none()
+            && self.diff_overlay.is_none()
             && self.decision_overlay.is_none()
             && self.remove_queue.is_none()
     }
@@ -8901,6 +8902,14 @@ mod tests {
             .with_pane(&pane)
             .with_terminal_view(live_view());
         assert!(!drawer.right_pane_focused());
+
+        // The Git diff modal also owns input and unfocuses the live Closeup pane behind it.
+        let _ = update(&mut state, AppEvent::Key(AppKey::ToggleDirectorDrawer));
+        let _ = update(&mut state, AppEvent::Key(AppKey::OpenDiff));
+        let diff_open = HomeProjection::from_state(&state, "work", &sessions)
+            .with_pane(&pane)
+            .with_terminal_view(live_view());
+        assert!(!diff_open.right_pane_focused());
     }
 
     #[test]

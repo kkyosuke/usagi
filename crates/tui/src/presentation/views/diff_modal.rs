@@ -79,6 +79,9 @@ pub fn render_over(
 fn mode_header(state: &DiffOverlay, inner: usize) -> String {
     let base_label = state
         .document()
+        .filter(|document| {
+            !state.is_loading() && state.error().is_none() && document.mode == DiffMode::VsBase
+        })
         .map_or("base", |document| document.base_label.as_str());
     let working = format_tab("Working tree", state.mode() == DiffMode::WorkingTree);
     let vs_base_text = format!("vs {}", sanitize_presentation_line(base_label));
@@ -95,29 +98,25 @@ fn format_tab(label: &str, active: bool) -> String {
 }
 
 fn summary_line(state: &DiffOverlay, inner: usize) -> String {
-    let Some(document) = state.document() else {
-        let label = if state.is_loading() {
-            "Inspecting repository changes…"
+    let text = if state.error().is_some() {
+        "Diff unavailable".to_owned()
+    } else if let (false, Some(document)) = (state.is_loading(), state.document()) {
+        let (additions, deletions) = document.totals();
+        let count = document.files.len();
+        let files_word = if count == 1 { "file" } else { "files" };
+        let truncated = if document.truncated {
+            " · truncated"
         } else {
-            "Diff unavailable"
+            ""
         };
-        return Style::new()
-            .dim()
-            .paint(&widgets::clip_to_width(label, inner));
-    };
-    let (additions, deletions) = document.totals();
-    let count = document.files.len();
-    let files_word = if count == 1 { "file" } else { "files" };
-    let truncated = if document.truncated {
-        " · truncated"
+        let hunks = state.selected_file().map_or(String::new(), |file| {
+            let n = file.hunk_lines.len();
+            format!(" · {n} {}", if n == 1 { "hunk" } else { "hunks" })
+        });
+        format!("{count} {files_word} · +{additions} -{deletions}{hunks}{truncated}")
     } else {
-        ""
+        "Inspecting repository changes…".to_owned()
     };
-    let hunks = state.selected_file().map_or(String::new(), |file| {
-        let n = file.hunk_lines.len();
-        format!(" · {n} {}", if n == 1 { "hunk" } else { "hunks" })
-    });
-    let text = format!("{count} {files_word} · +{additions} -{deletions}{hunks}{truncated}");
     Style::new()
         .dim()
         .paint(&widgets::clip_to_width(&text, inner))
@@ -218,13 +217,23 @@ fn file_row(file: &DiffFile, selected: bool, focused: bool, width: usize) -> Str
     let badge = status_badge(file.status);
     let counts = format!("+{}/-{}", file.additions, file.deletions);
     let safe_path = sanitize_presentation_line(&file.path);
-    let raw = format!("{marker} {badge} {safe_path} {counts}");
-    let clipped = widgets::clip_to_width(&raw, width);
-    if selected && focused {
-        Style::new().bold().paint(&clipped)
+    let prefix = format!("{marker} {badge} ");
+    let prefix_width = widgets::display_width(&prefix);
+    let detail_width = width.saturating_sub(prefix_width);
+    let counts_width = widgets::display_width(&counts);
+    let detail = if detail_width > counts_width + 2 {
+        let path_budget = detail_width - counts_width - 1;
+        let clipped_path = widgets::clip_to_width(&safe_path, path_budget);
+        format!("{clipped_path} {counts}")
     } else {
-        clipped
-    }
+        widgets::clip_to_width(&format!("{safe_path} {counts}"), detail_width)
+    };
+    let styled_detail = if selected && focused {
+        Style::new().bold().paint(&detail)
+    } else {
+        detail
+    };
+    widgets::clip_to_width(&format!("{prefix}{styled_detail}"), width)
 }
 
 fn patch_pane_rows(state: &DiffOverlay, width: usize, rows: usize) -> Vec<String> {
@@ -263,9 +272,29 @@ fn patch_pane_rows(state: &DiffOverlay, width: usize, rows: usize) -> Vec<String
     out
 }
 
+fn pan_by_display_width(text: &str, skip_cols: usize) -> String {
+    if skip_cols == 0 {
+        return text.to_owned();
+    }
+    let mut skipped = 0;
+    let mut out = String::new();
+    for grapheme in text.graphemes(true) {
+        let width = widgets::display_width(grapheme);
+        if skipped < skip_cols {
+            if skipped + width > skip_cols {
+                out.push(' ');
+            }
+            skipped += width;
+        } else {
+            out.push_str(grapheme);
+        }
+    }
+    out
+}
+
 fn format_diff_line(line: &DiffLine, horizontal: usize, width: usize) -> String {
     let safe = sanitize_presentation_line(&line.text);
-    let panned = safe.graphemes(true).skip(horizontal).collect::<String>();
+    let panned = pan_by_display_width(&safe, horizontal);
     let clipped = widgets::clip_to_width(&panned, width);
     match line.kind {
         DiffLineKind::Added => Role::Success.style().paint(&clipped),
@@ -519,5 +548,96 @@ mod tests {
         let no_selection =
             DiffOverlay::loading(Target::Root(WorkspaceId::new()), DiffMode::WorkingTree);
         assert_eq!(patch_pane_rows(&no_selection, 40, 2).len(), 1);
+    }
+
+    #[test]
+    fn renders_single_file_working_tree_tab_bold_highlight_cjk_pan_and_sanitization() {
+        let mut state = loaded_state(DiffDocument {
+            mode: DiffMode::WorkingTree,
+            base_label: "HEAD".to_owned(),
+            truncated: false,
+            files: vec![DiffFile {
+                path: "src/\x1b[31m\u{202e}one.rs".to_owned(),
+                status: DiffFileStatus::Modified,
+                additions: 1,
+                deletions: 0,
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "+あいうえお\x1b[31m\u{202e}abc".to_owned(),
+                }],
+                hunk_lines: Vec::new(),
+            }],
+        });
+
+        let wide_base = vec![" ".repeat(120); 28];
+        let raw_lines = render_over(28, 120, &wide_base, state.diff_overlay().unwrap());
+        let text = plain(&raw_lines);
+        // WorkingTree mode must label the second tab "vs base", not "vs HEAD".
+        assert!(text.contains("[Working tree]"));
+        assert!(text.contains("vs base"));
+        assert!(!text.contains("vs HEAD"));
+        // Singular "1 file" and "0 hunks".
+        assert!(text.contains("1 file · +1 -0 · 0 hunks"));
+        // Raw ANSI/bidi payloads are neutralized.
+        assert!(!text.contains('\u{202e}'));
+
+        // Focused selected file row applies bold directly to the path/counts span (after badge reset).
+        let row = file_row(
+            state.diff_overlay().unwrap().selected_file().unwrap(),
+            true,
+            true,
+            40,
+        );
+        assert!(
+            row.contains("\x1b[1msrc/\u{fffd}[31m\u{fffd}one.rs +1/-0\x1b[0m"),
+            "bold must wrap path+counts after inner resets: {row:?}"
+        );
+        // Tiny width hits the fallback detail clip branch cleanly.
+        let tiny_row = file_row(
+            state.diff_overlay().unwrap().selected_file().unwrap(),
+            false,
+            false,
+            6,
+        );
+        assert!(widgets::display_width(&tiny_row) <= 6);
+
+        // Display-width horizontal panning aligns CJK wide chars cleanly.
+        assert_eq!(pan_by_display_width("あいうえおabc", 0), "あいうえおabc");
+        assert_eq!(pan_by_display_width("あいうえおabc", 2), "いうえおabc");
+        assert_eq!(pan_by_display_width("あいうえおabc", 1), " いうえおabc");
+
+        // Reload and error clear stale summary totals instead of showing old counts.
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('r')));
+        let reloading = plain(&render_over(
+            28,
+            120,
+            &wide_base,
+            state.diff_overlay().unwrap(),
+        ));
+        assert!(reloading.contains("Inspecting repository changes…"));
+        assert!(!reloading.contains("1 file"));
+
+        let req_id = state.diff_overlay().unwrap().request_id();
+        let target = state.diff_overlay().unwrap().target();
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::DiffError {
+                target,
+                request_id: req_id,
+                error: SafeError {
+                    message: SafeMessage::new("refresh failed"),
+                    error_id: "diff-err".into(),
+                },
+            }),
+        );
+        let errored = plain(&render_over(
+            28,
+            120,
+            &wide_base,
+            state.diff_overlay().unwrap(),
+        ));
+        assert!(errored.contains("Diff unavailable"));
+        assert!(errored.contains("refresh failed"));
+        assert!(!errored.contains("1 file"));
     }
 }

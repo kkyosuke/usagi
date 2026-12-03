@@ -254,7 +254,7 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Preview document | `↑` / `↓` / `Esc` | scroll / file一覧へ戻る |
 | Preview document | `/`、`n` / `N`、`l`、`w`、`Tab` | 本文検索開始、次 / 前の一致、行番号切替、折り返し切替、Artifact外部表示 |
 | Git diff | `Tab` / `Enter` | file 一覧と patch 表示の focus 切替 / file 選択から patch へ移動 |
-| Git diff | `↑` / `k`、`↓` / `j`、`PgUp` / `PgDn`、`g` / `G` | file 選択または patch の縦移動（先頭 / 末尾を含む） |
+| Git diff | `↑` / `k`、`↓` / `j`、`PgUp` / `PgDn`、`g` / `Home` / `G` | file 選択または patch の縦移動（先頭 / 末尾を含む） |
 | Git diff | `[` / `]`、`←` / `h`、`→` / `l` | 前 / 次の hunk へ移動、patch の横スクロール |
 | Git diff | `b` / `r` / `Esc` / `q` | Working tree と base 比較の切替 / 再読込 / 閉じる |
 | Scratchpad | 文字 / paste | メモ本文を編集（複数行 paste 対応） |

@@ -329,6 +329,7 @@ impl Context {
             ],
             Self::Diff => &[
                 ("Tab", "switch focus (files / patch)"),
+                ("Enter", "focus patch pane"),
                 ("↑/k  ↓/j", "select file or scroll patch"),
                 ("PgUp / PgDn", "page move"),
                 ("g / G", "jump to start / end"),
