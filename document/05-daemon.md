@@ -2492,7 +2492,8 @@ active daemon は、長時間使われていない Agent を再開可能な形�
 session 単位の一致は要求しないため、同じ session の busy な Agent は動かしたまま idle な Agent だけを sleep へ移す。
 root Agent も同じ条件で対象になる。
 
-活動として数えるのは phase の報告、client の attach、terminal への入力、live prompt の配送である。いずれも idle の
+活動として数えるのは phase の報告、client の attach、terminal への入力、live prompt の配送（未受信の
+user decision 回答に対する自動再通知を除く）である。いずれも idle の
 起点を現在時刻へ戻す。開いたままの pane が行う output の polling は活動に数えない。起点は報告 phase と同じく
 in-memory で、daemon restart で失効する。起点を知らない runtime は、周期処理が最初に観測した時刻から数えるため、
 再起動直後にまとめて sleep することはない。経過時間は wall clock で測り、時計が戻った場合は経過 0 として扱う。

@@ -133,8 +133,21 @@ pub struct RepositoryInventory {
     /// It equals `root` for an ordinary workspace. A mirror workspace is not a
     /// repository itself, and each repository it contains is observed under it.
     pub workspace: PathBuf,
+    /// The enclosing repository's top-level root when `root` is a subdirectory
+    /// opened as a workspace inside a larger repository (`None` when `root` is
+    /// itself a top-level repository).
+    pub enclosing_root: Option<PathBuf>,
     pub worktrees: Vec<ObservedWorktree>,
     pub branches: Vec<ObservedBranch>,
+}
+
+impl RepositoryInventory {
+    /// The canonical top-level Git repository root that owns this inventory's
+    /// branches and worktrees.
+    #[must_use]
+    pub fn repository_root(&self) -> &Path {
+        self.enclosing_root.as_deref().unwrap_or(&self.root)
+    }
 }
 
 /// All observations needed for one cleanup plan.
@@ -448,82 +461,127 @@ pub fn plan_with_withheld(inventory: &CleanInventory) -> CleanPlan {
             }),
     );
 
-    let mut repositories = inventory.repositories.iter().collect::<Vec<_>>();
-    repositories.sort_by(|left, right| left.root.cmp(&right.root));
-    for repository in repositories {
-        let Some(sessions) = lifecycle.get(&repository.workspace) else {
-            continue;
-        };
-        let elsewhere = registered_elsewhere(&lifecycle, repository);
-        plan_repository(
+    let mut groups = BTreeMap::<&Path, Vec<&RepositoryInventory>>::new();
+    for repository in &inventory.repositories {
+        if lifecycle.contains_key(&repository.workspace) {
+            groups
+                .entry(repository.repository_root())
+                .or_default()
+                .push(repository);
+        }
+    }
+    for (git_root, mut entries) in groups {
+        entries.sort_by(|left, right| {
+            left.root
+                .cmp(&right.root)
+                .then_with(|| left.workspace.cmp(&right.workspace))
+        });
+        plan_repository_group(
             &inventory.daemon_data,
-            repository,
-            sessions,
-            &elsewhere,
+            &lifecycle,
+            git_root,
+            &entries,
             &mut plan,
         );
     }
     plan
 }
 
-/// Plan the managed worktrees and branches of one repository whose own
-/// workspace registers `sessions`, and other workspaces `elsewhere`.
-fn plan_repository(
+/// Plan the managed worktrees and shared branches of one Git repository
+/// (`git_root`), combining every workspace observation that points at it.
+fn plan_repository_group(
     daemon_data: &[DaemonWorkspaceData],
-    repository: &RepositoryInventory,
-    sessions: &BTreeSet<String>,
-    elsewhere: &BTreeSet<&str>,
+    lifecycle: &BTreeMap<&PathBuf, &BTreeSet<String>>,
+    git_root: &Path,
+    entries: &[&RepositoryInventory],
     plan: &mut CleanPlan,
 ) {
     let CleanPlan {
         candidates,
         withheld,
     } = plan;
-    // An empty session list is absence of evidence, not evidence of absence.
-    // It makes *every* managed worktree and branch of the workspace look
-    // unlinked at once, which is the one shape of this plan that can remove
-    // a whole workspace's work in a single run — and the states that produce
-    // it (a workspace the daemon released, a document written before its
-    // sessions were recorded) say nothing about the worktrees on disk. It
-    // still authorises removal, because a workspace whose sessions really
-    // are all gone can leak worktrees, but only as a deliberate act.
-    let unproven = sessions.is_empty();
-    let unreadable = unreadable_elsewhere(daemon_data, repository);
-    let mut worktrees = repository.worktrees.iter().collect::<Vec<_>>();
-    worktrees.sort_by(|left, right| left.path.cmp(&right.path));
-    for worktree in worktrees {
-        let Some(name) = managed_worktree_name(repository, worktree) else {
-            continue;
-        };
-        if !sessions.contains(name) {
-            candidates.push(CleanCandidate::Worktree {
-                root: repository.root.clone(),
-                workspace: repository.workspace.clone(),
-                path: worktree.path.clone(),
-                requires_force: worktree.dirty || unproven,
-            });
+    let group_start = candidates.len();
+
+    // Plan every workspace's managed worktrees first so branch evaluation sees
+    // the complete set of removable checkouts regardless of observation order.
+    for repository in entries {
+        let sessions = lifecycle[&repository.workspace];
+        // An empty session list is absence of evidence, not evidence of absence.
+        // It makes *every* managed worktree and branch of the workspace look
+        // unlinked at once, which is the one shape of this plan that can remove
+        // a whole workspace's work in a single run — and the states that produce
+        // it (a workspace the daemon released, a document written before its
+        // sessions were recorded) say nothing about the worktrees on disk. It
+        // still authorises removal, because a workspace whose sessions really
+        // are all gone can leak worktrees, but only as a deliberate act.
+        let unproven = sessions.is_empty();
+        let mut worktrees = repository.worktrees.iter().collect::<Vec<_>>();
+        worktrees.sort_by(|left, right| left.path.cmp(&right.path));
+        for worktree in worktrees {
+            let Some(name) = managed_worktree_name(repository, worktree) else {
+                continue;
+            };
+            if !sessions.contains(name) {
+                candidates.push(CleanCandidate::Worktree {
+                    root: repository.root.clone(),
+                    workspace: repository.workspace.clone(),
+                    path: worktree.path.clone(),
+                    requires_force: worktree.dirty || unproven,
+                });
+            }
         }
     }
 
-    let mut branches = repository.branches.iter().collect::<Vec<_>>();
-    branches.sort_by(|left, right| left.name.cmp(&right.name));
-    for branch in branches {
-        let Some(name) = branch.name.strip_prefix("usagi/") else {
+    let registered = registered_for_repository(lifecycle, git_root);
+    let unreadable = unreadable_for_repository(daemon_data, git_root);
+    let unproven = daemon_data.iter().any(|data| {
+        data.root_exists
+            && reaches(&data.root, git_root)
+            && data.sessions.as_ref().is_some_and(BTreeSet::is_empty)
+    });
+    let representative = entries
+        .iter()
+        .copied()
+        .find(|entry| entry.workspace == entry.root)
+        .unwrap_or(entries[0]);
+
+    let mut branches = BTreeMap::<&str, bool>::new();
+    for repository in entries {
+        for branch in &repository.branches {
+            branches
+                .entry(branch.name.as_str())
+                .and_modify(|merged| *merged &= branch.merged)
+                .or_insert(branch.merged);
+        }
+    }
+
+    for (branch_name, merged) in branches {
+        let Some(name) = branch_name.strip_prefix("usagi/") else {
             continue;
         };
-        if sessions.contains(name) || elsewhere.contains(name) {
+        if registered.contains(name) {
             continue;
         }
-        let Some(candidate) = branch_candidate(repository, branch, candidates, unproven) else {
+        let Some(candidate) = branch_candidate(
+            representative,
+            entries,
+            branch_name,
+            merged,
+            &candidates[group_start..],
+            unproven,
+        ) else {
             continue;
         };
         match unreadable {
             // Another workspace keeps its sessions' branches in this
             // repository, and nothing says which names those are. The
-            // branch may belong to one of them, so it stays.
+            // branch may belong to one of them, so it stays. Report the
+            // enclosing `git_root` here for clarity, whereas an actionable
+            // `CleanCandidate::Branch` keeps `representative.root` so its
+            // wire `CleanTarget` matches the bound workspace daemon.
             Some(workspace) => withheld.push(WithheldBranch {
-                root: repository.root.clone(),
-                name: branch.name.clone(),
+                root: git_root.to_path_buf(),
+                name: branch_name.to_owned(),
                 unreadable: workspace.root.clone(),
                 state_dir: workspace.dir.clone(),
             }),
@@ -626,64 +684,71 @@ impl ReportedOnce {
     }
 }
 
-/// The first workspace, other than the repository's own, that reaches
-/// `repository` and may register sessions nobody can enumerate.
+/// The first workspace that reaches `git_root` and may register sessions nobody
+/// can enumerate.
 ///
 /// Such a workspace may register any session name, so its presence withholds
 /// every branch of the repository rather than contributing no protection.
-fn unreadable_elsewhere<'a>(
+fn unreadable_for_repository<'a>(
     daemon_data: &'a [DaemonWorkspaceData],
-    repository: &RepositoryInventory,
+    git_root: &Path,
 ) -> Option<&'a DaemonWorkspaceData> {
     daemon_data
         .iter()
-        .filter(|data| data.registers_unknown_sessions() && data.root != repository.workspace)
-        .filter(|data| reaches(&data.root, &repository.root))
+        .filter(|data| data.registers_unknown_sessions() && reaches(&data.root, git_root))
         .min_by(|left, right| left.root.cmp(&right.root))
 }
 
-/// The sessions other workspaces register for `repository`.
+/// Every session registered by any workspace that reaches `git_root`.
 ///
-/// A repository can be shared: a mirror workspace and a workspace opened on one
-/// of the repositories it contains both keep their sessions' `usagi/<name>`
-/// branches in that repository. A branch is only an orphan when none of the
-/// workspaces that reach the repository ([`reaches`]) registers it.
-fn registered_elsewhere<'a>(
+/// A repository can be shared: a mirror workspace, a workspace opened on one of
+/// the repositories it contains, and sibling subdirectories inside an enclosing
+/// repository all keep their sessions' `usagi/<name>` branches in the same
+/// repository. A branch is only an orphan when none of those workspaces
+/// registers it.
+fn registered_for_repository<'a>(
     lifecycle: &BTreeMap<&PathBuf, &'a BTreeSet<String>>,
-    repository: &RepositoryInventory,
+    git_root: &Path,
 ) -> BTreeSet<&'a str> {
     lifecycle
         .iter()
-        .filter(|(root, _)| **root != &repository.workspace && reaches(root, &repository.root))
+        .filter(|(root, _)| reaches(root, git_root))
         .flat_map(|(_, sessions)| sessions.iter().map(String::as_str))
         .collect()
 }
 
 fn branch_candidate(
-    repository: &RepositoryInventory,
-    branch: &ObservedBranch,
-    candidates: &[CleanCandidate],
+    representative: &RepositoryInventory,
+    entries: &[&RepositoryInventory],
+    branch_name: &str,
+    merged: bool,
+    group_candidates: &[CleanCandidate],
     unproven: bool,
 ) -> Option<CleanCandidate> {
-    let mut requires_force = !branch.merged || unproven;
-    for owner in repository
-        .worktrees
-        .iter()
-        .filter(|worktree| worktree.branch.as_deref() == Some(branch.name.as_str()))
-    {
-        if !candidates.iter().any(|candidate| {
-            matches!(candidate,
-            CleanCandidate::Worktree { root, path, .. }
-            if root == &repository.root && path == &owner.path)
-        }) {
-            return None;
-        }
-        requires_force |= owner.dirty;
+    let mut requires_force = !merged || unproven;
+    for owner in entries.iter().flat_map(|entry| {
+        entry
+            .worktrees
+            .iter()
+            .filter(|worktree| worktree.branch.as_deref() == Some(branch_name))
+    }) {
+        let worktree_requires_force =
+            group_candidates
+                .iter()
+                .find_map(|candidate| match candidate {
+                    CleanCandidate::Worktree {
+                        path,
+                        requires_force,
+                        ..
+                    } if path == &owner.path => Some(*requires_force),
+                    _ => None,
+                })?;
+        requires_force |= worktree_requires_force;
     }
     Some(CleanCandidate::Branch {
-        root: repository.root.clone(),
-        workspace: repository.workspace.clone(),
-        name: branch.name.clone(),
+        root: representative.root.clone(),
+        workspace: representative.workspace.clone(),
+        name: branch_name.to_owned(),
         requires_force,
     })
 }
@@ -770,12 +835,16 @@ mod tests {
         let worktrees = "worktree /repo\nHEAD root\nbranch refs/heads/main\n\
                          \nworktree /elsewhere\nHEAD other\nbranch refs/heads/usagi/elsewhere\n\
                          \nworktree /repo/.usagi/sessions/clean\nHEAD clean\nbranch refs/heads/usagi/clean\n\
+                         \nworktree /repo/.usagi/sessions/dirty\nHEAD dirty\nbranch refs/heads/usagi/dirty\n\
+                         \nworktree /repo/.usagi/sessions/broken\nHEAD broken\nbranch refs/heads/usagi/broken\n\
                          \nworktree /repo/.usagi/sessions/detached\nHEAD detached\ndetached\n";
         let git = FakeGitRunner::new(vec![
             ok("true\n"),
             ok(worktrees),
             ok(""),
+            ok(" M changed.rs\n"),
             fail("status unavailable"),
+            ok(""),
             ok("usagi/clean\n\nusagi/detached\n"),
             ok(""),
             fail("not merged"),
@@ -786,6 +855,7 @@ mod tests {
             vec![RepositoryInventory {
                 root: "/repo".into(),
                 workspace: "/repo".into(),
+                enclosing_root: None,
                 worktrees: vec![
                     ObservedWorktree {
                         path: "/repo".into(),
@@ -801,6 +871,16 @@ mod tests {
                         path: "/repo/.usagi/sessions/clean".into(),
                         dirty: false,
                         branch: Some("usagi/clean".into()),
+                    },
+                    ObservedWorktree {
+                        path: "/repo/.usagi/sessions/dirty".into(),
+                        dirty: true,
+                        branch: Some("usagi/dirty".into()),
+                    },
+                    ObservedWorktree {
+                        path: "/repo/.usagi/sessions/broken".into(),
+                        dirty: true,
+                        branch: Some("usagi/broken".into()),
                     },
                     ObservedWorktree {
                         path: "/repo/.usagi/sessions/detached".into(),
@@ -825,6 +905,8 @@ mod tests {
             &[
                 vec!["rev-parse", "--is-inside-work-tree", "--show-cdup"],
                 vec!["worktree", "list", "--porcelain"],
+                vec!["status", "--porcelain"],
+                vec!["status", "--porcelain"],
                 vec!["status", "--porcelain"],
                 vec!["status", "--porcelain"],
                 vec![
@@ -871,6 +953,7 @@ mod tests {
             vec![RepositoryInventory {
                 root: alpha.clone(),
                 workspace: workspace.to_path_buf(),
+                enclosing_root: None,
                 worktrees: vec![
                     ObservedWorktree {
                         path: alpha,
@@ -1130,6 +1213,7 @@ mod tests {
             repositories: vec![RepositoryInventory {
                 root: "/a".into(),
                 workspace: "/a".into(),
+                enclosing_root: None,
                 worktrees: vec![ObservedWorktree {
                     path: "/a/.usagi/sessions/live".into(),
                     branch: Some("usagi/live".into()),
@@ -1196,6 +1280,7 @@ mod tests {
             repositories: vec![RepositoryInventory {
                 root: "/a".into(),
                 workspace: "/a".into(),
+                enclosing_root: None,
                 worktrees: vec![
                     ObservedWorktree {
                         path: "/a/.usagi/sessions/stale".into(),
@@ -1268,6 +1353,7 @@ mod tests {
             repositories: vec![RepositoryInventory {
                 root: "/repo".into(),
                 workspace: "/repo".into(),
+                enclosing_root: None,
                 worktrees: vec![ObservedWorktree {
                     path: "/repo/.usagi/sessions/x".into(),
                     branch: Some("usagi/x".into()),
@@ -1298,6 +1384,7 @@ mod tests {
             repositories: vec![RepositoryInventory {
                 root: "/repo".into(),
                 workspace: "/repo".into(),
+                enclosing_root: None,
                 worktrees: vec![ObservedWorktree {
                     path: "/repo/.usagi/sessions/x".into(),
                     branch: Some("feature/x".into()),
@@ -1334,6 +1421,7 @@ mod tests {
             repositories: vec![RepositoryInventory {
                 root: "/repo".into(),
                 workspace: "/repo".into(),
+                enclosing_root: None,
                 worktrees: vec![ObservedWorktree {
                     path: "/parent/.usagi/sessions/remove/submodule".into(),
                     branch: Some("usagi/remove".into()),
@@ -1395,6 +1483,7 @@ mod tests {
                 RepositoryInventory {
                     root: "/b".into(),
                     workspace: "/b".into(),
+                    enclosing_root: None,
                     worktrees: vec![ObservedWorktree {
                         path: "/b/.usagi/sessions/detached".into(),
                         branch: None,
@@ -1405,6 +1494,7 @@ mod tests {
                 RepositoryInventory {
                     root: "/a".into(),
                     workspace: "/a".into(),
+                    enclosing_root: None,
                     worktrees: Vec::new(),
                     branches: Vec::new(),
                 },
@@ -1479,6 +1569,7 @@ mod tests {
                 RepositoryInventory {
                     root: "/ws/group/beta".into(),
                     workspace: "/ws".into(),
+                    enclosing_root: None,
                     worktrees: vec![
                         worktree("/ws/.usagi/sessions/live/group/beta", "usagi/live", false),
                         worktree("/ws/.usagi/sessions/stale/group/beta", "usagi/stale", false),
@@ -1496,6 +1587,7 @@ mod tests {
                 RepositoryInventory {
                     root: "/ws/alpha".into(),
                     workspace: "/ws".into(),
+                    enclosing_root: None,
                     worktrees: Vec::new(),
                     branches: vec![branch("usagi/leaked", true), branch("usagi/live", true)],
                 },
@@ -1572,6 +1664,7 @@ mod tests {
         inventory.repositories.push(RepositoryInventory {
             root: "/ws/alpha".into(),
             workspace: "/ws/alpha".into(),
+            enclosing_root: None,
             worktrees: Vec::new(),
             branches: vec![
                 ObservedBranch {
@@ -1697,6 +1790,7 @@ mod tests {
         let repository = RepositoryInventory {
             root: "/repo".into(),
             workspace: "/repo".into(),
+            enclosing_root: None,
             worktrees: Vec::new(),
             branches: ["usagi/gone", "usagi/nested"]
                 .map(|name| ObservedBranch {
@@ -1886,5 +1980,244 @@ mod tests {
                 None
             );
         }
+    }
+
+    fn workspace_data(
+        root: &str,
+        sessions: Option<&[&str]>,
+        unreadable: bool,
+    ) -> DaemonWorkspaceData {
+        DaemonWorkspaceData {
+            root: root.into(),
+            dir: format!("/data{root}").into(),
+            root_exists: true,
+            sessions: sessions.map(set),
+            unreadable,
+        }
+    }
+
+    fn shared_alpha_repositories() -> (RepositoryInventory, RepositoryInventory) {
+        let ws_repo = RepositoryInventory {
+            root: "/ws/alpha".into(),
+            workspace: "/ws".into(),
+            enclosing_root: None,
+            worktrees: vec![ObservedWorktree {
+                path: "/ws/.usagi/sessions/stale/alpha".into(),
+                branch: Some("usagi/stale".into()),
+                dirty: false,
+            }],
+            branches: vec![
+                ObservedBranch {
+                    name: "usagi/stale".into(),
+                    merged: true,
+                },
+                ObservedBranch {
+                    name: "usagi/orphan".into(),
+                    merged: true,
+                },
+            ],
+        };
+        let alpha_repo = RepositoryInventory {
+            root: "/ws/alpha".into(),
+            workspace: "/ws/alpha".into(),
+            enclosing_root: None,
+            worktrees: vec![ObservedWorktree {
+                // `/ws/alpha` did not inspect `/ws`'s managed worktree and
+                // conservatively marked it dirty.
+                path: "/ws/.usagi/sessions/stale/alpha".into(),
+                branch: Some("usagi/stale".into()),
+                dirty: true,
+            }],
+            branches: vec![
+                ObservedBranch {
+                    name: "usagi/stale".into(),
+                    merged: true,
+                },
+                ObservedBranch {
+                    name: "usagi/orphan".into(),
+                    merged: false,
+                },
+            ],
+        };
+        (ws_repo, alpha_repo)
+    }
+
+    #[test]
+    fn shared_repository_deduplicates_branches_is_order_independent_and_propagates_unproven() {
+        let (ws_repo, alpha_repo) = shared_alpha_repositories();
+
+        // Regardless of input order, worktrees are planned first and shared
+        // branches appear once with conservative mergedness and no false dirty
+        // taint from the non-owning workspace's uninspected observation.
+        let forward = plan_with_withheld(&CleanInventory {
+            daemon_data: vec![
+                workspace_data("/ws", Some(&["live"]), false),
+                workspace_data("/ws/alpha", Some(&["own"]), false),
+            ],
+            repositories: vec![ws_repo.clone(), alpha_repo.clone()],
+            ..CleanInventory::default()
+        });
+        let reversed = plan_with_withheld(&CleanInventory {
+            daemon_data: vec![
+                workspace_data("/ws", Some(&["live"]), false),
+                workspace_data("/ws/alpha", Some(&["own"]), false),
+            ],
+            repositories: vec![alpha_repo.clone(), ws_repo.clone()],
+            ..CleanInventory::default()
+        });
+        assert_eq!(forward, reversed);
+        assert_eq!(
+            forward.candidates,
+            vec![
+                CleanCandidate::Worktree {
+                    root: "/ws/alpha".into(),
+                    workspace: "/ws".into(),
+                    path: "/ws/.usagi/sessions/stale/alpha".into(),
+                    requires_force: false,
+                },
+                CleanCandidate::Branch {
+                    root: "/ws/alpha".into(),
+                    workspace: "/ws/alpha".into(),
+                    name: "usagi/orphan".into(),
+                    requires_force: true,
+                },
+                CleanCandidate::Branch {
+                    root: "/ws/alpha".into(),
+                    workspace: "/ws/alpha".into(),
+                    name: "usagi/stale".into(),
+                    requires_force: false,
+                },
+            ]
+        );
+
+        // An empty session list on `/ws` makes shared branches require force
+        // even though `/ws/alpha` has a non-empty session list.
+        let unproven = plan_with_withheld(&CleanInventory {
+            daemon_data: vec![
+                workspace_data("/ws", Some(&[]), false),
+                workspace_data("/ws/alpha", Some(&["own"]), false),
+            ],
+            repositories: vec![ws_repo.clone(), alpha_repo.clone()],
+            ..CleanInventory::default()
+        });
+        assert!(
+            unproven
+                .candidates
+                .iter()
+                .all(CleanCandidate::requires_force)
+        );
+
+        // An unreadable workspace reaching the shared repo withholds each
+        // shared branch once, not once per observing workspace.
+        let withheld = plan_with_withheld(&CleanInventory {
+            daemon_data: vec![
+                workspace_data("/ws", Some(&["live"]), false),
+                workspace_data("/ws/alpha", Some(&["own"]), false),
+                workspace_data("/ws/alpha/sub", None, true),
+            ],
+            repositories: vec![ws_repo, alpha_repo],
+            ..CleanInventory::default()
+        });
+        assert_eq!(
+            withheld.withheld,
+            ["usagi/orphan", "usagi/stale"].map(|name| WithheldBranch {
+                root: "/ws/alpha".into(),
+                name: name.into(),
+                unreadable: "/ws/alpha/sub".into(),
+                state_dir: "/data/ws/alpha/sub".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn enclosed_sibling_workspaces_share_branch_protection_and_deduplication() {
+        let branches = vec![
+            ObservedBranch {
+                name: "usagi/front".into(),
+                merged: true,
+            },
+            ObservedBranch {
+                name: "usagi/back".into(),
+                merged: true,
+            },
+            ObservedBranch {
+                name: "usagi/stale".into(),
+                merged: true,
+            },
+        ];
+        let frontend = RepositoryInventory {
+            root: "/monorepo/frontend".into(),
+            workspace: "/monorepo/frontend".into(),
+            enclosing_root: Some("/monorepo".into()),
+            worktrees: vec![ObservedWorktree {
+                path: "/monorepo/backend/.usagi/sessions/stale".into(),
+                branch: Some("usagi/stale".into()),
+                dirty: true,
+            }],
+            branches: branches.clone(),
+        };
+        let backend = RepositoryInventory {
+            root: "/monorepo/backend".into(),
+            workspace: "/monorepo/backend".into(),
+            enclosing_root: Some("/monorepo".into()),
+            worktrees: vec![ObservedWorktree {
+                path: "/monorepo/backend/.usagi/sessions/stale".into(),
+                branch: Some("usagi/stale".into()),
+                dirty: false,
+            }],
+            branches,
+        };
+
+        // Both siblings protect each other's branches, deduplicate the orphan,
+        // and recognize backend's removable worktree across the shared group.
+        let planned = plan_with_withheld(&CleanInventory {
+            daemon_data: vec![
+                workspace_data("/monorepo/frontend", Some(&["front"]), false),
+                workspace_data("/monorepo/backend", Some(&["back"]), false),
+            ],
+            repositories: vec![frontend.clone(), backend.clone()],
+            ..CleanInventory::default()
+        });
+        assert_eq!(
+            planned.candidates,
+            vec![
+                CleanCandidate::Worktree {
+                    root: "/monorepo/backend".into(),
+                    workspace: "/monorepo/backend".into(),
+                    path: "/monorepo/backend/.usagi/sessions/stale".into(),
+                    requires_force: false,
+                },
+                CleanCandidate::Branch {
+                    root: "/monorepo/backend".into(),
+                    workspace: "/monorepo/backend".into(),
+                    name: "usagi/stale".into(),
+                    requires_force: false,
+                },
+            ]
+        );
+
+        // When one sibling's lifecycle is unreadable, branches in `/monorepo`
+        // are withheld rather than deleted.
+        let withheld = plan_with_withheld(&CleanInventory {
+            daemon_data: vec![
+                workspace_data("/monorepo/frontend", Some(&["front"]), false),
+                workspace_data("/monorepo/backend", None, true),
+            ],
+            repositories: vec![RepositoryInventory {
+                worktrees: Vec::new(),
+                ..frontend
+            }],
+            ..CleanInventory::default()
+        });
+        assert_eq!(withheld.candidates, [] as [CleanCandidate; 0]);
+        assert_eq!(
+            withheld.withheld,
+            ["usagi/back", "usagi/stale"].map(|name| WithheldBranch {
+                root: "/monorepo".into(),
+                name: name.into(),
+                unreadable: "/monorepo/backend".into(),
+                state_dir: "/data/monorepo/backend".into(),
+            })
+        );
     }
 }

@@ -52,8 +52,12 @@ pub enum PrimaryResult {
 
 impl PrimaryResult {
     pub fn from_report(result: &super::agent::StructuredResult) -> Option<Self> {
-        if let Some(path) = &result.artifact {
-            return Self::valid_artifact(path).then(|| Self::Artifact(path.clone()));
+        if let Some(path) = result
+            .artifact
+            .as_deref()
+            .filter(|path| Self::valid_artifact(path))
+        {
+            return Some(Self::Artifact(path.to_owned()));
         }
         result
             .pr
@@ -110,6 +114,9 @@ mod tests {
             PrimaryResult::from_report(&report),
             Some(PrimaryResult::PullRequest(_))
         ));
+        let max_len = "a".repeat(512);
+        let too_long = "a".repeat(513);
+        assert!(PrimaryResult::valid_artifact(&max_len));
         for path in [
             "../escape",
             "/etc/passwd",
@@ -120,9 +127,16 @@ mod tests {
             "",
             "a/./b",
             "a\nb",
+            too_long.as_str(),
         ] {
             assert!(!PrimaryResult::valid_artifact(path));
         }
+        // An invalid artifact path must not discard a valid PR on the same report.
+        report.artifact = Some("/abs/artifacts/spec.md".into());
+        assert!(matches!(
+            PrimaryResult::from_report(&report),
+            Some(PrimaryResult::PullRequest(_))
+        ));
         report.artifact = Some("docs/検証.md".into());
         assert_eq!(
             PrimaryResult::from_report(&report),

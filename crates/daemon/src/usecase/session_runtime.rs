@@ -1860,17 +1860,13 @@ impl SessionRuntime {
         // reducer to reserve it, rather than collapsing the reducer's
         // `DuplicateSessionName` into a generic rejection.
         if let Some(existing) = existing_session {
-            if existing.role_id != role_id {
-                return Err(SessionRuntimeError::RoleConflict(
-                    existing.role_id.clone(),
-                    role_id,
-                ));
-            }
-            return Ok(SessionCreateStep::Done(SessionReply {
-                operation_id: operation_id.to_string(),
-                revision: before.state_revision,
-                body: snapshot(&before, self.root_worktree_id),
-            }));
+            return resolve_existing_session_create(
+                existing,
+                role_id,
+                operation_id,
+                &before,
+                self.root_worktree_id,
+            );
         }
         let sessions_root = self.repo_root.join(STATE_DIR).join(SESSIONS_DIR);
         let path = sessions_root.join(&name);
@@ -2750,6 +2746,47 @@ fn orphan_failure_summary(
         .and_then(|session| session.failure.as_ref())
         .filter(|failure| failure.stage == FailureStage::Integrity)
         .map(|failure| failure.summary.clone())
+}
+
+fn resolve_existing_session_create(
+    existing: &usagi_core::domain::session_lifecycle::ManagedSession,
+    role_id: Option<RoleId>,
+    operation_id: OperationId,
+    before: &WorkspaceLifecycleState,
+    root_worktree_id: WorktreeId,
+) -> Result<SessionCreateStep, SessionRuntimeError> {
+    if existing.role_id != role_id {
+        return Err(SessionRuntimeError::RoleConflict(
+            existing.role_id.clone(),
+            role_id,
+        ));
+    }
+    match existing.lifecycle {
+        usagi_core::domain::session_lifecycle::SessionLifecycle::Available => {
+            Ok(SessionCreateStep::Done(SessionReply {
+                operation_id: operation_id.to_string(),
+                revision: before.state_revision,
+                body: snapshot(before, root_worktree_id),
+            }))
+        }
+        usagi_core::domain::session_lifecycle::SessionLifecycle::Failed => {
+            let message = existing.failure.as_ref().map_or_else(
+                || {
+                    format!(
+                        "session \"{}\" is in a failed state; remove or recover it first",
+                        existing.name
+                    )
+                },
+                |failure| failure.summary.clone(),
+            );
+            Err(SessionRuntimeError::DurableFailure(message))
+        }
+        usagi_core::domain::session_lifecycle::SessionLifecycle::Creating
+        | usagi_core::domain::session_lifecycle::SessionLifecycle::Initializing
+        | usagi_core::domain::session_lifecycle::SessionLifecycle::Deleting => {
+            Err(SessionRuntimeError::ScopeUnavailable)
+        }
+    }
 }
 
 fn valid_orphan_branch(branch: &str) -> bool {

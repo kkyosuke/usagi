@@ -502,6 +502,8 @@ impl AgentRuntime {
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id));
         self.reported_phases
             .retain(|runtime, _| !runtime_ids.contains(runtime));
+        self.last_activity_ms
+            .retain(|runtime, _| !runtime_ids.contains(runtime));
     }
 
     #[must_use]
@@ -1262,6 +1264,15 @@ impl AgentRuntime {
         self.sleep_runtime_ids(&runtime_ids)
     }
 
+    pub(super) fn clear_runtime_tracking(&mut self, runtime_ids: &BTreeSet<String>) {
+        self.mcp_callers
+            .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()));
+        self.reported_phases
+            .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
+        self.last_activity_ms
+            .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
+    }
+
     fn sleep_runtime_ids(
         &mut self,
         runtime_ids: &BTreeSet<String>,
@@ -1270,10 +1281,7 @@ impl AgentRuntime {
             .coordinator
             .sleep_agents(runtime_ids, &mut *self.store, &mut *self.pty)
             .map_err(map_runtime_error)?;
-        self.mcp_callers
-            .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()));
-        self.reported_phases
-            .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
+        self.clear_runtime_tracking(runtime_ids);
         Ok(slept)
     }
 
@@ -1565,10 +1573,7 @@ impl AgentRuntime {
             .coordinator
             .interrupt_agents(&runtime_ids, &mut *self.store, &mut *self.pty)
             .map_err(map_runtime_error)?;
-        self.mcp_callers
-            .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()));
-        self.reported_phases
-            .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
+        self.clear_runtime_tracking(&runtime_ids);
         Ok((result, diagnosis))
     }
 
@@ -1973,6 +1978,7 @@ impl AgentRuntime {
         self.mcp_callers
             .retain(|_, caller| caller.runtime.agent_runtime_id != runtime.agent_runtime_id);
         self.reported_phases.remove(&runtime.agent_runtime_id);
+        self.last_activity_ms.remove(&runtime.agent_runtime_id);
         self.prune_operations(Utc::now());
         Ok(())
     }
