@@ -166,11 +166,8 @@ impl Snippets {
                 self.cursor = self.cursor.saturating_add(10).min(last);
             }
             _ => {
-                let before = self.input.value().to_owned();
-                super::search_input::edit(&mut self.input, key, QUERY_LIMIT);
-                if self.input.value() != before {
+                if super::search_input::edit(&mut self.input, key, QUERY_LIMIT) {
                     self.cursor = 0;
-                    self.clamp_cursor();
                 }
             }
         }
@@ -355,7 +352,7 @@ pub(super) fn render(
     width: usize,
     base: &[String],
 ) -> Vec<String> {
-    let inner = width.saturating_sub(10).clamp(24, 96);
+    let inner = modal::modal_inner_width(width, 96);
     let mut lines = vec![format!(
         "Workspace: {}",
         sanitize_presentation_line(&deck.active_path().display().to_string())
@@ -412,7 +409,11 @@ pub(super) fn render(
 }
 
 fn render_list(snippets: &Snippets, lines: &mut Vec<String>, height: usize) {
-    lines.push(format!("Filter: {}", snippets.input.value()));
+    lines.push(modal::filter_line(
+        snippets.input.value(),
+        snippets.input.cursor(),
+        snippets.input.selection(),
+    ));
     lines.push(sanitize_presentation_line(&snippets.status));
     if let Some(feedback) = &snippets.feedback {
         lines.push(sanitize_presentation_line(feedback));

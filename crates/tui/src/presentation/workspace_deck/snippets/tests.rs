@@ -86,10 +86,15 @@ fn snippets_load_filter_navigate_insert_and_fence_stale_responses() {
     assert_eq!(snippets(&deck).cursor, 1);
     deck.handle_overlay_key(&Key::PageUp);
     assert_eq!(snippets(&deck).cursor, 0);
+    assert_eq!(deck.clone(), deck);
+    assert!(format!("{deck:?}").contains("Snippets"));
+    let intent = deck.handle_overlay_key(&Key::Enter);
     assert_eq!(
-        deck.handle_overlay_key(&Key::Enter),
+        intent,
         OverlayIntent::InsertSnippet("Review the diff.\nList risks first.".into())
     );
+    assert_eq!(intent.clone(), intent);
+    assert!(format!("{intent:?}").contains("InsertSnippet"));
 
     // Filter matches id/title/body and clears cleanly.
     deck.handle_overlay_key(&Key::Paste("cargo".into()));
@@ -154,10 +159,11 @@ fn snippets_create_validates_switches_scope_and_saves() {
     assert!(deck.take_snippets_request().is_none());
 
     // Validation errors for invalid ID, empty title, empty body.
-    deck.handle_overlay_key(&Key::Management {
+    let save_key = Key::Management {
         action: AppKey::SaveRoles,
         passthrough: vec![0x13],
-    });
+    };
+    deck.handle_overlay_key(&save_key);
     assert!(
         render_overlay(&deck, 32, 110, &[])
             .join("\n")
@@ -166,8 +172,20 @@ fn snippets_create_validates_switches_scope_and_saves() {
 
     // Tab through Id -> Title -> Body -> Save -> Scope and toggle Scope to global.
     deck.handle_overlay_key(&Key::Paste("ship-pr".into()));
+    deck.handle_overlay_key(&save_key);
+    assert!(
+        render_overlay(&deck, 32, 110, &[])
+            .join("\n")
+            .contains("snippet title is required")
+    );
     deck.handle_overlay_key(&Key::Enter); // Id -> Title
     deck.handle_overlay_key(&Key::Paste("Ship PR".into()));
+    deck.handle_overlay_key(&save_key);
+    assert!(
+        render_overlay(&deck, 32, 110, &[])
+            .join("\n")
+            .contains("snippet body is required")
+    );
     deck.handle_overlay_key(&Key::Enter); // Title -> Body
     deck.handle_overlay_key(&Key::Paste("Check CI and merge.".into()));
     deck.handle_overlay_key(&Key::Tab); // Body -> Save

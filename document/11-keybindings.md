@@ -218,6 +218,7 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Prompt Snippets | 文字入力 / 貼り付け、`↑↓` / `PgUp` / `PgDn` | スニペット絞り込み、選択 |
 | Prompt Snippets | `Enter`、`Ctrl-N`、`e`（空フィルタ時）、`Ctrl-X`、`Esc` | live terminal へ挿入、新規作成、編集、削除確認、閉じる |
 | Prompt Snippets 編集 | `Tab`、`←→` / `Space`、`Ctrl-S`、`Esc` | 項目移動、scope 切替（新規時）、保存、キャンセル |
+| Prompt Snippets 削除確認 | `y` / `Enter`、`n` / `Esc` | 削除実行、キャンセル |
 | ターミナル出力検索 | 文字入力 / 貼り付け・編集キー | 検索文字列を編集（大文字小文字を区別する文字列検索） |
 | ターミナル出力検索 | `↑` / `↓` / `PgUp` / `PgDn` | 一致の選択 |
 | ターミナル出力検索 | `Enter` / `Tab` / `Esc` | 一致位置を開く / 再検索 / 閉じる |

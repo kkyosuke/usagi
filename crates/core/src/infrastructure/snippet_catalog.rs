@@ -136,24 +136,53 @@ fn ensure_not_symlink(path: &Path) -> Result<(), SnippetCatalogError> {
     Ok(())
 }
 
+enum ReadBounded {
+    NotRegularFile,
+    TooLarge,
+    Bytes(Vec<u8>),
+}
+
+#[cfg(unix)]
+const READ_OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+
+fn read_regular_file_bounded(path: &Path) -> std::io::Result<ReadBounded> {
+    use std::io::Read as _;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(READ_OPEN_FLAGS);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(ReadBounded::NotRegularFile);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CATALOG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CATALOG_BYTES {
+        return Ok(ReadBounded::TooLarge);
+    }
+    Ok(ReadBounded::Bytes(bytes))
+}
+
 fn read_optional(path: &Path) -> Result<Option<SnippetCatalogFile>, SnippetCatalogError> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(SnippetCatalogError::Symlink(path.to_owned()));
-        }
-        if !meta.is_file() {
+    let bytes = match read_regular_file_bounded(path) {
+        Ok(ReadBounded::Bytes(bytes)) => bytes,
+        Ok(ReadBounded::NotRegularFile) => {
             return Err(SnippetCatalogError::Io {
                 path: path.to_owned(),
                 source: std::io::Error::other("snippet catalog must be a regular file"),
             });
         }
-        if meta.len() > MAX_CATALOG_BYTES {
+        Ok(ReadBounded::TooLarge) => {
             return Err(SnippetCatalogError::TooLarge(path.to_owned()));
         }
-    }
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(SnippetCatalogError::Symlink(path.to_owned()));
+        }
         Err(source) => {
             return Err(SnippetCatalogError::Io {
                 path: path.to_owned(),
@@ -214,6 +243,9 @@ fn render_catalog_toml(catalog: &SnippetCatalogFile) -> String {
 fn write_catalog(path: &Path, catalog: &SnippetCatalogFile) -> Result<(), SnippetCatalogError> {
     ensure_not_symlink(path)?;
     let serialized = render_catalog_toml(catalog);
+    if serialized.len() as u64 > MAX_CATALOG_BYTES {
+        return Err(SnippetCatalogError::TooLarge(path.to_owned()));
+    }
     write_text_atomic(path, &serialized).map_err(|error| SnippetCatalogError::Io {
         path: path.to_owned(),
         source: std::io::Error::other(error),
@@ -620,6 +652,16 @@ mod tests {
             fs::read_to_string(outside_dir.path().join("snippets.toml")).expect("still intact");
         assert!(outside_after.contains("keep"));
         assert!(!outside_after.contains("escape"));
+
+        // Named pipe (FIFO) at catalog path must not block and must be refused as non-regular.
+        let fifo_home = tempdir().expect("fifo home");
+        let fifo_path = global_catalog_path(fifo_home.path());
+        let c_path =
+            std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).expect("cstr path");
+        // SAFETY: `c_path` is a valid NUL-terminated path and `mkfifo` only reads it.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let fifo_err = load_effective(fifo_home.path(), workspace.path()).expect_err("fifo read");
+        assert!(fifo_err.to_string().contains("regular file"), "{fifo_err}");
     }
 
     #[test]
@@ -649,10 +691,73 @@ mod tests {
             write_catalog(&dir_catalog, &SnippetCatalogFile::default()).expect_err("dir write");
         assert!(write_err.to_string().contains("could not access"));
 
-        // Make `.usagi` a regular file so fs::read hits ENOTDIR.
+        // Make `.usagi` a regular file so open hits ENOTDIR.
         let file_usagi = tempdir().expect("file usagi");
         fs::write(file_usagi.path().join(".usagi"), "not a dir").expect("write .usagi file");
         let enotdir = load_effective(dir.path(), file_usagi.path()).expect_err("enotdir");
         assert!(enotdir.to_string().contains("could not access"));
+        assert!(format!("{enotdir:?}").contains("Io"));
+    }
+
+    #[test]
+    fn write_catalog_enforces_exact_one_mib_limit_and_round_trips_toml_escapes() {
+        let home = tempdir().expect("home");
+        let workspace = tempdir().expect("workspace");
+
+        // Special characters (quotes, backslashes, triple quotes, newlines, tabs, Unicode) round-trip cleanly.
+        let tricky = def(
+            "Quote \"and\" \\slash\\ 日本語",
+            "line1 \"\"\"triple\"\"\"\n\t\\backslash\\ and 日本語",
+        );
+        save_snippet(
+            home.path(),
+            workspace.path(),
+            SnippetScope::Workspace,
+            &id("tricky"),
+            &tricky,
+            false,
+        )
+        .expect("save tricky");
+        let loaded = load_effective(home.path(), workspace.path()).expect("load tricky");
+        assert_eq!(loaded.snippets.len(), 1);
+        assert_eq!(loaded.snippets[0].title, tricky.title);
+        assert_eq!(loaded.snippets[0].body, tricky.body);
+
+        // Exact 1 MiB serialized catalog succeeds; 1 MiB + 1 byte is rejected before overwriting.
+        let limit = usize::try_from(MAX_CATALOG_BYTES).unwrap();
+        let mut catalog = SnippetCatalogFile::default();
+        for idx in 0..16 {
+            catalog.snippets.insert(
+                id(&format!("chunk-{idx:02}")),
+                def("Chunk", &"x".repeat(65_000)),
+            );
+        }
+        let filler_id = id("filler");
+        catalog.snippets.insert(filler_id.clone(), def("F", "a"));
+        let base_len = render_catalog_toml(&catalog).len();
+        assert!(base_len < limit, "base_len={base_len}");
+        let exact_body_len = 1 + (limit - base_len);
+        catalog
+            .snippets
+            .insert(filler_id.clone(), def("F", &"a".repeat(exact_body_len)));
+        assert_eq!(render_catalog_toml(&catalog).len(), limit);
+
+        let target = global_catalog_path(home.path());
+        write_catalog(&target, &catalog).expect("exact 1 MiB write succeeds");
+        assert_eq!(
+            fs::metadata(&target).expect("stat").len(),
+            MAX_CATALOG_BYTES
+        );
+
+        catalog
+            .snippets
+            .insert(filler_id, def("F", &"a".repeat(exact_body_len + 1)));
+        assert_eq!(render_catalog_toml(&catalog).len(), limit + 1);
+        let too_large = write_catalog(&target, &catalog).expect_err("1 MiB + 1 write fails");
+        assert!(matches!(too_large, SnippetCatalogError::TooLarge(_)));
+        assert!(too_large.to_string().contains("exceeds 1 MiB"));
+        // Existing catalog on disk remains intact and readable after refused oversized save.
+        let still_ok = load_effective(home.path(), workspace.path()).expect("catalog still valid");
+        assert_eq!(still_ok.snippets.len(), 18);
     }
 }

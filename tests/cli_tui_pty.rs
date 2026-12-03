@@ -3871,12 +3871,17 @@ fn real_pty_prompt_snippets_create_insert_into_terminal_and_delete() {
     git(&workspace, &["commit", "-m", "initial"]);
 
     let home = short_home();
+    let fixture = tempfile::tempdir().unwrap();
+    let shell = fixture.path().join("fixture-shell");
+    let spawn_count = fixture.path().join("shell-spawn-count");
+    write_terminal_fixture(&shell, &spawn_count);
     let registered = home
         .command_at(
             Channel::Local,
             &workspace,
             &["open".as_ref(), workspace.as_os_str()],
         )
+        .env("SHELL", &shell)
         .output()
         .expect("workspace registers before TUI opens");
     assert!(registered.status.success());
@@ -3893,12 +3898,18 @@ fn real_pty_prompt_snippets_create_insert_into_terminal_and_delete() {
     open_registered_workspace(&mut master, &captured, baseline);
     wait_for_screen_since(&captured, baseline, "alpha");
 
-    // Enter Closeup and open a live shell terminal so Enter in Snippets pastes into it.
+    // Enter Closeup and open a live shell terminal, then prove the shell is reading stdin.
     send(&mut master, b"\r");
     wait_for_screen_since(&captured, baseline, "t: terminal");
     send(&mut master, b"t");
-    wait_for_screen_absent_since(&captured, baseline, "t: terminal");
-    thread::sleep(Duration::from_millis(300));
+    wait_for_screen_since(&captured, baseline, "generic-ready-unique:");
+    send_line_until_delivered(
+        &mut master,
+        &captured,
+        baseline,
+        "snippet-ready-probe",
+        "generic-input:snippet-ready-probe",
+    );
 
     // Open Prompt Snippets with Ctrl-O e, create a workspace snippet, and verify snippets.toml.
     send(&mut master, b"\x0fe");
@@ -3907,26 +3918,25 @@ fn real_pty_prompt_snippets_create_insert_into_terminal_and_delete() {
 
     send(&mut master, b"\x0e");
     wait_for_screen_since(&captured, baseline, "New Snippet");
-    send(
-        &mut master,
-        b"greet-hello\tGreet\techo SNIPPET_MARKER_77\x13",
-    );
+    send(&mut master, b"greet-hello\tGreet\tSNIPPET_BODY_77\x13");
     wait_for_screen_since(&captured, baseline, "Saved snippet 'greet-hello'");
     wait_for_screen_since(&captured, baseline, "greet-hello · Greet [workspace]");
 
     let snippets_toml = fs::read_to_string(workspace.join(".usagi/snippets.toml")).unwrap();
     assert!(snippets_toml.contains("greet-hello"), "{snippets_toml}");
-    assert!(
-        snippets_toml.contains("echo SNIPPET_MARKER_77"),
-        "{snippets_toml}"
-    );
+    assert!(snippets_toml.contains("SNIPPET_BODY_77"), "{snippets_toml}");
 
-    // Press Enter to paste into the focused shell terminal, then press Enter to execute.
+    // Press Enter to paste into the focused shell terminal, wait for paste echo, then submit and observe fixture stdout.
     send(&mut master, b"\r");
     wait_for_screen_absent_since(&captured, baseline, "Prompt Snippets");
-    thread::sleep(Duration::from_millis(200));
-    send(&mut master, b"\r");
-    wait_for_screen_since(&captured, baseline, "SNIPPET_MARKER_77");
+    wait_for_screen_since(&captured, baseline, "SNIPPET_BODY_77");
+    send_line_until_delivered(
+        &mut master,
+        &captured,
+        baseline,
+        "",
+        "generic-input:SNIPPET_BODY_77",
+    );
 
     // Reopen Prompt Snippets and delete the created snippet via Ctrl-X + y.
     send(&mut master, b"\x0fe");

@@ -1494,6 +1494,16 @@ fn project_backend_session_roots(snapshot: &WorkspaceSnapshot) -> Vec<(SessionId
         .collect()
 }
 
+fn prompt_snippets_for_data_dir(
+    data_home: Option<PathBuf>,
+    root: &Path,
+) -> Box<dyn usagi_tui::usecase::application::snippets::PromptSnippetPort> {
+    match data_home {
+        Some(data_home) => Box::new(super::snippets::FsPromptSnippets::new(&data_home, root)),
+        None => Box::new(usagi_tui::usecase::application::snippets::UnavailablePromptSnippets),
+    }
+}
+
 impl ControllerBackendFactory for ProductionBackendFactory {
     fn unified_search(
         &self,
@@ -1515,12 +1525,7 @@ impl ControllerBackendFactory for ProductionBackendFactory {
         &self,
         root: &Path,
     ) -> Box<dyn usagi_tui::usecase::application::snippets::PromptSnippetPort> {
-        match usagi_core::infrastructure::paths::data_dir() {
-            Ok(data_home) => Box::new(super::snippets::FsPromptSnippets::new(&data_home, root)),
-            Err(_) => {
-                Box::new(usagi_tui::usecase::application::snippets::UnavailablePromptSnippets)
-            }
-        }
+        prompt_snippets_for_data_dir(usagi_core::infrastructure::paths::data_dir().ok(), root)
     }
 
     fn client_build(&self) -> Option<usagi_core::infrastructure::ipc::BuildIdentity> {
@@ -5944,6 +5949,29 @@ mod tests {
         assert_eq!(
             port.search("", std::sync::Arc::default()).documents,
             [] as [usagi_tui::usecase::application::knowledge_search::Document; 0]
+        );
+    }
+
+    #[test]
+    fn prompt_snippets_factory_builds_fs_and_unavailable_ports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let factory = ProductionBackendFactory::default();
+        let mut from_factory = factory.prompt_snippets(tmp.path());
+        assert!(from_factory.load().is_ok());
+
+        let mut fs_port =
+            super::prompt_snippets_for_data_dir(Some(tmp.path().to_path_buf()), tmp.path());
+        assert_eq!(
+            fs_port.load().expect("empty snippet catalog").snippets,
+            Vec::new()
+        );
+
+        let mut unavailable = super::prompt_snippets_for_data_dir(None, tmp.path());
+        assert!(
+            unavailable
+                .load()
+                .expect_err("none data_dir returns unavailable port")
+                .contains("unavailable")
         );
     }
 

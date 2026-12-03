@@ -577,5 +577,6 @@ mod tests {
                 },
             ]
         );
+        assert!(format!("{:?}", targets[1]).contains("gpt-5.4"));
     }
 }

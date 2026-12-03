@@ -5,6 +5,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::presentation_text::{presentation_character_is_safe, presentation_text_is_safe};
+
 /// Maximum UTF-8 byte length of a snippet identifier.
 pub const MAX_SNIPPET_ID_BYTES: usize = 64;
 /// Maximum Unicode scalar count of a snippet title.
@@ -78,8 +80,7 @@ impl fmt::Display for InvalidSnippetId {
 impl std::error::Error for InvalidSnippetId {}
 
 /// Storage layer where a prompt snippet lives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnippetScope {
     Global,
     Workspace,
@@ -126,7 +127,7 @@ impl SnippetDefinition {
         if title.chars().count() > MAX_SNIPPET_TITLE_CHARS {
             return Err("snippet title exceeds 128 characters");
         }
-        if title.chars().any(char::is_control) {
+        if !presentation_text_is_safe(title) {
             return Err("snippet title must not contain control characters");
         }
         if self.body.trim().is_empty() {
@@ -135,8 +136,12 @@ impl SnippetDefinition {
         if self.body.len() > MAX_SNIPPET_BODY_BYTES {
             return Err("snippet body exceeds 64 KiB");
         }
-        if self.body.contains('\0') {
-            return Err("snippet body must not contain NUL bytes");
+        if !self
+            .body
+            .chars()
+            .all(|ch| matches!(ch, '\n' | '\r' | '\t') || presentation_character_is_safe(ch))
+        {
+            return Err("snippet body must not contain unsafe control characters");
         }
         Ok(())
     }
@@ -191,6 +196,7 @@ mod tests {
             let err = SnippetId::new(bad).expect_err(bad);
             assert_eq!(err, InvalidSnippetId);
             assert!(err.to_string().contains("kebab-case"));
+            assert!(format!("{err:?}").contains("InvalidSnippetId"));
         }
 
         let parsed: Wrap = toml::from_str("id = \"review\"\n").expect("toml id");
@@ -209,8 +215,8 @@ mod tests {
     #[test]
     fn snippet_definition_enforces_title_and_body_bounds() {
         let valid = SnippetDefinition {
-            title: "Code review".into(),
-            body: "Review the diff carefully.\nList risks first.".into(),
+            title: "Code review 日本語".into(),
+            body: "Review the diff carefully.\r\n\tList risks first.".into(),
         };
         assert_eq!(valid.validate(), Ok(()));
         assert_eq!(valid.clone(), valid);
@@ -239,13 +245,6 @@ mod tests {
             ),
             (
                 SnippetDefinition {
-                    title: "bad\ntitle".into(),
-                    body: "ok".into(),
-                },
-                "snippet title must not contain control characters",
-            ),
-            (
-                SnippetDefinition {
                     title: "ok".into(),
                     body: " \n\t ".into(),
                 },
@@ -257,13 +256,6 @@ mod tests {
                     body: "x".repeat(MAX_SNIPPET_BODY_BYTES + 1),
                 },
                 "snippet body exceeds 64 KiB",
-            ),
-            (
-                SnippetDefinition {
-                    title: "ok".into(),
-                    body: "bad\0body".into(),
-                },
-                "snippet body must not contain NUL bytes",
             ),
         ] {
             assert_eq!(case.validate(), Err(expected));
@@ -281,5 +273,62 @@ mod tests {
         assert_eq!(catalog.clone(), catalog);
         assert!(format!("{catalog:?}").contains("EffectiveSnippet"));
         assert_eq!(EffectiveSnippetCatalog::default().snippets, Vec::new());
+    }
+
+    #[test]
+    fn snippet_definition_rejects_unsafe_control_and_bidi_characters() {
+        for (case, expected) in [
+            (
+                SnippetDefinition {
+                    title: "bad\ntitle".into(),
+                    body: "ok".into(),
+                },
+                "snippet title must not contain control characters",
+            ),
+            (
+                SnippetDefinition {
+                    title: "spoof\u{202e}title".into(),
+                    body: "ok".into(),
+                },
+                "snippet title must not contain control characters",
+            ),
+            (
+                SnippetDefinition {
+                    title: "ok".into(),
+                    body: "bad\0body".into(),
+                },
+                "snippet body must not contain unsafe control characters",
+            ),
+            (
+                SnippetDefinition {
+                    title: "ok".into(),
+                    body: "esc\x1b[31mbody".into(),
+                },
+                "snippet body must not contain unsafe control characters",
+            ),
+            (
+                SnippetDefinition {
+                    title: "ok".into(),
+                    body: "ctrl\x03c".into(),
+                },
+                "snippet body must not contain unsafe control characters",
+            ),
+            (
+                SnippetDefinition {
+                    title: "ok".into(),
+                    body: "csi\u{9b}2J".into(),
+                },
+                "snippet body must not contain unsafe control characters",
+            ),
+            (
+                SnippetDefinition {
+                    title: "ok".into(),
+                    body: "bidi\u{202e}text".into(),
+                },
+                "snippet body must not contain unsafe control characters",
+            ),
+        ] {
+            assert_eq!(case.validate(), Err(expected));
+        }
     }
 }

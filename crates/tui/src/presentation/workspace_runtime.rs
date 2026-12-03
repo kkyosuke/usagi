@@ -2906,6 +2906,42 @@ mod tests {
     }
 
     #[test]
+    fn configured_agent_models_reproject_an_open_closeup_modal() {
+        let workspace = WorkspaceId::new();
+        let session = SessionId::new();
+        let mut runtime = closeup_on(workspace, session);
+        runtime.set_agent_models(AvailableModels::new([DefaultModel::Agy]), DefaultModel::Agy);
+
+        let configured = crate::usecase::agent_command::ConfiguredAgentModels::new([(
+            DefaultModel::Agy,
+            vec![
+                usagi_core::domain::agent::ModelSelector::new("gemini-2.5-pro")
+                    .expect("valid model selector"),
+            ],
+        )]);
+        runtime.set_configured_agent_models(configured);
+
+        let _ = runtime.handle_key(Key::Right);
+        let _ = runtime.handle_key(Key::Down);
+        assert_eq!(
+            runtime.closeup_modal().unwrap().submission(),
+            "agent -m agy:gemini-2.5-pro"
+        );
+        let effects = runtime.handle_key(Key::Enter);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::LaunchAgent {
+                    profile: Some(profile),
+                    model: Some(model),
+                    ..
+                } if profile.as_str() == "agy" && model.as_str() == "gemini-2.5-pro"
+            )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn closeup_modal_opens_a_terminal_and_closes_a_session() {
         let workspace = WorkspaceId::new();
         let session = SessionId::new();

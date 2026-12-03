@@ -347,9 +347,9 @@ Current session は対象 project / session を絞ってから上限を適用す
 統合表示する Prompt Snippets モーダルを開く。同じ ID のスニペットは workspace 定義がグローバル定義を上書きする
 （一覧に `workspace · overrides global` と表示）。
 
-カタログ形式は `version = 1` の TOML（未知フィールド拒否、最大 1 MiB、symlink 拒否）で、`[snippets.<id>]` に
-`title`（最大 128 文字、制御文字禁止）と `body`（最大 64 KiB、NUL 禁止）を持つ。`<id>` は小文字 ASCII kebab-case（1–64 バイト）。
-保存と削除はディレクトリ単位の advisory lock（`StoreLock`）と atomic write で保護する。
+カタログ形式は `version = 1` の TOML（未知フィールド拒否、最大 1 MiB、symlink・非通常ファイル拒否）で、`[snippets.<id>]` に
+`title`（最大 128 文字、制御文字・双方向制御文字禁止）と `body`（最大 64 KiB、改行・タブ以外の制御文字および双方向制御文字禁止）を持つ。`<id>` は小文字 ASCII kebab-case（1–64 バイト）。
+保存と削除はディレクトリ単位の advisory lock（`StoreLock`）と 1 MiB 上限検査付きの atomic write で保護する。
 
 一覧では ID・タイトル・本文の大文字小文字を区別しない部分一致フィルタと下部プレビューを提供し、確定したスニペット本文は
 フォーカス中の live Agent / terminal へ bracketed paste モードに追従して送信する。新規作成・元の scope での編集・削除確認

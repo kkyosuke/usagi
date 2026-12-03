@@ -4890,11 +4890,7 @@ fn manual_launch_forwards_allowed_model_and_rejects_unlisted_model() {
     assert_agent_identity(&body, &op, &allowed_intent);
     wait_for_spawns(&count, 1);
 
-    let recorded = fs::read_to_string(&argv_path).expect("argv recorded");
-    let spawned_args = recorded
-        .split('\0')
-        .filter(|arg| !arg.is_empty())
-        .collect::<Vec<_>>();
+    let spawned_args = nul_arguments(&argv_path);
     assert!(
         spawned_args
             .windows(2)
