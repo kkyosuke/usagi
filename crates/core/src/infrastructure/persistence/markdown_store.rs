@@ -349,11 +349,21 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     /// Metadata summaries for every entry. The index is used only when it is
     /// parseable and fresh relative to the markdown files.
     pub(crate) fn summaries(&self) -> Result<Vec<E::Summary>> {
+        self.summaries_with_lock_hook(None)
+    }
+
+    pub(crate) fn summaries_with_lock_hook(
+        &self,
+        before_lock: Option<&mut dyn FnMut()>,
+    ) -> Result<Vec<E::Summary>> {
         if let Some(index) = self.load_fresh_index()? {
             return Ok(index.summaries);
         }
         if !self.dir.exists() {
             return self.source_summaries();
+        }
+        if let Some(hook) = before_lock {
+            hook();
         }
         let _lock = self.lock()?;
         if let Some(index) = self.load_fresh_index()? {

@@ -209,8 +209,9 @@ impl ShardArchive for ShardArchiveFiles {
         let lock_name = format!("{name}.lock");
         let lock = lock_private_node(&self.shards, &lock_name)?;
         remove_if_present(&self.shards.join(format!("{name}.json")))?;
+        let removed_lock = remove_if_present(&self.shards.join(&lock_name));
         drop(lock);
-        remove_if_present(&self.shards.join(&lock_name))
+        removed_lock
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
@@ -225,15 +226,9 @@ impl ShardArchive for ShardArchiveFiles {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
     fn seal_legacy(&self, marker: &str) -> io::Result<()> {
         let _lock = lock_private_node(&self.daemon, MIGRATION_LOCK)?;
-        // The marker is durable before the stores are retired: a crash between
-        // the two leaves a marker plus readable legacy bytes, which the next pass
-        // adopts again idempotently.
-        write_private_file(
-            &self.daemon,
-            MIGRATION_FILE,
-            MIGRATION_TEMP_PREFIX,
-            marker.as_bytes(),
-        )?;
+        // Validate every legacy store entry before writing the migration marker
+        // or renaming any file so a symlink never leaves partial migration state.
+        let mut present = Vec::new();
         for name in LEGACY_STORES {
             let legacy = self.daemon.join(name);
             match std::fs::symlink_metadata(&legacy) {
@@ -243,15 +238,25 @@ impl ShardArchive for ShardArchiveFiles {
                         format!("refusing to migrate symlink {}", legacy.display()),
                     ));
                 }
-                Ok(_) => {
-                    std::fs::rename(
-                        &legacy,
-                        self.daemon.join(format!("{name}{MIGRATED_SUFFIX}")),
-                    )?;
-                }
+                Ok(_) => present.push((name, legacy)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
+        }
+        // The marker is durable before the stores are retired: a crash between
+        // the two leaves a marker plus readable legacy bytes, which the next pass
+        // adopts again idempotently.
+        write_private_file(
+            &self.daemon,
+            MIGRATION_FILE,
+            MIGRATION_TEMP_PREFIX,
+            marker.as_bytes(),
+        )?;
+        for (name, legacy) in present {
+            std::fs::rename(
+                &legacy,
+                self.daemon.join(format!("{name}{MIGRATED_SUFFIX}")),
+            )?;
         }
         if let Ok(dir) = std::fs::File::open(&self.daemon) {
             let _ = dir.sync_all();
@@ -276,6 +281,17 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 /// start, so migration reads the bytes plainly and hardens what it writes instead.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
 fn read_legacy(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to read symlink {}", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
     match std::fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

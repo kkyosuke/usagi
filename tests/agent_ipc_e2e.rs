@@ -3470,7 +3470,7 @@ fn managed_update_preserves_multiple_workspace_connections_when_a_terminal_is_li
     let home = short_dir("usagi-");
     let bin = home.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_usagi"), bin.join("usagi")).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_usagi"), bin.join("usagi")).unwrap();
     let shell = bin.join("fixture-shell");
     let shell_spawns = home.path().join("shell-spawn-count");
     write_shell(&shell, &shell_spawns);

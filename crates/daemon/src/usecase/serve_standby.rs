@@ -180,7 +180,11 @@ pub fn serve_standby(
     if endpoint.is_promoted() {
         let retired = endpoint.retire();
         let released = authority.release();
-        let finished = endpoint.finish_promoted();
+        let finished = if retired.is_ok() && released.is_ok() {
+            endpoint.finish_promoted()
+        } else {
+            Ok(())
+        };
         retired.and(released).and(finished)?;
     } else {
         let released = authority.release();
@@ -193,9 +197,11 @@ pub fn serve_standby(
 /// Best-effort stand-down that preserves a primary error.
 fn stand_down(endpoint: &dyn StandbyEndpoint, authority: &dyn StandbyAuthority) {
     if endpoint.is_promoted() {
-        let _ = endpoint.retire();
-        let _ = authority.release();
-        let _ = endpoint.finish_promoted();
+        let retired = endpoint.retire();
+        let released = authority.release();
+        if retired.is_ok() && released.is_ok() {
+            let _ = endpoint.finish_promoted();
+        }
     } else {
         let _ = authority.release();
         let _ = endpoint.retire();

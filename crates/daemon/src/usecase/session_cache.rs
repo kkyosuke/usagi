@@ -407,7 +407,7 @@ mod tests {
         impl CacheTreeIo for CycleTree {
             fn node(&self, path: &Path) -> io::Result<CacheNode> {
                 match path.to_str() {
-                    Some("root" | "root/loop") => Ok(CacheNode {
+                    Some("root" | "root/loop" | "root/sub/loop") => Ok(CacheNode {
                         directory: true,
                         symlink: false,
                         usage: CacheUsage {
@@ -425,18 +425,51 @@ mod tests {
                             identity: (1, 2),
                         },
                     }),
+                    Some("root/sub") => Ok(CacheNode {
+                        directory: true,
+                        symlink: false,
+                        usage: CacheUsage {
+                            bytes: 8,
+                            modified: 150,
+                            identity: (1, 3),
+                        },
+                    }),
+                    Some("root/sub/nested") => Ok(CacheNode {
+                        directory: false,
+                        symlink: false,
+                        usage: CacheUsage {
+                            bytes: 12,
+                            modified: 250,
+                            identity: (1, 4),
+                        },
+                    }),
                     _ => Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
                 }
             }
             fn children(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-                assert_eq!(path, Path::new("root"), "cyclic directory must not recurse");
-                Ok(vec![PathBuf::from("root/loop"), PathBuf::from("root/file")])
+                if path == Path::new("root") {
+                    Ok(vec![
+                        PathBuf::from("root/loop"),
+                        PathBuf::from("root/file"),
+                        PathBuf::from("root/sub"),
+                    ])
+                } else {
+                    assert_eq!(
+                        path,
+                        Path::new("root/sub"),
+                        "cyclic directory must not recurse"
+                    );
+                    Ok(vec![
+                        PathBuf::from("root/sub/loop"),
+                        PathBuf::from("root/sub/nested"),
+                    ])
+                }
             }
         }
 
         let usage = measure(&CycleTree, Path::new("root")).unwrap();
-        assert_eq!(usage.bytes, 56);
-        assert_eq!(usage.modified, 200);
+        assert_eq!(usage.bytes, 76);
+        assert_eq!(usage.modified, 250);
         assert!(measure(&CycleTree, Path::new("missing")).is_err());
     }
 }

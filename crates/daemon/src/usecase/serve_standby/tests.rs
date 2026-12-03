@@ -427,61 +427,76 @@ fn a_stand_down_whose_release_fails_still_retires_the_endpoint() {
     assert_eq!(endpoint.retires.get(), 1);
 }
 
+struct PromotedOrdered<'a> {
+    events: &'a RefCell<Vec<&'static str>>,
+    fail_retire: bool,
+    fail_release: bool,
+    fail_finish: bool,
+}
+
+impl StandbyEndpoint for PromotedOrdered<'_> {
+    fn bind(&self) -> io::Result<()> {
+        self.events.borrow_mut().push("bind");
+        Ok(())
+    }
+    fn retire(&self) -> io::Result<()> {
+        self.events.borrow_mut().push("retire");
+        if self.fail_retire {
+            Err(io::Error::other("retire failed"))
+        } else {
+            Ok(())
+        }
+    }
+    fn is_promoted(&self) -> bool {
+        true
+    }
+    fn finish_promoted(&self) -> io::Result<()> {
+        self.events.borrow_mut().push("finish_promoted");
+        if self.fail_finish {
+            Err(io::Error::other("finish failed"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl StandbyAuthority for PromotedOrdered<'_> {
+    fn preflight(&self) -> io::Result<()> {
+        self.events.borrow_mut().push("preflight");
+        Ok(())
+    }
+    fn admit(&self) -> io::Result<()> {
+        self.events.borrow_mut().push("admit");
+        Ok(())
+    }
+    fn release(&self) -> io::Result<()> {
+        self.events.borrow_mut().push("release");
+        if self.fail_release {
+            Err(io::Error::other("release failed"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ShutdownSignal for PromotedOrdered<'_> {
+    fn prepare(&self) -> io::Result<()> {
+        self.events.borrow_mut().push("prepare");
+        Ok(())
+    }
+    fn wait(&self) -> io::Result<()> {
+        self.events.borrow_mut().push("wait");
+        Ok(())
+    }
+}
+
 #[test]
 fn promoted_standby_retires_endpoint_before_releasing_registry_and_finishes_cleanup() {
-    struct PromotedOrdered<'a> {
-        events: &'a RefCell<Vec<&'static str>>,
-        fail_finish: bool,
-    }
-    impl StandbyEndpoint for PromotedOrdered<'_> {
-        fn bind(&self) -> io::Result<()> {
-            self.events.borrow_mut().push("bind");
-            Ok(())
-        }
-        fn retire(&self) -> io::Result<()> {
-            self.events.borrow_mut().push("retire");
-            Ok(())
-        }
-        fn is_promoted(&self) -> bool {
-            true
-        }
-        fn finish_promoted(&self) -> io::Result<()> {
-            self.events.borrow_mut().push("finish_promoted");
-            if self.fail_finish {
-                Err(io::Error::other("finish failed"))
-            } else {
-                Ok(())
-            }
-        }
-    }
-    impl StandbyAuthority for PromotedOrdered<'_> {
-        fn preflight(&self) -> io::Result<()> {
-            self.events.borrow_mut().push("preflight");
-            Ok(())
-        }
-        fn admit(&self) -> io::Result<()> {
-            self.events.borrow_mut().push("admit");
-            Ok(())
-        }
-        fn release(&self) -> io::Result<()> {
-            self.events.borrow_mut().push("release");
-            Ok(())
-        }
-    }
-    impl ShutdownSignal for PromotedOrdered<'_> {
-        fn prepare(&self) -> io::Result<()> {
-            self.events.borrow_mut().push("prepare");
-            Ok(())
-        }
-        fn wait(&self) -> io::Result<()> {
-            self.events.borrow_mut().push("wait");
-            Ok(())
-        }
-    }
-
     let events = RefCell::new(Vec::new());
     let seams = PromotedOrdered {
         events: &events,
+        fail_retire: false,
+        fail_release: false,
         fail_finish: false,
     };
     serve_standby(&mut Vec::new(), &seams, &seams, &seams, 4242, &info()).unwrap();
@@ -503,6 +518,8 @@ fn promoted_standby_retires_endpoint_before_releasing_registry_and_finishes_clea
     let fail_events = RefCell::new(Vec::new());
     let promoted = PromotedOrdered {
         events: &fail_events,
+        fail_retire: false,
+        fail_release: false,
         fail_finish: true,
     };
     assert!(
@@ -532,4 +549,58 @@ fn promoted_standby_retires_endpoint_before_releasing_registry_and_finishes_clea
     let default_endpoint = FakeEndpoint::default();
     assert!(!default_endpoint.is_promoted());
     default_endpoint.finish_promoted().unwrap();
+}
+
+#[test]
+fn promoted_standby_skips_finish_promoted_when_retire_or_release_fails() {
+    for (fail_retire, fail_release, expected_err) in [
+        (true, false, "retire failed"),
+        (false, true, "release failed"),
+    ] {
+        let err_events = RefCell::new(Vec::new());
+        let failing = PromotedOrdered {
+            events: &err_events,
+            fail_retire,
+            fail_release,
+            fail_finish: false,
+        };
+        let err = serve_standby(&mut Vec::new(), &failing, &failing, &failing, 4242, &info())
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected_err);
+        assert_eq!(
+            err_events.into_inner(),
+            [
+                "prepare",
+                "preflight",
+                "bind",
+                "admit",
+                "wait",
+                "retire",
+                "release"
+            ]
+        );
+    }
+
+    let stand_down_err_events = RefCell::new(Vec::new());
+    let promoted_release_fail = PromotedOrdered {
+        events: &stand_down_err_events,
+        fail_retire: false,
+        fail_release: true,
+        fail_finish: false,
+    };
+    assert!(
+        serve_standby(
+            &mut Vec::new(),
+            &promoted_release_fail,
+            &promoted_release_fail,
+            &FailingShutdown,
+            4242,
+            &info(),
+        )
+        .is_err()
+    );
+    assert_eq!(
+        stand_down_err_events.into_inner(),
+        ["preflight", "bind", "admit", "retire", "release"]
+    );
 }

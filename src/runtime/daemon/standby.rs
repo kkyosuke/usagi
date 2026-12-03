@@ -290,6 +290,14 @@ impl Drop for StandbyAcceptLifetime {
     }
 }
 
+/// Serializes standby-to-active worker promotion against shutdown observation
+/// and retirement so `is_promoted()` and `retire()` never observe a half-promoted
+/// state with `worker == None` or stale `daemon.json`.
+pub(super) struct StandbyWorkerState {
+    pub(super) worker: Option<std::thread::JoinHandle<SecureUnixListener>>,
+    pub(super) promoted: Option<DaemonRecord>,
+}
+
 /// The private endpoint a standby generation binds, and nothing else.
 ///
 /// Everything the active [`IpcReady`] does that a standby must not do is simply
@@ -305,16 +313,13 @@ pub(super) struct StandbyIpc<'a> {
     pub(super) build: BuildIdentity,
     pub(super) pid: u32,
     pub(super) shutdown: StandbyShutdownDomains,
-    pub(super) worker: Arc<Mutex<Option<std::thread::JoinHandle<SecureUnixListener>>>>,
+    pub(super) worker_state: Arc<Mutex<StandbyWorkerState>>,
     pub(super) listener: Arc<Mutex<Option<SecureUnixListener>>>,
     pub(super) cleanup: RefCell<Option<EndpointCleanup>>,
     /// The admission fence this process answers requests through. It is created
     /// at bind time in the `standby` role and never activated here: promoting it
     /// is the handoff's job, in a process that has taken the authority.
     pub(super) gate: RefCell<Option<AdmissionGate>>,
-    /// The lifecycle record written if this standby promoted to active, cleared
-    /// on shutdown via [`StandbyEndpoint::finish_promoted`].
-    pub(super) promoted: Arc<Mutex<Option<DaemonRecord>>>,
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=a_standby_registers_beside_the_active_generation_without_publishing_a_locator
@@ -332,11 +337,13 @@ impl<'a> StandbyIpc<'a> {
             build: current_build(),
             pid,
             shutdown: StandbyShutdownDomains::new(shutdown),
-            worker: Arc::new(Mutex::new(None)),
+            worker_state: Arc::new(Mutex::new(StandbyWorkerState {
+                worker: None,
+                promoted: None,
+            })),
             listener: Arc::new(Mutex::new(None)),
             cleanup: RefCell::new(None),
             gate: RefCell::new(None),
-            promoted: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -409,11 +416,12 @@ impl StandbyEndpoint for StandbyIpc<'_> {
             Ok(worker) => {
                 *self.cleanup.borrow_mut() = Some(cleanup);
                 *self.gate.borrow_mut() = Some(gate);
-                *self
-                    .worker
-                    .lock()
-                    .map_err(|_| std::io::Error::other("standby worker lock is poisoned"))? =
-                    Some(worker);
+                match self.worker_state.lock() {
+                    Ok(mut state) => state.worker = Some(worker),
+                    Err(_) => {
+                        return Err(std::io::Error::other("standby worker lock is poisoned"));
+                    }
+                }
                 ErrorLog::record(&format!(
                     "daemon standby hydrated read-only at runtime state revision {revision}"
                 ));
@@ -435,27 +443,29 @@ impl StandbyEndpoint for StandbyIpc<'_> {
             gate.close(LeaseClass::ActiveControl);
             gate.close(LeaseClass::OwnerTerminal);
         }
-        let joined = match self
-            .worker
-            .lock()
-            .map_err(|_| std::io::Error::other("standby worker lock is poisoned"))?
-            .take()
-        {
-            Some(worker) => worker
-                .join()
-                .map(|listener| {
+        let handle = match self.worker_state.lock() {
+            Ok(mut state) => state.worker.take(),
+            Err(_) => {
+                return Err(std::io::Error::other("standby worker lock is poisoned"));
+            }
+        };
+        let joined = match handle {
+            Some(worker) => match worker.join() {
+                Ok(listener) => {
                     if let Ok(mut retained) = self.listener.lock() {
                         *retained = Some(listener);
                     }
-                })
-                .map_err(|_| std::io::Error::other("daemon standby accept loop panicked")),
+                    Ok(())
+                }
+                Err(_) => Err(std::io::Error::other("daemon standby accept loop panicked")),
+            },
             None => Ok(()),
         };
         let cleanup = if self.data_dir.exists() {
             match self.cleanup.borrow().as_ref() {
-                // A standby never published `current.json`, so this only ever removes
-                // its own socket: the token refuses to touch a locator that names
-                // another generation.
+                // Unpromoted standbys never published `current.json`; once promoted,
+                // this also removes `current.json` only if it still names this
+                // generation.
                 Some(cleanup) => cleanup.retire(),
                 None => Ok(()),
             }
@@ -472,17 +482,17 @@ impl StandbyEndpoint for StandbyIpc<'_> {
     }
 
     fn is_promoted(&self) -> bool {
-        match self.promoted.lock() {
-            Ok(guard) => guard.is_some(),
+        match self.worker_state.lock() {
+            Ok(state) => state.promoted.is_some(),
             Err(_) => false,
         }
     }
 
     fn finish_promoted(&self) -> std::io::Result<()> {
-        let record = match self.promoted.lock() {
-            Ok(mut guard) => guard.take(),
+        let record = match self.worker_state.lock() {
+            Ok(mut state) => state.promoted.take(),
             Err(_) => {
-                return Err(std::io::Error::other("standby promoted lock is poisoned"));
+                return Err(std::io::Error::other("standby worker lock is poisoned"));
             }
         };
         let Some(record) = record else {
@@ -929,8 +939,7 @@ impl StandbyAuthority for StandbyRegistryAuthority<'_> {
             process,
             self.endpoint.hydrate()?.0,
             self.build.clone(),
-            Arc::clone(&self.endpoint.worker),
-            Arc::clone(&self.endpoint.promoted),
+            Arc::clone(&self.endpoint.worker_state),
             self.endpoint.shutdown.clone(),
         )
     }
@@ -1049,8 +1058,6 @@ const ZERO_LOCK_WAIT: super::instance_lock::PrivateLockWait =
 /// is the whole of its authority: recovery that fails an abandoned handoff closed
 /// retires every generation, and the standby it retired must exit rather than
 /// keep a socket a future rollover might trust.
-// Promotion carries the exact process, endpoint, runtime root, promoted record slot, and both shutdown domains.
-#[allow(clippy::too_many_arguments)]
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_standby_stands_down_with_its_incumbent_so_the_next_start_succeeds
 pub(super) fn start_standby_custody_worker(
     data_dir: PathBuf,
@@ -1058,8 +1065,7 @@ pub(super) fn start_standby_custody_worker(
     process: ProcessIdentity,
     workspace_root: PathBuf,
     build: BuildIdentity,
-    worker: Arc<Mutex<Option<std::thread::JoinHandle<SecureUnixListener>>>>,
-    promoted_record: Arc<Mutex<Option<DaemonRecord>>>,
+    worker_state: Arc<Mutex<StandbyWorkerState>>,
     shutdown: StandbyShutdownDomains,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
@@ -1080,15 +1086,10 @@ pub(super) fn start_standby_custody_worker(
                                 generation,
                                 &process,
                                 &build,
-                                &worker,
+                                &worker_state,
                                 &shutdown,
                             ) {
-                                Ok(record) => {
-                                    if let Ok(mut guard) = promoted_record.lock() {
-                                        *guard = Some(record);
-                                    }
-                                    promoted = true;
-                                }
+                                Ok(()) => promoted = true,
                                 Err(error) => {
                                     ErrorLog::record(&format!(
                                         "daemon standby promotion failed: {error}"
@@ -1161,7 +1162,6 @@ pub(super) fn start_standby_custody_worker(
 
 /// Replace the readiness-only standby accept loop with the full active runtime
 /// on the same bound socket and generation after the durable handoff commits.
-#[allow(clippy::too_many_arguments)] // Each handoff fence is passed explicitly; bundling would hide identity or listener ownership.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_standby_stands_down_with_its_incumbent_so_the_next_start_succeeds
 pub(super) fn promote_standby_generation(
     data_dir: &Path,
@@ -1169,18 +1169,24 @@ pub(super) fn promote_standby_generation(
     generation: usagi_core::domain::id::DaemonGeneration,
     process: &ProcessIdentity,
     build: &BuildIdentity,
-    worker: &Mutex<Option<std::thread::JoinHandle<SecureUnixListener>>>,
+    worker_state: &Mutex<StandbyWorkerState>,
     shutdown: &StandbyShutdownDomains,
-) -> std::io::Result<DaemonRecord> {
+) -> std::io::Result<()> {
+    // Hold `worker_state` across the entire standby-to-active handoff so
+    // shutdown on the main thread (`is_promoted()` / `retire()`) never sees
+    // `worker == None` or `promoted == None` while `daemon.json` and the active
+    // accept loop are transitioning. Neither the standby accept loop nor
+    // `spawn_ipc_server` acquires `worker_state`.
+    let Ok(mut state) = worker_state.lock() else {
+        return Err(std::io::Error::other("standby worker lock is poisoned"));
+    };
     shutdown.request_replacement();
-    let standby = worker
-        .lock()
-        .map_err(|_| std::io::Error::other("standby worker lock is poisoned"))?
-        .take()
-        .ok_or_else(|| std::io::Error::other("standby accept loop is unavailable"))?;
-    let listener = standby
-        .join()
-        .map_err(|_| std::io::Error::other("daemon standby accept loop panicked"))?;
+    let Some(standby) = state.worker.take() else {
+        return Err(std::io::Error::other("standby accept loop is unavailable"));
+    };
+    let Ok(listener) = standby.join() else {
+        return Err(std::io::Error::other("daemon standby accept loop panicked"));
+    };
 
     let record = DaemonRecord::identified(process.pid, process.start_identity.clone());
     let record_store = DaemonRecordStore::new(FsRecordFile {
@@ -1208,10 +1214,9 @@ pub(super) fn promote_standby_generation(
             return Err(error);
         }
     };
-    *worker
-        .lock()
-        .map_err(|_| std::io::Error::other("standby worker lock is poisoned"))? = Some(active);
-    Ok(record)
+    state.worker = Some(active);
+    state.promoted = Some(record);
+    Ok(())
 }
 
 /// Whether a recorded generation process is still exactly the process recorded.

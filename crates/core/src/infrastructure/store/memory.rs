@@ -1258,7 +1258,10 @@ mod tests {
         );
 
         // An existing lowercase `memory.md` is ignored by source scans like `MEMORY.md`.
+        // Remove the generated uppercase `MEMORY.md` first so case-insensitive
+        // filesystems actually materialize a lowercase entry rather than reusing it.
         store.write(&memory("keep", "Keep")).unwrap();
+        fs::remove_file(store.toc_path()).unwrap();
         fs::write(
             store.dir().join("memory.md"),
             memory("keep-shadow", "Shadow").to_markdown(),
@@ -1287,14 +1290,19 @@ mod tests {
 
         let lock = store.lock().unwrap();
         let reader_root = tmp.path().to_path_buf();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (reached_lock_tx, reached_lock_rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             let reader_store = MemoryStore::new(&reader_root);
-            started_tx.send(()).unwrap();
-            reader_store.summaries().unwrap()
+            reader_store
+                .inner
+                .summaries_with_lock_hook(Some(&mut || {
+                    reached_lock_tx.send(()).unwrap();
+                }))
+                .unwrap()
         });
-        started_rx.recv().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // The reader has missed the unlocked cache check and is about to block
+        // on `self.lock()`, which this thread still owns.
+        reached_lock_rx.recv().unwrap();
 
         // While holding the lock, rebuild the index with a cached title so we can
         // observe that the waiting reader re-checks `load_fresh_index` under the

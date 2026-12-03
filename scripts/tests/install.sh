@@ -685,12 +685,22 @@ if (cd "$CWD_DIR" && HOME="$HOME_DIR" USAGI_HOME="$HOME_DIR/.usagi" \
     echo "expected --sync-daemon-only with symlinked target binary to fail" >&2
     exit 1
 fi
+grep -q "target binary must not be a symlink" "$CASE_DIR/sync.err"
 rm "$HOME_DIR/.usagi/bin/usagi"
 if (cd "$CWD_DIR" && HOME="$HOME_DIR" USAGI_HOME="$HOME_DIR/.usagi" \
     PATH="$FAKE_BIN:$PATH" bash "$INSTALLER" --sync-daemon-only >"$CASE_DIR/sync-missing.out" 2>"$CASE_DIR/sync-missing.err"); then
     echo "expected --sync-daemon-only with missing target binary to fail" >&2
     exit 1
 fi
+grep -q "target binary must be a regular file" "$CASE_DIR/sync-missing.err"
+mkdir "$HOME_DIR/.usagi/bin/usagi"
+if (cd "$CWD_DIR" && HOME="$HOME_DIR" USAGI_HOME="$HOME_DIR/.usagi" \
+    PATH="$FAKE_BIN:$PATH" bash "$INSTALLER" --sync-daemon-only >"$CASE_DIR/sync-dir.out" 2>"$CASE_DIR/sync-dir.err"); then
+    echo "expected --sync-daemon-only with directory target to fail" >&2
+    exit 1
+fi
+grep -q "target binary must be a regular file" "$CASE_DIR/sync-dir.err"
+rmdir "$HOME_DIR/.usagi/bin/usagi"
 
 prepare_case legacy-zero-padded-pid
 mkdir -p "$HOME_DIR/.usagi/update.lock"

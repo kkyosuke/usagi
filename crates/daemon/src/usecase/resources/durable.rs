@@ -1215,10 +1215,10 @@ fn forget_absent(
         ) && document
             .outbox
             .iter()
-            .any(|event| event.resource == entry.resource);
+            .any(|event| event.resource.terminal_id == entry.resource.terminal_id);
         if has_pending_exit {
             for retained in &mut document.resources {
-                if retained.resource == entry.resource {
+                if retained.resource.terminal_id == entry.resource.terminal_id {
                     retained.payload = None;
                 }
             }

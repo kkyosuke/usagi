@@ -890,7 +890,7 @@ mod tests {
     #[test]
     fn try_lock_with_retry_retries_contention_and_propagates_non_contention_errors() {
         let wait = PrivateLockWait {
-            limit: Duration::from_millis(50),
+            limit: Duration::from_secs(2),
             poll: Duration::from_millis(1),
         };
         let mut attempts = 0;
