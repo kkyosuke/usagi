@@ -58,6 +58,7 @@ pub struct McpHarness {
     fixture_mcp_input: PathBuf,
     fixture_mcp_output: PathBuf,
     process: McpProcess,
+    last_initialize: Value,
     _heavy_e2e: HeavyE2eLock,
 }
 
@@ -279,6 +280,7 @@ impl McpHarness {
                 stdout: Box::new(stdout),
                 next_id: 1,
             },
+            last_initialize: Value::Null,
             _heavy_e2e: heavy_e2e,
         };
         let initialized = harness.request(
@@ -289,8 +291,14 @@ impl McpHarness {
         initialized["result"]["capabilities"]["tools"]
             .as_object()
             .expect("initialize advertises tools");
+        harness.last_initialize = initialized;
         harness.initialized();
         harness
+    }
+
+    #[must_use]
+    pub fn initialize_result(&self) -> &Value {
+        &self.last_initialize["result"]
     }
 
     pub fn request(&mut self, method: &str, params: &Value) -> Value {
@@ -541,6 +549,7 @@ impl McpHarness {
             &json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"claimed-child-e2e","version":"1"}}),
         );
         assert_eq!(initialized["result"]["serverInfo"]["name"], "usagi");
+        self.last_initialize = initialized;
         self.initialized();
         String::new()
     }
@@ -627,6 +636,7 @@ impl McpHarness {
             &json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"reconnected-child-e2e","version":"1"}}),
         );
         assert_eq!(initialized["result"]["serverInfo"]["name"], "usagi");
+        self.last_initialize = initialized;
         self.initialized();
     }
 

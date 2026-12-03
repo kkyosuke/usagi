@@ -195,13 +195,79 @@ fn production_settings_do_not_pass_disabled_tool_families_to_mcp() {
     assert_eq!(response["error"]["code"], -32601);
 }
 
-/// The registry and the Agent prompt must come from the same settings, or an
-/// Agent is told about a family its own MCP server refused to register. Memory
-/// off makes that observable: the prompt has to lose exactly the memory line
-/// and keep the rest.
+#[test]
+fn production_initialize_instructions_follow_caller_mode_and_enabled_families() {
+    let mut mcp = McpHarness::start();
+    let manual_instructions = mcp.initialize_result()["instructions"]
+        .as_str()
+        .expect("manual initialize returns instructions")
+        .to_owned();
+    assert!(manual_instructions.contains("手動接続"));
+    assert!(manual_instructions.contains("`session_create`"));
+    assert!(manual_instructions.contains("`agent_resume_inventory`"));
+    assert!(manual_instructions.contains("`session_resume`"));
+    assert!(manual_instructions.contains("`memory_search`"));
+    assert!(manual_instructions.contains("daemon が起動した Agent 内からのみ"));
+    assert!(manual_instructions.contains("usagi://guides/orchestration"));
+    assert!(!manual_instructions.contains("session_delegate_brief"));
+    assert!(!manual_instructions.contains("user_decision_request"));
+
+    // Confirm workspace-wide resume inventory advertised in manual instructions
+    // really succeeds over a manual `usagi mcp` connection.
+    let list = tool_text(&mcp.tool("session_list", &json!({})));
+    let workspace_id = list["workspace_id"]
+        .as_str()
+        .expect("session_list returns workspace_id");
+    let inventory = mcp.tool(
+        "agent_resume_inventory",
+        &json!({"workspace_id": workspace_id}),
+    );
+    assert!(inventory.get("error").is_none(), "{inventory}");
+
+    let guide = mcp.request(
+        "resources/read",
+        &json!({"uri": "usagi://guides/orchestration"}),
+    );
+    assert!(
+        guide["result"]["contents"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("orchestration")),
+        "{guide}"
+    );
+
+    drop(mcp.launch_caller());
+    let authenticated_instructions = mcp.initialize_result()["instructions"]
+        .as_str()
+        .expect("claimed MCP child initialize returns instructions");
+    assert!(authenticated_instructions.contains("自身が作成した直下 session"));
+    assert!(authenticated_instructions.contains("managed session 専用"));
+    assert!(authenticated_instructions.contains("`session_delegate_brief`"));
+    assert!(authenticated_instructions.contains("`user_decision_request`"));
+    assert!(authenticated_instructions.contains("`artifact_publish`"));
+    assert!(authenticated_instructions.contains("`terminal_read`"));
+    assert!(authenticated_instructions.contains("`memory_search`"));
+    assert!(authenticated_instructions.contains("usagi://guides/orchestration"));
+}
+
+/// The registry, MCP initialize instructions, and the Agent prompt must come
+/// from the same settings, or an Agent is told about a family its own MCP
+/// server refused to register. Memory off makes that observable: both the
+/// prompt and initialize instructions have to lose memory and keep the rest.
 #[test]
 fn production_disabled_family_leaves_both_the_registry_and_the_agent_prompt() {
     let mut mcp = McpHarness::start_with_tool_availability(false);
+    let manual_instructions = mcp.initialize_result()["instructions"]
+        .as_str()
+        .expect("manual initialize returns instructions");
+    assert!(
+        !manual_instructions.contains("memory"),
+        "{manual_instructions}"
+    );
+    assert!(
+        !manual_instructions.contains("メモリ"),
+        "{manual_instructions}"
+    );
+
     let tools = mcp.tools();
     let names = tools
         .iter()
@@ -210,6 +276,19 @@ fn production_disabled_family_leaves_both_the_registry_and_the_agent_prompt() {
     assert!(names.iter().all(|name| !name.starts_with("memory_")));
 
     drop(mcp.launch_caller());
+    let authenticated_instructions = mcp.initialize_result()["instructions"]
+        .as_str()
+        .expect("claimed MCP child initialize returns instructions");
+    assert!(
+        !authenticated_instructions.contains("memory"),
+        "{authenticated_instructions}"
+    );
+    assert!(
+        !authenticated_instructions.contains("メモリ"),
+        "{authenticated_instructions}"
+    );
+    assert!(authenticated_instructions.contains("`user_decision_request`"));
+
     let capture = wait_for_fixture_argv(&mcp, "codex", None, "<tools>");
     let prompt = shipping_system_prompt(&capture);
     assert!(

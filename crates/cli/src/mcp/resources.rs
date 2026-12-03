@@ -22,6 +22,9 @@ pub struct Resource {
     pub text: &'static str,
 }
 
+/// orchestration 利用ガイドの resource URI。
+pub const ORCHESTRATION_GUIDE_URI: &str = "usagi://guides/orchestration";
+
 /// orchestration 利用ガイドの本文（クレート同梱アセット）。
 const ORCHESTRATION_GUIDE: &str = include_str!("guides/orchestration.md");
 
@@ -29,7 +32,7 @@ const ORCHESTRATION_GUIDE: &str = include_str!("guides/orchestration.md");
 #[must_use]
 pub fn registry() -> &'static [Resource] {
     &[Resource {
-        uri: "usagi://guides/orchestration",
+        uri: ORCHESTRATION_GUIDE_URI,
         name: "usagi orchestration guide",
         description: "セッションの委譲・観測・完了報告の使い方（agent 向け）",
         mime_type: "text/markdown",
