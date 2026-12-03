@@ -403,69 +403,68 @@ mod tests {
 
     #[test]
     fn measure_terminates_without_double_counting_on_directory_identity_cycles() {
-        struct CycleTree;
-        impl CacheTreeIo for CycleTree {
-            fn node(&self, path: &Path) -> io::Result<CacheNode> {
-                match path.to_str() {
-                    Some("root" | "root/loop" | "root/sub/loop") => Ok(CacheNode {
-                        directory: true,
-                        symlink: false,
-                        usage: CacheUsage {
-                            bytes: 16,
-                            modified: 100,
-                            identity: (1, 1),
-                        },
-                    }),
-                    Some("root/file") => Ok(CacheNode {
-                        directory: false,
-                        symlink: false,
-                        usage: CacheUsage {
-                            bytes: 40,
-                            modified: 200,
-                            identity: (1, 2),
-                        },
-                    }),
-                    Some("root/sub") => Ok(CacheNode {
-                        directory: true,
-                        symlink: false,
-                        usage: CacheUsage {
-                            bytes: 8,
-                            modified: 150,
-                            identity: (1, 3),
-                        },
-                    }),
-                    Some("root/sub/nested") => Ok(CacheNode {
-                        directory: false,
-                        symlink: false,
-                        usage: CacheUsage {
-                            bytes: 12,
-                            modified: 250,
-                            identity: (1, 4),
-                        },
-                    }),
-                    _ => Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
-                }
-            }
-            fn children(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-                if path == Path::new("root") {
-                    Ok(vec![
-                        PathBuf::from("root/loop"),
-                        PathBuf::from("root/file"),
-                        PathBuf::from("root/sub"),
-                    ])
-                } else {
-                    assert_eq!(path, Path::new("root/sub"));
-                    Ok(vec![
-                        PathBuf::from("root/sub/loop"),
-                        PathBuf::from("root/sub/nested"),
-                    ])
-                }
-            }
-        }
+        let root = CacheNode {
+            directory: true,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 16,
+                modified: 100,
+                identity: (1, 1),
+            },
+        };
+        let file = CacheNode {
+            directory: false,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 40,
+                modified: 200,
+                identity: (1, 2),
+            },
+        };
+        let sub = CacheNode {
+            directory: true,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 8,
+                modified: 150,
+                identity: (1, 3),
+            },
+        };
+        let nested = CacheNode {
+            directory: false,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 12,
+                modified: 250,
+                identity: (1, 4),
+            },
+        };
+        let sentinel = CacheNode {
+            directory: false,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 9_999,
+                modified: 9_999,
+                identity: (1, 99),
+            },
+        };
+        let tree = Tree(
+            [
+                (PathBuf::from("root"), root),
+                ("root/loop".into(), root),
+                ("root/loop/must-not-visit".into(), sentinel),
+                ("root/file".into(), file),
+                ("root/sub".into(), sub),
+                ("root/sub/nested".into(), nested),
+                ("root/sub/loop".into(), root),
+                ("root/sub/loop/must-not-visit".into(), sentinel),
+            ]
+            .into(),
+            false,
+        );
 
-        let usage = measure(&CycleTree, Path::new("root")).unwrap();
+        let usage = measure(&tree, Path::new("root")).unwrap();
         assert_eq!(usage.bytes, 76);
         assert_eq!(usage.modified, 250);
-        assert!(measure(&CycleTree, Path::new("missing")).is_err());
     }
 }

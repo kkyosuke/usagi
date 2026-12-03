@@ -835,6 +835,7 @@ mod tests {
     /// registry may assume about it.
     struct FakeOpener {
         fail: AtomicBool,
+        barrier: Option<std::sync::Arc<std::sync::Barrier>>,
     }
 
     impl TenantRuntimeOpener for FakeOpener {
@@ -845,6 +846,9 @@ mod tests {
             workspace_root: &Path,
             state_dir: &Path,
         ) -> io::Result<OpenedTenant<String>> {
+            if let Some(barrier) = &self.barrier {
+                barrier.wait();
+            }
             if self.fail.load(Ordering::SeqCst) {
                 return Err(io::Error::other("lifecycle document is unreadable"));
             }
@@ -874,6 +878,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             limit,
         );
@@ -976,6 +981,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         );
@@ -1026,6 +1032,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         );
@@ -1183,6 +1190,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         );
@@ -1266,6 +1274,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         );
@@ -1413,6 +1422,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         ));
@@ -1469,6 +1479,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         ));
@@ -1531,6 +1542,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         ));
@@ -1603,6 +1615,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         ));
@@ -1619,22 +1632,6 @@ mod tests {
 
     #[test]
     fn adopt_refuses_a_retiring_workspace_and_enforces_limit_across_concurrent_opens() {
-        struct BarrierOpener(std::sync::Arc<std::sync::Barrier>);
-        impl TenantRuntimeOpener for BarrierOpener {
-            type Runtime = String;
-            fn open(
-                &self,
-                workspace_root: &Path,
-                _state_dir: &Path,
-            ) -> io::Result<OpenedTenant<String>> {
-                self.0.wait();
-                Ok(OpenedTenant {
-                    runtime: workspace_root.display().to_string(),
-                    workspace_id: WorkspaceId::new(),
-                })
-            }
-        }
-
         let daemon = tempfile::tempdir_in("/tmp").unwrap();
         let (registry, live) = fixture(daemon.path(), WorkspaceFenceOutcome::Acquired, 8);
         drop(registry.adopt(Path::new("/workspace/one")).unwrap());
@@ -1657,7 +1654,10 @@ mod tests {
                 live: std::sync::Arc::new(AtomicUsize::new(0)),
                 failure: None,
             },
-            BarrierOpener(barrier),
+            FakeOpener {
+                fail: AtomicBool::new(false),
+                barrier: Some(barrier),
+            },
             1,
         ));
         let r1 = std::sync::Arc::clone(&race_registry);
