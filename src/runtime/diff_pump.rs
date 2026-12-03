@@ -217,28 +217,59 @@ mod tests {
         }
     }
 
+    struct DropSignal(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn request_runs_off_thread_and_fences_authority_and_cancellations() {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let worker_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drop_signal = DropSignal(Arc::clone(&worker_dropped));
         let mut calls = 0;
         let pump = DiffPump::spawn(
             Box::new(move |root, mode| {
+                let _keep = &drop_signal;
                 calls += 1;
-                if calls == 1 {
+                if calls <= 2 {
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                 }
-                Ok(empty_doc(mode, &root.display().to_string()))
+                let doc = empty_doc(mode, &root.display().to_string());
+                let _ = finished_tx.send(calls);
+                Ok(doc)
             }),
             Box::new(crate::runtime::preview_authority::AllowPreview),
         );
+        // Let the worker park in the idle condvar wait before any request arrives.
+        std::thread::sleep(Duration::from_millis(15));
+
         let target = Target::Root(WorkspaceId::new());
+        // Standalone cancel() discards an in-flight completion without a follow-up request.
+        let cancelled = RequestId::new();
+        pump.request(
+            target,
+            cancelled,
+            DiffMode::WorkingTree,
+            PathBuf::from("/cancel"),
+        );
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        pump.cancel();
+        release_tx.send(()).unwrap();
+        assert_eq!(finished_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(pump.take().is_none());
+
         let first = RequestId::new();
         let second = RequestId::new();
         pump.request(target, first, DiffMode::WorkingTree, PathBuf::from("/one"));
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        // Cancel and replace while the first job is still in flight.
+        // Cancel and replace while the job is still in flight.
         pump.cancel();
         pump.request(target, second, DiffMode::VsBase, PathBuf::from("/two"));
         release_tx.send(()).unwrap();
@@ -250,6 +281,16 @@ mod tests {
         assert_eq!(doc.mode, DiffMode::VsBase);
         assert_eq!(doc.base_label, "/two");
         assert!(pump.take().is_none());
+
+        // Dropping the pump signals and joins the background worker cleanly.
+        assert!(!worker_dropped.load(std::sync::atomic::Ordering::SeqCst));
+        drop(pump);
+        assert!(worker_dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn authority_failures_and_fetcher_errors_propagate_cleanly() {
+        let target = Target::Root(WorkspaceId::new());
 
         // Rejected authority maps cleanly to ScopeUnavailable without invoking fetcher.
         let rejected = DiffPump::spawn(Box::new(stub_fetch), Box::new(RejectAuthority));

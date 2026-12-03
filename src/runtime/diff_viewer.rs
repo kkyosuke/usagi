@@ -507,8 +507,8 @@ diff --git \"a/\\346\\227\\245\\346\\234\\254\\350\\252\\236.txt\" \"b/\\346\\22
 +++ \"b/\\346\\227\\245\\346\\234\\254\\350\\252\\236.txt\"
 @@ -0,0 +1,1 @@
 +\x1b[31mred\x1b]0;title\x07\u{202e}bidi
-diff --git a/my file.txt b/my file.txt
-+++ b/my file.txt\t
+diff --git a/dir b/file.txt b/dir b/file.txt
++++ b/dir b/file.txt\t
 @@ -0,0 +1,1 @@
 +spaced
 diff --git \"a/esc.txt\" \"b/dir\\\\quote\\\"\\n\\r\\t\\x.txt\"
@@ -520,7 +520,7 @@ diff --git \"a/esc.txt\" \"b/dir\\\\quote\\\"\\n\\r\\t\\x.txt\"
         assert!(!files[0].lines[3].text.contains('\x1b'));
         assert!(!files[0].lines[3].text.contains('\x07'));
         assert!(!files[0].lines[3].text.contains('\u{202e}'));
-        assert_eq!(files[1].path, "my file.txt");
+        assert_eq!(files[1].path, "dir b/file.txt");
         assert!(files[2].path.starts_with("dir\\quote\""));
         assert!(files[2].path.ends_with("x.txt"));
         assert!(!files[2].path.contains('\n'));
