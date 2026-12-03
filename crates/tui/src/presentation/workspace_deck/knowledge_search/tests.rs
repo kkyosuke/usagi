@@ -1,5 +1,7 @@
 use super::*;
 use crate::presentation::workspace_deck::{render_overlay, tests::snapshot_with_sessions};
+use crate::usecase::application::knowledge_search::{EditableMemory, MAX_MEMORY_BODY_BYTES};
+use usagi_core::domain::memory::MemoryType;
 
 fn deck() -> WorkspaceDeck {
     WorkspaceDeck::new(&snapshot_with_sessions("project", "/project", &["session"]))
@@ -28,6 +30,12 @@ fn search(deck: &WorkspaceDeck) -> &Search {
     };
     search
 }
+fn read_scroll(deck: &WorkspaceDeck) -> usize {
+    match &search(deck).mode {
+        Mode::Read { scroll, .. } => *scroll,
+        other => panic!("expected Mode::Read, got {other:?}"),
+    }
+}
 
 #[test]
 fn knowledge_search_preserves_exact_sources_and_fences_query_close_and_document_responses() {
@@ -45,6 +53,9 @@ fn knowledge_search_preserves_exact_sources_and_fences_query_close_and_document_
     assert!(deck.take_knowledge_request().is_none());
     assert!(!deck.apply_knowledge_response(old, Response::Search(results())));
     assert!(!deck.apply_knowledge_response(token, Response::Read(Ok(vec![]))));
+    assert!(!deck.apply_knowledge_response(token, Response::Loaded(Err("wrong mode".into()))));
+    assert!(!deck.apply_knowledge_response(token, Response::Saved(Err("wrong mode".into()))));
+    assert!(!deck.apply_knowledge_response(token, Response::Deleted(Ok(true))));
     assert!(deck.apply_knowledge_response(token, Response::Search(results())));
     let frame = render_overlay(&deck, 35, 140, &[]).join("\n");
     for text in [
@@ -54,6 +65,8 @@ fn knowledge_search_preserves_exact_sources_and_fences_query_close_and_document_
         "partial failure",
         "Workspace: /project",
         "first · First memory",
+        "Ctrl-N new",
+        "Ctrl-X delete",
     ] {
         assert!(frame.contains(text), "{frame}");
     }
@@ -75,9 +88,10 @@ fn knowledge_search_preserves_exact_sources_and_fences_query_close_and_document_
             "after".into()
         ]))
     ));
-    assert_eq!(search(&deck).scroll, 1);
+    assert_eq!(read_scroll(&deck), 1);
     let frame = render_overlay(&deck, 30, 140, &[]).join("\n");
     assert!(frame.contains("2: NEEDLE body"));
+    assert!(frame.contains("e edit"));
     for key in [
         Key::Down,
         Key::PageDown,
@@ -118,6 +132,7 @@ fn knowledge_search_input_caps_refresh_navigation_empty_results_and_small_frames
     let mut deck = deck();
     deck.open_knowledge_search();
     deck.handle_overlay_key(&Key::Enter);
+    deck.handle_overlay_key(&Key::CtrlX);
     for key in [
         Key::Char('a'),
         Key::Left,
@@ -166,8 +181,493 @@ fn knowledge_search_input_caps_refresh_navigation_empty_results_and_small_frames
     deck.handle_overlay_key(&Key::Enter);
     let (token, _) = deck.take_knowledge_request().unwrap();
     assert!(deck.apply_knowledge_response(token, Response::Read(Ok(vec!["no match".into()]))));
-    assert_eq!(search(&deck).scroll, 0);
+    assert_eq!(read_scroll(&deck), 0);
     deck.handle_overlay_key(&Key::Live(LiveTerminalAction::OpenKnowledgeSearch));
-    assert!(search(&deck).document.is_none());
+    assert!(matches!(search(&deck).mode, Mode::List));
     assert_eq!(deck.handle_overlay_key(&Key::Escape), OverlayIntent::Cancel);
+}
+
+#[test]
+fn knowledge_search_new_memory_validates_and_preserves_draft_on_refresh() {
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let (init_token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(init_token, Response::Search(results())));
+
+    assert_eq!(
+        deck.handle_overlay_key(&Key::Passthrough(vec![0x0e])),
+        OverlayIntent::Stay
+    );
+    let frame = render_overlay(&deck, 30, 110, &[]).join("\n");
+    assert!(frame.contains("New Memory"), "{frame}");
+    assert!(
+        frame.contains("[project] user feedback reference"),
+        "{frame}"
+    );
+
+    // Refresh shortcut must not discard an active editor draft.
+    deck.open_knowledge_search();
+    deck.handle_overlay_key(&Key::Live(LiveTerminalAction::OpenKnowledgeSearch));
+    assert!(matches!(search(&deck).mode, Mode::Edit(_)));
+    assert!(deck.take_knowledge_request().is_none());
+
+    // Empty name, empty title, and reserved "MEMORY" validations.
+    deck.handle_overlay_key(&Key::Management {
+        action: AppKey::SaveRoles,
+        passthrough: vec![0x13],
+    });
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("Memory name is required")
+    );
+    deck.handle_overlay_key(&Key::Paste("MEMORY".into()));
+    deck.handle_overlay_key(&Key::Enter); // Name -> Title
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("Memory title is required")
+    );
+    deck.handle_overlay_key(&Key::Paste("Some title".into()));
+    deck.handle_overlay_key(&Key::Passthrough(vec![0x13]));
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("reserved")
+    );
+    deck.handle_overlay_key(&Key::Escape);
+    assert!(matches!(search(&deck).mode, Mode::List));
+}
+
+#[test]
+fn knowledge_search_create_memory_edits_fields_and_saves_with_refresh() {
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let (init_token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(init_token, Response::Search(results())));
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+
+    deck.handle_overlay_key(&Key::Paste("my-note".into()));
+    deck.handle_overlay_key(&Key::Tab); // Name -> Title
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("Name: my-note")
+    );
+    deck.handle_overlay_key(&Key::Paste("My Title".into()));
+    deck.handle_overlay_key(&Key::Enter); // Title -> Kind
+
+    for key in [
+        Key::Char('z'),
+        Key::Right,
+        Key::Char('l'),
+        Key::Char(' '),
+        Key::Right,
+        Key::Left,
+        Key::Char('h'),
+        Key::Left,
+        Key::Left,
+        Key::Right,
+        Key::Enter,
+    ] {
+        deck.handle_overlay_key(&key);
+    }
+
+    deck.handle_overlay_key(&Key::Paste("Ab\ncd\nef\n".into()));
+    let body_frame = render_overlay(&deck, 30, 110, &[]).join("\n");
+    assert!(
+        body_frame.contains("[user]") && body_frame.contains("Body:"),
+        "{body_frame}"
+    );
+
+    // Cycle Body -> Save -> Name -> ... -> Save and submit via Enter.
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Char('x'));
+    deck.handle_overlay_key(&Key::Tab);
+    for _ in 0..4 {
+        deck.handle_overlay_key(&Key::Tab);
+    }
+    deck.handle_overlay_key(&Key::Enter);
+    let (save_token, request) = deck.take_knowledge_request().unwrap();
+    let expected = EditableMemory {
+        name: "my-note".into(),
+        title: "My Title".into(),
+        kind: MemoryType::User,
+        body: "Ab\ncd\nef\n".into(),
+    };
+    assert_eq!(
+        request,
+        Request::Save {
+            memory: expected.clone(),
+            overwrite: false
+        }
+    );
+    assert_eq!(deck.handle_overlay_key(&Key::Escape), OverlayIntent::Stay);
+    assert_eq!(deck.handle_overlay_key(&Key::Quit), OverlayIntent::Stay);
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("[ Saving… ]")
+    );
+    assert!(deck.apply_knowledge_response(save_token, Response::Saved(Err("disk full".into()))));
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("disk full")
+    );
+
+    deck.handle_overlay_key(&Key::Management {
+        action: AppKey::SaveRoles,
+        passthrough: vec![0x13],
+    });
+    let (retry_token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(retry_token, Response::Saved(Ok(expected))));
+    let (refresh_token, refresh_req) = deck.take_knowledge_request().unwrap();
+    assert_eq!(refresh_req, Request::Search(String::new()));
+    assert!(deck.apply_knowledge_response(refresh_token, Response::Search(results())));
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("Saved memory 'my-note'")
+    );
+}
+
+#[test]
+fn knowledge_search_body_input_edits_multiline_movement_and_line_edges() {
+    let mut body = editor::BodyInput::default();
+    for key in [
+        Key::Backspace,
+        Key::Delete,
+        Key::Left,
+        Key::Right,
+        Key::Char('a'),
+        Key::Char('b'),
+        Key::Char('\u{1}'),
+        Key::Enter,
+        Key::Paste("cd\r\nef\rg".into()),
+        Key::Up,
+        Key::Up,
+        Key::Up,
+        Key::Home,
+        Key::End,
+        Key::Down,
+        Key::Down,
+        Key::Down,
+        Key::Down,
+        Key::Home,
+        Key::End,
+        Key::LineStart,
+        Key::LineEnd,
+        Key::Left,
+        Key::Right,
+        Key::Backspace,
+        Key::Up,
+        Key::Up,
+        Key::Up,
+        Key::Up,
+        Key::Home,
+        Key::Delete,
+        Key::Char('A'),
+        Key::Other,
+    ] {
+        body.edit(&key);
+    }
+    assert_eq!(body.value(), "Ab\ncd\nef\n");
+    assert_eq!(body.clone(), body);
+    assert!(format!("{body:?}").contains("BodyInput"));
+}
+
+#[test]
+fn knowledge_search_edit_existing_memory_loads_skips_readonly_name_and_returns_to_reader() {
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let (token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(token, Response::Search(results())));
+    deck.handle_overlay_key(&Key::Enter);
+    let (read_token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(read_token, Response::Read(Ok(vec!["hello".into()]))));
+
+    deck.handle_overlay_key(&Key::Char('e'));
+    let (load_err_token, req) = deck.take_knowledge_request().unwrap();
+    assert_eq!(req, Request::Load(".usagi/memory/first.md".into()));
+    assert!(
+        deck.apply_knowledge_response(load_err_token, Response::Loaded(Err("Cannot edit".into())))
+    );
+    assert!(matches!(search(&deck).mode, Mode::Read { .. }));
+    assert!(
+        render_overlay(&deck, 28, 100, &[])
+            .join("\n")
+            .contains("Cannot edit")
+    );
+
+    deck.handle_overlay_key(&Key::Char('E'));
+    let (load_ok_token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(
+        load_ok_token,
+        Response::Loaded(Ok(EditableMemory {
+            name: "first".into(),
+            title: "First memory".into(),
+            kind: MemoryType::Project,
+            body: "line 1\nline 2".into(),
+        }))
+    ));
+    let edit_frame = render_overlay(&deck, 30, 110, &[]).join("\n");
+    assert!(edit_frame.contains("Edit Memory"), "{edit_frame}");
+    assert!(
+        edit_frame.contains("Name: first (read-only)"),
+        "{edit_frame}"
+    );
+
+    for _ in 0..4 {
+        deck.handle_overlay_key(&Key::Tab);
+    }
+    let Mode::Edit(editor) = &search(&deck).mode else {
+        panic!("expected edit mode");
+    };
+    assert_eq!(editor.field, editor::EditorField::Title);
+    assert_eq!(editor.clone(), *editor);
+    assert!(format!("{editor:?}").contains("Editor"));
+    assert!(format!("{:?}", editor.field).contains("Title"));
+
+    deck.handle_overlay_key(&Key::Escape);
+    let (re_read_token, re_read_req) = deck.take_knowledge_request().unwrap();
+    assert_eq!(re_read_req, Request::Read(".usagi/memory/first.md".into()));
+    assert!(deck.apply_knowledge_response(re_read_token, Response::Read(Ok(vec!["hello".into()]))));
+
+    deck.handle_overlay_key(&Key::Char('n'));
+    assert!(matches!(search(&deck).mode, Mode::Edit(_)));
+    assert_eq!(deck.handle_overlay_key(&Key::Quit), OverlayIntent::Cancel);
+}
+
+#[test]
+fn knowledge_search_delete_confirmation_handles_cancel_failure_and_success() {
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let (t, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(t, Response::Search(results())));
+    deck.handle_overlay_key(&Key::Enter);
+    let (t, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(t, Response::Read(Ok(vec!["hello".into()]))));
+
+    deck.handle_overlay_key(&Key::CtrlX);
+    let confirm_frame = render_overlay(&deck, 30, 110, &[]).join("\n");
+    assert!(confirm_frame.contains("Delete Memory"), "{confirm_frame}");
+    assert!(
+        confirm_frame.contains("This removes the markdown file"),
+        "{confirm_frame}"
+    );
+    deck.handle_overlay_key(&Key::Char('z'));
+    deck.handle_overlay_key(&Key::Char('n'));
+    let (t, req) = deck.take_knowledge_request().unwrap();
+    assert_eq!(req, Request::Read(".usagi/memory/first.md".into()));
+    assert!(deck.apply_knowledge_response(t, Response::Read(Ok(vec!["hello".into()]))));
+
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::CtrlX);
+    assert_eq!(deck.handle_overlay_key(&Key::Quit), OverlayIntent::Cancel);
+    deck.close_overlay();
+
+    deck.open_knowledge_search();
+    let (t, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(t, Response::Search(results())));
+    deck.handle_overlay_key(&Key::CtrlX);
+    deck.handle_overlay_key(&Key::Escape);
+    assert!(matches!(search(&deck).mode, Mode::List));
+
+    deck.handle_overlay_key(&Key::CtrlX);
+    deck.handle_overlay_key(&Key::Char('y'));
+    let (del_token, del_req) = deck.take_knowledge_request().unwrap();
+    assert_eq!(del_req, Request::Delete(".usagi/memory/first.md".into()));
+    assert_eq!(deck.handle_overlay_key(&Key::Escape), OverlayIntent::Stay);
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("Deleting memory…")
+    );
+    assert!(deck.apply_knowledge_response(del_token, Response::Deleted(Err("locked".into()))));
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("locked")
+    );
+
+    deck.handle_overlay_key(&Key::Enter);
+    let (del_ok, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(del_ok, Response::Deleted(Ok(true))));
+    let (refresh_t, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(refresh_t, Response::Search(results())));
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("Deleted .usagi/memory/first.md")
+    );
+
+    deck.handle_overlay_key(&Key::CtrlX);
+    deck.handle_overlay_key(&Key::Char('Y'));
+    let (del_absent, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(del_absent, Response::Deleted(Ok(false))));
+    let (refresh_t, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(refresh_t, Response::Search(Results::default())));
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("Memory already absent: .usagi/memory/first.md")
+    );
+}
+
+#[test]
+fn knowledge_search_body_input_enforces_byte_limit() {
+    let mut body = editor::BodyInput::new(&"x".repeat(MAX_MEMORY_BODY_BYTES + 16));
+    assert_eq!(body.value().len(), MAX_MEMORY_BODY_BYTES);
+    body.edit(&Key::Char('y'));
+    assert_eq!(body.value().len(), MAX_MEMORY_BODY_BYTES);
+    body.edit(&Key::Backspace);
+    assert_eq!(body.value().len(), MAX_MEMORY_BODY_BYTES - 1);
+    body.edit(&Key::Char('y'));
+    assert_eq!(body.value().len(), MAX_MEMORY_BODY_BYTES);
+    assert!(body.value().ends_with('y'));
+}
+
+fn read_horizontal(deck: &WorkspaceDeck) -> usize {
+    match &search(deck).mode {
+        Mode::Read { horizontal, .. } => *horizontal,
+        other => panic!("expected Mode::Read, got {other:?}"),
+    }
+}
+
+#[test]
+fn knowledge_search_epoch_status_fence_read_navigation_and_empty_guard() {
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let loading = render_overlay(&deck, 28, 120, &[]).join("\n");
+    assert!(loading.contains("Searching…"), "{loading}");
+    assert!(!loading.contains("No matching memories"), "{loading}");
+    let (first_token, _) = deck.take_knowledge_request().unwrap();
+    assert!(first_token.0 > 0);
+    assert!(deck.apply_knowledge_response(first_token, Response::Search(results())));
+    let loaded = render_overlay(&deck, 28, 120, &[]).join("\n");
+    assert!(!loaded.contains("No matching memories"), "{loaded}");
+
+    // Reader navigation updates scroll and horizontal offsets accurately.
+    deck.handle_overlay_key(&Key::Enter);
+    let (read_token, _) = deck.take_knowledge_request().unwrap();
+    let doc_lines = (0..15).map(|i| format!("line {i}")).collect::<Vec<_>>();
+    assert!(deck.apply_knowledge_response(read_token, Response::Read(Ok(doc_lines))));
+    assert_eq!(read_scroll(&deck), 0);
+    assert_eq!(read_horizontal(&deck), 0);
+
+    deck.handle_overlay_key(&Key::Down);
+    assert_eq!(read_scroll(&deck), 1);
+    deck.handle_overlay_key(&Key::PageDown);
+    assert_eq!(read_scroll(&deck), 11);
+    deck.handle_overlay_key(&Key::End);
+    assert_eq!(read_scroll(&deck), 14);
+    deck.handle_overlay_key(&Key::Up);
+    assert_eq!(read_scroll(&deck), 13);
+    deck.handle_overlay_key(&Key::PageUp);
+    assert_eq!(read_scroll(&deck), 3);
+    deck.handle_overlay_key(&Key::Home);
+    assert_eq!(read_scroll(&deck), 0);
+    deck.handle_overlay_key(&Key::Right);
+    assert_eq!(read_horizontal(&deck), 10);
+    deck.handle_overlay_key(&Key::Left);
+    assert_eq!(read_horizontal(&deck), 0);
+
+    // Escape from reader fences the read token before returning to list.
+    deck.handle_overlay_key(&Key::Escape);
+    assert_ne!(deck.knowledge_search_token(), Some(read_token));
+
+    // Reopening after close advances epoch and rejects stale (old_epoch, 0).
+    deck.close_overlay();
+    deck.open_knowledge_search();
+    let (second_token, _) = deck.take_knowledge_request().unwrap();
+    assert_ne!(first_token.0, second_token.0);
+    assert!(!deck.apply_knowledge_response((first_token.0, 0), Response::Search(results())));
+
+    // Refresh while empty keeps "No matching memories" hidden while pending.
+    assert!(deck.apply_knowledge_response(second_token, Response::Search(Results::default())));
+    deck.open_knowledge_search();
+    let refreshing = render_overlay(&deck, 28, 120, &[]).join("\n");
+    assert!(!refreshing.contains("No matching memories"), "{refreshing}");
+}
+
+#[test]
+fn knowledge_search_body_input_exact_movement_and_caret_coordinates() {
+    let mut body = editor::BodyInput::new("abcd\nefgh\nijkl");
+    assert_eq!(body.caret_line_and_offset(), (2, 4));
+
+    body.edit(&Key::Left);
+    body.edit(&Key::Left);
+    assert_eq!(body.caret_line_and_offset(), (2, 2));
+    body.edit(&Key::Char('Z'));
+    assert_eq!(body.value(), "abcd\nefgh\nijZkl");
+
+    body.edit(&Key::Home);
+    assert_eq!(body.caret_line_and_offset(), (2, 0));
+    body.edit(&Key::Char('H'));
+    assert_eq!(body.value(), "abcd\nefgh\nHijZkl");
+    assert_eq!(body.caret_line_and_offset(), (2, 1));
+
+    body.edit(&Key::Up);
+    assert_eq!(body.caret_line_and_offset(), (1, 1));
+    body.edit(&Key::Char('U'));
+    assert_eq!(body.value(), "abcd\neUfgh\nHijZkl");
+    assert_eq!(body.caret_line_and_offset(), (1, 2));
+
+    body.edit(&Key::End);
+    assert_eq!(body.caret_line_and_offset(), (1, 5));
+    body.edit(&Key::Char('E'));
+    assert_eq!(body.value(), "abcd\neUfghE\nHijZkl");
+
+    body.edit(&Key::Up);
+    assert_eq!(body.caret_line_and_offset(), (0, 4));
+    body.edit(&Key::Char('T'));
+    assert_eq!(body.value(), "abcdT\neUfghE\nHijZkl");
+}
+
+#[test]
+fn knowledge_search_editor_cycles_kind_backwards_and_highlights_only_active_field_and_caret_line() {
+    let mut ed = editor::Editor::new_memory();
+    ed.body = editor::BodyInput::new("one\ntwo\nthree");
+    ed.body.edit(&Key::Up);
+
+    // Name active: Title and all Body lines are unhighlighted.
+    let mut name_lines = Vec::new();
+    ed.render_lines(&mut name_lines, 80, 6);
+    assert!(name_lines.iter().any(|l| l == "  Title: "));
+    assert!(name_lines.iter().any(|l| l == "    one"));
+    assert!(name_lines.iter().any(|l| l == "    two"));
+    assert!(name_lines.iter().any(|l| l == "    three"));
+
+    // Title active: Title gets selection marker; Body lines stay plain.
+    ed.field = editor::EditorField::Title;
+    let mut title_lines = Vec::new();
+    ed.render_lines(&mut title_lines, 80, 6);
+    assert!(
+        title_lines
+            .iter()
+            .any(|l| l.contains("›") && l.contains("Title:"))
+    );
+    assert!(title_lines.iter().any(|l| l == "    two"));
+
+    // Kind backward cycling via Left and 'h'.
+    ed.field = editor::EditorField::Kind;
+    ed.handle_field_key(&Key::Left);
+    assert_eq!(ed.kind, MemoryType::Reference);
+    ed.handle_field_key(&Key::Char('h'));
+    assert_eq!(ed.kind, MemoryType::Feedback);
+
+    // Body active with caret on line 1 ("two"): only line 1 carries the styled caret.
+    ed.field = editor::EditorField::Body;
+    let mut body_lines = Vec::new();
+    ed.render_lines(&mut body_lines, 80, 6);
+    assert!(body_lines.iter().any(|l| l == "    one"));
+    assert!(body_lines.iter().any(|l| l == "    three"));
+    assert!(!body_lines.iter().any(|l| l == "    two"));
+    assert!(
+        body_lines
+            .iter()
+            .any(|l| l.contains("two") && l.contains('\u{1b}'))
+    );
 }

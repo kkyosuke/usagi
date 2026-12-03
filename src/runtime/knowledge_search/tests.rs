@@ -158,3 +158,354 @@ fn knowledge_search_with_fallback_prefers_primary_store_when_provisioned() {
             .contains("from-primary")
     );
 }
+
+#[test]
+fn memory_source_stem_rejects_traversal_reserved_and_malformed_paths() {
+    assert_eq!(memory_source_stem(".usagi/memory/note.md"), Ok("note"));
+    for invalid in [
+        "README.md",
+        ".usagi/memory/",
+        ".usagi/memory/.md",
+        ".usagi/memory/a.txt",
+        ".usagi/memory/a.MD",
+        ".usagi/memory/MEMORY.md",
+        ".usagi/memory/memory.md",
+        ".usagi/memory/Memory.md",
+        ".usagi/memory/../secret.md",
+        ".usagi/memory/sub/note.md",
+        ".usagi/memory/sub\\note.md",
+        ".usagi/memory/..md",
+        ".usagi/memory/...md",
+    ] {
+        assert_eq!(
+            memory_source_stem(invalid),
+            Err("Invalid Memory source".to_owned()),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn knowledge_search_crud_creates_edits_preserves_metadata_and_deletes() {
+    use usagi_core::domain::memory::MemoryType;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store_port = KnowledgeSearch::new(tmp.path());
+
+    // Create new memory (slugifies name and trims whitespace).
+    let created = store_port
+        .save_memory(
+            &EditableMemory {
+                name: "  Release Checklist  ".into(),
+                title: "  Deploy steps  ".into(),
+                kind: MemoryType::Feedback,
+                body: "line 1\nline 2".into(),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(created.name, "release-checklist");
+    assert_eq!(created.title, "Deploy steps");
+    assert_eq!(created.kind, MemoryType::Feedback);
+    assert_eq!(created.body, "line 1\nline 2");
+    assert!(
+        tmp.path()
+            .join(".usagi/memory/release-checklist.md")
+            .exists()
+    );
+    assert!(
+        fs::read_to_string(tmp.path().join(".usagi/memory/MEMORY.md"))
+            .unwrap()
+            .contains("release-checklist")
+    );
+
+    // Duplicate create is refused without overwriting.
+    let duplicate = store_port
+        .save_memory(
+            &EditableMemory {
+                name: "Release Checklist".into(),
+                title: "Different".into(),
+                kind: MemoryType::User,
+                body: "overwrite attempt".into(),
+            },
+            false,
+        )
+        .unwrap_err();
+    assert!(duplicate.contains("already exists"), "{duplicate}");
+
+    // Seed `related` metadata and an older `created_at`, then edit via load + save(overwrite=true).
+    let raw_path = tmp.path().join(".usagi/memory/release-checklist.md");
+    fs::write(
+        &raw_path,
+        "---\nname: release-checklist\ntitle: Deploy steps\ntype: feedback\nrelated: [other-note]\ncreated_at: 2025-01-02T03:04:05Z\nupdated_at: 2025-01-02T03:04:05Z\n---\nline 1\nline 2\n",
+    )
+    .unwrap();
+    let loaded = store_port
+        .load_memory(".usagi/memory/release-checklist.md")
+        .unwrap();
+    assert_eq!(loaded, created);
+
+    let updated = store_port
+        .save_memory(
+            &EditableMemory {
+                name: loaded.name,
+                title: "Updated deploy steps".into(),
+                kind: MemoryType::Reference,
+                body: "updated body".into(),
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(updated.name, "release-checklist");
+    assert_eq!(updated.title, "Updated deploy steps");
+    assert_eq!(updated.kind, MemoryType::Reference);
+    assert_eq!(updated.body, "updated body");
+
+    let persisted = MemoryStore::new(tmp.path())
+        .read("release-checklist")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        persisted.created_at.to_rfc3339(),
+        "2025-01-02T03:04:05+00:00"
+    );
+    assert_eq!(persisted.related, vec!["other-note".to_owned()]);
+    assert_eq!(persisted.body, "updated body");
+    assert!(
+        store_port
+            .delete_memory(".usagi/memory/release-checklist.md")
+            .unwrap()
+    );
+    assert!(
+        !tmp.path()
+            .join(".usagi/memory/release-checklist.md")
+            .exists()
+    );
+}
+
+#[test]
+fn knowledge_search_crud_preserves_mixed_case_filename_and_deletes_noncanonical() {
+    use usagi_core::domain::memory::MemoryType;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store_port = KnowledgeSearch::new(tmp.path());
+
+    // Editing a canonical file with mixed-case / underscore name preserves the exact filename.
+    memory(tmp.path(), "My_Note.md", "My_Note", "initial");
+    let mixed = store_port.load_memory(".usagi/memory/My_Note.md").unwrap();
+    assert_eq!(mixed.name, "My_Note");
+    let saved_mixed = store_port
+        .save_memory(
+            &EditableMemory {
+                title: "Renamed title".into(),
+                ..mixed
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(saved_mixed.name, "My_Note");
+    assert!(tmp.path().join(".usagi/memory/My_Note.md").exists());
+    assert!(!tmp.path().join(".usagi/memory/my-note.md").exists());
+
+    // Editing when file was removed externally recreates cleanly under overwrite=true.
+    assert!(
+        store_port
+            .delete_memory(".usagi/memory/My_Note.md")
+            .unwrap()
+    );
+    assert!(
+        !store_port
+            .delete_memory(".usagi/memory/My_Note.md")
+            .unwrap()
+    );
+    let recreated = store_port
+        .save_memory(
+            &EditableMemory {
+                name: "My_Note".into(),
+                title: "Recreated".into(),
+                kind: MemoryType::User,
+                body: "fresh".into(),
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(recreated.name, "My_Note");
+    assert!(
+        store_port
+            .delete_memory(".usagi/memory/My_Note.md")
+            .unwrap()
+    );
+    // Delete non-canonical files cleanly.
+    memory(tmp.path(), "noncanonical.md", "different-slug", "body");
+    assert!(
+        store_port
+            .delete_memory(".usagi/memory/noncanonical.md")
+            .unwrap()
+    );
+    assert!(!tmp.path().join(".usagi/memory/noncanonical.md").exists());
+}
+
+#[test]
+fn knowledge_search_save_enforces_validation_bounds_and_reserved_names() {
+    use usagi_core::domain::memory::MemoryType;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store_port = KnowledgeSearch::new(tmp.path());
+
+    // Exact boundary lengths are accepted.
+    let exact_name = "a".repeat(MAX_MEMORY_NAME_CHARS);
+    let exact_title = "t".repeat(MAX_MEMORY_TITLE_CHARS);
+    let exact_body = "b".repeat(MAX_MEMORY_BODY_BYTES);
+    let saved = store_port
+        .save_memory(
+            &EditableMemory {
+                name: exact_name.clone(),
+                title: exact_title,
+                kind: MemoryType::Project,
+                body: exact_body,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(saved.name, exact_name);
+    let loaded = store_port
+        .load_memory(&format!(".usagi/memory/{exact_name}.md"))
+        .unwrap();
+    assert_eq!(loaded.body.len(), MAX_MEMORY_BODY_BYTES);
+
+    let make = |name: String, title: String, body: String| EditableMemory {
+        name,
+        title,
+        kind: MemoryType::Project,
+        body,
+    };
+    let cases = [
+        (
+            make("   ".into(), "ok".into(), String::new()),
+            false,
+            "Memory name is required",
+        ),
+        (
+            make(
+                "a".repeat(MAX_MEMORY_NAME_CHARS + 1),
+                "ok".into(),
+                String::new(),
+            ),
+            false,
+            "Memory name is too long",
+        ),
+        (
+            make("valid".into(), "   ".into(), String::new()),
+            false,
+            "Memory title is required",
+        ),
+        (
+            make(
+                "valid".into(),
+                "t".repeat(MAX_MEMORY_TITLE_CHARS + 1),
+                String::new(),
+            ),
+            false,
+            "Memory title is too long",
+        ),
+        (
+            make(
+                "valid".into(),
+                "ok".into(),
+                "b".repeat(MAX_MEMORY_BODY_BYTES + 1),
+            ),
+            false,
+            "Memory body is too large",
+        ),
+        (
+            make("MEMORY".into(), "ok".into(), String::new()),
+            false,
+            "reserved",
+        ),
+        (
+            make("memory".into(), "ok".into(), String::new()),
+            true,
+            "reserved",
+        ),
+        (
+            make("../escape".into(), "ok".into(), String::new()),
+            true,
+            "Failed to save memory",
+        ),
+    ];
+    for (input, overwrite, expected) in cases {
+        let error = store_port.save_memory(&input, overwrite).unwrap_err();
+        assert!(
+            error.contains(expected),
+            "got `{error}` expected `{expected}`"
+        );
+    }
+}
+
+#[test]
+fn knowledge_search_load_and_delete_reject_invalid_noncanonical_oversized_and_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store_port = KnowledgeSearch::new(tmp.path());
+
+    assert_eq!(
+        store_port.load_memory("README.md").unwrap_err(),
+        "Invalid Memory source"
+    );
+    assert_eq!(
+        store_port
+            .load_memory(".usagi/memory/missing.md")
+            .unwrap_err(),
+        "Memory not found"
+    );
+    memory(tmp.path(), "mismatch.md", "other-name", "body");
+    assert!(
+        store_port
+            .load_memory(".usagi/memory/mismatch.md")
+            .unwrap_err()
+            .contains("filename differs")
+    );
+    memory(
+        tmp.path(),
+        "oversized.md",
+        "oversized",
+        &"x".repeat(MAX_MEMORY_BODY_BYTES + 1),
+    );
+    assert!(
+        store_port
+            .load_memory(".usagi/memory/oversized.md")
+            .unwrap_err()
+            .contains("256 KiB")
+    );
+    fs::write(
+        tmp.path().join(".usagi/memory/broken.md"),
+        "not frontmatter",
+    )
+    .unwrap();
+    assert_eq!(
+        store_port
+            .load_memory(".usagi/memory/broken.md")
+            .unwrap_err(),
+        "Failed to load memory"
+    );
+
+    fs::write(tmp.path().join("outside.md"), "secret").unwrap();
+    std::os::unix::fs::symlink(
+        tmp.path().join("outside.md"),
+        tmp.path().join(".usagi/memory/link.md"),
+    )
+    .unwrap();
+    assert_eq!(
+        store_port.load_memory(".usagi/memory/link.md").unwrap_err(),
+        "Failed to load memory"
+    );
+    assert_eq!(
+        store_port
+            .delete_memory(".usagi/memory/link.md")
+            .unwrap_err(),
+        "Failed to delete memory"
+    );
+    assert_eq!(
+        store_port.delete_memory("README.md").unwrap_err(),
+        "Invalid Memory source"
+    );
+}

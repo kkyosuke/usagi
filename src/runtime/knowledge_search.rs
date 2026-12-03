@@ -1,13 +1,17 @@
-//! Workspace-scoped adapter over the existing Memory search.
+//! Workspace-scoped adapter over the existing Memory store.
+use chrono::Utc;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use usagi_core::domain::memory::{Memory, slugify};
 use usagi_core::infrastructure::store::memory::MemoryStore;
 use usagi_core::usecase::memory;
+use usagi_core::usecase::ports::MemoryRepository;
 use usagi_tui::usecase::application::knowledge_search::{
-    Document, KnowledgeSearchPort, RESULT_LIMIT, Results,
+    Document, EditableMemory, KnowledgeSearchPort, MAX_MEMORY_BODY_BYTES, MAX_MEMORY_NAME_CHARS,
+    MAX_MEMORY_TITLE_CHARS, RESULT_LIMIT, Results,
 };
 
 pub(crate) struct KnowledgeSearch {
@@ -35,6 +39,18 @@ impl KnowledgeSearch {
             &self.fallback
         }
     }
+}
+
+pub(crate) fn memory_source_stem(path: &str) -> Result<&str, String> {
+    path.strip_prefix(".usagi/memory/")
+        .and_then(|file| file.strip_suffix(".md"))
+        .filter(|stem| {
+            !stem.is_empty()
+                && !stem.eq_ignore_ascii_case("memory")
+                && !stem.contains(['/', '\\'])
+                && !matches!(*stem, "." | "..")
+        })
+        .ok_or_else(|| "Invalid Memory source".to_owned())
 }
 
 impl KnowledgeSearchPort for KnowledgeSearch {
@@ -76,18 +92,103 @@ impl KnowledgeSearchPort for KnowledgeSearch {
     fn read(&mut self, path: &str) -> Result<Vec<String>, String> {
         // Only exact immediate source filenames are admitted; the common
         // preview reader rejects symlinks, traversal, binary and oversized files.
-        path.strip_prefix(".usagi/memory/")
-            .filter(|file| {
-                !file.is_empty()
-                    && *file != "MEMORY.md"
-                    && !file.contains('/')
-                    && Path::new(file)
-                        .extension()
-                        .is_some_and(|extension| extension == "md")
-            })
-            .ok_or_else(|| "Invalid Memory source".to_owned())?;
+        memory_source_stem(path)?;
         super::file_preview::read_file(self.active_root(), path)
             .map_err(|error| error.message().to_owned())
+    }
+
+    fn load_memory(&mut self, path: &str) -> Result<EditableMemory, String> {
+        let stem = memory_source_stem(path)?;
+        let memory = MemoryStore::new(self.active_root())
+            .read(stem)
+            .map_err(|_| "Failed to load memory".to_owned())?
+            .ok_or_else(|| "Memory not found".to_owned())?;
+        if memory.name != stem {
+            return Err("Cannot edit memory whose filename differs from its name".to_owned());
+        }
+        if memory.body.len() > MAX_MEMORY_BODY_BYTES {
+            return Err("Memory body is too large to edit (max 256 KiB)".to_owned());
+        }
+        Ok(EditableMemory {
+            name: memory.name,
+            title: memory.title,
+            kind: memory.kind,
+            body: memory.body,
+        })
+    }
+
+    fn save_memory(
+        &mut self,
+        memory: &EditableMemory,
+        overwrite: bool,
+    ) -> Result<EditableMemory, String> {
+        let trimmed_name = memory.name.trim();
+        if trimmed_name.is_empty() {
+            return Err("Memory name is required".to_owned());
+        }
+        if trimmed_name.chars().count() > MAX_MEMORY_NAME_CHARS {
+            return Err(format!(
+                "Memory name is too long (max {MAX_MEMORY_NAME_CHARS} chars)"
+            ));
+        }
+        let trimmed_title = memory.title.trim();
+        if trimmed_title.is_empty() {
+            return Err("Memory title is required".to_owned());
+        }
+        if trimmed_title.chars().count() > MAX_MEMORY_TITLE_CHARS {
+            return Err(format!(
+                "Memory title is too long (max {MAX_MEMORY_TITLE_CHARS} chars)"
+            ));
+        }
+        if memory.body.len() > MAX_MEMORY_BODY_BYTES {
+            return Err("Memory body is too large (max 256 KiB)".to_owned());
+        }
+        let name = if overwrite {
+            trimmed_name.to_owned()
+        } else {
+            slugify(trimmed_name)
+        };
+        if name.eq_ignore_ascii_case("memory") {
+            return Err("Memory name 'memory' is reserved".to_owned());
+        }
+        let now = Utc::now();
+        let store = MemoryStore::new(self.active_root());
+        let outcome = store.transact(|transaction| {
+            let existing = transaction.get(&name)?;
+            if !overwrite && existing.is_some() {
+                return Ok(Err(format!("Memory '{name}' already exists")));
+            }
+            let (created_at, related) = existing.map_or_else(
+                || (now, Vec::new()),
+                |previous| (previous.created_at, previous.related),
+            );
+            let record = Memory {
+                name: name.clone(),
+                title: trimmed_title.to_owned(),
+                kind: memory.kind,
+                related,
+                created_at,
+                updated_at: now,
+                body: memory.body.clone(),
+            };
+            transaction.save(&record)?;
+            Ok(Ok(EditableMemory {
+                name: record.name,
+                title: record.title,
+                kind: record.kind,
+                body: record.body,
+            }))
+        });
+        match outcome {
+            Ok(result) => result,
+            Err(_) => Err("Failed to save memory".to_owned()),
+        }
+    }
+
+    fn delete_memory(&mut self, path: &str) -> Result<bool, String> {
+        let stem = memory_source_stem(path)?;
+        memory::delete(&MemoryStore::new(self.active_root()), stem)
+            .map_err(|_| "Failed to delete memory".to_owned())
     }
 }
 

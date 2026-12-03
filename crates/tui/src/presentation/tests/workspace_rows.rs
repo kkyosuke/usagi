@@ -2666,7 +2666,9 @@ fn knowledge_search_frame_owns_queries_and_refresh_preserves_the_query() {
 
 mod knowledge_cancellation {
     use super::*;
-    use crate::usecase::application::knowledge_search::{KnowledgeSearchPort, Results};
+    use crate::usecase::application::knowledge_search::{
+        EditableMemory, KnowledgeSearchPort, Results,
+    };
     use std::sync::{atomic::AtomicBool, mpsc};
     use std::time::{Duration, Instant};
     struct Port(mpsc::Sender<String>);
@@ -2689,6 +2691,15 @@ mod knowledge_cancellation {
         }
         fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
             unreachable!("no document is selected")
+        }
+        fn load_memory(&mut self, _: &str) -> Result<EditableMemory, String> {
+            unreachable!("no memory is edited")
+        }
+        fn save_memory(&mut self, _: &EditableMemory, _: bool) -> Result<EditableMemory, String> {
+            unreachable!("no memory is saved")
+        }
+        fn delete_memory(&mut self, _: &str) -> Result<bool, String> {
+            unreachable!("no memory is deleted")
         }
     }
     struct Factory(CountingBackendFactory, mpsc::Sender<String>);

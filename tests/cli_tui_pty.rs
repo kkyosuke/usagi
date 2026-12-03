@@ -3754,3 +3754,103 @@ fn real_pty_switch_keep_alive_badge_and_workspace_cache_cleanup_config() {
     reader.join().unwrap();
     stop_daemon(&home);
 }
+
+#[test]
+fn real_pty_memory_create_edit_and_delete() {
+    let _serial = serial();
+    let home = short_home();
+    let roots = tempfile::tempdir().unwrap();
+    let workspace = roots.path().join("memory-editor-workspace");
+    fs::create_dir(&workspace).unwrap();
+
+    git(&workspace, &["init", "-b", "main"]);
+    git(&workspace, &["config", "user.name", "Test"]);
+    git(&workspace, &["config", "user.email", "test@example.com"]);
+    fs::write(workspace.join("README.md"), "memory fixture\n").unwrap();
+    git(&workspace, &["add", "README.md"]);
+    git(&workspace, &["commit", "-m", "initial"]);
+
+    // Seed the workspace-local `.usagi/memory` directory so we can assert on-disk persistence directly.
+    let memory_dir = workspace.join(".usagi/memory");
+    fs::create_dir_all(&memory_dir).unwrap();
+
+    let registered = home
+        .command_at(
+            Channel::Local,
+            &workspace,
+            &["open".as_ref(), workspace.as_os_str()],
+        )
+        .output()
+        .expect("workspace registers before the TUI opens it");
+    assert!(registered.status.success());
+
+    let (mut master, slave) = open_pty().unwrap();
+    let reader_master = master.try_clone().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let reader_capture = Arc::clone(&captured);
+    let reader = thread::spawn(move || read_pty_shared(reader_master, &reader_capture));
+
+    let baseline = capture_len(&captured);
+    let mut child = spawn_hop(&home, &workspace, &slave).expect("TUI starts on the PTY");
+    open_registered_workspace(&mut master, &captured, baseline);
+
+    // Open Memory modal via Ctrl-O m.
+    send(&mut master, b"\x0fm");
+    wait_for_screen_since(&captured, baseline, "Search Memory");
+    wait_for_screen_since(&captured, baseline, "Ctrl-N new");
+
+    // Create a new memory via Ctrl-N, fill Name / Title / Type / Body, and save with Ctrl-S.
+    send(&mut master, b"\x0e");
+    wait_for_screen_since(&captured, baseline, "New Memory");
+    send(
+        &mut master,
+        b"Deploy Note\tDeploy checklist\t \tRun smoke tests\x13",
+    );
+    wait_for_screen_since(&captured, baseline, "Saved memory 'deploy-note'");
+    wait_for_screen_since(&captured, baseline, "deploy-note · Deploy checklist");
+
+    let note_path = memory_dir.join("deploy-note.md");
+    let created_disk = fs::read_to_string(&note_path).expect("memory file created on disk");
+    assert!(created_disk.contains("name: deploy-note"), "{created_disk}");
+    assert!(
+        created_disk.contains("title: Deploy checklist"),
+        "{created_disk}"
+    );
+    assert!(created_disk.contains("type: user"), "{created_disk}");
+    assert!(created_disk.contains("Run smoke tests"), "{created_disk}");
+
+    // Open reader via Enter, scroll down to reveal line 10, then press 'e' to edit.
+    send(&mut master, b"\r");
+    wait_for_screen_since(&captured, baseline, "10 lines · current file");
+    send(&mut master, b"\x1b[B");
+    wait_for_screen_since(&captured, baseline, "10: Run smoke tests");
+    send(&mut master, b"e");
+    wait_for_screen_since(&captured, baseline, "Edit Memory");
+    wait_for_screen_since(&captured, baseline, "Name: deploy-note (read-only)");
+    send(&mut master, b" v2\t\t\rVerify rollback\x13");
+    wait_for_screen_since(&captured, baseline, "deploy-note · Deploy checklist v2");
+
+    let edited_disk = fs::read_to_string(&note_path).expect("edited memory file on disk");
+    assert!(
+        edited_disk.contains("title: Deploy checklist v2"),
+        "{edited_disk}"
+    );
+    assert!(edited_disk.contains("Verify rollback"), "{edited_disk}");
+
+    // Delete the highlighted memory via Ctrl-X and confirm with 'y'.
+    send(&mut master, b"\x18");
+    wait_for_screen_since(&captured, baseline, "Delete Memory");
+    send(&mut master, b"y");
+    wait_for_screen_since(&captured, baseline, "Deleted .usagi/memory/deploy-note.md");
+    wait_for_screen_since(&captured, baseline, "No matching memories");
+    assert!(!note_path.exists(), "deleted memory file should be removed");
+
+    // Close modal cleanly via Esc and quit.
+    send(&mut master, b"\x1b");
+    wait_for_screen_absent_since(&captured, baseline, "Ctrl-N new");
+    assert!(quit_from_switch(&mut master, &mut child, &captured, baseline).success());
+    drop(slave);
+    drop(master);
+    reader.join().unwrap();
+    stop_daemon(&home);
+}

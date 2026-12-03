@@ -1,17 +1,26 @@
-//! One background reader, returned to the frame loop after each request.
+//! One background Memory worker, returned to the frame loop after each request.
 pub(super) use super::background_job::SearchJob as Job;
-use crate::usecase::application::knowledge_search::{KnowledgeSearchPort, Results};
+use crate::usecase::application::knowledge_search::{EditableMemory, KnowledgeSearchPort, Results};
 use std::sync::mpsc::Sender;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Request {
     Search(String),
     Read(String),
+    Load(String),
+    Save {
+        memory: EditableMemory,
+        overwrite: bool,
+    },
+    Delete(String),
 }
 
 pub(crate) enum Response {
     Search(Results),
     Read(Result<Vec<String>, String>),
+    Loaded(Result<EditableMemory, String>),
+    Saved(Result<EditableMemory, String>),
+    Deleted(Result<bool, String>),
 }
 
 pub(super) struct Completion {
@@ -40,6 +49,22 @@ pub(super) fn spawn(
             Request::Read(path) => Response::Read(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| port.read(&path)))
                     .unwrap_or_else(|_| Err("Document is unavailable".into())),
+            ),
+            Request::Load(path) => Response::Loaded(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| port.load_memory(&path)))
+                    .unwrap_or_else(|_| Err("Memory editor is unavailable".into())),
+            ),
+            Request::Save { memory, overwrite } => Response::Saved(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    port.save_memory(&memory, overwrite)
+                }))
+                .unwrap_or_else(|_| Err("Failed to save memory".into())),
+            ),
+            Request::Delete(path) => Response::Deleted(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    port.delete_memory(&path)
+                }))
+                .unwrap_or_else(|_| Err("Failed to delete memory".into())),
             ),
         };
         let _ = sender.send(Completion {
