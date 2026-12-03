@@ -9,6 +9,7 @@ pub mod attention;
 pub mod clock;
 pub mod daemon;
 pub mod frontmatter;
+pub mod github_source;
 pub mod id;
 pub mod memory;
 pub mod note;

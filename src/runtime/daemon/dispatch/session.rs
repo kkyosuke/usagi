@@ -430,8 +430,30 @@ pub(super) fn dispatch_session_action(
         // readers (session list, terminal poll, user-decision list) on the
         // daemon. The fast durable transitions still run under the lock.
         SessionAction::Create => {
-            authorize_create_or_reuse(string("name")?)?;
+            let (effective_name, resolved_source) =
+                match super::github_source::extract_create_source_request(payload)? {
+                    super::github_source::CreateSourceRequest::Named(name) => (name, None),
+                    super::github_source::CreateSourceRequest::FromGitHub {
+                        explicit_name,
+                        source,
+                    } => {
+                        let resolved = super::github_source::resolve_github_source(
+                            bound.tenant.root(),
+                            &source,
+                        )?;
+                        let name = explicit_name.unwrap_or_else(|| resolved.default_name.clone());
+                        (name, Some(resolved))
+                    }
+                };
+            authorize_create_or_reuse(&effective_name)?;
             let mut create_payload = payload.clone();
+            create_payload["name"] = serde_json::json!(&effective_name);
+            if let Some(base_ref) = resolved_source
+                .as_ref()
+                .and_then(|resolved| resolved.fetched_base_ref.as_deref())
+            {
+                create_payload["base_ref"] = serde_json::json!(base_ref);
+            }
             create_payload["parent_session_id"] =
                 serde_json::json!(caller.and_then(|caller| caller.session_id));
             create_payload["creator_agent_id"] =
@@ -444,7 +466,18 @@ pub(super) fn dispatch_session_action(
             let mut created =
                 perform_create(bound.sessions(), &SystemGit, operation_id, &create_payload)?;
             let id =
-                record_session_lineage(agent, bound_workspace()?, &created.body, string("name")?)?;
+                record_session_lineage(agent, bound_workspace()?, &created.body, &effective_name)?;
+            created.body["created_session"] = serde_json::json!(&effective_name);
+            if let Some(resolved) = resolved_source.as_ref() {
+                super::github_source::seed_session_memo(
+                    bound.tenant.root(),
+                    id,
+                    &effective_name,
+                    &resolved.initial_memo,
+                );
+                created.body["source"] =
+                    super::github_source::source_summary_json(&resolved.metadata);
+            }
             if caller.is_some()
                 && let Some(sessions) = created
                     .body

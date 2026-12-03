@@ -837,6 +837,7 @@ impl SessionCommandPort for SnapshotSessionPort {
             session_roles: None,
             revision: None,
             notes_updated_at: None,
+            created_session: None,
         })
     }
 }
@@ -1375,6 +1376,7 @@ impl SessionCommandPort for BlockingSessionPort {
             session_roles: None,
             revision: None,
             notes_updated_at: None,
+            created_session: None,
         })
     }
 }
@@ -1401,6 +1403,7 @@ fn enqueue_session_request(
                     profile: None,
                     model: None,
                     role_id: None,
+                    github_source: None,
                 },
             },
             completions,
@@ -1534,6 +1537,7 @@ impl SessionCommandPort for PanicOnceSessionPort {
             session_roles: None,
             revision: None,
             notes_updated_at: None,
+            created_session: None,
         })
     }
 }

@@ -166,7 +166,7 @@ trusted root、daemon は登録済み workspace root を権威にする。この
 
 | tool | 実挙動 |
 |---|---|
-| `session_create` | daemon IPC を通じて session lifecycle store と worktree を操作する。認証済み Agent による作成では exact caller を durable な creator として固定する |
+| `session_create` | daemon IPC を通じて session lifecycle store と worktree を操作する。`pr` / `issue` 指定時は `name` 省略可で GitHub PR/Issue メタデータから命名・初期メモ投入（`pr` は head fetch して base 設定）を行う。認証済み Agent による作成では exact caller を durable な creator として固定する |
 | `session_remove` | 認証済み Agent では自身が作成した session だけ、削除を **受理**して返す。worktree の撤去は daemon の teardown worker が完了させる（[session lifecycle の受理契約](#session-lifecycle-の受理契約)） |
 | `session_list` / `session_status` | 認証済み Agent では自身が作成した session だけを lifecycle snapshot から返す。`session_status` は agent phase と worktree の branch/status/dirty/merged も投影する |
 | `session_prompt` | 認証済み Agent が作成した session の live PTY または durable queue にだけ配送する。`live`（既定）は handshake で fence した対象 PTY へ prompt と Enter キーを配送して即時実行し、live Agent が無ければ失敗する。prompt 本文と Enter は別の書き込みに分けて間を空け、provider が貼り付けの一部として Enter を改行扱いしないようにする（daemon が live Agent へ送る通知 prompt もすべてこの配送を使う）。`queue` は次回 Agent launch まで待たせることを明示した場合だけ使う。停止中の Agent を起動する入口は `session_dispatch` とする |

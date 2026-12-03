@@ -471,6 +471,9 @@ pub(super) fn drain_controller_host_actions(
                 let name = request.intent.name;
                 let base_ref = request.intent.base_ref;
                 let role_id = request.intent.role_id;
+                let github_source = request.intent.github_source;
+                let pending_label =
+                    super::session_commands::pending_create_label(&name, github_source.as_ref());
                 let before = ui.workspace.session_ids().to_vec();
                 if begin_session_command(
                     ui,
@@ -479,15 +482,18 @@ pub(super) fn drain_controller_host_actions(
                         name: name.clone(),
                         role_id,
                         base_ref,
+                        github_source,
                     },
                     SessionBackendCompletion::Create {
                         token: request.token,
-                        name: name.clone(),
+                        name,
                         before,
                         completions,
                     },
                 ) {
-                    ui.creating_session = Some(PendingCreate { name });
+                    ui.creating_session = Some(PendingCreate {
+                        name: pending_label,
+                    });
                 }
             }
             ControllerHostAction::Refresh(_, completions) => {

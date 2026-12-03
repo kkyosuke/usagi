@@ -76,6 +76,7 @@ fn session_refresh_discovers_an_agent_started_after_its_session_was_observed() {
                 session_roles: None,
                 revision: Some(7),
                 notes_updated_at: None,
+                created_session: None,
             }));
         crate::presentation::drain_session_refresh(&mut ui, &mut lane, &mut None);
         let _ = crate::presentation::sync_runtime_sessions(&mut runtime, &ui, &[]);
@@ -291,6 +292,7 @@ fn daemon_session_change_invalidates_the_joined_material_and_redraws() {
         session_roles: None,
         revision: Some(1),
         notes_updated_at: None,
+        created_session: None,
     };
     let mut term = CacheInvalidationTerminal::scripted([
         Key::Other,
@@ -359,6 +361,7 @@ fn a_session_created_after_entry_re_aims_the_resident_pr_lane() {
         session_roles: None,
         revision: Some(1),
         notes_updated_at: None,
+        created_session: None,
     };
     let lane = RecordingPrLane::default();
     let mut factory = PrLaneBackendFactory {
@@ -439,6 +442,7 @@ fn preview_roots_follow_only_current_snapshots_including_same_named_recreation()
         session_lifecycles: None,
         session_roles: None,
         notes_updated_at: None,
+        created_session: None,
     };
     let fresh = SessionId::new();
     adopt_session_snapshot(&mut ui, changed(2, vec![original.clone()], vec![fresh]));
@@ -1205,6 +1209,7 @@ fn stale_session_completion_does_not_replace_a_newer_snapshot() {
                 session_roles: None,
                 revision: Some(2),
                 notes_updated_at: None,
+                created_session: None,
             }),
             completion: crate::presentation::SessionBackendCompletion::Remove {
                 session: SessionId::new(),
@@ -1232,6 +1237,7 @@ fn stale_session_completion_does_not_replace_a_newer_snapshot() {
                 session_roles: None,
                 revision: Some(1),
                 notes_updated_at: None,
+                created_session: None,
             }),
             completion: crate::presentation::SessionBackendCompletion::Remove {
                 session: SessionId::new(),
@@ -1309,6 +1315,7 @@ fn drain_session_completions_refluxes_create_success_with_created_identity() {
         session_roles: None,
         revision: None,
         notes_updated_at: None,
+        created_session: None,
     });
     let completion = crate::presentation::SessionBackendCompletion::Create {
         token,
@@ -1596,6 +1603,7 @@ fn session_snapshot_adapter_preserves_reconciliation_boundary_for_pointer_state(
         session_roles: None,
         revision: None,
         notes_updated_at: None,
+        created_session: None,
     });
     let completion = crate::presentation::SessionBackendCompletion::Remove {
         session: SessionId::new(),
@@ -2412,5 +2420,113 @@ fn older_annotation_snapshot_keeps_renamed_label_but_adopts_new_lifecycle_member
     assert_eq!(
         ui.workspace.sessions()[0].display_name.as_deref(),
         Some("External edit")
+    );
+}
+
+#[test]
+fn auto_named_github_source_create_resolves_unique_new_session_and_short_label() {
+    use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
+
+    let snap = snapshot_with_sessions("demo", &["alpha", "pr-42-fix-bug", "other"]);
+    let existing = snap.session_ids[0];
+    let created_id = snap.session_ids[1];
+    let other_id = snap.session_ids[2];
+    let result = SessionCommandResult {
+        sessions: Some(vec![
+            snap.state.sessions[0].clone(),
+            snap.state.sessions[1].clone(),
+        ]),
+        session_ids: Some(vec![existing, created_id]),
+        ..SessionCommandResult::message("created")
+    };
+    let (completions, rx) = crate::usecase::application::daemon_backend::Completions::channel();
+    let token = PendingToken::from_raw(7);
+    super::super::session_commands::emit_session_command_result(
+        &Ok(result),
+        &crate::presentation::SessionBackendCompletion::Create {
+            token,
+            name: String::new(),
+            before: vec![existing],
+            completions,
+        },
+    );
+    let event = rx.try_recv().expect("create completion event");
+    assert!(matches!(
+        event,
+        AppEvent::OperationResult(crate::usecase::application::controller::OperationResult {
+            token: t,
+            succeeded: true,
+            created: Some(id),
+            ..
+        }) if t == token && id == created_id
+    ));
+
+    // When multiple new sessions appear simultaneously without created_session, fail closed.
+    let ambiguous_result = SessionCommandResult {
+        sessions: Some(snap.state.sessions.clone()),
+        session_ids: Some(vec![existing, created_id, other_id]),
+        ..SessionCommandResult::message("created")
+    };
+    let (completions2, rx2) = crate::usecase::application::daemon_backend::Completions::channel();
+    super::super::session_commands::emit_session_command_result(
+        &Ok(ambiguous_result.clone()),
+        &crate::presentation::SessionBackendCompletion::Create {
+            token,
+            name: String::new(),
+            before: vec![existing],
+            completions: completions2,
+        },
+    );
+    let event = rx2.try_recv().expect("ambiguous completion event");
+    assert!(matches!(
+        event,
+        AppEvent::OperationResult(crate::usecase::application::controller::OperationResult {
+            succeeded: false,
+            created: None,
+            ..
+        })
+    ));
+
+    // When daemon reports created_session, concurrent new sessions are disambiguated deterministically.
+    let disambiguated = SessionCommandResult {
+        created_session: Some("pr-42-fix-bug".to_owned()),
+        ..ambiguous_result
+    };
+    let (completions3, rx3) = crate::usecase::application::daemon_backend::Completions::channel();
+    super::super::session_commands::emit_session_command_result(
+        &Ok(disambiguated),
+        &crate::presentation::SessionBackendCompletion::Create {
+            token,
+            name: String::new(),
+            before: vec![existing],
+            completions: completions3,
+        },
+    );
+    let event = rx3.try_recv().expect("disambiguated completion event");
+    assert!(matches!(
+        event,
+        AppEvent::OperationResult(crate::usecase::application::controller::OperationResult {
+            succeeded: true,
+            created: Some(id),
+            ..
+        }) if id == created_id
+    ));
+
+    let source = GitHubSourceRef {
+        kind: GitHubSourceKind::PullRequest,
+        number: 42,
+        repository: None,
+    };
+    assert_eq!(
+        super::super::session_commands::pending_create_label("explicit", Some(&source)),
+        "explicit"
+    );
+    assert_eq!(
+        super::super::session_commands::pending_create_label("", Some(&source)),
+        "pr#42"
+    );
+    assert_eq!(
+        super::super::session_commands::pending_create_label("", None),
+        ""
     );
 }

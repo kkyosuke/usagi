@@ -51,6 +51,7 @@ pub enum SessionCommand {
         name: String,
         role_id: Option<usagi_core::domain::role::RoleId>,
         base_ref: Option<String>,
+        github_source: Option<usagi_core::domain::github_source::GitHubSourceRef>,
     },
     List,
     Overview,
@@ -289,11 +290,7 @@ pub fn parse_session(arguments: &str) -> Result<SessionCommand, &'static str> {
         .split_once(char::is_whitespace)
         .map_or((arguments, ""), |(verb, rest)| (verb, rest.trim()));
     match verb {
-        "create" if !rest.is_empty() => Ok(SessionCommand::Create {
-            name: rest.to_owned(),
-            role_id: None,
-            base_ref: None,
-        }),
+        "create" => parse_create(rest),
         "list" if rest.is_empty() => Ok(SessionCommand::List),
         "overview" if rest.is_empty() => Ok(SessionCommand::Overview),
         "cleanup" if rest.is_empty() => Ok(SessionCommand::Cleanup),
@@ -308,10 +305,75 @@ pub fn parse_session(arguments: &str) -> Result<SessionCommand, &'static str> {
             })
         }
         "resume" | "sleep" if !rest.is_empty() => Err("session name must not contain whitespace"),
-        "create" | "resume" | "sleep" => Err("session name is required"),
+        "resume" | "sleep" => Err("session name is required"),
         "remove" => parse_remove(rest),
         _ => Err("unknown session command"),
     }
+}
+
+fn parse_create(arguments: &str) -> Result<SessionCommand, &'static str> {
+    use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
+    use usagi_core::domain::role::RoleId;
+
+    let mut tokens = arguments.split_whitespace();
+    let mut name: Option<String> = None;
+    let mut role_id: Option<RoleId> = None;
+    let mut base_ref: Option<String> = None;
+    let mut github_source: Option<GitHubSourceRef> = None;
+    while let Some(token) = tokens.next() {
+        match token {
+            "--pr" => {
+                let raw = tokens.next().ok_or("missing value for --pr")?;
+                if github_source.is_some() {
+                    return Err("cannot specify both --pr and --issue");
+                }
+                let parsed = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, raw)
+                    .map_err(|_| "invalid GitHub PR reference")?;
+                github_source = Some(parsed);
+            }
+            "--issue" => {
+                let raw = tokens.next().ok_or("missing value for --issue")?;
+                if github_source.is_some() {
+                    return Err("cannot specify both --pr and --issue");
+                }
+                let parsed = GitHubSourceRef::parse(GitHubSourceKind::Issue, raw)
+                    .map_err(|_| "invalid GitHub Issue reference")?;
+                github_source = Some(parsed);
+            }
+            "--role" => {
+                let raw = tokens.next().ok_or("missing value for --role")?;
+                let parsed = RoleId::new(raw).map_err(|_| "invalid role id")?;
+                role_id = Some(parsed);
+            }
+            "--base" => {
+                let raw = tokens.next().ok_or("missing value for --base")?;
+                base_ref = Some(raw.to_owned());
+            }
+            token if token.starts_with('-') => return Err("unknown option for session create"),
+            token => {
+                if name.is_some() {
+                    return Err("unexpected extra argument for session create");
+                }
+                name = Some(token.to_owned());
+            }
+        }
+    }
+    if base_ref.is_some()
+        && github_source
+            .as_ref()
+            .is_some_and(|source| source.kind == GitHubSourceKind::PullRequest)
+    {
+        return Err("cannot combine --pr with --base");
+    }
+    if name.is_none() && github_source.is_none() {
+        return Err("session name is required");
+    }
+    Ok(SessionCommand::Create {
+        name: name.unwrap_or_default(),
+        role_id,
+        base_ref,
+        github_source,
+    })
 }
 
 /// Parse the explicit deletion target or the selector flags. A bare `remove`
@@ -580,6 +642,68 @@ mod tests {
     }
 
     #[test]
+    fn parses_session_create_with_pr_and_issue_options() {
+        assert_eq!(
+            parse_session("create --pr #42 --role reviewer"),
+            Ok(SessionCommand::Create {
+                name: String::new(),
+                role_id: Some(usagi_core::domain::role::RoleId::new("reviewer").unwrap()),
+                base_ref: None,
+                github_source: Some(usagi_core::domain::github_source::GitHubSourceRef {
+                    kind: usagi_core::domain::github_source::GitHubSourceKind::PullRequest,
+                    number: 42,
+                    repository: None,
+                }),
+            })
+        );
+        assert_eq!(
+            parse_session(
+                "create fix-crash --issue https://github.com/kkyosuke/usagi/issues/7 --base refs/heads/main"
+            ),
+            Ok(SessionCommand::Create {
+                name: "fix-crash".into(),
+                role_id: None,
+                base_ref: Some("refs/heads/main".into()),
+                github_source: Some(usagi_core::domain::github_source::GitHubSourceRef {
+                    kind: usagi_core::domain::github_source::GitHubSourceKind::Issue,
+                    number: 7,
+                    repository: Some("kkyosuke/usagi".into()),
+                }),
+            })
+        );
+        for (bad, expected) in [
+            ("create", "session name is required"),
+            ("create --role reviewer", "session name is required"),
+            ("create --pr", "missing value for --pr"),
+            ("create --issue", "missing value for --issue"),
+            ("create --role", "missing value for --role"),
+            ("create --base", "missing value for --base"),
+            (
+                "create --pr 1 --issue 2",
+                "cannot specify both --pr and --issue",
+            ),
+            (
+                "create --issue 2 --pr 1",
+                "cannot specify both --pr and --issue",
+            ),
+            ("create --pr bad", "invalid GitHub PR reference"),
+            ("create --issue bad", "invalid GitHub Issue reference"),
+            ("create --role BAD!", "invalid role id"),
+            (
+                "create --pr 1 --base refs/heads/main",
+                "cannot combine --pr with --base",
+            ),
+            ("create --unknown x", "unknown option for session create"),
+            (
+                "create one two",
+                "unexpected extra argument for session create",
+            ),
+        ] {
+            assert_eq!(parse_session(bad), Err(expected), "input: {bad}");
+        }
+    }
+
+    #[test]
     fn parses_session_commands_with_explicit_remove_targets() {
         assert_eq!(
             parse_session("create feature-x"),
@@ -587,6 +711,7 @@ mod tests {
                 name: "feature-x".into(),
                 role_id: None,
                 base_ref: None,
+                github_source: None,
             })
         );
         assert_eq!(parse_session("list"), Ok(SessionCommand::List));

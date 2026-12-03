@@ -3793,10 +3793,17 @@ impl SessionCommandPort for DaemonSessionCommandPort {
                 name,
                 role_id,
                 base_ref,
+                github_source,
             } => {
-                let mut payload = serde_json::json!({"name": name, "role": role_id});
+                let mut payload = serde_json::json!({"role": role_id});
+                if !name.is_empty() {
+                    payload["name"] = serde_json::json!(name);
+                }
                 if let Some(base_ref) = base_ref {
                     payload["base_ref"] = serde_json::json!(base_ref);
+                }
+                if let Some(source) = github_source {
+                    payload[source.kind.as_str()] = serde_json::json!(source.wire_value());
                 }
                 (SessionAction::Create, payload)
             }
@@ -3849,11 +3856,18 @@ impl SessionCommandPort for DaemonSessionCommandPort {
                 if action == SessionAction::Create {
                     created_session_hook(&body, &operation_id, revision)?;
                 }
-                session_snapshot_result(
+                let mut result = session_snapshot_result(
                     format!("completed operation {operation_id} (revision {revision})"),
                     &snapshot,
                     workspace,
-                )
+                )?;
+                if action == SessionAction::Create {
+                    result.created_session = body
+                        .get("created_session")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                }
+                Ok(result)
             }
             DaemonReply::Ok(value) => {
                 let snapshot = lifecycle_snapshot(&value)?;
@@ -4364,6 +4378,7 @@ fn session_snapshot_result(
         session_roles: Some(snapshot.session_roles.clone()),
         revision: Some(snapshot.revision),
         notes_updated_at: Some(legacy.updated_at),
+        created_session: None,
     })
 }
 

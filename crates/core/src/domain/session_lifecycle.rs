@@ -828,6 +828,9 @@ fn reserve_create(
     Ok(())
 }
 
+/// Maximum allowed length (in bytes/ASCII characters) of a canonical session name.
+pub const MAX_SESSION_NAME_LEN: usize = 64;
+
 /// Validates the canonical, path-safe spelling used for every managed session.
 ///
 /// The same predicate guards request admission, reducer events, and durable
@@ -839,7 +842,7 @@ fn reserve_create(
 /// Returns [`LifecycleError::InvalidSessionName`] for a non-canonical name.
 pub fn validate_session_name(name: &str) -> Result<(), LifecycleError> {
     if !name.is_empty()
-        && name.len() <= 64
+        && name.len() <= MAX_SESSION_NAME_LEN
         && name
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))

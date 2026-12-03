@@ -1238,6 +1238,7 @@ mod tests {
             profile: None,
             model: None,
             role_id: None,
+            github_source: None,
         }
     }
 

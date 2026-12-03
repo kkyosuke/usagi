@@ -456,6 +456,7 @@ fn backend_host_and_explicit_error_adapters_cover_the_full_route_matrix() {
                 profile: None,
                 model: None,
                 role_id: None,
+                github_source: None,
             },
         },
         Effect::RefreshSessions { workspace },
@@ -1230,6 +1231,7 @@ fn refresh_requests_coalesce_onto_one_published_snapshot() {
             session_roles: None,
             revision: Some(7),
             notes_updated_at: None,
+            created_session: None,
         })]))),
     };
 
@@ -1282,6 +1284,7 @@ fn refresh_requests_coalesce_onto_one_published_snapshot() {
             session_roles: None,
             revision: Some(8),
             notes_updated_at: None,
+            created_session: None,
         }));
     crate::presentation::drain_session_refresh(&mut ui, &mut lane, &mut pending_refresh);
     assert_eq!(ui.workspace.sessions(), []);
@@ -1318,6 +1321,7 @@ fn a_failed_or_stale_lane_observation_never_rewrites_the_adopted_snapshot() {
                 session_roles: None,
                 revision: Some(3),
                 notes_updated_at: None,
+                created_session: None,
             }),
             Err("later daemon failure".to_owned()),
         ]))),

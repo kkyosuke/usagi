@@ -51,6 +51,7 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 | UI を閉じると長い処理まで止まる | daemon が process を所有し、再接続できる |
 | daemon 再起動・クラッシュ後に作業面を戻したい | Overview の `restore` で中断された Agent と shell を一覧から一括復帰でき、各タブでは[最後の画面履歴](document/03-tui.md#interrupted-generic-terminal-と最後の画面履歴)を読み取り専用で確認できる |
 | 委譲先や PR までの流れが分断される | session、Agent、差分、PR、note を同じ作業単位で扱う |
+| GitHub の PR / Issue からすぐ作業を始めたい | `usagi session create --pr` / `--issue` や TUI の `+ new session`（`pr#番号` / `issue#番号` / GitHub URL）で [PR/Issue 起点のセッション](document/05-daemon.md#session-tree-と-ignore-rules)を作成し、初期メモと PR head を自動で揃える |
 | 過去の Memory の本文を探したい | [Memory 検索](document/03-tui.md#memory-の検索) で検索・閲覧できる |
 | 仕様書や変更差分など、確認を頼まれたファイルを開きたい | session 行の [Artifacts アイコンと件数](document/03-tui.md#artifacts)から対象を選び、Enter で開く。`artifact` の横断一覧はプロジェクト直下の成果物も表示し、削除後の保管済み成果物も検索できる |
 

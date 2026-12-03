@@ -4,6 +4,7 @@
 //! module. This boundary binds already-admitted IPC requests to the injected
 //! daemon runtimes and stores.
 
+mod github_source;
 mod scratchpad;
 pub(super) mod session;
 mod user_decision_page;

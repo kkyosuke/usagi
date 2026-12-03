@@ -2805,3 +2805,159 @@ fn one_published_generation_routes_to_the_same_endpoint_and_refuses_an_unknown_o
     // The refusal did not disturb the generation that is addressable.
     assert_eq!(&cache.owner(owner).unwrap(), &every[0]);
 }
+
+#[cfg(unix)]
+fn setup_pr_origin_repo(roots: &Path) -> PathBuf {
+    let origin = roots.join("origin.git");
+    let work = roots.join("repo");
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(roots, &["init", "--bare", origin.to_str().unwrap()]);
+    git(
+        roots,
+        &["clone", origin.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    git(&work, &["config", "user.name", "Test"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+    std::fs::write(work.join("base.txt"), "main\n").unwrap();
+    git(&work, &["add", "base.txt"]);
+    git(&work, &["commit", "-m", "initial"]);
+    git(&work, &["branch", "-M", "main"]);
+    git(&work, &["push", "-u", "origin", "main"]);
+
+    // Publish PR #42 on origin under refs/pull/42/head, then return to main.
+    git(&work, &["checkout", "-b", "pr-branch"]);
+    std::fs::write(work.join("pr_feature.txt"), "from-pr-42\n").unwrap();
+    git(&work, &["add", "pr_feature.txt"]);
+    git(&work, &["commit", "-m", "pr 42 change"]);
+    git(&work, &["push", "origin", "HEAD:refs/pull/42/head"]);
+    git(&work, &["checkout", "main"]);
+    git(&work, &["branch", "-D", "pr-branch"]);
+    assert!(!work.join("pr_feature.txt").exists());
+    work
+}
+
+#[cfg(unix)]
+fn install_stub_gh_cli(roots: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let stub_bin = roots.join("bin");
+    std::fs::create_dir_all(&stub_bin).unwrap();
+    let gh_stub = stub_bin.join("gh");
+    std::fs::write(
+        &gh_stub,
+        r#"#!/bin/sh
+case "$1" in
+  pr)
+    printf '%s\n' '{"number":42,"title":"Fix diff viewer","url":"https://github.com/kkyosuke/usagi/pull/42","body":"PR description line","headRefName":"pr-branch","baseRefName":"main","author":{"login":"kkyosuke"}}'
+    ;;
+  issue)
+    printf '%s\n' '{"number":9,"title":"Track crash","url":"https://github.com/kkyosuke/usagi/issues/9","body":"Issue repro steps","author":{"login":"alice"}}'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub_bin
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_session_create_from_pr_and_issue_fetches_branch_and_seeds_memo() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    let roots = tempfile::tempdir().unwrap();
+    let work = setup_pr_origin_repo(roots.path());
+    let stub_bin = install_stub_gh_cli(roots.path());
+
+    let custom_path = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut serve = home.command_at(
+        Channel::Local,
+        &work,
+        &["daemon".as_ref(), "serve".as_ref()],
+    );
+    serve
+        .env("PATH", &custom_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut daemon_child = serve.spawn().expect("spawn daemon serve");
+    let daemon_dir = home.data_dir().join("daemon");
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            daemon_dir.join("daemon.json").is_file() && daemon_dir.join("current.json").is_file()
+        }),
+        "daemon did not publish its endpoint"
+    );
+
+    let run_create = |args: &[&str]| {
+        let os_args: Vec<&std::ffi::OsStr> = args.iter().map(AsRef::as_ref).collect();
+        let output = home
+            .command_at(Channel::Local, &work, &os_args)
+            .output()
+            .expect("run usagi session create");
+        assert!(
+            output.status.success(),
+            "usagi {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run_create(&["session", "create", "--pr", "#42"]);
+    assert!(
+        work.join(".usagi/sessions/pr-42-fix-diff-viewer/pr_feature.txt")
+            .is_file(),
+        "PR session worktree must check out fetched PR #42 head commit"
+    );
+
+    run_create(&["session", "create", "--issue", "#9"]);
+    assert!(work.join(".usagi/sessions/issue-9-track-crash").is_dir());
+
+    let state = usagi_core::infrastructure::store::state::WorkspaceStateStore::new(&work)
+        .load()
+        .expect("load workspace state")
+        .expect("workspace state present");
+    let memos = state
+        .session_notes
+        .values()
+        .filter_map(|pad| pad.note.as_deref())
+        .collect::<Vec<_>>();
+    assert!(
+        memos
+            .iter()
+            .any(|memo| memo.contains("# PR #42: Fix diff viewer")
+                && memo.contains("Branch: pr-branch -> main")
+                && memo.contains("PR description line")),
+        "missing PR seeded memo: {memos:?}"
+    );
+    assert!(
+        memos
+            .iter()
+            .any(|memo| memo.contains("# Issue #9: Track crash")
+                && memo.contains("Author: @alice")
+                && memo.contains("Issue repro steps")),
+        "missing Issue seeded memo: {memos:?}"
+    );
+
+    let _ = home
+        .command_at(Channel::Local, &work, &["daemon".as_ref(), "stop".as_ref()])
+        .output();
+    let _ = daemon_child.wait();
+}
