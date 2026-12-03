@@ -1511,6 +1511,18 @@ impl ControllerBackendFactory for ProductionBackendFactory {
         Box::new(self.build_knowledge_search(root))
     }
 
+    fn prompt_snippets(
+        &self,
+        root: &Path,
+    ) -> Box<dyn usagi_tui::usecase::application::snippets::PromptSnippetPort> {
+        match usagi_core::infrastructure::paths::data_dir() {
+            Ok(data_home) => Box::new(super::snippets::FsPromptSnippets::new(&data_home, root)),
+            Err(_) => {
+                Box::new(usagi_tui::usecase::application::snippets::UnavailablePromptSnippets)
+            }
+        }
+    }
+
     fn client_build(&self) -> Option<usagi_core::infrastructure::ipc::BuildIdentity> {
         Some(crate::runtime::daemon::current_build())
     }
@@ -2530,6 +2542,7 @@ impl AgentCommandPort for DaemonAgentCommandPort {
         workspace: WorkspaceId,
         session: Option<usagi_core::domain::id::SessionId>,
         profile: Option<usagi_core::domain::agent::AgentProfileId>,
+        model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         let mut client = match crate::runtime::daemon::policy_client(
             usagi_core::infrastructure::client::ClientPolicy::pane_launch(),
@@ -2544,6 +2557,7 @@ impl AgentCommandPort for DaemonAgentCommandPort {
             workspace,
             session,
             profile,
+            model,
         };
         let reply = match client.request(agent_launch_request(operation, intent.clone())) {
             Ok(reply) => reply,
@@ -4664,6 +4678,7 @@ impl FsWorkspaceLoader {
             .collect();
         let session_lifecycles = lifecycle.session_lifecycles();
         let session_keep_alives = lifecycle.session_keep_alives();
+        let configured_models = load_configured_agent_models(&workspace.path);
         state.sessions = lifecycle.project(&workspace, &state);
         Ok(WorkspaceSnapshot::with_runtime_projection(
             workspace,
@@ -4673,8 +4688,27 @@ impl FsWorkspaceLoader {
             lifecycle.agent_resumes,
             session_lifecycles,
         )
-        .with_session_keep_alives(session_keep_alives))
+        .with_session_keep_alives(session_keep_alives)
+        .with_configured_agent_models(configured_models))
     }
+}
+
+fn load_configured_agent_models(
+    workspace_root: &Path,
+) -> usagi_tui::usecase::agent_command::ConfiguredAgentModels {
+    let config =
+        usagi_core::infrastructure::runtime_model::WorkspaceAgentConfig::read(workspace_root);
+    let entries = usagi_core::domain::settings::DefaultModel::ALL
+        .into_iter()
+        .map(|cli| {
+            let models = config
+                .models(cli.selector())
+                .iter()
+                .filter_map(|raw| usagi_core::domain::agent::ModelSelector::new(raw.clone()).ok())
+                .collect();
+            (cli, models)
+        });
+    usagi_tui::usecase::agent_command::ConfiguredAgentModels::new(entries)
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=production_screen_graph_workspace_loader_contract
@@ -7774,6 +7808,7 @@ mod tests {
             workspace: WorkspaceId::new(),
             session: Some(usagi_core::domain::id::SessionId::new()),
             profile: None,
+            model: None,
         };
         let DaemonRequest::Agent {
             operation_id,
@@ -7795,6 +7830,7 @@ mod tests {
             workspace,
             session: Some(session),
             profile: None,
+            model: None,
         };
         let terminal = TerminalRef {
             daemon_generation: DaemonGeneration::new(),
@@ -7877,6 +7913,7 @@ mod tests {
                 workspace: intent.workspace,
                 session: None,
                 profile: None,
+                model: None,
             }),
         );
         let relation = usagi_core::domain::agent::AgentResumeRelation {
@@ -10958,6 +10995,30 @@ mod tests {
         assert_eq!(
             snapshot.session_keep_alives(),
             std::collections::BTreeSet::from([kept_id])
+        );
+    }
+
+    #[test]
+    fn configured_agent_models_reads_workspace_config_and_drops_default() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".usagi")).unwrap();
+        std::fs::write(
+            dir.path().join(".usagi/config.toml"),
+            "[agents.claude]\nmodels = [\"default\", \"claude-opus-4-6\"]\n[agents.codex]\nmodels = [\"gpt-5.4\"]\n",
+        )
+        .unwrap();
+        let configured = super::load_configured_agent_models(dir.path());
+        assert_eq!(
+            configured.models_for(usagi_core::domain::settings::DefaultModel::Claude),
+            &[usagi_core::domain::agent::ModelSelector::new("claude-opus-4-6").unwrap()]
+        );
+        assert_eq!(
+            configured.models_for(usagi_core::domain::settings::DefaultModel::OpenAi),
+            &[usagi_core::domain::agent::ModelSelector::new("gpt-5.4").unwrap()]
+        );
+        assert_eq!(
+            configured.models_for(usagi_core::domain::settings::DefaultModel::Agy),
+            &[] as &[usagi_core::domain::agent::ModelSelector]
         );
     }
 }

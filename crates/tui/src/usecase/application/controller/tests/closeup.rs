@@ -1172,3 +1172,46 @@ fn artifacts_finder_scopes_session_and_workspace_and_opens_selected_artifacts() 
     );
     assert_eq!(state.notice().unwrap().message, "usage: artifact [all]");
 }
+
+#[test]
+fn closeup_agent_command_supports_workspace_configured_model_selector() {
+    let (workspace, session, _) = ids();
+    let mut state = AppState::home(workspace, vec![session]);
+    state.set_agent_models(AvailableModels::all(), DefaultModel::Claude);
+    state.set_configured_agent_models(crate::usecase::agent_command::ConfiguredAgentModels::new([
+        (
+            DefaultModel::Claude,
+            vec![ModelSelector::new("claude-opus-4-6").unwrap()],
+        ),
+    ]));
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenCloseupOverlay));
+    let effects = update(
+        &mut state,
+        AppEvent::Key(AppKey::SubmitCloseup(
+            "agent -m claude:claude-opus-4-6".to_owned(),
+        )),
+    );
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::LaunchAgent {
+            profile: Some(profile),
+            model: Some(model),
+            ..
+        }] if profile.as_str() == "claude" && model.as_str() == "claude-opus-4-6"
+    ));
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenCloseupOverlay));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitCloseup("agent -m claude:unlisted".to_owned())),
+        ),
+        [] as [Effect; 0]
+    );
+    assert_eq!(
+        state.notice().unwrap().message,
+        "that model is not configured for this agent CLI"
+    );
+}

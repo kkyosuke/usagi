@@ -820,6 +820,7 @@ fn controller_host_executor_routes_busy_launch_terminal_and_tab_actions() {
             session: Some(session),
             operation_id: OperationId::new(),
             profile: None,
+            model: None,
         },
         Effect::ResumeAgent {
             workspace,
@@ -1224,6 +1225,7 @@ fn a_blocked_pane_launch_keeps_every_live_pane_streaming() {
             session: Some(session),
             operation_id: operation,
             profile: None,
+            model: None,
         });
         pending.insert(operation, target);
         crate::presentation::enqueue_pane_launch(
@@ -1332,6 +1334,7 @@ fn every_pane_launch_request_carries_its_own_pending_operation() {
                 session: None,
                 profile: None,
                 resume: false,
+                model: None,
             },
         ),
         (
@@ -1402,6 +1405,7 @@ fn root_host_action_creates_one_root_pending_pane() {
             session: None,
             operation_id: operation,
             profile: None,
+            model: None,
         }))
         .unwrap();
 
@@ -1528,6 +1532,7 @@ fn a_panicking_launch_worker_fails_only_its_pane() {
             session: Some(session),
             operation_id: operation,
             profile: None,
+            model: None,
         });
         pending.insert(operation, target);
         crate::presentation::enqueue_pane_launch(
@@ -1589,6 +1594,7 @@ fn a_stale_completion_neither_frees_admission_nor_completes_another_pane() {
         session: Some(session),
         operation_id: waiting,
         profile: None,
+        model: None,
     });
     let mut pending = std::collections::HashMap::from([(waiting, target)]);
     // A newer worker owns admission.
@@ -1657,6 +1663,7 @@ fn successful_pane_completions_persist_focus_and_select_agent_tabs() {
         session: Some(session),
         operation_id: agent_operation,
         profile: None,
+        model: None,
     });
     pending.insert(agent_operation, target);
     ui.pane_completion_sender
@@ -2665,6 +2672,7 @@ fn close_tab_live_action_cancels_the_focused_pending_launch() {
         session: Some(session),
         profile: None,
         resume: false,
+        model: None,
     });
     let mut pending_targets = std::collections::HashMap::from([(operation, target)]);
     let mut controls = LiveTerminalControls::default();
@@ -3765,7 +3773,8 @@ fn agent_command_port_terminal_methods_are_safe_by_default() {
             OperationId::new(),
             WorkspaceId::new(),
             Some(SessionId::new()),
-            None
+            None,
+            None,
         )
         .is_err()
     );

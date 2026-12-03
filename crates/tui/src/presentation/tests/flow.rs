@@ -894,6 +894,7 @@ fn reorder_control_commits_agent_lineages_in_the_new_stable_order() {
         session: Some(session),
         operation_id: OperationId::new(),
         profile: None,
+        model: None,
     });
     let mut controls = LiveTerminalControls::default();
     let mut term = FakeTerminal::default();

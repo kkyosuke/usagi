@@ -439,7 +439,22 @@ impl WorkspaceRuntime {
     pub fn set_agent_models(&mut self, available: AvailableModels, default: DefaultModel) {
         self.state.set_agent_models(available, default);
         if let Some(modal) = self.closeup_modal.take() {
-            self.closeup_modal = Some(modal.with_agent_models(available, default));
+            self.closeup_modal = Some(
+                modal
+                    .with_agent_models(available, default)
+                    .with_configured_agent_models(self.state.configured_agent_models().clone()),
+            );
+        }
+    }
+
+    /// Apply workspace-configured provider models loaded from `.usagi/config.toml`.
+    pub fn set_configured_agent_models(
+        &mut self,
+        configured: crate::usecase::agent_command::ConfiguredAgentModels,
+    ) {
+        self.state.set_configured_agent_models(configured.clone());
+        if let Some(modal) = self.closeup_modal.take() {
+            self.closeup_modal = Some(modal.with_configured_agent_models(configured));
         }
     }
 
@@ -1142,9 +1157,11 @@ impl WorkspaceRuntime {
             self.overview_modal = None;
         }
         if self.state.overlay() == Some(Overlay::Closeup) {
+            let configured_models = self.state.configured_agent_models().clone();
             self.closeup_modal.get_or_insert_with(|| {
                 CloseupModal::with_selection_mode(String::new(), self.modal_selection_mode)
                     .with_agent_models(available_models, default_model)
+                    .with_configured_agent_models(configured_models)
             });
         } else {
             self.closeup_modal = None;
@@ -4967,6 +4984,7 @@ mod tests {
             session: Some(session),
             operation_id: agent_op,
             profile: None,
+            model: None,
         });
         assert!(matches!(
             runtime.active_pane().tabs().last(),

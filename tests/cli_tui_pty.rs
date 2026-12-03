@@ -711,6 +711,7 @@ fn launch_agent(
                 workspace,
                 session,
                 profile: Some(AgentProfileId::new(profile).unwrap()),
+                model: None,
             },
         })
         .unwrap();
@@ -3849,6 +3850,101 @@ fn real_pty_memory_create_edit_and_delete() {
     send(&mut master, b"\x1b");
     wait_for_screen_absent_since(&captured, baseline, "Ctrl-N new");
     assert!(quit_from_switch(&mut master, &mut child, &captured, baseline).success());
+    drop(slave);
+    drop(master);
+    reader.join().unwrap();
+    stop_daemon(&home);
+}
+
+#[test]
+fn real_pty_prompt_snippets_create_insert_into_terminal_and_delete() {
+    let _serial = serial();
+    let roots = tempfile::tempdir().unwrap();
+    let workspace = roots.path().join("snippets-tui-workspace");
+    fs::create_dir(&workspace).unwrap();
+
+    git(&workspace, &["init", "-b", "main"]);
+    git(&workspace, &["config", "user.name", "Test"]);
+    git(&workspace, &["config", "user.email", "test@example.com"]);
+    fs::write(workspace.join("tracked.txt"), "hello\n").unwrap();
+    git(&workspace, &["add", "tracked.txt"]);
+    git(&workspace, &["commit", "-m", "initial"]);
+
+    let home = short_home();
+    let registered = home
+        .command_at(
+            Channel::Local,
+            &workspace,
+            &["open".as_ref(), workspace.as_os_str()],
+        )
+        .output()
+        .expect("workspace registers before TUI opens");
+    assert!(registered.status.success());
+    let _session_id = create_session_in(home.path(), &workspace, "alpha");
+
+    let (mut master, slave) = open_pty().unwrap();
+    let reader_master = master.try_clone().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let reader_capture = Arc::clone(&captured);
+    let reader = thread::spawn(move || read_pty_shared(reader_master, &reader_capture));
+
+    let baseline = capture_len(&captured);
+    let mut child = spawn_hop(&home, &workspace, &slave).expect("TUI starts on the PTY");
+    open_registered_workspace(&mut master, &captured, baseline);
+    wait_for_screen_since(&captured, baseline, "alpha");
+
+    // Enter Closeup and open a live shell terminal so Enter in Snippets pastes into it.
+    send(&mut master, b"\r");
+    wait_for_screen_since(&captured, baseline, "t: terminal");
+    send(&mut master, b"t");
+    wait_for_screen_absent_since(&captured, baseline, "t: terminal");
+    thread::sleep(Duration::from_millis(300));
+
+    // Open Prompt Snippets with Ctrl-O e, create a workspace snippet, and verify snippets.toml.
+    send(&mut master, b"\x0fe");
+    wait_for_screen_since(&captured, baseline, "Prompt Snippets");
+    wait_for_screen_since(&captured, baseline, "No snippets yet");
+
+    send(&mut master, b"\x0e");
+    wait_for_screen_since(&captured, baseline, "New Snippet");
+    send(
+        &mut master,
+        b"greet-hello\tGreet\techo SNIPPET_MARKER_77\x13",
+    );
+    wait_for_screen_since(&captured, baseline, "Saved snippet 'greet-hello'");
+    wait_for_screen_since(&captured, baseline, "greet-hello · Greet [workspace]");
+
+    let snippets_toml = fs::read_to_string(workspace.join(".usagi/snippets.toml")).unwrap();
+    assert!(snippets_toml.contains("greet-hello"), "{snippets_toml}");
+    assert!(
+        snippets_toml.contains("echo SNIPPET_MARKER_77"),
+        "{snippets_toml}"
+    );
+
+    // Press Enter to paste into the focused shell terminal, then press Enter to execute.
+    send(&mut master, b"\r");
+    wait_for_screen_absent_since(&captured, baseline, "Prompt Snippets");
+    thread::sleep(Duration::from_millis(200));
+    send(&mut master, b"\r");
+    wait_for_screen_since(&captured, baseline, "SNIPPET_MARKER_77");
+
+    // Reopen Prompt Snippets and delete the created snippet via Ctrl-X + y.
+    send(&mut master, b"\x0fe");
+    wait_for_screen_since(&captured, baseline, "Prompt Snippets");
+    wait_for_screen_since(&captured, baseline, "greet-hello · Greet [workspace]");
+    send(&mut master, b"\x18");
+    wait_for_screen_since(&captured, baseline, "Delete Snippet");
+    send(&mut master, b"y");
+    wait_for_screen_since(
+        &captured,
+        baseline,
+        "Deleted workspace snippet 'greet-hello'",
+    );
+    wait_for_screen_since(&captured, baseline, "No snippets yet");
+
+    send(&mut master, b"\x1b");
+    wait_for_screen_absent_since(&captured, baseline, "Prompt Snippets");
+    assert!(quit_workspace(&mut master, &mut child, &captured, baseline).success());
     drop(slave);
     drop(master);
     reader.join().unwrap();

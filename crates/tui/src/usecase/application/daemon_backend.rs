@@ -129,6 +129,8 @@ pub struct LaunchAgentRequest {
     pub operation_id: OperationId,
     /// Optional Agent profile; `None` uses the daemon default.
     pub profile: Option<AgentProfileId>,
+    /// Optional workspace-configured provider model; `None` uses the CLI default.
+    pub model: Option<usagi_core::domain::agent::ModelSelector>,
 }
 
 /// Explicit provider-native resume request derived from
@@ -709,11 +711,13 @@ impl DaemonBackend {
                 session,
                 operation_id,
                 profile,
+                model,
             } => self.agent.launch_agent(LaunchAgentRequest {
                 workspace,
                 session,
                 operation_id,
                 profile,
+                model,
             }),
             Effect::ResumeAgent {
                 workspace,
@@ -1385,6 +1389,7 @@ mod tests {
                 session: Some(SessionId::new()),
                 operation_id: OperationId::new(),
                 profile: None,
+                model: None,
             }),
             Flow::Continue
         );
@@ -1394,6 +1399,7 @@ mod tests {
                 session: None,
                 operation_id: OperationId::new(),
                 profile: None,
+                model: None,
             }),
             Flow::Continue
         );
@@ -1807,6 +1813,7 @@ mod tests {
             session: Some(session),
             operation_id,
             profile: None,
+            model: None,
         };
         assert_eq!(launch.clone(), launch);
         assert!(format!("{launch:?}").contains("LaunchAgentRequest"));

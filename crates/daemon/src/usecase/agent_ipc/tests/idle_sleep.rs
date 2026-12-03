@@ -83,6 +83,7 @@ impl Fixture {
                     workspace: self.workspace,
                     session: Some(self.session),
                     profile: None,
+                    model: None,
                 },
                 &FakeScope(Ok(self.scope.clone())),
             )

@@ -142,6 +142,7 @@ fn workspace_shell_harness_covers_port_absence_projection_and_async_launch_compl
                 session,
                 profile: None,
                 resume: true,
+                model: None,
             });
         crate::presentation::drain_pane_launches(&mut ui, Geometry { cols: 20, rows: 5 });
         drain_completions_at(
@@ -158,6 +159,7 @@ fn workspace_shell_harness_covers_port_absence_projection_and_async_launch_compl
         session: Some(session),
         operation_id: operation,
         profile: None,
+        model: None,
     });
     ui.pane_launches
         .push(crate::presentation::PaneLaunch::Agent {
@@ -166,6 +168,7 @@ fn workspace_shell_harness_covers_port_absence_projection_and_async_launch_compl
             session: Some(session),
             profile: None,
             resume: false,
+            model: None,
         });
     let mut pending = std::collections::HashMap::from([(operation, target)]);
     crate::presentation::drain_pane_launches(&mut ui, Geometry { cols: 20, rows: 5 });
@@ -260,6 +263,7 @@ fn workspace_shell_harness_covers_port_absence_projection_and_async_launch_compl
         session: Some(session),
         operation_id: failed_agent,
         profile: None,
+        model: None,
     });
     pending.insert(failed_agent, target);
     ui.pane_completion_sender
@@ -374,6 +378,7 @@ fn workspace_shell_harness_covers_port_absence_projection_and_async_launch_compl
             session: Some(session),
             profile: None,
             resume: false,
+            model: None,
         });
     ui.pane_launches
         .push(crate::presentation::PaneLaunch::Terminal {
@@ -455,6 +460,7 @@ fn drawer_root_final_without_conversation_identity_fails_closed() {
         session: None,
         operation_id: operation,
         profile: Some(AgentProfileId::new("codex").unwrap()),
+        model: None,
     });
     let mut pending = std::collections::HashMap::from([(operation, target)]);
     ui.pane_completion_sender
@@ -3476,8 +3482,9 @@ mod knowledge_save_guard {
             Key::Live(LiveTerminalAction::OpenKnowledgeSearch),
             Key::Char('\u{e}'), // Open New Memory draft
             Key::Paste("guarded-note".into()),
-            // Unsaved draft must block other overlays and workspace switches with a notice.
+            // Unsaved draft must block other overlays (including Snippets) and workspace switches with a notice.
             Key::Live(LiveTerminalAction::OpenCommandPalette),
+            Key::Live(LiveTerminalAction::OpenSnippets),
             Key::Live(LiveTerminalAction::ActivateWorkspace(2)),
             Key::Tab,
             Key::Paste("Guarded Title".into()),
@@ -3489,7 +3496,7 @@ mod knowledge_save_guard {
             Key::Live(LiveTerminalAction::ActivateWorkspace(2)),
             Key::Click { column: 0, row: 0 },
             Key::Escape,
-            Key::Other, // Release save and wait for "Saved guarded-note"
+            Key::Other, // Release save and wait for "Saved memory 'guarded-note'"
             Key::Escape,
             Key::CtrlQ,
             Key::Char('y'),
@@ -3527,5 +3534,254 @@ mod knowledge_save_guard {
             "expected unsaved-draft guard notice inside New Memory"
         );
         assert!(term.saw_saved_frame);
+    }
+}
+
+mod snippets_frame {
+    use super::*;
+    use crate::presentation::workspace_deck::palette::Action;
+    use crate::usecase::application::pane::TabSelection;
+    use crate::usecase::application::snippets::PromptSnippetPort;
+    use usagi_core::domain::prompt_snippet::{
+        EffectiveSnippet, EffectiveSnippetCatalog, SnippetDefinition, SnippetId, SnippetScope,
+    };
+
+    struct StaticSnippetsPort;
+    impl PromptSnippetPort for StaticSnippetsPort {
+        fn load(&mut self) -> Result<EffectiveSnippetCatalog, String> {
+            Ok(EffectiveSnippetCatalog {
+                snippets: vec![EffectiveSnippet {
+                    id: SnippetId::new("review").expect("id"),
+                    title: "Code Review".into(),
+                    body: "Check diff".into(),
+                    scope: SnippetScope::Workspace,
+                    shadows_global: false,
+                }],
+            })
+        }
+        fn save(
+            &mut self,
+            _: SnippetScope,
+            _: &SnippetId,
+            _: &SnippetDefinition,
+            _: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete(&mut self, _: SnippetScope, _: &SnippetId) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    struct SnippetsFactory(PaletteStreamFactory);
+    impl ControllerBackendFactory for SnippetsFactory {
+        fn prompt_snippets(&self, _: &std::path::Path) -> Box<dyn PromptSnippetPort> {
+            Box::new(StaticSnippetsPort)
+        }
+        fn create(
+            &mut self,
+            snapshot: &WorkspaceSnapshot,
+            host: ControllerHost,
+        ) -> ControllerBackendComposition {
+            self.0.create(snapshot, host)
+        }
+    }
+
+    #[test]
+    fn snippets_frame_reports_guidance_when_no_live_terminal_is_focused() {
+        let snap = snapshot("snippets-unfocused");
+        let mut deck = WorkspaceDeck::new(&snap);
+        deck.open_snippets();
+        let mut factory = SnippetsFactory(PaletteStreamFactory {
+            inner: CountingBackendFactory::new(),
+            terminal: scoped_terminal_ref(snap.workspace_id, None),
+            calls: Arc::new(Mutex::new(StreamCalls::default())),
+        });
+        let mut inner = FakeTerminal::with_keys(&[
+            Key::Other,
+            Key::Enter,
+            Key::Escape,
+            Key::CtrlQ,
+            Key::Char('y'),
+        ]);
+        inner.size = Some((28, 120));
+        let mut term = PaletteRestoreTerminal {
+            inner,
+            wait_for: "Code Review",
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        };
+        let step = crate::presentation::frame_loop::drive_workspace_controller(
+            &mut term,
+            snap,
+            &mut deck,
+            &mut SessionCommandLane::new(),
+            &[],
+            None,
+            &mut factory,
+            usagi_core::domain::settings::ModalSelectionMode::Action,
+            usagi_core::domain::settings::PrAutoOpen::default(),
+            WorkspaceEntryPolicy::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(step, WorkspaceStep::Quit));
+        assert!(
+            term.inner.frames.iter().any(|frame| frame
+                .join("\n")
+                .contains("Focus a live Agent or terminal pane")),
+            "expected unfocused insert guidance"
+        );
+    }
+
+    struct MilestoneTerminal {
+        inner: FakeTerminal,
+        wait_for: std::collections::VecDeque<&'static str>,
+        deadline: std::time::Instant,
+    }
+
+    impl Terminal for MilestoneTerminal {
+        fn size(&mut self) -> io::Result<(usize, usize)> {
+            self.inner.size()
+        }
+        fn draw(&mut self, frame: &[String]) -> io::Result<()> {
+            self.inner.draw(frame)
+        }
+        fn wait(&mut self, duration: std::time::Duration) -> io::Result<()> {
+            self.inner.wait(duration)
+        }
+        fn read_key(&mut self) -> io::Result<Key> {
+            if self.inner.keys.front() == Some(&Key::Other)
+                && let Some(&needle) = self.wait_for.front()
+            {
+                if !self
+                    .inner
+                    .frames
+                    .last()
+                    .is_some_and(|frame| frame.join("\n").contains(needle))
+                {
+                    assert!(
+                        std::time::Instant::now() < self.deadline,
+                        "expected milestone frame `{needle}`"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    return Ok(Key::Other);
+                }
+                self.wait_for.pop_front();
+                self.inner.keys.pop_front();
+            }
+            self.inner.read_key()
+        }
+    }
+
+    #[test]
+    fn snippets_frame_pastes_selected_snippet_into_focused_live_terminal() {
+        let snap = snapshot("snippets-focused");
+        let terminal = scoped_terminal_ref(snap.workspace_id, None);
+        let calls = Arc::new(Mutex::new(StreamCalls::default()));
+        let mut deck = WorkspaceDeck::new(&snap);
+        deck.schedule_palette_visit(
+            snap.workspace.path.clone(),
+            snap.workspace_id,
+            Action::Tab {
+                target: Target::Root(snap.workspace_id),
+                selection: TabSelection::Live(terminal.clone()),
+                kind: PaneKind::Terminal,
+            },
+        );
+        let mut factory = SnippetsFactory(PaletteStreamFactory {
+            inner: CountingBackendFactory::new(),
+            terminal,
+            calls: Arc::clone(&calls),
+        });
+        let mut inner = FakeTerminal::with_keys(&[
+            Key::Other,
+            Key::Live(LiveTerminalAction::OpenSnippets),
+            Key::Other,
+            Key::Enter,
+            Key::Live(LiveTerminalAction::RootTerminal),
+            Key::CtrlQ,
+            Key::Char('y'),
+        ]);
+        inner.size = Some((28, 120));
+        let mut term = MilestoneTerminal {
+            inner,
+            wait_for: ["Workspace Terminal", "Code Review"].into(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        };
+        let step = crate::presentation::frame_loop::drive_workspace_controller(
+            &mut term,
+            snap,
+            &mut deck,
+            &mut SessionCommandLane::new(),
+            &[],
+            None,
+            &mut factory,
+            usagi_core::domain::settings::ModalSelectionMode::Action,
+            usagi_core::domain::settings::PrAutoOpen::default(),
+            WorkspaceEntryPolicy::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(step, WorkspaceStep::Quit));
+        assert_eq!(calls.lock().unwrap().inputs, vec![b"Check diff".to_vec()]);
+    }
+
+    #[test]
+    fn snippets_draft_blocks_other_overlays_and_workspace_switch_until_saved() {
+        let first = snapshot("snippets-guard-a");
+        let second = snapshot("snippets-guard-b");
+        let mut deck = WorkspaceDeck::new(&first);
+        deck.append_snapshots(&[second]);
+        let mut factory = SnippetsFactory(PaletteStreamFactory {
+            inner: CountingBackendFactory::new(),
+            terminal: scoped_terminal_ref(first.workspace_id, None),
+            calls: Arc::new(Mutex::new(StreamCalls::default())),
+        });
+        let mut inner = FakeTerminal::with_keys(&[
+            Key::Live(LiveTerminalAction::OpenSnippets),
+            Key::Other,
+            Key::Char('\u{e}'), // New Snippet draft
+            Key::Paste("guard-snip".into()),
+            Key::Live(LiveTerminalAction::OpenKnowledgeSearch),
+            Key::Live(LiveTerminalAction::ActivateWorkspace(2)),
+            Key::Tab,
+            Key::Paste("Guarded".into()),
+            Key::Tab,
+            Key::Paste("Body".into()),
+            Key::Char('\u{13}'),
+            Key::Other,
+            Key::Escape,
+            Key::CtrlQ,
+            Key::Char('y'),
+        ]);
+        inner.size = Some((28, 120));
+        let mut term = MilestoneTerminal {
+            inner,
+            wait_for: ["Code Review", "Saved snippet 'guard-snip'"].into(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        };
+        let step = crate::presentation::frame_loop::drive_workspace_controller(
+            &mut term,
+            first,
+            &mut deck,
+            &mut SessionCommandLane::new(),
+            &[],
+            None,
+            &mut factory,
+            usagi_core::domain::settings::ModalSelectionMode::Action,
+            usagi_core::domain::settings::PrAutoOpen::default(),
+            WorkspaceEntryPolicy::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(step, WorkspaceStep::Quit));
+        assert!(
+            term.inner.frames.iter().any(|frame| {
+                let text = frame.join("\n");
+                text.contains("New Snippet")
+                    && text.contains("Save or cancel the current draft before switching.")
+            }),
+            "expected unsaved-draft guard notice inside New Snippet"
+        );
     }
 }

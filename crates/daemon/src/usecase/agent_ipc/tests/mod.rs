@@ -493,6 +493,7 @@ fn doctor_refuses_invalid_revision_catalog_and_running_agent_without_force() {
                 workspace,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -577,6 +578,7 @@ fn resume_source_diagnosis_is_shared_by_normal_and_repair_resume() {
                 workspace,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -754,6 +756,7 @@ fn intent(profile: Option<&str>) -> AgentLaunchIntent {
         workspace: WorkspaceId::new(),
         session: Some(SessionId::new()),
         profile: optional_profile(profile),
+        model: None,
     }
 }
 
@@ -762,6 +765,7 @@ fn root_intent(profile: Option<&str>) -> AgentLaunchIntent {
         workspace: WorkspaceId::new(),
         session: None,
         profile: optional_profile(profile),
+        model: None,
     }
 }
 
@@ -1276,6 +1280,7 @@ fn session_close_removes_the_agent_from_runtime_inventory_and_replay() {
         workspace: WorkspaceId::new(),
         session: Some(session),
         profile: None,
+        model: None,
     };
     let operation = OperationId::new().to_string();
     runtime
@@ -1311,6 +1316,7 @@ fn reported_phase_refines_a_live_projection_but_never_outranks_observation() {
         workspace: WorkspaceId::new(),
         session: Some(session),
         profile: None,
+        model: None,
     };
     let launched = runtime
         .launch(
@@ -1424,6 +1430,7 @@ fn session_start_capture_replaces_the_current_conversation_for_both_providers() 
                     workspace: WorkspaceId::new(),
                     session: Some(session),
                     profile: profile.map(|value| AgentProfileId::new(value).unwrap()),
+                    model: None,
                 },
                 &FakeScope(Ok(scope())),
             )
@@ -1508,6 +1515,7 @@ fn later_lifecycle_hooks_repair_a_missed_session_start_without_replacing_a_known
                     workspace,
                     session: Some(session),
                     profile: Some(AgentProfileId::new(profile).unwrap()),
+                    model: None,
                 },
                 &FakeScope(Ok(scope())),
             )
@@ -1566,6 +1574,7 @@ fn antigravity_pre_invocation_captures_conversation_and_running_phase() {
                 workspace: WorkspaceId::new(),
                 session: Some(session),
                 profile: Some(AgentProfileId::new("agy").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -1623,6 +1632,7 @@ fn session_start_capture_ignores_headless_and_rejects_unsupported_profiles() {
                 workspace: WorkspaceId::new(),
                 session: Some(SessionId::new()),
                 profile: None,
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -1673,6 +1683,7 @@ fn stale_process_local_credentials_fail_closed_at_structured_boundaries() {
                 workspace: WorkspaceId::new(),
                 session: Some(SessionId::new()),
                 profile: Some(AgentProfileId::new("codex").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -1712,6 +1723,7 @@ fn phase_report_without_provider_metadata_refines_only_the_projection() {
         workspace: WorkspaceId::new(),
         session: Some(session),
         profile: Some(AgentProfileId::new("codex").unwrap()),
+        model: None,
     };
     runtime
         .launch(
@@ -1769,6 +1781,7 @@ fn exact_inventory_separates_root_sessions_and_same_scope_histories() {
                 workspace,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(root_scope.clone())),
         )
@@ -1782,6 +1795,7 @@ fn exact_inventory_separates_root_sessions_and_same_scope_histories() {
                 workspace,
                 session: Some(session_a),
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(ambiguous_scope.clone())),
         )
@@ -1794,6 +1808,7 @@ fn exact_inventory_separates_root_sessions_and_same_scope_histories() {
                 workspace,
                 session: Some(session_a),
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(ambiguous_scope.clone())),
         )
@@ -1807,6 +1822,7 @@ fn exact_inventory_separates_root_sessions_and_same_scope_histories() {
                 workspace,
                 session: Some(session_b),
                 profile: Some(AgentProfileId::new("codex").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(captured_codex_scope)),
         )
@@ -1831,6 +1847,7 @@ fn exact_inventory_separates_root_sessions_and_same_scope_histories() {
                 workspace,
                 session: Some(session_a),
                 profile: Some(AgentProfileId::new("codex").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(ambiguous_scope.clone())),
         )
@@ -1978,6 +1995,7 @@ fn a_source_tombstone_refuses_replay_after_replacement_history_is_collected() {
                 workspace,
                 session: Some(session),
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(resolved.clone())),
         )
@@ -2594,6 +2612,7 @@ fn hook_identity_accepts_exec_form_direct_children_and_legacy_inherited_groups()
                 workspace: WorkspaceId::new(),
                 session: Some(SessionId::new()),
                 profile: None,
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -2944,6 +2963,7 @@ fn completion_wake_delivers_live_or_queues_after_write_failure() {
                     workspace,
                     session: Some(parent_session),
                     profile: None,
+                    model: None,
                 },
                 &FakeScope(Ok(configured_scope(worktree.path()))),
             )
@@ -3525,6 +3545,7 @@ fn helper_error_routes_and_durable_replay_outcomes_are_total() {
         workspace: WorkspaceId::new(),
         session: None,
         profile: None,
+        model: None,
     };
     assert!(semantic_key(&root).contains("workspace-root:<default>"));
     let counter = Arc::new(AtomicU32::new(0));

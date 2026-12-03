@@ -62,6 +62,7 @@ pub trait AgentCommandPort: Send {
         workspace: WorkspaceId,
         session: Option<SessionId>,
         profile: Option<AgentProfileId>,
+        model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String>;
 
     /// Resumes retained metadata without attaching to its old PTY.
@@ -387,6 +388,7 @@ pub trait PaneLaunchCommandPort: Send + Sync {
         workspace: WorkspaceId,
         session: Option<SessionId>,
         profile: Option<AgentProfileId>,
+        model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String>;
 
     /// Resumes one session Agent.
@@ -485,8 +487,10 @@ impl PaneLaunchCommandPort for SerializedPaneLaunchPort {
         workspace: WorkspaceId,
         session: Option<SessionId>,
         profile: Option<AgentProfileId>,
+        model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
-        self.client().launch(operation, workspace, session, profile)
+        self.client()
+            .launch(operation, workspace, session, profile, model)
     }
 
     fn resume(
@@ -549,7 +553,7 @@ pub trait AgentCommandPortFactory {
 #[cfg(test)]
 mod restore_port_tests {
     use chrono::Utc;
-    use usagi_core::domain::agent::AgentProfileId;
+    use usagi_core::domain::agent::{AgentProfileId, ModelSelector};
     use usagi_core::domain::id::{
         DaemonGeneration, OperationId, SessionId, TerminalContinuationRef, TerminalId, TerminalRef,
         TerminalResumeSourceId, WorkspaceId, WorktreeId,
@@ -571,6 +575,7 @@ mod restore_port_tests {
             _: WorkspaceId,
             _: Option<SessionId>,
             _: Option<AgentProfileId>,
+            _: Option<ModelSelector>,
         ) -> Result<AgentPaneAdmission, String> {
             Err("unused".to_owned())
         }
@@ -584,6 +589,7 @@ mod restore_port_tests {
             _: WorkspaceId,
             _: Option<SessionId>,
             _: Option<AgentProfileId>,
+            _: Option<ModelSelector>,
         ) -> Result<AgentPaneAdmission, String> {
             Err("unused".to_owned())
         }
@@ -639,7 +645,11 @@ mod restore_port_tests {
         let geom = Geometry { cols: 80, rows: 24 };
 
         let mut agent = MinimalAgentPort;
-        assert!(agent.launch(OperationId::new(), ws, None, None).is_err());
+        assert!(
+            agent
+                .launch(OperationId::new(), ws, None, None, None)
+                .is_err()
+        );
         assert!(agent.restore_plan(ws).is_err());
         assert!(
             agent
@@ -651,7 +661,7 @@ mod restore_port_tests {
         let launch_port = MinimalPaneLaunchPort;
         assert!(
             launch_port
-                .launch(OperationId::new(), ws, None, None)
+                .launch(OperationId::new(), ws, None, None, None)
                 .is_err()
         );
         assert!(

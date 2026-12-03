@@ -95,6 +95,7 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | `Ctrl-O v` | OpenPreview | File Preview |
 | `Ctrl-O u` | OpenDiff | 選択中 session または workspace root の Git diff を開く |
 | `Ctrl-O m` | OpenKnowledgeSearch | 現在の workspace の Memory を検索・閲覧・作成・編集・削除 |
+| `Ctrl-O e` | OpenSnippets | 定型プロンプト（Prompt Snippets）一覧・挿入・編集・削除 |
 | `Ctrl-O f` | OpenUnifiedSearch | 統合検索。`Tab` で All / Terminal / Artifact / Current session を切り替え |
 | `Ctrl-O d` | OpenDecisions | pending Decision一覧 |
 | `Ctrl-O s` | OpenNotes | Scratchpad |
@@ -214,6 +215,9 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Memory 本文 | `↑↓` / `PgUp` / `PgDn`、`←→`、`Home` / `End` | 縦移動、横移動、先頭 / 末尾行 |
 | Memory 作成・編集 | `Tab`、`←→` / `Space`、`Ctrl-S`、`Esc` | 項目移動、種別切替、保存、取消 |
 | Memory 削除確認 | `y` / `Enter`、`n` / `Esc` | 削除実行、取消 |
+| Prompt Snippets | 文字入力 / 貼り付け、`↑↓` / `PgUp` / `PgDn` | スニペット絞り込み、選択 |
+| Prompt Snippets | `Enter`、`Ctrl-N`、`e`（空フィルタ時）、`Ctrl-X`、`Esc` | live terminal へ挿入、新規作成、編集、削除確認、閉じる |
+| Prompt Snippets 編集 | `Tab`、`←→` / `Space`、`Ctrl-S`、`Esc` | 項目移動、scope 切替（新規時）、保存、キャンセル |
 | ターミナル出力検索 | 文字入力 / 貼り付け・編集キー | 検索文字列を編集（大文字小文字を区別する文字列検索） |
 | ターミナル出力検索 | `↑` / `↓` / `PgUp` / `PgDn` | 一致の選択 |
 | ターミナル出力検索 | `Enter` / `Tab` / `Esc` | 一致位置を開く / 再検索 / 閉じる |
