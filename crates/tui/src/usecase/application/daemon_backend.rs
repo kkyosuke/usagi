@@ -27,8 +27,8 @@ use usagi_core::domain::user_decision::UserDecisionAnswer;
 use usagi_core::usecase::env::EnvScope;
 
 use super::controller::{
-    AppEvent, DaemonAction, Effect, EnvironmentEntry, PendingToken, PreviewFileFilter,
-    RoleEditorScope, SessionCreateIntent, TabDirection, Target,
+    AppEvent, BackendEvent, DaemonAction, Effect, EnvironmentEntry, PendingToken,
+    PreviewFileFilter, RoleEditorScope, SessionCreateIntent, TabDirection, Target,
 };
 use crate::usecase::overview;
 
@@ -264,6 +264,31 @@ pub trait WorkspaceCommandPort {
         command: overview::Command,
         completions: Completions,
     );
+
+    /// Fetch the read-only post-restart restore plan for `workspace`.
+    fn load_restore_plan(&mut self, workspace: WorkspaceId, completions: Completions) {
+        completions.emit(AppEvent::Backend(BackendEvent::RestorePlanError {
+            workspace,
+            message: "Workspace restore plan is unavailable.".to_owned(),
+        }));
+    }
+
+    /// Execute one explicitly confirmed restore item under its own durable operation.
+    fn execute_restore_item(
+        &mut self,
+        workspace: WorkspaceId,
+        continuation: usagi_core::domain::restore_plan::RestoreContinuationRef,
+        _target: usagi_core::domain::restore_plan::RestoreResumeTarget,
+        operation_id: OperationId,
+        completions: Completions,
+    ) {
+        completions.emit(AppEvent::Backend(BackendEvent::RestoreItemCompleted {
+            workspace,
+            continuation,
+            operation_id,
+            result: Err("Workspace restore execution is unavailable.".to_owned()),
+        }));
+    }
 }
 
 /// Daemon process lifecycle boundary used by the management modal.
@@ -684,6 +709,24 @@ impl DaemonBackend {
             Effect::WorkspaceCommand { workspace, command } => {
                 self.workspace_commands
                     .execute(workspace, command, self.completions());
+            }
+            Effect::LoadRestorePlan { workspace } => {
+                self.workspace_commands
+                    .load_restore_plan(workspace, self.completions());
+            }
+            Effect::ExecuteRestoreItem {
+                workspace,
+                continuation,
+                target,
+                operation_id,
+            } => {
+                self.workspace_commands.execute_restore_item(
+                    workspace,
+                    continuation,
+                    target,
+                    operation_id,
+                    self.completions(),
+                );
             }
             Effect::DaemonControl {
                 workspace,
@@ -1715,6 +1758,72 @@ mod tests {
                 result: Err(_),
                 ..
             })]
+        ));
+    }
+
+    #[test]
+    fn restore_plan_effects_route_through_workspace_command_port_defaults() {
+        let mut backend = backend();
+        let ws = WorkspaceId::new();
+        let wt = usagi_core::domain::id::WorktreeId::new();
+        let cont = usagi_core::domain::restore_plan::RestoreContinuationRef::Terminal(
+            usagi_core::domain::id::TerminalContinuationRef::new(),
+        );
+        let term = usagi_core::domain::id::TerminalRef {
+            daemon_generation: usagi_core::domain::id::DaemonGeneration::new(),
+            terminal_id: usagi_core::domain::id::TerminalId::new(),
+            workspace_id: ws,
+            session_id: None,
+            worktree_id: wt,
+        };
+        let target = usagi_core::domain::restore_plan::RestoreResumeTarget::Terminal(
+            usagi_core::domain::terminal_launch::TerminalResumeTarget {
+                workspace_id: ws,
+                session_id: None,
+                worktree_id: wt,
+                profile_id: usagi_core::domain::terminal_launch::TerminalProfileId::new(
+                    "login-shell",
+                )
+                .unwrap(),
+                profile_revision: 1,
+                continuation: match cont {
+                    usagi_core::domain::restore_plan::RestoreContinuationRef::Terminal(c) => c,
+                    usagi_core::domain::restore_plan::RestoreContinuationRef::Agent(_) => {
+                        unreachable!()
+                    }
+                },
+                source_id: usagi_core::domain::id::TerminalResumeSourceId::new(),
+                source_terminal: term,
+            },
+        );
+        let op = OperationId::new();
+        assert_eq!(
+            backend.dispatch(Effect::LoadRestorePlan { workspace: ws }),
+            Flow::Continue
+        );
+        assert_eq!(
+            backend.dispatch(Effect::ExecuteRestoreItem {
+                workspace: ws,
+                continuation: cont,
+                target,
+                operation_id: op,
+            }),
+            Flow::Continue
+        );
+        let events = backend.drain_events();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            AppEvent::Backend(BackendEvent::RestorePlanError { workspace, .. }) if *workspace == ws
+        ));
+        assert!(matches!(
+            &events[1],
+            AppEvent::Backend(BackendEvent::RestoreItemCompleted {
+                workspace,
+                continuation,
+                operation_id,
+                result: Err(_),
+            }) if *workspace == ws && *continuation == cont && *operation_id == op
         ));
     }
 }

@@ -15,13 +15,17 @@
 
 mod palette;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use usagi_core::domain::agent::{AgentInventory, AgentResumeRelation};
-use usagi_core::domain::id::AgentContinuationRef;
-use usagi_core::domain::id::{AgentRuntimeId, OperationId, SessionId, TerminalRef, WorkspaceId};
+use usagi_core::domain::id::{
+    AgentContinuationRef, AgentRuntimeId, OperationId, SessionId, TerminalContinuationRef,
+    TerminalRef, WorkspaceId,
+};
+use usagi_core::domain::restore_plan::WorkspaceRestorePlan;
 use usagi_core::domain::settings::{AvailableModels, DefaultModel, ModalSelectionMode};
-use usagi_core::infrastructure::ipc::{BuildIdentity, DaemonMetrics};
+use usagi_core::domain::terminal_launch::ScreenCheckpointRef;
+use usagi_core::infrastructure::ipc::{BuildIdentity, DaemonMetrics, HistorySnapshotReply};
 
 /// Daemon capacity refusal and the action-oriented copy shown in Closeup.
 /// The daemon owns the resource fact; the TUI owns the recovery vocabulary.
@@ -43,14 +47,16 @@ use crate::usecase::application::controller::{
     Selection, TabDirection, Target, WorkspaceDrawerFocus, update,
 };
 use crate::usecase::application::interrupted_tab::{
-    InterruptedTab, ResumeCommand, ResumeRejection, ResumeReplacement, accept_replacement,
-    resume_command,
+    InterruptedScreenHistory, InterruptedTab, InterruptedTerminalResumeCommand,
+    InterruptedTerminalTab, ResumeCommand, ResumeRejection, ResumeReplacement, accept_replacement,
+    decode_history_screen, extract_screen_checkpoints, project_interrupted_terminals,
+    resume_command, resume_terminal_command,
 };
 use crate::usecase::application::metrics::GitDiff;
 use crate::usecase::application::pane::{
-    InterruptedPane, LivePane, PaneEvent, PaneInputOwner, PaneKind, PaneRegistry,
-    PaneRegistryEffect, PaneRegistryEvent, PaneSelection, PaneState, PaneTab, PaneTabCommand,
-    TabSelection, reduce_registry, route_tab_command,
+    InterruptedPane, InterruptedTerminalPane, LivePane, PaneEvent, PaneInputOwner, PaneKind,
+    PaneRegistry, PaneRegistryEffect, PaneRegistryEvent, PaneSelection, PaneState, PaneTab,
+    PaneTabCommand, TabSelection, reduce_registry, route_tab_command,
 };
 
 use super::app_event_from_key;
@@ -139,6 +145,12 @@ pub struct WorkspaceRuntime {
     /// Daemon modal compares it with the build the daemon reports; `None` shows
     /// the daemon's build without a comparison.
     client_build: Option<BuildIdentity>,
+    /// Committed screen checkpoint pointers reported by the daemon's restore plan.
+    screen_checkpoints: BTreeMap<TerminalRef, ScreenCheckpointRef>,
+    /// Verified read-only last screens decoded from `HistorySnapshot`.
+    interrupted_history: BTreeMap<TerminalRef, InterruptedScreenHistory>,
+    /// Interrupted terminals whose read-only snapshot has already been requested.
+    interrupted_history_requested: BTreeSet<TerminalRef>,
 }
 
 impl WorkspaceRuntime {
@@ -175,6 +187,9 @@ impl WorkspaceRuntime {
             material_revision: 0,
             material_size: None,
             client_build: None,
+            screen_checkpoints: BTreeMap::new(),
+            interrupted_history: BTreeMap::new(),
+            interrupted_history_requested: BTreeSet::new(),
         }
     }
 
@@ -329,7 +344,10 @@ impl WorkspaceRuntime {
         match self.panes.pane(Target::Session(session))?.selected() {
             PaneSelection::Tab(TabSelection::Live(terminal)) => Some(terminal.clone()),
             PaneSelection::Tab(
-                TabSelection::Pending(_) | TabSelection::Ready(_) | TabSelection::Interrupted(_),
+                TabSelection::Pending(_)
+                | TabSelection::Ready(_)
+                | TabSelection::Interrupted(_)
+                | TabSelection::InterruptedTerminal(_),
             )
             | PaneSelection::Target(_)
             | PaneSelection::None => None,
@@ -347,7 +365,10 @@ impl WorkspaceRuntime {
         match self.preview_pane().selected() {
             PaneSelection::Tab(TabSelection::Live(terminal)) => Some(terminal.clone()),
             PaneSelection::Tab(
-                TabSelection::Pending(_) | TabSelection::Ready(_) | TabSelection::Interrupted(_),
+                TabSelection::Pending(_)
+                | TabSelection::Ready(_)
+                | TabSelection::Interrupted(_)
+                | TabSelection::InterruptedTerminal(_),
             )
             | PaneSelection::Target(_)
             | PaneSelection::None => None,
@@ -1007,6 +1028,7 @@ impl WorkspaceRuntime {
                             }
                             PaneTab::Live(live) => live.kind == kind,
                             PaneTab::Interrupted(_) => kind == PaneKind::Agent,
+                            PaneTab::InterruptedTerminal(_) => kind == PaneKind::Terminal,
                         }
                 })
             })
@@ -1045,9 +1067,10 @@ impl WorkspaceRuntime {
     fn root_surface_terminal(&self, kind: PaneKind) -> Option<TerminalRef> {
         match self.root_surface_selection(kind)? {
             TabSelection::Live(terminal) => Some(terminal),
-            TabSelection::Pending(_) | TabSelection::Ready(_) | TabSelection::Interrupted(_) => {
-                None
-            }
+            TabSelection::Pending(_)
+            | TabSelection::Ready(_)
+            | TabSelection::Interrupted(_)
+            | TabSelection::InterruptedTerminal(_) => None,
         }
     }
 
@@ -1099,6 +1122,7 @@ impl WorkspaceRuntime {
                 PaneTab::Pending(pending) | PaneTab::Ready(pending) => pending.kind == kind,
                 PaneTab::Live(live) => live.kind == kind,
                 PaneTab::Interrupted(_) => kind == PaneKind::Agent,
+                PaneTab::InterruptedTerminal(_) => kind == PaneKind::Terminal,
             })
             .map(PaneTab::selection)
     }
@@ -1176,7 +1200,10 @@ impl WorkspaceRuntime {
         let terminal = match self.panes.active_pane().selected() {
             PaneSelection::Tab(TabSelection::Live(terminal)) => terminal.clone(),
             PaneSelection::Tab(
-                TabSelection::Pending(_) | TabSelection::Ready(_) | TabSelection::Interrupted(_),
+                TabSelection::Pending(_)
+                | TabSelection::Ready(_)
+                | TabSelection::Interrupted(_)
+                | TabSelection::InterruptedTerminal(_),
             )
             | PaneSelection::Target(_)
             | PaneSelection::None => return None,
@@ -1477,7 +1504,9 @@ impl WorkspaceRuntime {
             // An interrupted tab owns no daemon transport. Its durable
             // visibility mutation is handled by the caller before this local
             // registry close.
-            PaneSelection::Tab(TabSelection::Interrupted(_))
+            PaneSelection::Tab(
+                TabSelection::Interrupted(_) | TabSelection::InterruptedTerminal(_),
+            )
             | PaneSelection::Target(_)
             | PaneSelection::None => CloseOutcome::default(),
         };
@@ -1517,7 +1546,7 @@ impl WorkspaceRuntime {
                         pending.kind == PaneKind::Agent
                     }
                     PaneTab::Live(live) => live.kind == PaneKind::Agent,
-                    PaneTab::Interrupted(_) => false,
+                    PaneTab::Interrupted(_) | PaneTab::InterruptedTerminal(_) => false,
                 })
             })
     }
@@ -1533,6 +1562,205 @@ impl WorkspaceRuntime {
         self.panes
             .pane(Target::Root(self.state.workspace()))
             .is_some_and(|pane| pane.tabs().iter().any(root_tab_is_terminal))
+    }
+
+    /// Reconcile interrupted generic terminal tabs and durable screen
+    /// checkpoint pointers from a daemon-authoritative [`WorkspaceRestorePlan`].
+    pub fn sync_restore_plan(&mut self, plan: &WorkspaceRestorePlan) {
+        let workspace = self.state.workspace();
+        if plan.workspace_id != workspace {
+            return;
+        }
+        let allowed_sessions: BTreeSet<SessionId> = self.state.sessions().iter().copied().collect();
+        let terminals = project_interrupted_terminals(plan, workspace, &allowed_sessions);
+        let mut by_target: BTreeMap<Target, Vec<InterruptedTerminalTab>> = BTreeMap::new();
+        by_target.insert(Target::Root(workspace), Vec::new());
+        for session in &allowed_sessions {
+            by_target.insert(Target::Session(*session), Vec::new());
+        }
+        for tab in terminals {
+            let target = match tab.session_id {
+                Some(session) => Target::Session(session),
+                None => Target::Root(workspace),
+            };
+            by_target.entry(target).or_default().push(tab);
+        }
+        for (target, tabs) in by_target {
+            let _ = reduce_registry(
+                &mut self.panes,
+                PaneRegistryEvent::Pane {
+                    target,
+                    event: PaneEvent::RestoreInterruptedTerminals { tabs },
+                },
+            );
+        }
+        self.screen_checkpoints = extract_screen_checkpoints(plan, workspace);
+        self.interrupted_history
+            .retain(|terminal, _| self.screen_checkpoints.contains_key(terminal));
+        self.interrupted_history_requested
+            .retain(|terminal| self.screen_checkpoints.contains_key(terminal));
+        self.sync_live_pane();
+        self.material_revision = self.material_revision.saturating_add(1);
+    }
+
+    /// The interrupted generic terminal selected in the active pane, if any.
+    #[must_use]
+    pub fn focused_interrupted_terminal(&self) -> Option<&InterruptedTerminalTab> {
+        self.selected_interrupted_terminal_pane()
+            .map(|pane| &pane.tab)
+    }
+
+    fn selected_interrupted_terminal_pane(&self) -> Option<&InterruptedTerminalPane> {
+        let PaneSelection::Tab(TabSelection::InterruptedTerminal(selected)) =
+            self.panes.active_pane().selected()
+        else {
+            return None;
+        };
+        self.panes
+            .active_pane()
+            .tabs()
+            .iter()
+            .find_map(|tab| match tab {
+                PaneTab::InterruptedTerminal(pane) if pane.tab.continuation == *selected => {
+                    Some(pane)
+                }
+                _ => None,
+            })
+    }
+
+    /// Last dead `TerminalRef` of the focused interrupted tab (Agent or
+    /// generic terminal), used solely as a read-only key for `HistorySnapshot`.
+    #[must_use]
+    pub fn focused_interrupted_terminal_ref(&self) -> Option<TerminalRef> {
+        self.focused_interrupted()
+            .map(|tab| tab.last_terminal.clone())
+            .or_else(|| {
+                self.focused_interrupted_terminal()
+                    .map(|tab| tab.last_terminal.clone())
+            })
+    }
+
+    /// Returns one read-only `(terminal, checkpoint)` fetch to dispatch when
+    /// the focused interrupted tab has a committed checkpoint not yet cached.
+    pub fn take_pending_history_snapshot(&mut self) -> Option<(TerminalRef, ScreenCheckpointRef)> {
+        let terminal = self.focused_interrupted_terminal_ref()?;
+        if self.interrupted_history.contains_key(&terminal)
+            || self.interrupted_history_requested.contains(&terminal)
+        {
+            return None;
+        }
+        let checkpoint = self.screen_checkpoints.get(&terminal)?.clone();
+        self.interrupted_history_requested.insert(terminal.clone());
+        Some((terminal, checkpoint))
+    }
+
+    /// Record the result of one off-thread `HistorySnapshot` read.
+    pub fn record_interrupted_history(
+        &mut self,
+        terminal: TerminalRef,
+        result: Result<HistorySnapshotReply, String>,
+    ) {
+        if let Ok(reply) = result
+            && let Ok(history) = decode_history_screen(&reply)
+        {
+            self.interrupted_history.insert(terminal, history);
+            self.material_revision = self.material_revision.saturating_add(1);
+        }
+    }
+
+    /// Cached verified read-only screen history for the focused interrupted tab.
+    #[must_use]
+    pub fn focused_interrupted_history(&self) -> Option<InterruptedScreenHistory> {
+        let terminal = self.focused_interrupted_terminal_ref()?;
+        self.interrupted_history.get(&terminal).cloned()
+    }
+
+    /// Start an explicit resume of the selected interrupted generic terminal tab.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResumeRejection`] when no interrupted generic terminal is
+    /// selected, it has no exact target, or a resume is already in flight.
+    pub fn resume_selected_terminal_tab(
+        &mut self,
+        operation: OperationId,
+    ) -> Result<InterruptedTerminalResumeCommand, ResumeRejection> {
+        let Some(target) = self.panes.active() else {
+            return Err(ResumeRejection::NotResumable);
+        };
+        let Some(pane) = self.selected_interrupted_terminal_pane() else {
+            return Err(ResumeRejection::NotResumable);
+        };
+        let continuation = pane.tab.continuation;
+        let command = resume_terminal_command(&pane.tab, pane.resuming, operation);
+        match command {
+            Ok(command) => {
+                let _ = reduce_registry(
+                    &mut self.panes,
+                    PaneRegistryEvent::Pane {
+                        target,
+                        event: PaneEvent::TerminalResumeStarted {
+                            continuation,
+                            operation,
+                        },
+                    },
+                );
+                Ok(command)
+            }
+            Err(rejection) => {
+                self.fail_terminal_tab_resume_for(
+                    target,
+                    continuation,
+                    None,
+                    rejection.safe_message().to_owned(),
+                );
+                Err(rejection)
+            }
+        }
+    }
+
+    /// Replace one resuming interrupted generic terminal tab with its live shell.
+    pub fn complete_terminal_tab_resume_for(
+        &mut self,
+        target: Target,
+        continuation: TerminalContinuationRef,
+        terminal: &TerminalRef,
+    ) -> Vec<PaneRegistryEffect> {
+        let effects = reduce_registry(
+            &mut self.panes,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation,
+                    terminal: terminal.clone(),
+                },
+            },
+        );
+        self.sync_live_pane();
+        self.material_revision = self.material_revision.saturating_add(1);
+        effects
+    }
+
+    /// Record a safe failure for one interrupted generic terminal resume.
+    pub fn fail_terminal_tab_resume_for(
+        &mut self,
+        target: Target,
+        continuation: TerminalContinuationRef,
+        operation: Option<OperationId>,
+        message: String,
+    ) {
+        let _ = reduce_registry(
+            &mut self.panes,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeFailed {
+                    continuation,
+                    operation,
+                    message,
+                },
+            },
+        );
+        self.material_revision = self.material_revision.saturating_add(1);
     }
 
     /// The interrupted conversation the active pane's selected tab shows, if the
@@ -1555,6 +1783,7 @@ impl WorkspaceRuntime {
             .find_map(|tab| match tab {
                 PaneTab::Interrupted(pane) if pane.tab.continuation == *selected => Some(&pane.tab),
                 PaneTab::Interrupted(_)
+                | PaneTab::InterruptedTerminal(_)
                 | PaneTab::Pending(_)
                 | PaneTab::Live(_)
                 | PaneTab::Ready(_) => None,
@@ -1755,6 +1984,7 @@ impl WorkspaceRuntime {
             .find_map(|tab| match tab {
                 PaneTab::Interrupted(pane) if pane.tab.continuation == continuation => Some(pane),
                 PaneTab::Interrupted(_)
+                | PaneTab::InterruptedTerminal(_)
                 | PaneTab::Pending(_)
                 | PaneTab::Live(_)
                 | PaneTab::Ready(_) => None,
@@ -1848,7 +2078,7 @@ impl WorkspaceRuntime {
                 PaneTab::Interrupted(pane) => {
                     continuation.is_some_and(|continuation| pane.tab.continuation == continuation)
                 }
-                PaneTab::Pending(_) | PaneTab::Ready(_) => false,
+                PaneTab::Pending(_) | PaneTab::Ready(_) | PaneTab::InterruptedTerminal(_) => false,
             })
     }
 
@@ -1973,6 +2203,7 @@ impl WorkspaceRuntime {
                 PaneTab::Pending(pending) | PaneTab::Ready(pending) => pending.kind == kind,
                 PaneTab::Live(live) => live.kind == kind,
                 PaneTab::Interrupted(_) => kind == PaneKind::Agent,
+                PaneTab::InterruptedTerminal(_) => kind == PaneKind::Terminal,
             })
             .collect::<Vec<_>>();
         if tabs.is_empty() {
@@ -2083,6 +2314,7 @@ impl WorkspaceRuntime {
         };
         let projection = HomeProjection::from_state(&self.state, workspace_name, sessions)
             .with_pane(self.preview_pane())
+            .with_interrupted_history(self.focused_interrupted_history())
             .with_metrics(metrics)
             .with_git_diffs(git_diffs)
             .with_terminal_view(home_terminal_view)
@@ -2109,8 +2341,15 @@ impl WorkspaceRuntime {
             .filter(|tab| root_tab_is_terminal(tab))
             .map(|tab| {
                 number += 1;
+                let label = match tab {
+                    PaneTab::InterruptedTerminal(interrupted) => match interrupted.resuming {
+                        Some(_) => format!("Terminal {number} (resuming)"),
+                        None => format!("Terminal {number} (interrupted)"),
+                    },
+                    _ => format!("Terminal {number}"),
+                };
                 RootTerminalTabProjection {
-                    label: format!("Terminal {number}"),
+                    label,
                     selected: pane.is_some_and(|pane| {
                         matches!(pane.selected(), PaneSelection::Tab(selected) if PaneTab::selection(tab) == *selected)
                     }),
@@ -2137,6 +2376,7 @@ fn root_tab_is_terminal(tab: &PaneTab) -> bool {
     match tab {
         PaneTab::Pending(pending) | PaneTab::Ready(pending) => pending.kind == PaneKind::Terminal,
         PaneTab::Live(live) => live.kind == PaneKind::Terminal,
+        PaneTab::InterruptedTerminal(_) => true,
         PaneTab::Interrupted(_) => false,
     }
 }
@@ -5595,5 +5835,281 @@ mod tests {
         );
         runtime.fail_tab_resume(continuation, None, "ignored".to_owned());
         assert_eq!(runtime.panes().active(), None);
+    }
+
+    // End-to-end runtime scenario tracks plan sync, history caching, tab cycling, explicit resume, and root drawer projection on one state machine.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn sync_restore_plan_projects_interrupted_terminals_caches_history_and_resumes_explicitly() {
+        use chrono::{TimeZone, Utc};
+        use usagi_core::domain::id::{TerminalContinuationRef, TerminalResumeSourceId, WorktreeId};
+        use usagi_core::domain::restore_plan::{
+            RestoreContinuationRef, RestoreItemKind, RestorePlanItem, RestoreResumeTarget,
+            WorkspaceRestorePlan,
+        };
+        use usagi_core::domain::terminal_launch::{
+            ScreenCheckpointRef, TerminalProfileId, TerminalResumeTarget,
+        };
+        use usagi_core::infrastructure::ipc::HistorySnapshotReply;
+        use usagi_core::usecase::vt_screen::VtScreen;
+
+        let workspace = WorkspaceId::new();
+        let session = SessionId::new();
+        let wt = WorktreeId::new();
+        let mut runtime = WorkspaceRuntime::new(workspace, vec![session]);
+
+        // Without active pane or interrupted terminal, resume_selected_terminal_tab is NotResumable.
+        assert_eq!(
+            runtime.resume_selected_terminal_tab(OperationId::new()),
+            Err(ResumeRejection::NotResumable)
+        );
+        assert_eq!(runtime.take_pending_history_snapshot(), None);
+        assert_eq!(runtime.focused_interrupted_history(), None);
+
+        // Empty workspace has no active target -> resume_selected_terminal_tab refuses cleanly.
+        let mut empty_rt = WorkspaceRuntime::new(workspace, Vec::new());
+        assert_eq!(
+            empty_rt.resume_selected_terminal_tab(OperationId::new()),
+            Err(ResumeRejection::NotResumable)
+        );
+
+        // Enter Closeup on session.
+        let _ = runtime.apply_event(AppEvent::Key(AppKey::Enter));
+        assert_eq!(
+            runtime.resume_selected_terminal_tab(OperationId::new()),
+            Err(ResumeRejection::NotResumable)
+        );
+
+        let cont_sess = TerminalContinuationRef::new();
+        let cont_sess_2 = TerminalContinuationRef::new();
+        let cont_root = TerminalContinuationRef::new();
+        let cont_root_resumable = TerminalContinuationRef::new();
+        let term_sess = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: workspace,
+            session_id: Some(session),
+            worktree_id: wt,
+        };
+        let term_sess_2 = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: workspace,
+            session_id: Some(session),
+            worktree_id: wt,
+        };
+        let term_root = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: workspace,
+            session_id: None,
+            worktree_id: wt,
+        };
+        let term_root_resumable = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: workspace,
+            session_id: None,
+            worktree_id: wt,
+        };
+        let cp_ref = ScreenCheckpointRef::new("a".repeat(64), 4, Utc::now()).unwrap();
+        let target_sess = TerminalResumeTarget {
+            workspace_id: workspace,
+            session_id: Some(session),
+            worktree_id: wt,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            profile_revision: 1,
+            continuation: cont_sess,
+            source_id: TerminalResumeSourceId::new(),
+            source_terminal: term_sess.clone(),
+        };
+        let target_root = TerminalResumeTarget {
+            workspace_id: workspace,
+            session_id: None,
+            worktree_id: wt,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            profile_revision: 1,
+            continuation: cont_root_resumable,
+            source_id: TerminalResumeSourceId::new(),
+            source_terminal: term_root_resumable.clone(),
+        };
+        let plan = WorkspaceRestorePlan {
+            workspace_id: workspace,
+            items: vec![
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: workspace,
+                    session_id: Some(session),
+                    continuation: RestoreContinuationRef::Terminal(cont_sess),
+                    source_terminal: term_sess.clone(),
+                    label: "login-shell".to_owned(),
+                    resumable: true,
+                    reason: None,
+                    target: Some(RestoreResumeTarget::Terminal(target_sess.clone())),
+                    screen_checkpoint: Some(cp_ref.clone()),
+                },
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: workspace,
+                    session_id: Some(session),
+                    continuation: RestoreContinuationRef::Terminal(cont_sess_2),
+                    source_terminal: term_sess_2,
+                    label: "login-shell".to_owned(),
+                    resumable: false,
+                    reason: Some("extra".to_owned()),
+                    target: None,
+                    screen_checkpoint: None,
+                },
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: workspace,
+                    session_id: None,
+                    continuation: RestoreContinuationRef::Terminal(cont_root),
+                    source_terminal: term_root.clone(),
+                    label: "login-shell".to_owned(),
+                    resumable: false,
+                    reason: Some("no target".to_owned()),
+                    target: None,
+                    screen_checkpoint: None,
+                },
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: workspace,
+                    session_id: None,
+                    continuation: RestoreContinuationRef::Terminal(cont_root_resumable),
+                    source_terminal: term_root_resumable,
+                    label: "login-shell".to_owned(),
+                    resumable: true,
+                    reason: None,
+                    target: Some(RestoreResumeTarget::Terminal(target_root)),
+                    screen_checkpoint: None,
+                },
+            ],
+        };
+
+        // Syncing a foreign workspace plan is ignored.
+        runtime.sync_restore_plan(&WorkspaceRestorePlan {
+            workspace_id: WorkspaceId::new(),
+            items: Vec::new(),
+        });
+        assert!(runtime.focused_interrupted_terminal().is_none());
+
+        // Syncing the active workspace plan projects session & root interrupted terminals.
+        runtime.sync_restore_plan(&plan);
+        assert_eq!(
+            runtime
+                .focused_interrupted_terminal()
+                .map(|t| t.continuation),
+            Some(cont_sess)
+        );
+        // Selecting the second tab exercises the non-matching arm in selected_interrupted_terminal_pane
+        // as well as adjacent_tab_of_kind over InterruptedTerminal tabs.
+        let next_tab = runtime
+            .root_terminal_selection_after_select(
+                crate::usecase::application::controller::TabDirection::Next,
+            )
+            .unwrap();
+        assert_eq!(next_tab, TabSelection::InterruptedTerminal(cont_sess_2));
+        let _ = runtime.select_tab_selection(next_tab);
+        assert_eq!(
+            runtime
+                .focused_interrupted_terminal()
+                .map(|t| t.continuation),
+            Some(cont_sess_2)
+        );
+        let _ = runtime.select_tab_selection(TabSelection::InterruptedTerminal(cont_sess));
+        assert_eq!(
+            runtime.focused_interrupted_terminal_ref(),
+            Some(term_sess.clone())
+        );
+        assert_eq!(runtime.focused_terminal(), None);
+
+        // Palette exposes the interrupted generic terminal tab.
+        assert!(runtime.palette_tabs().iter().any(|tab| {
+            matches!(
+                &tab.action,
+                crate::presentation::workspace_deck::palette::Action::Tab {
+                    selection: TabSelection::InterruptedTerminal(c),
+                    ..
+                } if *c == cont_sess
+            )
+        }));
+
+        // History snapshot is requested once, then cached when recorded; re-syncing the plan
+        // retains active checkpoints in both caches.
+        assert_eq!(
+            runtime.take_pending_history_snapshot(),
+            Some((term_sess.clone(), cp_ref.clone()))
+        );
+        assert_eq!(runtime.take_pending_history_snapshot(), None);
+        let mut vt = VtScreen::new(4, 30);
+        vt.advance(b"SAVED-SCREEN");
+        let reply = HistorySnapshotReply {
+            terminal: term_sess.clone(),
+            observed_at: Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap(),
+            checkpoint: vt.checkpoint(),
+        };
+        runtime.record_interrupted_history(term_sess.clone(), Err("transient".to_owned()));
+        assert_eq!(runtime.focused_interrupted_history(), None);
+        runtime.record_interrupted_history(term_sess.clone(), Ok(reply));
+        let cached = runtime.focused_interrupted_history().unwrap();
+        assert!(cached.rows.iter().any(|row| row.contains("SAVED-SCREEN")));
+        runtime.sync_restore_plan(&plan);
+        assert!(runtime.focused_interrupted_history().is_some());
+
+        // Render with cached history.
+        let rendered = runtime.render(24, 100, "repo", &[], None, &BTreeMap::new(), None);
+        assert_eq!(rendered.len(), 24);
+
+        // Explicit resume starts once, rejects duplicate, handles failure, and replaces on completion.
+        let op1 = OperationId::new();
+        let cmd = runtime.resume_selected_terminal_tab(op1).unwrap();
+        assert_eq!(cmd.target, target_sess);
+        assert_eq!(
+            runtime.resume_selected_terminal_tab(OperationId::new()),
+            Err(ResumeRejection::AlreadyResuming)
+        );
+        runtime.fail_terminal_tab_resume_for(
+            Target::Session(session),
+            cont_sess,
+            Some(op1),
+            "daemon refused".to_owned(),
+        );
+        let op2 = OperationId::new();
+        let _ = runtime.resume_selected_terminal_tab(op2).unwrap();
+        let live_ref = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: workspace,
+            session_id: Some(session),
+            worktree_id: wt,
+        };
+        let _ = runtime.complete_terminal_tab_resume_for(
+            Target::Session(session),
+            cont_sess,
+            &live_ref,
+        );
+        assert_eq!(runtime.focused_terminal(), Some(live_ref));
+
+        // Open Director drawer first (so root selection is not a terminal) then open Root Terminal
+        // drawer to exercise first_selection_of_kind on InterruptedTerminal, and start resume on
+        // the resumable root terminal to exercise the "(resuming)" drawer label.
+        let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleDirectorDrawer));
+        let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleRootTerminalDrawer));
+        let root_proj = runtime.root_terminal_projection(None);
+        assert_eq!(root_proj.tabs.len(), 2);
+        assert!(root_proj.tabs[0].label.contains("interrupted"));
+        assert_eq!(
+            runtime.resume_selected_terminal_tab(OperationId::new()),
+            Err(ResumeRejection::NotResumable)
+        );
+        let _ =
+            runtime.select_tab_selection(TabSelection::InterruptedTerminal(cont_root_resumable));
+        let _ = runtime
+            .resume_selected_terminal_tab(OperationId::new())
+            .unwrap();
+        let root_resuming = runtime.root_terminal_projection(None);
+        assert!(root_resuming.tabs[1].label.contains("resuming"));
+        let _ = runtime.close_focused_pane();
     }
 }

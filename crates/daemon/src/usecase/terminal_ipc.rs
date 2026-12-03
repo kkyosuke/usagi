@@ -15,16 +15,18 @@ use usagi_core::{
     domain::{
         id::{
             CompletionFence, ConnectionId, DaemonGeneration, OperationId, TerminalId, TerminalRef,
+            WorkspaceId,
         },
         terminal_launch::{
-            DurableTerminalLaunchSnapshot, ResolvedTerminalLaunch, TerminalLaunchRequest,
-            TerminalLaunchScope, TerminalLaunchValidationError,
+            DurableTerminalLaunchSnapshot, ResolvedTerminalLaunch, ScreenCheckpointRef,
+            TerminalLaunchRequest, TerminalLaunchScope, TerminalLaunchValidationError,
+            TerminalResumeTarget, canonical_resume_digest,
         },
     },
     infrastructure::ipc::{
         ErrorCode, ProtocolError, TerminalGeometry, TerminalLaunchIntent, TerminalRequest,
     },
-    usecase::vt_screen::{COLS_MAX, ROWS_MAX},
+    usecase::vt_screen::{COLS_MAX, ROWS_MAX, ScreenCheckpoint},
 };
 
 use super::{
@@ -32,6 +34,7 @@ use super::{
         GenericPtySpawner, GenericTerminalCoordinator, GenericTerminalError,
         TerminalProfileResolver, TerminalStore,
     },
+    restore_plan::GenericTerminalRestoreEntry,
     terminal::{Geometry, InputRequest, PtyWriter, RegistryError, SCREEN_CELLS_PER_TERMINAL_MAX},
     terminal_owner::{
         TerminalOwner as TerminalOwnerPort, TerminalRequestContext, TerminalResponse,
@@ -137,6 +140,44 @@ impl<R, S, P, Q> GenericTerminalRuntime<R, S, P, Q> {
             .map_err(map_error)?;
         self.resolver
             .validate_request(&intent.request)
+            .map_err(|error| map_error(GenericTerminalError::Launch(error)))?;
+        Ok(true)
+    }
+
+    /// Whether a `ResumeTerminal` request needs fresh profile/environment
+    /// resolution outside the runtime lock.
+    pub fn resume_terminal_needs_profile_resolution(
+        &self,
+        operation_id: OperationId,
+        target: &TerminalResumeTarget,
+        size: TerminalGeometry,
+    ) -> Result<bool, ProtocolError>
+    where
+        R: TerminalProfileResolver,
+    {
+        if self
+            .coordinator
+            .launch_by_operation(&operation_id)
+            .is_some()
+        {
+            return Ok(false);
+        }
+        if target.validate().is_err() {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                "terminal resume target is invalid",
+            ));
+        }
+        geometry(size)?;
+        self.coordinator
+            .ensure_launch_capacity()
+            .map_err(map_error)?;
+        let request = TerminalLaunchRequest {
+            profile_id: target.profile_id.clone(),
+            scope: target.scope(),
+        };
+        self.resolver
+            .validate_request(&request)
             .map_err(|error| map_error(GenericTerminalError::Launch(error)))?;
         Ok(true)
     }
@@ -416,6 +457,53 @@ impl<R, S, P, Q> GenericTerminalRuntime<R, S, P, Q> {
         }
         result.map_err(map_error)
     }
+    /// Cheap scan of live generic terminals and their current output revision.
+    #[must_use]
+    pub fn live_screen_revisions(&self) -> Vec<(TerminalRef, u64)> {
+        self.coordinator.live_screen_revisions()
+    }
+
+    /// Captures the current semantic screen checkpoint for one live generic
+    /// terminal together with its output revision.
+    #[must_use]
+    pub fn capture_screen_checkpoint(
+        &self,
+        terminal: &TerminalRef,
+    ) -> Option<(u64, ScreenCheckpoint)> {
+        self.coordinator.capture_screen_checkpoint(terminal)
+    }
+
+    /// Commits a durable screen checkpoint pointer onto the owning generic
+    /// terminal shard record.
+    pub fn record_screen_checkpoint(
+        &mut self,
+        terminal: &TerminalRef,
+        reference: ScreenCheckpointRef,
+    ) -> Result<bool, ProtocolError>
+    where
+        S: TerminalStore,
+    {
+        self.coordinator
+            .record_screen_checkpoint(terminal, reference, &mut self.store)
+            .map_err(map_error)
+    }
+
+    /// All `(terminal_id, digest)` screen checkpoint objects still referenced
+    /// by retained generic terminal records.
+    #[must_use]
+    pub fn referenced_screen_checkpoints(&self) -> BTreeSet<(TerminalId, String)> {
+        self.coordinator.referenced_screen_checkpoints()
+    }
+
+    /// Interrupted generic terminal lineages in `workspace` for the read-only
+    /// workspace restore plan.
+    #[must_use]
+    pub fn interrupted_restore_entries(
+        &self,
+        workspace: WorkspaceId,
+    ) -> Vec<GenericTerminalRestoreEntry> {
+        self.coordinator.interrupted_restore_entries(workspace)
+    }
 }
 
 impl<R: TerminalProfileResolver, S: TerminalStore, P: TerminalPty, Q: TerminalScopeResolver>
@@ -594,12 +682,80 @@ impl<R: TerminalProfileResolver, S: TerminalStore, P: TerminalPty, Q: TerminalSc
             TerminalRequest::CompletedInventory { scope } => Ok(
                 TerminalResponse::CompletedInventory(self.coordinator.completed_inventory(&scope)),
             ),
-            TerminalRequest::Observe { .. } | TerminalRequest::Dismiss { .. } => {
-                Err(ProtocolError::new(
-                    ErrorCode::InvalidArgument,
-                    "terminal visibility request requires the shared owner",
-                ))
+            TerminalRequest::ResumeTerminal {
+                operation_id,
+                target,
+                geometry: size,
+            } => {
+                let geometry = geometry(size)?;
+                let digest = canonical_resume_digest(&target, geometry.cols, geometry.rows);
+                if let Some(recorded) = self.coordinator.launch_by_operation(&operation_id) {
+                    if recorded.launch_digest.as_deref() != Some(digest.as_str()) {
+                        return Err(ProtocolError::new(
+                            ErrorCode::IdempotencyConflict,
+                            "resume terminal operation id was accepted for a different intent",
+                        ));
+                    }
+                    return Ok(TerminalResponse::Launch {
+                        terminal: recorded.terminal.clone(),
+                        launch_operation: operation_id,
+                        replayed: true,
+                    });
+                }
+                let scope = target.scope();
+                let resolved_scope = self
+                    .scope
+                    .resolve_available_scope(&scope)
+                    .map_err(map_scope_failure)?;
+                if resolved_scope.scope != scope {
+                    return Err(ProtocolError::new(
+                        ErrorCode::InvalidArgument,
+                        "requested terminal scope did not match the resolved scope",
+                    ));
+                }
+                let replacement = TerminalRef {
+                    daemon_generation: self.generation,
+                    terminal_id: TerminalId::new(),
+                    workspace_id: target.workspace_id,
+                    session_id: target.session_id,
+                    worktree_id: target.worktree_id,
+                };
+                let fence = CompletionFence {
+                    workspace_id: replacement.workspace_id,
+                    session_id: replacement.session_id,
+                    operation_id,
+                    owner_daemon_generation: replacement.daemon_generation,
+                    execution_attempt: 1,
+                    lifecycle_attempt: 1,
+                    expected_revision: 0,
+                };
+                let mut resolver = ScopedProfileResolver {
+                    profile: &mut self.resolver,
+                    working_directory: resolved_scope.working_directory,
+                };
+                self.coordinator
+                    .resume_terminal(
+                        &target,
+                        replacement.clone(),
+                        fence,
+                        geometry,
+                        &mut resolver,
+                        &mut self.store,
+                        &mut self.pty,
+                    )
+                    .map_err(map_error)?;
+                Ok(TerminalResponse::Launch {
+                    terminal: replacement,
+                    launch_operation: operation_id,
+                    replayed: false,
+                })
             }
+            TerminalRequest::Observe { .. }
+            | TerminalRequest::Dismiss { .. }
+            | TerminalRequest::HistorySnapshot { .. } => Err(ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                "terminal visibility or history request requires the shared owner",
+            )),
         }
     }
     fn inventory(
@@ -613,6 +769,9 @@ impl<R: TerminalProfileResolver, S: TerminalStore, P: TerminalPty, Q: TerminalSc
         scope: &usagi_core::domain::terminal_launch::TerminalLaunchScope,
     ) -> Vec<usagi_core::domain::terminal_visibility::CompletedTerminalEntry> {
         self.coordinator.completed_inventory(scope)
+    }
+    fn screen_checkpoint_for(&self, terminal: &TerminalRef) -> Option<ScreenCheckpointRef> {
+        self.coordinator.screen_checkpoint_for(terminal)
     }
     fn disconnect(&mut self, connection: ConnectionId) {
         self.coordinator.disconnect(connection, &mut self.pty);
@@ -734,6 +893,7 @@ fn map_error(error: GenericTerminalError) -> ProtocolError {
             ErrorCode::RevisionConflict,
             "terminal already exists for this launch operation",
         ),
+        GenericTerminalError::ResumeConflict(message) => (ErrorCode::RevisionConflict, message),
     };
     ProtocolError::new(code, message)
 }
@@ -1349,6 +1509,11 @@ mod tests {
             ),
             process: None,
             launch_digest: None,
+            continuation: None,
+            resume_source: None,
+            resumed_from: None,
+            superseded_by: None,
+            screen_checkpoint: None,
         };
         let mut runtime = GenericTerminalRuntime::from_snapshot(
             generation,
@@ -2663,5 +2828,222 @@ mod tests {
             .code,
             ErrorCode::InvalidArgument
         );
+    }
+
+    #[test]
+    fn resume_terminal_ipc_handles_replay_conflict_scope_mismatch_and_checkpoints() {
+        use usagi_core::domain::terminal_launch::ScreenCheckpointRef;
+
+        let (mut runtime, terminal) = launched_runtime();
+        let workspace = terminal.workspace_id;
+        let session = terminal.session_id;
+        let worktree = terminal.worktree_id;
+        runtime
+            .output(&terminal, b"generic-ipc\r\n".to_vec())
+            .unwrap();
+
+        let revisions = runtime.live_screen_revisions();
+        assert_eq!(revisions.len(), 1);
+        let (offset, _cp) = runtime.capture_screen_checkpoint(&terminal).unwrap();
+        let cp_ref = ScreenCheckpointRef::new("c".repeat(64), offset, chrono::Utc::now()).unwrap();
+        assert!(
+            runtime
+                .record_screen_checkpoint(&terminal, cp_ref.clone())
+                .unwrap()
+        );
+        assert_eq!(
+            TerminalOwnerPort::screen_checkpoint_for(&runtime, &terminal),
+            Some(cp_ref.clone())
+        );
+        assert_eq!(
+            runtime.referenced_screen_checkpoints(),
+            std::collections::BTreeSet::from([(terminal.terminal_id, "c".repeat(64))])
+        );
+
+        // HistorySnapshot requires SharedTerminalOwner on generic-only runtime.
+        let context = TerminalRequestContext {
+            connection: ConnectionId::new(),
+            client: ClientId::new(),
+            request: RequestId::new(),
+        };
+        assert_eq!(
+            TerminalOwnerPort::handle(
+                &mut runtime,
+                context,
+                TerminalRequest::HistorySnapshot {
+                    terminal: terminal.clone(),
+                    checkpoint: cp_ref,
+                },
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // Hydrate as Interrupted and verify interrupted_restore_entries + ResumeTerminal.
+        let mut snap = runtime.coordinator.snapshot();
+        snap.records[0].state = crate::usecase::terminal::TerminalRuntimeState::Interrupted;
+        let scope = TerminalLaunchScope {
+            workspace_id: workspace,
+            session_id: session,
+            worktree_id: worktree,
+        };
+        let mut resumed_rt = GenericTerminalRuntime::from_snapshot(
+            DaemonGeneration::new(),
+            Resolver,
+            Store::default(),
+            Pty::default(),
+            Scope {
+                scope: scope.clone(),
+                working_directory: PathBuf::from("/workspace"),
+            },
+            snap,
+        )
+        .unwrap();
+        let entries = resumed_rt.interrupted_restore_entries(workspace);
+        assert_eq!(entries.len(), 1);
+        let target = entries[0].target.clone().unwrap();
+        let op = OperationId::new();
+        let size = TerminalGeometry { cols: 80, rows: 24 };
+
+        // resume_terminal_needs_profile_resolution validation paths.
+        assert!(
+            resumed_rt
+                .resume_terminal_needs_profile_resolution(op, &target, size)
+                .unwrap()
+        );
+        let mut bad_target = target.clone();
+        bad_target.workspace_id = WorkspaceId::new();
+        assert_eq!(
+            resumed_rt
+                .resume_terminal_needs_profile_resolution(op, &bad_target, size)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            resumed_rt
+                .resume_terminal_needs_profile_resolution(
+                    op,
+                    &target,
+                    TerminalGeometry { cols: 0, rows: 24 },
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        let mut unknown_profile = target.clone();
+        unknown_profile.profile_id = TerminalProfileId::new("unknown-profile").unwrap();
+        assert_eq!(
+            resumed_rt
+                .resume_terminal_needs_profile_resolution(op, &unknown_profile, size)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // Mismatched resolved scope refuses ResumeTerminal before spawning.
+        resumed_rt.scope.scope.workspace_id = WorkspaceId::new();
+        assert_eq!(
+            TerminalOwnerPort::handle(
+                &mut resumed_rt,
+                context,
+                TerminalRequest::ResumeTerminal {
+                    operation_id: op,
+                    target: target.clone(),
+                    geometry: size,
+                },
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidArgument
+        );
+        resumed_rt.scope.scope = scope;
+
+        // First ResumeTerminal succeeds and returns replayed = false.
+        let first = TerminalOwnerPort::handle(
+            &mut resumed_rt,
+            context,
+            TerminalRequest::ResumeTerminal {
+                operation_id: op,
+                target: target.clone(),
+                geometry: size,
+            },
+        )
+        .unwrap();
+        let first_json =
+            crate::usecase::terminal_owner::response_json(first, SnapshotWire::ScreenCheckpoint);
+        let replacement: TerminalRef =
+            serde_json::from_value(first_json["terminal"].clone()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<OperationId>(first_json["launch_operation"].clone()).unwrap(),
+            op
+        );
+        assert_eq!(first_json["replayed"], serde_json::json!(false));
+
+        // Now needs_profile_resolution returns Ok(false) because the op is recorded.
+        assert!(
+            !resumed_rt
+                .resume_terminal_needs_profile_resolution(op, &target, size)
+                .unwrap()
+        );
+
+        // Same operation + same digest replays cleanly.
+        let replay = TerminalOwnerPort::handle(
+            &mut resumed_rt,
+            context,
+            TerminalRequest::ResumeTerminal {
+                operation_id: op,
+                target: target.clone(),
+                geometry: size,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            replay,
+            TerminalResponse::Launch {
+                terminal: replacement,
+                launch_operation: op,
+                replayed: true,
+            }
+        );
+
+        // Same operation + different geometry yields IdempotencyConflict.
+        assert_eq!(
+            TerminalOwnerPort::handle(
+                &mut resumed_rt,
+                context,
+                TerminalRequest::ResumeTerminal {
+                    operation_id: op,
+                    target: target.clone(),
+                    geometry: TerminalGeometry {
+                        cols: 100,
+                        rows: 30,
+                    },
+                },
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::IdempotencyConflict
+        );
+
+        // Different operation against superseded source yields RevisionConflict.
+        assert_eq!(
+            TerminalOwnerPort::handle(
+                &mut resumed_rt,
+                context,
+                TerminalRequest::ResumeTerminal {
+                    operation_id: OperationId::new(),
+                    target,
+                    geometry: size,
+                },
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RevisionConflict
+        );
+
+        // close_workspace closes both retained workspace terminal records cleanly.
+        assert_eq!(resumed_rt.close_workspace(workspace).unwrap(), 2);
     }
 }

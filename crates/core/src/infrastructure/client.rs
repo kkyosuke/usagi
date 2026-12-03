@@ -797,8 +797,9 @@ impl TerminalLaneBudget {
             | TerminalAction::Inventory
             | TerminalAction::CompletedInventory
             | TerminalAction::Observe
-            | TerminalAction::Dismiss => Self::SNAPSHOT_MS,
-            TerminalAction::Launch => Self::LAUNCH_MS,
+            | TerminalAction::Dismiss
+            | TerminalAction::HistorySnapshot => Self::SNAPSHOT_MS,
+            TerminalAction::Launch | TerminalAction::ResumeTerminal => Self::LAUNCH_MS,
         }
     }
 }
@@ -1025,15 +1026,16 @@ impl RetryEligibility {
             | DaemonRequest::SearchTerminalOutput { .. }
             | DaemonRequest::DiagnoseAgents { .. }
             | DaemonRequest::PlanDaemonRestartAgents { .. }
+            | DaemonRequest::RestorePlan { .. }
             | DaemonRequest::Tenant {
                 action: TenantAction::Inventory,
                 ..
             }
-            // Resolving a durable input operation only reads the daemon's
-            // ledger, so a lost response is safely re-read on a fresh
-            // connection. Every other terminal action stays fail-closed below.
+            // Resolving a durable input operation or reading a verified durable
+            // history checkpoint only reads daemon state, so a lost response is
+            // safely re-read on a fresh connection.
             | DaemonRequest::Terminal {
-                action: TerminalAction::InputOutcome,
+                action: TerminalAction::InputOutcome | TerminalAction::HistorySnapshot,
                 ..
             } => Self::ReadOnly,
             DaemonRequest::Session { action, .. } => {
@@ -1072,7 +1074,11 @@ impl RetryEligibility {
             {
                 Self::DurableOperation
             }
-            DaemonRequest::Rollover { .. }
+            DaemonRequest::Terminal {
+                action: TerminalAction::ResumeTerminal,
+                ..
+            }
+            | DaemonRequest::Rollover { .. }
             | DaemonRequest::Agent { .. }
             | DaemonRequest::ResumeAgent { .. }
             | DaemonRequest::ResumeAgentHeadless { .. }
@@ -3415,6 +3421,34 @@ mod deadline_and_retry_tests {
         assert_eq!(
             RetryEligibility::classify(&without_operation),
             RetryEligibility::NoCrossConnectionEvidence
+        );
+        assert_eq!(
+            RetryEligibility::classify(&DaemonRequest::RestorePlan {
+                workspace: WorkspaceId::new(),
+            }),
+            RetryEligibility::ReadOnly
+        );
+        assert_eq!(
+            RetryEligibility::classify(&DaemonRequest::Terminal {
+                action: TerminalAction::HistorySnapshot,
+                payload: serde_json::json!({}),
+            }),
+            RetryEligibility::ReadOnly
+        );
+        assert_eq!(
+            RetryEligibility::classify(&DaemonRequest::Terminal {
+                action: TerminalAction::ResumeTerminal,
+                payload: serde_json::json!({}),
+            }),
+            RetryEligibility::DurableOperation
+        );
+        assert_eq!(
+            TerminalLaneBudget::for_action(TerminalAction::HistorySnapshot),
+            TerminalLaneBudget::SNAPSHOT_MS
+        );
+        assert_eq!(
+            TerminalLaneBudget::for_action(TerminalAction::ResumeTerminal),
+            TerminalLaneBudget::LAUNCH_MS
         );
     }
 }

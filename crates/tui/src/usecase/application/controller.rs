@@ -12,7 +12,9 @@ mod notes;
 mod preview;
 mod pull_requests;
 mod rename;
+mod restore_plan;
 pub use rename::RenameSessionForm;
+pub use restore_plan::{RestoreItemStatus, RestorePlanEntry, RestorePlanOverlayState};
 
 use chrono::{DateTime, Utc};
 
@@ -101,6 +103,8 @@ pub enum Overlay {
     CleanupQueue,
     /// Explicit session-removal checklist opened from `session remove --select`.
     RemoveSessions,
+    /// Daemon-authoritative post-restart workspace restore checklist opened from `restore`.
+    RestorePlan,
     /// active target scope の Pull Request 一覧。素材は port から還流する。
     Prs,
     /// Selected session's repository file finder and read-only text preview.
@@ -1205,6 +1209,7 @@ pub struct AppState {
     pr_cancelled: BTreeSet<Target>,
     cleanup_queue: Option<CleanupQueueState>,
     remove_queue: Option<RemoveQueueState>,
+    restore_plan: Option<RestorePlanOverlayState>,
     preview_overlay: Option<PreviewOverlay>,
     /// Recently opened preview files per target, newest first. The finder shows
     /// them before anything is typed, so they outlive one overlay.
@@ -1407,6 +1412,7 @@ impl AppState {
             pr_cancelled: BTreeSet::new(),
             cleanup_queue: None,
             remove_queue: None,
+            restore_plan: None,
             preview_overlay: None,
             preview_recent: Vec::new(),
             create_session: None,
@@ -1644,6 +1650,11 @@ impl AppState {
     #[must_use]
     pub fn remove_queue(&self) -> Option<&RemoveQueueState> {
         self.remove_queue.as_ref()
+    }
+    /// Open workspace restore plan checklist for post-restart recovery.
+    #[must_use]
+    pub fn restore_plan(&self) -> Option<&RestorePlanOverlayState> {
+        self.restore_plan.as_ref()
     }
     /// Open file preview overlay state, including finder and document state.
     #[must_use]
@@ -2556,6 +2567,23 @@ pub enum BackendEvent {
         filter: PreviewFileFilter,
         result: Result<ArtifactOpenOutcome, SafeError>,
     },
+    /// Daemon-authoritative workspace restore plan loaded for the restore modal.
+    RestorePlanLoaded {
+        workspace: WorkspaceId,
+        plan: usagi_core::domain::restore_plan::WorkspaceRestorePlan,
+    },
+    /// Safe failure loading the workspace restore plan.
+    RestorePlanError {
+        workspace: WorkspaceId,
+        message: String,
+    },
+    /// Outcome of one independent item restore triggered from the restore modal.
+    RestoreItemCompleted {
+        workspace: WorkspaceId,
+        continuation: usagi_core::domain::restore_plan::RestoreContinuationRef,
+        operation_id: OperationId,
+        result: Result<(), String>,
+    },
 }
 
 /// 非同期 request の成否。
@@ -2614,6 +2642,17 @@ pub enum Effect {
     WorkspaceCommand {
         workspace: WorkspaceId,
         command: overview::Command,
+    },
+    /// Fetch the read-only post-restart workspace restore plan from the daemon.
+    LoadRestorePlan {
+        workspace: WorkspaceId,
+    },
+    /// Execute one explicitly confirmed restore plan item under its own durable operation.
+    ExecuteRestoreItem {
+        workspace: WorkspaceId,
+        continuation: usagi_core::domain::restore_plan::RestoreContinuationRef,
+        target: usagi_core::domain::restore_plan::RestoreResumeTarget,
+        operation_id: OperationId,
     },
     /// Execute one non-force daemon lifecycle action outside the daemon-owned
     /// connection being controlled.
@@ -3130,13 +3169,7 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
         BackendEvent::Decisions {
             workspace,
             decisions,
-        } => decision::update(
-            state,
-            decision::Event::Snapshot {
-                workspace,
-                decisions,
-            },
-        ),
+        } => update_decisions(state, workspace, decisions),
         BackendEvent::DecisionResolved {
             workspace,
             decision_id,
@@ -3149,14 +3182,7 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
             workspace,
             decision_id,
             error,
-        } => decision::update(
-            state,
-            decision::Event::Error {
-                workspace,
-                decision_id,
-                error,
-            },
-        ),
+        } => update_decision_error(state, workspace, decision_id, error),
         event @ (BackendEvent::NotesLoaded { .. }
         | BackendEvent::NotesSaved { .. }
         | BackendEvent::NotesError { .. }
@@ -3209,17 +3235,67 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
         BackendEvent::RuntimePhase { runtime, phase } => {
             update_runtime_phase(state, runtime, phase)
         }
-        BackendEvent::Feedback(feedback) => {
-            let refresh_prs = matches!(feedback, Feedback::Reconnected | Feedback::ResyncRequired);
-            state.feedback = Some(feedback);
-            if refresh_prs {
-                vec![Effect::SyncPullRequestTargets {
-                    sessions: state.sessions.clone(),
-                }]
-            } else {
-                Vec::new()
-            }
+        BackendEvent::RestorePlanLoaded { workspace, plan } => {
+            restore_plan::apply_restore_plan_loaded(state, workspace, plan)
         }
+        BackendEvent::RestorePlanError { workspace, message } => {
+            restore_plan::apply_restore_plan_error(state, workspace, message)
+        }
+        BackendEvent::RestoreItemCompleted {
+            workspace,
+            continuation,
+            operation_id,
+            result,
+        } => restore_plan::apply_restore_item_completed(
+            state,
+            workspace,
+            continuation,
+            operation_id,
+            result,
+        ),
+        BackendEvent::Feedback(feedback) => update_backend_feedback(state, feedback),
+    }
+}
+
+fn update_decisions(
+    state: &mut AppState,
+    workspace: WorkspaceId,
+    decisions: Vec<usagi_core::domain::user_decision::UserDecision>,
+) -> Vec<Effect> {
+    decision::update(
+        state,
+        decision::Event::Snapshot {
+            workspace,
+            decisions,
+        },
+    )
+}
+
+fn update_decision_error(
+    state: &mut AppState,
+    workspace: WorkspaceId,
+    decision_id: UserDecisionId,
+    error: SafeError,
+) -> Vec<Effect> {
+    decision::update(
+        state,
+        decision::Event::Error {
+            workspace,
+            decision_id,
+            error,
+        },
+    )
+}
+
+fn update_backend_feedback(state: &mut AppState, feedback: Feedback) -> Vec<Effect> {
+    let refresh_prs = matches!(feedback, Feedback::Reconnected | Feedback::ResyncRequired);
+    state.feedback = Some(feedback);
+    if refresh_prs {
+        vec![Effect::SyncPullRequestTargets {
+            sessions: state.sessions.clone(),
+        }]
+    } else {
+        Vec::new()
     }
 }
 
@@ -4227,6 +4303,7 @@ fn update_overlay(state: &mut AppState, overlay: Overlay, key: AppKey) -> Vec<Ef
         Overlay::Decisions => update_decisions_overlay(state, key),
         Overlay::CleanupQueue => update_cleanup_queue(state, &key),
         Overlay::RemoveSessions => update_remove_queue(state, &key),
+        Overlay::RestorePlan => restore_plan::update_restore_plan(state, &key),
         Overlay::QuitConfirmation => match key {
             // Each answer has its own letter so leaving and quitting are never
             // the same keystroke: `w` returns to Welcome, `q`/`y` end the
@@ -5255,6 +5332,9 @@ fn submit_overview(state: &mut AppState, input: &str) -> Vec<Effect> {
                 ));
                 Vec::new()
             }
+        }
+        Ok(overview::Command::Restore { arguments }) => {
+            restore_plan::open_restore_plan(state, &arguments)
         }
         Ok(overview::Command::Roles { arguments }) => {
             let scope = match arguments.trim() {

@@ -91,7 +91,9 @@ fn periodic_restore_keeps_each_existing_tab_selection_and_falls_back_after_remov
                         .interrupted
                         .retain(|tab| tab.continuation != *continuation);
                 }
-                TabSelection::Pending(_) | TabSelection::Ready(_) => continue,
+                TabSelection::Pending(_)
+                | TabSelection::Ready(_)
+                | TabSelection::InterruptedTerminal(_) => continue,
             }
             let fence = runtime.restore_fence();
             assert!(runtime.restore_snapshot(fence.0, fence.1, vec![removed]));

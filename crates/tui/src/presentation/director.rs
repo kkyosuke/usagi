@@ -126,7 +126,10 @@ pub(super) fn director_drawer_projection(
                     ),
                 })
             }
-            PaneTab::Live(_) | PaneTab::Pending(_) | PaneTab::Ready(_) => None,
+            PaneTab::Live(_)
+            | PaneTab::Pending(_)
+            | PaneTab::Ready(_)
+            | PaneTab::InterruptedTerminal(_) => None,
         };
         if let Some(conversation) = conversation {
             conversations.push(conversation);
@@ -386,7 +389,9 @@ pub(super) fn select_director_tab_outcome(
     let continuation = match &selection {
         TabSelection::Live(terminal) => ui.agent_continuation_for(terminal),
         TabSelection::Interrupted(continuation) => Some(*continuation),
-        TabSelection::Pending(_) | TabSelection::Ready(_) => None,
+        TabSelection::Pending(_)
+        | TabSelection::Ready(_)
+        | TabSelection::InterruptedTerminal(_) => None,
     };
     match ui.mutate_agent_intent(AgentTabIntentMutation::Select {
         session_id: None,

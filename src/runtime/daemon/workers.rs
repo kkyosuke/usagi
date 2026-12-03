@@ -964,6 +964,7 @@ pub(super) fn start_retention_gc_worker(
     terminal: SharedTerminalRuntime,
     agent: SharedAgentRuntime,
     visibility: usagi_daemon::usecase::terminal_visibility_ipc::SharedTerminalVisibility,
+    checkpoints: Arc<super::screen_checkpoint::SharedScreenCheckpointRuntime>,
     durable: ShardedRuntimeState,
     shutdown: Arc<ShutdownRequest>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
@@ -985,6 +986,7 @@ pub(super) fn start_retention_gc_worker(
             if let Err(error) = durable.collect(&retained, &limits) {
                 ErrorLog::record(&format!("durable runtime collection deferred: {error}"));
             }
+            let _ = checkpoints.gc_from_owners(&agent, &terminal);
         },
         shutdown,
         RETENTION_GC_TICK,

@@ -409,10 +409,19 @@ pub(super) fn spawn_ipc_server(
         }
         visibility.retain_terminal_ids(&retained);
     }
+    let checkpoints =
+        Arc::new(super::screen_checkpoint::SharedScreenCheckpointRuntime::open(data_dir));
+    background_workers.push(super::screen_checkpoint::start_screen_checkpoint_worker(
+        Arc::clone(&checkpoints),
+        Arc::clone(&agent),
+        Arc::clone(&terminal),
+        Arc::clone(&shutdown),
+    )?);
     background_workers.push(start_retention_gc_worker(
         Arc::clone(&terminal),
         Arc::clone(&agent),
         visibility.clone(),
+        Arc::clone(&checkpoints),
         open_runtime_state(data_dir, daemon_generation, &children, terminal_limit)?,
         Arc::clone(&shutdown),
     )?);
@@ -457,6 +466,7 @@ pub(super) fn spawn_ipc_server(
             agent,
             visibility,
             retention,
+            checkpoints,
             pr_inventory,
             projection,
             decisions,
@@ -619,6 +629,7 @@ pub(super) struct IpcAcceptContext {
     pub(super) agent: SharedAgentRuntime,
     pub(super) visibility: usagi_daemon::usecase::terminal_visibility_ipc::SharedTerminalVisibility,
     pub(super) retention: usagi_daemon::usecase::terminal_retention_ipc::SharedTerminalRetention,
+    pub(super) checkpoints: Arc<super::screen_checkpoint::SharedScreenCheckpointRuntime>,
     pub(super) pr_inventory: SharedPrInventory,
     pub(super) projection: Arc<PrProjectionQueue>,
     pub(super) decisions: Arc<UserDecisionStore>,
@@ -652,6 +663,7 @@ pub(super) fn start_ipc_accept_loop(
         agent,
         visibility,
         retention,
+        checkpoints,
         pr_inventory,
         projection,
         decisions,
@@ -779,6 +791,7 @@ pub(super) fn start_ipc_accept_loop(
                         let retention = retention.clone();
                         let agent_owner = Arc::clone(&agent);
                         let agent_launch = Arc::clone(&agent);
+                        let connection_checkpoints = Arc::clone(&checkpoints);
                         let pr_inventory = Arc::clone(&pr_inventory);
                         let decisions = Arc::clone(&decisions);
                         let metrics = Arc::clone(&metrics);
@@ -948,7 +961,8 @@ pub(super) fn start_ipc_accept_loop(
                                         SharedTerminal(Arc::clone(&terminal), agent_launch.launch_environment.clone()),
                                         visibility,
                                         retention,
-                                    );
+                                    )
+                                    .with_history_checkpoints(connection_checkpoints);
                                 let mut metrics_observer = None;
                                 let launch_surface = admitted.client.surface;
                                 let result = usagi_daemon::presentation::ipc::handle_admitted_connection_with_terminal_and_observe(
@@ -1025,6 +1039,7 @@ pub(super) fn start_ipc_accept_loop(
                                             DaemonRequest::DispatchTool { .. } => dispatch_dispatch_tool(&DispatchToolContext { agent: &agent_launch, terminal: &terminal, bound: &bound, pr_inventory: &pr_inventory, decisions: &decisions, launch_client: Some(&launch_client) }, request_id, request, &body, hello),
                                             DaemonRequest::WorkspaceAttention { workspace, .. } => super::attention::dispatch(&agent_launch, &bound, &decisions, *workspace, request_id, &body, hello),
                                             DaemonRequest::SearchTerminalOutput { workspace, query, session } => super::terminal_search::dispatch(&agent_launch, &terminal, &bound, *workspace, query, *session, request_id, &body, hello),
+                                            DaemonRequest::RestorePlan { workspace } => super::restore_plan::dispatch(&agent_launch, &terminal, &bound, *workspace, request_id, &body, hello),
                                             DaemonRequest::UserDecision { .. } => dispatch_user_decision(&agent_launch, &bound, &decisions, request_id, request, &body, hello),
                                             DaemonRequest::Terminal { .. } => usagi_daemon::presentation::ipc::reject_unhandled_request(request_id, body, hello),
                                         }

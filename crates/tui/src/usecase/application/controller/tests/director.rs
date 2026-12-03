@@ -633,6 +633,7 @@ fn every_existing_modal_blocks_director_drawer_entry() {
         Overlay::CreateSessionError,
         Overlay::TerminalLaunchError,
         Overlay::AgentLaunchError,
+        Overlay::RestorePlan,
     ] {
         let mut state = AppState::home(workspace, vec![first]);
         state.overlay = Some(overlay);
@@ -675,6 +676,9 @@ fn every_existing_modal_blocks_director_drawer_entry() {
             }
             Overlay::RemoveSessions => {
                 state.remove_queue = Some(RemoveQueueState::new(Vec::new(), 0, false));
+            }
+            Overlay::RestorePlan => {
+                state.restore_plan = Some(RestorePlanOverlayState::loading());
             }
             Overlay::Overview
             | Overlay::Daemon

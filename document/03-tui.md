@@ -1305,6 +1305,7 @@ command の subcommand picker を開き、`←` は閉じる。Closeup の候補
 `roles [workspace|global]` は versioned `roles.toml` の source editor を開く。Ctrl-S は effective catalog として検証して atomic 保存し、validation error は source draft を失わず inline 表示する。Tab は layer を切り替えて保存済み source を読み直す。14 行の表示窓は ↑ / ↓ で 1 行、PageUp / PageDown で 1 ページ移動し、読み込み時と末尾への追記時は source の末尾へ自動追従する。
 `clean` は daemon lifecycle に紐付かない managed worktree / `usagi/*` branch と、dispatch run が既に failed なのに pre-spawn の `reserved` runtime だけが残った Agent reservation を dry-run で数える。daemon restart がその予約を `reconcile_required(identity_unknown)` へ変換した場合も同じ候補として数える。`clean --apply` は merged branch と clean worktree だけを削除し、dirty worktree、unmerged branch、失敗済み Agent reservation は `clean --apply --force` の二重の明示がある場合だけ回収する。Agent reservation は matching `OperationId` の dispatch run が failed、runtime が `reserved` または `reconcile_required(identity_unknown)`、process identity が未設定、という全条件を daemon が再確認し、running runtime や process identity を持つ曖昧な runtime を候補にしない。処理は workspace fence を保持する daemon 内で inventory と lifecycle を再照合して実行し、途中で session が active になった Git resource には作用しない。active daemon は保持中の全 workspace へ同じ non-force cleanup を 5 分ごとに適用するため、merged branch と clean worktree は手動実行なしでも回収される。dirty / unmerged resource と失敗済み Agent reservation は自動回収せず、引き続き明示的な `clean --apply --force` を必要とする。棚卸しする repository の決め方（mirror 構成の nested repository を含む）は [orphan Git resource の棚卸し](05-daemon.md#orphan-git-resource-の棚卸し)が正本である。
 `session cleanup` は session として登録中の worktree を対象にする別の操作である。resident PR lane の snapshot に dismissed でない PR が1件以上あり、そのすべてが Merged、Agent phase が absent または done、daemon lifecycle が remove 可能な session だけを queue に並べる。Space で個別選択、`a` で全件選択、Enter で開始し、Esc は queue を閉じる。各 remove は force を付けず、daemon の削除結果から対象 `SessionId` が消えた snapshot を受け取った場合だけ、選択済みの次の identity を再検証して送る。PR が open / closed へ変わった row、Agent が再開した row、削除不能になった row は dispatch 前に候補から外す。dirty worktree、未マージ branch、稼働中 terminal など daemon が拒否した場合は安全な notice を queue に残して自動継続を止める。
+`restore` は引数を取らず、daemon の [`DaemonRequest::RestorePlan`](04-ipc.md#generic-terminal-request) を読み取り専用で取得して **Restore Plan modal** を開く。modal は workspace root と各 available session に残る interrupted Agent・interrupted generic terminal を一覧し、永続化済み screen checkpoint の有無を `[screen]` で示す。開いただけでは一切起動せず、`Space` で個別選択、`a` で resume 可能な項目を全選択・全解除し、`Enter` の明示確定で選択済み項目ごとに独立した `OperationId` を割り当てて個別に resume（Agent は `ResumeAgent`、generic terminal は `ResumeTerminal`）を実行する。一部が失敗しても他項目の結果を保持し、失敗項目は `Enter` で新しい `OperationId` により再試行でき、`r` で最新 plan を再取得する。
 Global Config で保存した Modal mode は、次に開く Overview / Closeup から新しい選択方式が反映される。Terminal PTYs は次の daemon 起動から反映される。Memory の
 MCP公開設定は [MCP server の設定反映](07-mcp.md#tool-面) に従い、MCP再接続後に反映される。
 
@@ -2805,6 +2806,23 @@ planned な `daemon restart` は旧 generation の PTY を保持したまま con
 （[4. IPC の owner generation routing](04-ipc.md#owner-generation-routing)）。TUI client の routing は同 IPC 契約、
 rollover 自体の起動は [daemon の planned replacement](05-daemon.md#planned-replacement)の責務であり、
 本 projection は crash / cold restart を旧 PTY の継続と偽らないことだけを保証する。
+
+### interrupted generic terminal と最後の画面履歴
+
+daemon の cold restart や crash 後に残った generic terminal は、[`DaemonRequest::RestorePlan`](04-ipc.md#generic-terminal-request)
+の同期結果から target ごとの pane registry へ interrupted generic terminal tab（`Terminal (interrupted)` / resume 中は `Terminal (resuming)`）
+として投影される。generic terminal の interrupted tab は選択しただけでは自動起動しない。
+
+interrupted Agent tab・interrupted generic terminal tab のいずれでも、daemon が永続化済み screen checkpoint
+（`ScreenCheckpointRef`）を保持している場合、その tab をフォーカスしたタイミングで read-only の
+[`HistorySnapshot`](04-ipc.md#generic-terminal-request) を off-thread で 1 回取得する。応答は
+`VtScreen::from_checkpoint` で検証し、エスケープシーケンスを除去したプレーンテキスト行として、先頭に
+`[History · last observed YYYY-MM-DD HH:MM:SS UTC · not live]` のバナーを添えて右ペインへ表示する。
+live PTY のように入力を受け付けたり、継続中と誤認させる表示にはしない。
+
+フォーカス中の interrupted generic terminal tab で明示的に resume を実行すると（キー操作は
+[11. キーバインド](11-keybindings.md#workspace-共通コマンド)）、新しい `OperationId` で `ResumeTerminal` を送り、
+daemon が返した新しい live shell の `TerminalRef` で同じ tab を置き換える。
 
 ## feedback と終了
 

@@ -49,6 +49,7 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 | 複数の Agent / Terminal の出力からエラーを探したい | [ターミナル出力の横断検索](document/03-tui.md#ターミナル出力の横断検索) で保持中の出力を検索 |
 | session・タブ・操作の場所を探すのに時間がかかる | [横断コマンドパレット](document/03-tui.md#横断コマンドパレット) で検索して開く |
 | UI を閉じると長い処理まで止まる | daemon が process を所有し、再接続できる |
+| daemon 再起動・クラッシュ後に作業面を戻したい | Overview の `restore` で中断された Agent と shell を一覧から一括復帰でき、各タブでは[最後の画面履歴](document/03-tui.md#interrupted-generic-terminal-と最後の画面履歴)を読み取り専用で確認できる |
 | 委譲先や PR までの流れが分断される | session、Agent、差分、PR、note を同じ作業単位で扱う |
 | 過去の Memory の本文を探したい | [Memory 検索](document/03-tui.md#memory-の検索) で検索・閲覧できる |
 | 仕様書や変更差分など、確認を頼まれたファイルを開きたい | session 行の [Artifacts アイコンと件数](document/03-tui.md#artifacts)から対象を選び、Enter で開く。`artifact` の横断一覧はプロジェクト直下の成果物も表示し、削除後の保管済み成果物も検索できる |

@@ -104,7 +104,7 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | `Ctrl-O z` | RootTerminalFullHeight | Shell drawerの高さ切替 |
 | `Ctrl-O n` | DirectorNew | Director の New Conversation。Shell 選択中は新しい terminal tab |
 | `Ctrl-O x` | CloseTab | 選択中pane tabの終了／取消／dismiss |
-| `Ctrl-O r` | ResumeTab | 選択済み interrupted Agent tabの再開／再試行。resume不可なら削除確認 |
+| `Ctrl-O r` | ResumeTab | 選択済み interrupted Agent / generic terminal tabの再開／再試行。Agentがresume不可なら削除確認 |
 | `Ctrl-O ↑` | ScrollUp | retained outputを1行上へ |
 | `Ctrl-O ↓` | ScrollDown | retained outputを1行下へ |
 | `Ctrl-O End` | ScrollBottom | live bottomへ戻る |
@@ -236,6 +236,12 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Cleanup queue | `Space` | mark |
 | Cleanup queue | `a` / `A` | 全選択 / 全解除 |
 | Cleanup queue | `Enter` / `Esc` | remove開始 / close |
+| Restore plan | `↑` / `↓` / `j` / `k` | 復帰候補の選択 |
+| Restore plan | `Space` | 選択項目の復帰対象を切替 |
+| Restore plan | `a` / `A` | resume可能項目を全選択 / 全解除 |
+| Restore plan | `Enter` | 選択済み項目の復帰を開始／失敗項目を再試行 |
+| Restore plan | `r` / `R` | restore planを再取得 |
+| Restore plan | `Esc` / `q` | close |
 | Pull Request | `←` / `→` | status tab |
 | Pull Request | `↑` / `↓` | PR選択 |
 | Pull Request | `c` | URL copy |

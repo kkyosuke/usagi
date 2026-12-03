@@ -830,3 +830,184 @@ fn search_inspection_does_not_attach_or_write_and_rejects_replaced_identity() {
     foreign.terminal_id = usagi_core::domain::id::TerminalId::new();
     assert!(agent.inspect_terminal(&foreign).is_err());
 }
+
+// Single fixture verifies Agent checkpoint capture/commit, SharedTerminalOwner HistorySnapshot verification, error mapping, and default trait fallback.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn agent_runtime_checkpoints_and_shared_owner_history_snapshot_verify_fail_closed() {
+    use crate::usecase::screen_checkpoint::{
+        HistoryCheckpointReader, PersistedScreenCheckpoint, ScreenCheckpointError,
+    };
+    use std::sync::Arc;
+    use usagi_core::domain::terminal_launch::ScreenCheckpointRef;
+    use usagi_core::usecase::vt_screen::VtScreen;
+
+    struct StaticReader(Result<PersistedScreenCheckpoint, ScreenCheckpointError>);
+    impl HistoryCheckpointReader for StaticReader {
+        fn load_verified(
+            &self,
+            _terminal_id: usagi_core::domain::id::TerminalId,
+            _reference: &ScreenCheckpointRef,
+        ) -> Result<PersistedScreenCheckpoint, ScreenCheckpointError> {
+            self.0.clone()
+        }
+    }
+
+    struct NoCheckpointAgent;
+    impl AgentTerminalActor for NoCheckpointAgent {
+        fn handle(
+            &mut self,
+            _: TerminalRequestContext,
+            _: TerminalRequest,
+        ) -> crate::usecase::agent_ipc::TerminalOutcome {
+            crate::usecase::agent_ipc::TerminalOutcome::NotOwned
+        }
+        fn terminal_inventory(
+            &self,
+            _: &usagi_core::domain::terminal_launch::TerminalLaunchScope,
+        ) -> Vec<usagi_core::domain::terminal_launch::TerminalInventoryEntry> {
+            Vec::new()
+        }
+        fn completed_inventory(
+            &self,
+            _: &usagi_core::domain::terminal_launch::TerminalLaunchScope,
+        ) -> Vec<usagi_core::domain::terminal_visibility::CompletedTerminalEntry> {
+            Vec::new()
+        }
+        fn disconnect(&mut self, _: ConnectionId) {}
+    }
+
+    let mut agent = runtime();
+    let admission = agent
+        .launch(
+            &OperationId::new().to_string(),
+            &intent(None),
+            &FakeScope(Ok(scope())),
+        )
+        .unwrap();
+    agent
+        .output(&admission.terminal, b"agent-ckpt\r\n".to_vec())
+        .unwrap();
+
+    let revisions = agent.live_screen_revisions();
+    assert_eq!(revisions.len(), 1);
+    let (offset, screen_cp) = agent
+        .capture_screen_checkpoint(&admission.terminal)
+        .unwrap();
+    let now = chrono::Utc::now();
+    let cp_ref = ScreenCheckpointRef::new("d".repeat(64), offset, now).unwrap();
+    assert!(
+        agent
+            .record_screen_checkpoint(&admission.terminal, cp_ref.clone())
+            .unwrap()
+    );
+    assert_eq!(
+        agent.referenced_screen_checkpoints(),
+        std::collections::BTreeSet::from([(admission.terminal.terminal_id, "d".repeat(64))])
+    );
+    assert_eq!(
+        agent.screen_checkpoints_in_workspace(admission.terminal.workspace_id),
+        std::collections::BTreeMap::from([(admission.terminal.clone(), cp_ref.clone())])
+    );
+
+    let context = TerminalRequestContext {
+        connection: ConnectionId::new(),
+        client: ClientId::new(),
+        request: RequestId::new(),
+    };
+    let req = TerminalRequest::HistorySnapshot {
+        terminal: admission.terminal.clone(),
+        checkpoint: cp_ref.clone(),
+    };
+
+    // Without a reader bound, SharedTerminalOwner fails closed with Unavailable.
+    let mut owner_no_reader = SharedTerminalOwner::new(agent, FakeGeneric::default());
+    assert_eq!(
+        TerminalOwnerPort::handle(&mut owner_no_reader, context, req.clone())
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+
+    // Unknown terminal fails with NotFound.
+    let mut unknown_terminal = admission.terminal.clone();
+    unknown_terminal.terminal_id = usagi_core::domain::id::TerminalId::new();
+    assert_eq!(
+        TerminalOwnerPort::handle(
+            &mut owner_no_reader,
+            context,
+            TerminalRequest::HistorySnapshot {
+                terminal: unknown_terminal,
+                checkpoint: cp_ref.clone(),
+            },
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::NotFound
+    );
+
+    // Mismatched checkpoint ref fails with StaleTarget.
+    let stale_ref = ScreenCheckpointRef::new("e".repeat(64), offset, now).unwrap();
+    assert_eq!(
+        TerminalOwnerPort::handle(
+            &mut owner_no_reader,
+            context,
+            TerminalRequest::HistorySnapshot {
+                terminal: admission.terminal.clone(),
+                checkpoint: stale_ref,
+            },
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::StaleTarget
+    );
+
+    // Verified checkpoint succeeds.
+    let persisted = PersistedScreenCheckpoint {
+        schema_version: 1,
+        revision: offset,
+        observed_at: now,
+        checkpoint: screen_cp,
+    };
+    let mut owner_ok =
+        owner_no_reader.with_history_checkpoints(Arc::new(StaticReader(Ok(persisted))));
+    let reply = TerminalOwnerPort::handle(&mut owner_ok, context, req.clone()).unwrap();
+    assert!(matches!(reply, TerminalResponse::HistorySnapshot(_)));
+
+    // Exercise every ScreenCheckpointError -> ErrorCode mapping.
+    for (err, expected) in [
+        (ScreenCheckpointError::Missing, ErrorCode::NotFound),
+        (
+            ScreenCheckpointError::DigestMismatch,
+            ErrorCode::OwnershipUnknown,
+        ),
+        (
+            ScreenCheckpointError::TooLarge,
+            ErrorCode::ResourceExhausted,
+        ),
+        (
+            ScreenCheckpointError::StoreUnavailable,
+            ErrorCode::Unavailable,
+        ),
+    ] {
+        let mut owner_err = owner_ok.with_history_checkpoints(Arc::new(StaticReader(Err(err))));
+        assert_eq!(
+            TerminalOwnerPort::handle(&mut owner_err, context, req.clone())
+                .unwrap_err()
+                .code,
+            expected
+        );
+        owner_ok = owner_err;
+    }
+
+    // Exercise default AgentTerminalActor::screen_checkpoint_for (None) via stub actor.
+    let dummy_term = TerminalRef {
+        daemon_generation: DaemonGeneration::new(),
+        terminal_id: usagi_core::domain::id::TerminalId::new(),
+        workspace_id: WorkspaceId::new(),
+        session_id: None,
+        worktree_id: WorktreeId::new(),
+    };
+    assert_eq!(NoCheckpointAgent.screen_checkpoint_for(&dummy_term), None);
+    let _ = VtScreen::new(24, 80);
+}

@@ -753,6 +753,8 @@ fn a_deleting_lifecycle_keeps_the_row_marked_removing_without_a_local_command() 
     assert!(rows[0].removing);
 }
 
+// Queue admission test exercises every refused PaneLaunch variant through one bounded worker fixture.
+#[allow(clippy::too_many_lines)]
 #[test]
 fn launch_admission_is_bounded_and_refuses_beyond_the_queue_with_one_busy_completion() {
     let workspace = WorkspaceId::new();
@@ -810,7 +812,12 @@ fn launch_admission_is_bounded_and_refuses_beyond_the_queue_with_one_busy_comple
     ];
     let refused = refused_kinds
         .iter()
-        .map(|launch| launch.identity().operation())
+        .map(|launch| {
+            launch
+                .identity()
+                .operation()
+                .expect("launch carries operation")
+        })
         .collect::<Vec<_>>();
     for (launch, operation) in refused_kinds.into_iter().zip(refused.iter().copied()) {
         runtime.on_effect(&Effect::LaunchAgent {
@@ -847,6 +854,13 @@ fn launch_admission_is_bounded_and_refuses_beyond_the_queue_with_one_busy_comple
             crate::presentation::PaneLaunchOutcome::ResumeExact {
                 operation, result, ..
             } => (*operation, result.as_ref().err().cloned()),
+            crate::presentation::PaneLaunchOutcome::ResumeTerminal {
+                operation, result, ..
+            } => (*operation, result.as_ref().err().cloned()),
+            crate::presentation::PaneLaunchOutcome::HistorySnapshot { .. }
+            | crate::presentation::PaneLaunchOutcome::RestorePlanSync { .. } => {
+                panic!("unexpected non-operation launch outcome in queue test")
+            }
         };
         assert_eq!(completed, operation);
         assert_eq!(
@@ -3486,4 +3500,279 @@ fn deck_opening_labels_count_only_a_multi_workspace_deck() {
     assert_eq!(deck_opening_label(1, 1), "Opening workspace…");
     assert_eq!(deck_opening_label(1, 3), "Opening workspace 1 / 3…");
     assert_eq!(deck_opening_label(3, 3), "Opening workspace 3 / 3…");
+}
+
+// End-to-end shell test walks restore-plan sync, read-only history snapshot fetch, Ctrl-O r retry/promotion, and help context on one runtime fixture.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn generic_interrupted_terminal_resume_history_snapshot_and_restore_plan_sync_flow() {
+    use chrono::Utc;
+    use usagi_core::domain::id::{
+        DaemonGeneration, OperationId, SessionId, TerminalContinuationRef, TerminalId, TerminalRef,
+        TerminalResumeSourceId, WorkspaceId, WorktreeId,
+    };
+    use usagi_core::domain::restore_plan::{
+        RestoreContinuationRef, RestoreItemKind, RestorePlanItem, RestoreResumeTarget,
+        WorkspaceRestorePlan,
+    };
+    use usagi_core::domain::terminal_launch::{
+        ScreenCheckpointRef, TerminalProfileId, TerminalResumeTarget,
+    };
+    use usagi_core::infrastructure::ipc::HistorySnapshotReply;
+    use usagi_core::usecase::vt_screen::VtScreen;
+
+    struct RestoreLaunchPort {
+        plan: WorkspaceRestorePlan,
+        history: HistorySnapshotReply,
+        resume_result: std::sync::Mutex<Vec<Result<TerminalRef, String>>>,
+    }
+    impl crate::usecase::application::agent_runtime_ports::PaneLaunchCommandPort for RestoreLaunchPort {
+        fn launch(
+            &self,
+            _: OperationId,
+            _: WorkspaceId,
+            _: Option<SessionId>,
+            _: Option<usagi_core::domain::agent::AgentProfileId>,
+        ) -> Result<crate::usecase::application::agent_runtime_ports::AgentPaneAdmission, String>
+        {
+            Err("unused".to_owned())
+        }
+        fn resume(
+            &self,
+            _: WorkspaceId,
+            _: SessionId,
+            _: OperationId,
+        ) -> Result<crate::usecase::application::agent_runtime_ports::AgentPaneAdmission, String>
+        {
+            Err("unused".to_owned())
+        }
+        fn resume_exact(
+            &self,
+            _: usagi_core::domain::agent::AgentResumeTarget,
+            _: OperationId,
+        ) -> Result<crate::usecase::application::agent_runtime_ports::ExactAgentResume, String>
+        {
+            Err("unused".to_owned())
+        }
+        fn launch_terminal(
+            &self,
+            _: WorkspaceId,
+            _: Option<SessionId>,
+            _: Geometry,
+            _: &str,
+            _: OperationId,
+        ) -> Result<TerminalRef, String> {
+            Err("unused".to_owned())
+        }
+        fn restore_plan(&self, _: WorkspaceId) -> Result<WorkspaceRestorePlan, String> {
+            Ok(self.plan.clone())
+        }
+        fn resume_terminal(
+            &self,
+            _: TerminalResumeTarget,
+            _: Geometry,
+            _: OperationId,
+        ) -> Result<TerminalRef, String> {
+            self.resume_result.lock().unwrap().remove(0)
+        }
+        fn history_snapshot(
+            &self,
+            _: &TerminalRef,
+            _: &ScreenCheckpointRef,
+        ) -> Result<HistorySnapshotReply, String> {
+            Ok(self.history.clone())
+        }
+    }
+
+    let workspace = WorkspaceId::new();
+    let session = SessionId::new();
+    let wt = WorktreeId::new();
+    let cont = TerminalContinuationRef::new();
+    let source_term = TerminalRef {
+        daemon_generation: DaemonGeneration::new(),
+        terminal_id: TerminalId::new(),
+        workspace_id: workspace,
+        session_id: Some(session),
+        worktree_id: wt,
+    };
+    let replacement = TerminalRef {
+        daemon_generation: DaemonGeneration::new(),
+        terminal_id: TerminalId::new(),
+        workspace_id: workspace,
+        session_id: Some(session),
+        worktree_id: wt,
+    };
+    let cp_ref = ScreenCheckpointRef::new("a".repeat(64), 3, Utc::now()).unwrap();
+    let resume_target = TerminalResumeTarget {
+        workspace_id: workspace,
+        session_id: Some(session),
+        worktree_id: wt,
+        profile_id: TerminalProfileId::new("login-shell").unwrap(),
+        profile_revision: 1,
+        continuation: cont,
+        source_id: TerminalResumeSourceId::new(),
+        source_terminal: source_term.clone(),
+    };
+    let plan = WorkspaceRestorePlan {
+        workspace_id: workspace,
+        items: vec![RestorePlanItem {
+            kind: RestoreItemKind::Terminal,
+            workspace_id: workspace,
+            session_id: Some(session),
+            continuation: RestoreContinuationRef::Terminal(cont),
+            source_terminal: source_term.clone(),
+            label: "login-shell".to_owned(),
+            resumable: true,
+            reason: None,
+            target: Some(RestoreResumeTarget::Terminal(resume_target.clone())),
+            screen_checkpoint: Some(cp_ref.clone()),
+        }],
+    };
+    let mut vt = VtScreen::new(4, 40);
+    vt.advance(b"CHECKPOINT-VIEW");
+    let history_reply = HistorySnapshotReply {
+        terminal: source_term.clone(),
+        observed_at: Utc::now(),
+        checkpoint: vt.checkpoint(),
+    };
+
+    let port = std::sync::Arc::new(RestoreLaunchPort {
+        plan: plan.clone(),
+        history: history_reply,
+        resume_result: std::sync::Mutex::new(vec![
+            Err("temporary failure".to_owned()),
+            Err("stale-op".to_owned()),
+            Ok(replacement.clone()),
+        ]),
+    });
+
+    // Identity + failed() paths for all three new PaneLaunch variants.
+    let op_id = OperationId::new();
+    let launch_resume = PaneLaunch::ResumeTerminal {
+        operation: op_id,
+        continuation: cont,
+        target: resume_target.clone(),
+    };
+    assert_eq!(launch_resume.identity().operation(), Some(op_id));
+    assert!(matches!(
+        launch_resume.identity().failed("busy"),
+        crate::presentation::PaneLaunchOutcome::ResumeTerminal { result: Err(_), .. }
+    ));
+    let launch_hist = PaneLaunch::HistorySnapshot {
+        terminal: source_term.clone(),
+        checkpoint: cp_ref.clone(),
+    };
+    assert_eq!(launch_hist.identity().operation(), None);
+    assert!(matches!(
+        launch_hist.identity().failed("busy"),
+        crate::presentation::PaneLaunchOutcome::HistorySnapshot { result: Err(_), .. }
+    ));
+    let launch_sync = PaneLaunch::RestorePlanSync { workspace };
+    assert_eq!(launch_sync.identity().operation(), None);
+    assert!(matches!(
+        launch_sync.identity().failed("busy"),
+        crate::presentation::PaneLaunchOutcome::RestorePlanSync { result: Err(_), .. }
+    ));
+
+    let view = WorkspaceView::with_runtime_ids(ws("repo"), state("repo"), vec![session]);
+    let mut ui = io_runtime(view, Box::new(UnavailableSessionCommandPort)).with_agent_context(
+        workspace,
+        Vec::new(),
+        Box::new(UnavailableAgentCommandPort),
+    );
+    ui.pane_launch_commands = port;
+    let mut runtime = WorkspaceRuntime::new(workspace, vec![session]);
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::Enter));
+    let mut pending = std::collections::HashMap::new();
+    let geom = terminal_geometry(24, 100);
+
+    // 1) RestorePlanSync populates the interrupted generic terminal tab.
+    crate::presentation::enqueue_pane_launch(&mut ui, PaneLaunch::RestorePlanSync { workspace });
+    crate::presentation::drain_pane_launches(&mut ui, geom);
+    let _ = drain_completions(&mut ui, &mut runtime, &mut pending, 1);
+    assert_eq!(
+        runtime
+            .focused_interrupted_terminal()
+            .map(|t| t.continuation),
+        Some(cont)
+    );
+
+    // 2) HistorySnapshot fetches and caches the verified screen history.
+    let (hist_term, hist_cp) = runtime.take_pending_history_snapshot().unwrap();
+    crate::presentation::enqueue_pane_launch(
+        &mut ui,
+        PaneLaunch::HistorySnapshot {
+            terminal: hist_term,
+            checkpoint: hist_cp,
+        },
+    );
+    crate::presentation::drain_pane_launches(&mut ui, geom);
+    let _ = drain_completions(&mut ui, &mut runtime, &mut pending, 1);
+    assert!(
+        runtime
+            .focused_interrupted_history()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|row| row.contains("CHECKPOINT-VIEW"))
+    );
+
+    // 3) Ctrl-O r (LiveTerminalAction::ResumeTab) on InterruptedTerminal triggers ResumeTerminal.
+    let mut controls = crate::presentation::live_terminal::LiveTerminalControls::default();
+    let mut term = crate::presentation::tests::FakeTerminal::default();
+    let mut browser = crate::presentation::tests::RecordingBrowser::default();
+    assert!(crate::presentation::intercept_live_terminal_control(
+        &Key::Live(LiveTerminalAction::ResumeTab),
+        &mut ui,
+        &mut runtime,
+        &mut controls,
+        &mut term,
+        &mut browser,
+        &mut pending,
+        24,
+        100,
+        0,
+        0,
+    ));
+    crate::presentation::drain_pane_launches(&mut ui, geom);
+    let _ = drain_completions(&mut ui, &mut runtime, &mut pending, 1);
+    // First attempt failed cleanly; tab stays interrupted with safe error feedback.
+    assert_eq!(runtime.active_pane().error(), Some("temporary failure"));
+    assert_eq!(runtime.focused_terminal(), None);
+
+    // 4) Second Ctrl-O r succeeds and promotes the tab to live, while a stray
+    //    ResumeTerminal outcome for an unknown operation is ignored cleanly.
+    crate::presentation::enqueue_pane_launch(
+        &mut ui,
+        PaneLaunch::ResumeTerminal {
+            operation: OperationId::new(),
+            continuation: cont,
+            target: resume_target,
+        },
+    );
+    crate::presentation::drain_pane_launches(&mut ui, geom);
+    let _ = drain_completions(&mut ui, &mut runtime, &mut pending, 1);
+
+    crate::presentation::resume_focused_interrupted_tab(&mut ui, &mut runtime, &mut pending);
+    // Repeated press while in flight is rejected locally without enqueueing a second launch.
+    crate::presentation::resume_focused_interrupted_tab(&mut ui, &mut runtime, &mut pending);
+    assert_eq!(ui.pane_launches.len(), 1);
+    crate::presentation::drain_pane_launches(&mut ui, geom);
+    let _ = drain_completions(&mut ui, &mut runtime, &mut pending, 1);
+    assert_eq!(runtime.focused_terminal(), Some(replacement));
+
+    // 5) RestorePlan overlay maps to KeyHelpContext::RestorePlan.
+    let snapshot = crate::usecase::application::WorkspaceSnapshot::with_runtime_ids(
+        ws("repo"),
+        state("repo"),
+        workspace,
+        vec![session],
+    );
+    let deck = crate::presentation::workspace_deck::WorkspaceDeck::new(&snapshot);
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::Char(':')));
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::SubmitOverview("restore".to_owned())));
+    assert_eq!(
+        crate::presentation::workspace_help_context(&deck, &runtime),
+        crate::presentation::views::key_help::Context::RestorePlan
+    );
 }

@@ -4,14 +4,17 @@
 //! 射影だけを持つ純関数の層である。接続・lane・thread の所有は合成ルートに残り、
 //! ここには持ち込まない。だからこの層は fake の payload だけで単体テストできる。
 
-use usagi_core::domain::id::{SessionId, WorkspaceId};
+use usagi_core::domain::id::{OperationId, SessionId, TerminalRef, WorkspaceId};
+use usagi_core::domain::restore_plan::WorkspaceRestorePlan;
 use usagi_core::domain::session_lifecycle::ManagedSession;
-use usagi_core::domain::terminal_launch::TerminalLaunchScope;
-use usagi_core::infrastructure::ipc::{
-    AgentLaunchIntent, ClientError, DaemonReply, DaemonRequest, PrSnapshot, TerminalRequest,
-    TerminalSnapshotMode,
+use usagi_core::domain::terminal_launch::{
+    ScreenCheckpointRef, TerminalLaunchScope, TerminalResumeTarget,
 };
-use usagi_core::usecase::vt_screen::ScreenCheckpoint;
+use usagi_core::infrastructure::ipc::{
+    AgentLaunchIntent, ClientError, DaemonReply, DaemonRequest, HistorySnapshotReply, PrSnapshot,
+    TerminalAction, TerminalGeometry, TerminalRequest, TerminalSnapshotMode,
+};
+use usagi_core::usecase::vt_screen::{ScreenCheckpoint, VtScreen};
 
 use crate::usecase::application::agent_runtime_ports::{AgentPaneAdmission, ExactAgentResume};
 use crate::usecase::application::controller::{
@@ -519,5 +522,225 @@ pub fn daemon_error_reason(error: ClientError) -> String {
         ClientError::BootstrapContended => {
             "another usagi process is establishing the daemon connection; retrying".to_owned()
         }
+    }
+}
+
+/// Build a read-only workspace restore plan request.
+#[must_use]
+pub const fn restore_plan_request(workspace: WorkspaceId) -> DaemonRequest {
+    DaemonRequest::RestorePlan { workspace }
+}
+
+/// Decode and scope-fence a workspace restore plan reply.
+///
+/// # Errors
+///
+/// Returns a safe message when the payload is malformed or belongs to another workspace.
+pub fn decode_restore_plan(
+    body: &serde_json::Value,
+    expected_workspace: WorkspaceId,
+) -> Result<WorkspaceRestorePlan, String> {
+    let plan: WorkspaceRestorePlan = serde_json::from_value(body.clone())
+        .map_err(|_| "daemon returned an invalid restore plan".to_owned())?;
+    if plan.workspace_id != expected_workspace {
+        return Err("restore plan scope did not match the active workspace".to_owned());
+    }
+    Ok(plan)
+}
+
+/// Build a `TerminalAction::ResumeTerminal` request carrying an exact target
+/// and caller-owned durable `operation`.
+///
+/// # Panics
+///
+/// Panics only if `TerminalRequest::ResumeTerminal` fails JSON serialization,
+/// which cannot happen for these fixed wire types.
+#[must_use]
+pub fn resume_terminal_request(
+    operation: OperationId,
+    target: TerminalResumeTarget,
+    geometry: Geometry,
+) -> DaemonRequest {
+    DaemonRequest::Terminal {
+        action: TerminalAction::ResumeTerminal,
+        payload: serde_json::to_value(TerminalRequest::ResumeTerminal {
+            operation_id: operation,
+            target,
+            geometry: TerminalGeometry {
+                cols: geometry.cols,
+                rows: geometry.rows,
+            },
+        })
+        .expect("terminal resume request is serializable"),
+    }
+}
+
+/// Decode the replacement [`TerminalRef`] from a `ResumeTerminal` reply.
+///
+/// # Errors
+///
+/// Returns a safe message when the reply does not carry a valid terminal reference.
+pub fn decode_resume_terminal(body: &serde_json::Value) -> Result<TerminalRef, String> {
+    let Some(value) = body.get("terminal") else {
+        return Err("terminal resume returned no terminal".to_owned());
+    };
+    serde_json::from_value(value.clone())
+        .map_err(|_| "terminal resume returned an invalid terminal".to_owned())
+}
+
+/// Build a read-only `TerminalAction::HistorySnapshot` request for one
+/// interrupted terminal's committed checkpoint pointer.
+///
+/// # Panics
+///
+/// Panics only if `TerminalRequest::HistorySnapshot` fails JSON serialization,
+/// which cannot happen for these fixed wire types.
+#[must_use]
+pub fn history_snapshot_request(
+    terminal: TerminalRef,
+    checkpoint: ScreenCheckpointRef,
+) -> DaemonRequest {
+    DaemonRequest::Terminal {
+        action: TerminalAction::HistorySnapshot,
+        payload: serde_json::to_value(TerminalRequest::HistorySnapshot {
+            terminal,
+            checkpoint,
+        })
+        .expect("history snapshot request is serializable"),
+    }
+}
+
+/// Decode and semantically validate a read-only `HistorySnapshot` reply.
+///
+/// # Errors
+///
+/// Returns a safe message when the reply is malformed, addresses another
+/// terminal, or fails [`VtScreen::from_checkpoint`] validation.
+pub fn decode_history_snapshot(
+    body: &serde_json::Value,
+    expected_terminal: &TerminalRef,
+) -> Result<HistorySnapshotReply, String> {
+    let reply: HistorySnapshotReply = serde_json::from_value(body.clone())
+        .map_err(|_| "daemon returned an invalid terminal history snapshot".to_owned())?;
+    if reply.terminal != *expected_terminal {
+        return Err("terminal history snapshot did not match the requested terminal".to_owned());
+    }
+    if VtScreen::from_checkpoint(&reply.checkpoint).is_err() {
+        return Err("terminal history snapshot failed screen validation".to_owned());
+    }
+    Ok(reply)
+}
+
+#[cfg(test)]
+mod restore_plan_tests {
+    use chrono::Utc;
+    use usagi_core::domain::id::{
+        DaemonGeneration, OperationId, TerminalContinuationRef, TerminalId, TerminalRef,
+        TerminalResumeSourceId, WorkspaceId, WorktreeId,
+    };
+    use usagi_core::domain::restore_plan::WorkspaceRestorePlan;
+    use usagi_core::domain::terminal_launch::{
+        ScreenCheckpointRef, TerminalProfileId, TerminalResumeTarget,
+    };
+    use usagi_core::infrastructure::ipc::{DaemonRequest, HistorySnapshotReply, TerminalAction};
+    use usagi_core::usecase::vt_screen::VtScreen;
+
+    use super::{
+        decode_history_snapshot, decode_restore_plan, decode_resume_terminal,
+        history_snapshot_request, restore_plan_request, resume_terminal_request,
+    };
+    use crate::usecase::application::terminal_session::Geometry;
+
+    fn sample_terminal(workspace_id: WorkspaceId) -> TerminalRef {
+        TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id,
+            session_id: None,
+            worktree_id: WorktreeId::new(),
+        }
+    }
+
+    #[test]
+    fn restore_plan_resume_terminal_and_history_snapshot_round_trip_and_fail_closed() {
+        let ws = WorkspaceId::new();
+        assert_eq!(
+            restore_plan_request(ws),
+            DaemonRequest::RestorePlan { workspace: ws }
+        );
+        let plan = WorkspaceRestorePlan {
+            workspace_id: ws,
+            items: Vec::new(),
+        };
+        assert_eq!(
+            decode_restore_plan(&serde_json::to_value(&plan).unwrap(), ws),
+            Ok(plan.clone())
+        );
+        assert!(decode_restore_plan(&serde_json::json!("bad"), ws).is_err());
+        assert!(
+            decode_restore_plan(&serde_json::to_value(&plan).unwrap(), WorkspaceId::new()).is_err()
+        );
+
+        let terminal = sample_terminal(ws);
+        let target = TerminalResumeTarget {
+            workspace_id: ws,
+            session_id: None,
+            worktree_id: terminal.worktree_id,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            profile_revision: 1,
+            continuation: TerminalContinuationRef::new(),
+            source_id: TerminalResumeSourceId::new(),
+            source_terminal: terminal.clone(),
+        };
+        let req =
+            resume_terminal_request(OperationId::new(), target, Geometry { cols: 80, rows: 24 });
+        assert!(matches!(
+            req,
+            DaemonRequest::Terminal {
+                action: TerminalAction::ResumeTerminal,
+                ..
+            }
+        ));
+        assert_eq!(
+            decode_resume_terminal(&serde_json::json!({ "terminal": terminal })),
+            Ok(terminal.clone())
+        );
+        assert!(decode_resume_terminal(&serde_json::json!({})).is_err());
+        assert!(decode_resume_terminal(&serde_json::json!({ "terminal": "bad" })).is_err());
+
+        let cp_ref = ScreenCheckpointRef::new("a".repeat(64), 10, Utc::now()).unwrap();
+        let hist_req = history_snapshot_request(terminal.clone(), cp_ref);
+        assert!(matches!(
+            hist_req,
+            DaemonRequest::Terminal {
+                action: TerminalAction::HistorySnapshot,
+                ..
+            }
+        ));
+        let mut screen = VtScreen::new(24, 80);
+        screen.advance(b"hello");
+        let reply = HistorySnapshotReply {
+            terminal: terminal.clone(),
+            observed_at: Utc::now(),
+            checkpoint: screen.checkpoint(),
+        };
+        assert_eq!(
+            decode_history_snapshot(&serde_json::to_value(&reply).unwrap(), &terminal),
+            Ok(reply.clone())
+        );
+        assert!(decode_history_snapshot(&serde_json::json!("bad"), &terminal).is_err());
+        assert!(
+            decode_history_snapshot(
+                &serde_json::to_value(&reply).unwrap(),
+                &sample_terminal(WorkspaceId::new()),
+            )
+            .is_err()
+        );
+        let mut invalid_reply = reply;
+        invalid_reply.checkpoint.schema_version = 999;
+        assert!(
+            decode_history_snapshot(&serde_json::to_value(&invalid_reply).unwrap(), &terminal)
+                .is_err()
+        );
     }
 }

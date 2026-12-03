@@ -1,8 +1,8 @@
 use super::{
     AgentContinuationRef, AgentResumeSourceId, AgentRuntimeId, AgentRuntimeRef, ClientId,
     CompletionFence, ConnectionId, DaemonGeneration, IdParseError, OperationId, ProtocolVersion,
-    ProtocolVersionError, RequestId, ScopeError, SessionId, TerminalId, TerminalRef, WorkspaceId,
-    WorktreeId,
+    ProtocolVersionError, RequestId, ScopeError, SessionId, TerminalContinuationRef, TerminalId,
+    TerminalRef, TerminalResumeSourceId, WorkspaceId, WorktreeId,
 };
 
 fn terminal(session_id: Option<SessionId>) -> TerminalRef {
@@ -25,6 +25,8 @@ fn resource_ids_round_trip_through_canonical_text_and_serde() {
         AgentRuntimeId::new().as_str(),
         AgentContinuationRef::new().as_str(),
         AgentResumeSourceId::new().as_str(),
+        TerminalContinuationRef::new().as_str(),
+        TerminalResumeSourceId::new().as_str(),
         ClientId::new().as_str(),
         ConnectionId::new().as_str(),
         RequestId::new().as_str(),
@@ -40,6 +42,30 @@ fn resource_ids_round_trip_through_canonical_text_and_serde() {
     assert_eq!(serde_json::from_str::<WorkspaceId>(&json).unwrap(), id);
     assert_eq!(WorkspaceId::parse(&id.as_str()).unwrap(), id);
     assert_eq!(id.to_string(), id.as_str());
+
+    let continuation = TerminalContinuationRef::new();
+    let continuation_json = serde_json::to_string(&continuation).unwrap();
+    assert_eq!(
+        serde_json::from_str::<TerminalContinuationRef>(&continuation_json).unwrap(),
+        continuation
+    );
+    assert_eq!(
+        TerminalContinuationRef::parse(&continuation.as_str()).unwrap(),
+        continuation
+    );
+    assert_eq!(continuation.to_string(), continuation.as_str());
+
+    let resume_source = TerminalResumeSourceId::new();
+    let resume_source_json = serde_json::to_string(&resume_source).unwrap();
+    assert_eq!(
+        serde_json::from_str::<TerminalResumeSourceId>(&resume_source_json).unwrap(),
+        resume_source
+    );
+    assert_eq!(
+        TerminalResumeSourceId::parse(&resume_source.as_str()).unwrap(),
+        resume_source
+    );
+    assert_eq!(resume_source.to_string(), resume_source.as_str());
 }
 
 #[test]

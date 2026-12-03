@@ -127,17 +127,22 @@ use usagi_core::domain::agent::{
     AgentWorkspaceObservation, ProviderResumeProjection,
 };
 use usagi_core::domain::id::{
-    AgentContinuationRef, AgentRuntimeId, OperationId, SessionId, TerminalRef, WorkspaceId,
+    AgentContinuationRef, AgentRuntimeId, OperationId, SessionId, TerminalContinuationRef,
+    TerminalRef, WorkspaceId,
 };
 #[cfg(test)]
 use usagi_core::domain::id::{RequestId, UserDecisionId};
 use usagi_core::domain::recent::Recent;
+use usagi_core::domain::restore_plan::WorkspaceRestorePlan;
 use usagi_core::domain::session_lifecycle::{SessionLifecycle, SessionLifecycleProjection};
 use usagi_core::domain::settings::IconMode;
-use usagi_core::domain::terminal_launch::{TerminalInventoryEntry, TerminalKind};
+use usagi_core::domain::terminal_launch::{
+    ScreenCheckpointRef, TerminalInventoryEntry, TerminalKind, TerminalResumeTarget,
+};
 #[cfg(test)]
 use usagi_core::domain::user_decision::UserDecisionAnswer;
 use usagi_core::domain::workspace::{Workspace, WorkspaceOverview};
+use usagi_core::infrastructure::ipc::HistorySnapshotReply;
 #[cfg(test)]
 use usagi_core::usecase::env::EnvScope;
 use usagi_core::usecase::vt_screen::RetainedRowMotion;
@@ -196,7 +201,9 @@ use crate::usecase::application::daemon_backend::WorkspaceCommandPort as Backend
 use crate::usecase::application::daemon_backend::{
     Completions, DaemonBackend, Flow as BackendFlow,
 };
-use crate::usecase::application::interrupted_tab::{InterruptedTab, ResumeCommand};
+use crate::usecase::application::interrupted_tab::{
+    InterruptedTab, InterruptedTerminalResumeCommand, ResumeCommand,
+};
 use crate::usecase::application::metrics::{
     GitDiff, MetricsBackend, MetricsPort, MetricsProjection,
 };
@@ -1833,32 +1840,55 @@ fn resume_focused_interrupted_tab(
     let Some(target) = runtime.panes().active() else {
         return;
     };
-    let Some(continuation) = runtime
+    if let Some(continuation) = runtime
         .focused_interrupted()
         .map(|interrupted| interrupted.continuation)
-    else {
-        return;
-    };
-    // A refusal (no trustworthy exact target, or a repeated activation whose
-    // request is already in flight) is already the pane's own feedback and must
-    // never reach the daemon as a second request.
-    let Ok(ResumeCommand {
-        target: resume_target,
-        operation,
-    }) = runtime.resume_selected_tab(OperationId::new())
-    else {
-        return;
-    };
-    debug_assert_eq!(resume_target.workspace_id, workspace);
-    pending_targets.insert(operation, target);
-    enqueue_pane_launch(
-        ui,
-        PaneLaunch::ResumeExact {
-            operation,
-            continuation,
+    {
+        // A refusal (no trustworthy exact target, or a repeated activation whose
+        // request is already in flight) is already the pane's own feedback and must
+        // never reach the daemon as a second request.
+        let Ok(ResumeCommand {
             target: resume_target,
-        },
-    );
+            operation,
+        }) = runtime.resume_selected_tab(OperationId::new())
+        else {
+            return;
+        };
+        debug_assert_eq!(resume_target.workspace_id, workspace);
+        pending_targets.insert(operation, target);
+        enqueue_pane_launch(
+            ui,
+            PaneLaunch::ResumeExact {
+                operation,
+                continuation,
+                target: resume_target,
+            },
+        );
+        return;
+    }
+    if let Some(continuation) = runtime
+        .focused_interrupted_terminal()
+        .map(|interrupted| interrupted.continuation)
+    {
+        let Ok(InterruptedTerminalResumeCommand {
+            target: resume_target,
+            operation,
+            ..
+        }) = runtime.resume_selected_terminal_tab(OperationId::new())
+        else {
+            return;
+        };
+        debug_assert_eq!(resume_target.workspace_id, workspace);
+        pending_targets.insert(operation, target);
+        enqueue_pane_launch(
+            ui,
+            PaneLaunch::ResumeTerminal {
+                operation,
+                continuation,
+                target: resume_target,
+            },
+        );
+    }
 }
 
 /// Resolve against the frame on screen, including its speech and pending rows.
@@ -2363,6 +2393,7 @@ fn resolve_workspace_help_context(state: WorkspaceHelpState) -> KeyHelpContext {
             Overlay::Decisions => KeyHelpContext::DecisionList,
             Overlay::CleanupQueue => KeyHelpContext::CleanupQueue,
             Overlay::RemoveSessions => KeyHelpContext::RemoveSessions,
+            Overlay::RestorePlan => KeyHelpContext::RestorePlan,
             Overlay::Prs => KeyHelpContext::PullRequests,
             Overlay::Preview if state.artifacts_open => KeyHelpContext::Artifacts,
             Overlay::Preview => KeyHelpContext::Preview,

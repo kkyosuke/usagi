@@ -10,11 +10,15 @@ use std::{
     path::PathBuf,
 };
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
     agent::EnvironmentVariableName,
-    id::{SessionId, TerminalRef, WorkspaceId, WorktreeId},
+    id::{
+        SessionId, TerminalContinuationRef, TerminalRef, TerminalResumeSourceId, WorkspaceId,
+        WorktreeId,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -199,6 +203,150 @@ impl ResolvedTerminalLaunch {
             environment,
         })
     }
+}
+
+/// Opaque reference to one immutable durable screen checkpoint object.
+///
+/// It deliberately carries no filesystem path: clients echo this reference back
+/// to the daemon's `history_snapshot` request so the daemon verifies the shard
+/// pointer and SHA-256 digest before returning a bounded semantic screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScreenCheckpointRef {
+    pub digest: String,
+    pub revision: u64,
+    pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct ScreenCheckpointRefWire {
+    digest: String,
+    revision: u64,
+    observed_at: DateTime<Utc>,
+}
+
+impl<'de> Deserialize<'de> for ScreenCheckpointRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = ScreenCheckpointRefWire::deserialize(deserializer)?;
+        Self::new(wire.digest, wire.revision, wire.observed_at).map_err(serde::de::Error::custom)
+    }
+}
+
+impl ScreenCheckpointRef {
+    /// Builds a validated screen checkpoint reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScreenCheckpointRefError::InvalidDigest`] unless `digest` is
+    /// a 64-character lowercase hexadecimal SHA-256 string.
+    pub fn new(
+        digest: impl Into<String>,
+        revision: u64,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Self, ScreenCheckpointRefError> {
+        let digest = digest.into();
+        let valid = digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !valid {
+            return Err(ScreenCheckpointRefError::InvalidDigest);
+        }
+        Ok(Self {
+            digest,
+            revision,
+            observed_at,
+        })
+    }
+}
+
+/// A malformed [`ScreenCheckpointRef`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenCheckpointRefError {
+    InvalidDigest,
+}
+
+impl fmt::Display for ScreenCheckpointRefError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("screen checkpoint digest must be 64 lowercase hex characters")
+    }
+}
+
+impl std::error::Error for ScreenCheckpointRefError {}
+
+/// Exact target identifying one interrupted generic terminal to resume.
+///
+/// The client carries only daemon-issued opaque identities and profile
+/// metadata — never a cwd, shell argv, or environment value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalResumeTarget {
+    pub workspace_id: WorkspaceId,
+    pub session_id: Option<SessionId>,
+    pub worktree_id: WorktreeId,
+    pub profile_id: TerminalProfileId,
+    pub profile_revision: u32,
+    pub continuation: TerminalContinuationRef,
+    pub source_id: TerminalResumeSourceId,
+    pub source_terminal: TerminalRef,
+}
+
+impl TerminalResumeTarget {
+    /// Verifies that scope dimensions and profile revision are internally consistent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TerminalLaunchValidationError::InvalidProfileRevision`] when
+    /// `profile_revision == 0`, or [`TerminalLaunchValidationError::ScopeMismatch`]
+    /// when `source_terminal` disagrees with the target scope.
+    pub fn validate(&self) -> Result<(), TerminalLaunchValidationError> {
+        if self.profile_revision == 0 {
+            return Err(TerminalLaunchValidationError::InvalidProfileRevision);
+        }
+        if self.source_terminal.workspace_id != self.workspace_id
+            || self.source_terminal.session_id != self.session_id
+            || self.source_terminal.worktree_id != self.worktree_id
+        {
+            return Err(TerminalLaunchValidationError::ScopeMismatch);
+        }
+        Ok(())
+    }
+
+    /// Scope addressed by this resume target.
+    #[must_use]
+    pub fn scope(&self) -> TerminalLaunchScope {
+        TerminalLaunchScope {
+            workspace_id: self.workspace_id,
+            session_id: self.session_id,
+            worktree_id: self.worktree_id,
+        }
+    }
+}
+
+/// Durable resume relation recorded alongside a generic terminal record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalResumeRelation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from: Option<TerminalResumeSourceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<TerminalRef>,
+}
+
+/// Canonical intent digest deciding whether two `ResumeTerminal` requests
+/// carrying the same producer `OperationId` describe the exact same resume.
+#[must_use]
+pub fn canonical_resume_digest(target: &TerminalResumeTarget, cols: u16, rows: u16) -> String {
+    format!(
+        "resume-v1|{}|{}|{}|{}|{}|{}|{}|{}|{cols}x{rows}",
+        target.profile_id.as_str(),
+        target.profile_revision,
+        target.workspace_id.as_str(),
+        target
+            .session_id
+            .map_or_else(|| "root".to_owned(), |session| session.as_str()),
+        target.worktree_id.as_str(),
+        target.continuation.as_str(),
+        target.source_id.as_str(),
+        target.source_terminal.terminal_id.as_str(),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,5 +538,124 @@ mod tests {
         for bad in ["\"\"", "\"bad|pipe\"", "\"UPPER\""] {
             assert!(serde_json::from_str::<TerminalProfileId>(bad).is_err());
         }
+    }
+
+    #[test]
+    fn screen_checkpoint_ref_validates_and_round_trips() {
+        use super::{ScreenCheckpointRef, ScreenCheckpointRefError};
+        use chrono::{TimeZone, Utc};
+
+        let valid_digest = "a".repeat(64);
+        let ts = Utc.with_ymd_and_hms(2026, 8, 19, 12, 30, 0).unwrap();
+        let checkpoint = ScreenCheckpointRef::new(valid_digest, 7, ts).unwrap();
+        let encoded = serde_json::to_string(&checkpoint).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ScreenCheckpointRef>(&encoded).unwrap(),
+            checkpoint
+        );
+        assert_eq!(
+            ScreenCheckpointRef::new("short", 1, ts),
+            Err(ScreenCheckpointRefError::InvalidDigest)
+        );
+        assert_eq!(
+            ScreenCheckpointRef::new("A".repeat(64), 1, ts),
+            Err(ScreenCheckpointRefError::InvalidDigest)
+        );
+        assert!(
+            ScreenCheckpointRefError::InvalidDigest
+                .to_string()
+                .contains("64 lowercase hex")
+        );
+        let bad_json = format!(
+            "{{\"digest\":\"bad\",\"revision\":1,\"observed_at\":\"{}\"}}",
+            ts.to_rfc3339()
+        );
+        assert!(serde_json::from_str::<ScreenCheckpointRef>(&bad_json).is_err());
+    }
+
+    #[test]
+    fn resume_target_and_relation_validate_and_round_trip() {
+        use super::{TerminalResumeRelation, TerminalResumeTarget, canonical_resume_digest};
+        use crate::domain::id::{
+            DaemonGeneration, TerminalContinuationRef, TerminalId, TerminalRef,
+            TerminalResumeSourceId,
+        };
+
+        let workspace_id = WorkspaceId::new();
+        let session_id = Some(SessionId::new());
+        let worktree_id = WorktreeId::new();
+        let source_terminal = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id,
+            session_id,
+            worktree_id,
+        };
+        let target = TerminalResumeTarget {
+            workspace_id,
+            session_id,
+            worktree_id,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            profile_revision: 1,
+            continuation: TerminalContinuationRef::new(),
+            source_id: TerminalResumeSourceId::new(),
+            source_terminal: source_terminal.clone(),
+        };
+        assert_eq!(target.validate(), Ok(()));
+        assert_eq!(
+            target.scope(),
+            TerminalLaunchScope {
+                workspace_id,
+                session_id,
+                worktree_id,
+            }
+        );
+
+        let mut bad_rev = target.clone();
+        bad_rev.profile_revision = 0;
+        assert_eq!(
+            bad_rev.validate(),
+            Err(TerminalLaunchValidationError::InvalidProfileRevision)
+        );
+        let mut bad_scope = target.clone();
+        bad_scope.source_terminal.workspace_id = WorkspaceId::new();
+        assert_eq!(
+            bad_scope.validate(),
+            Err(TerminalLaunchValidationError::ScopeMismatch)
+        );
+        let mut bad_session = target.clone();
+        bad_session.source_terminal.session_id = None;
+        assert_eq!(
+            bad_session.validate(),
+            Err(TerminalLaunchValidationError::ScopeMismatch)
+        );
+        let mut bad_worktree = target.clone();
+        bad_worktree.source_terminal.worktree_id = WorktreeId::new();
+        assert_eq!(
+            bad_worktree.validate(),
+            Err(TerminalLaunchValidationError::ScopeMismatch)
+        );
+
+        let d1 = canonical_resume_digest(&target, 80, 24);
+        assert_eq!(d1, canonical_resume_digest(&target, 80, 24));
+        assert_ne!(d1, canonical_resume_digest(&target, 120, 24));
+        let mut root_target = target.clone();
+        root_target.session_id = None;
+        root_target.source_terminal.session_id = None;
+        assert!(canonical_resume_digest(&root_target, 80, 24).contains("|root|"));
+
+        let relation = TerminalResumeRelation {
+            resumed_from: Some(target.source_id),
+            superseded_by: Some(source_terminal),
+        };
+        let rel_json = serde_json::to_string(&relation).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TerminalResumeRelation>(&rel_json).unwrap(),
+            relation
+        );
+        assert_eq!(
+            serde_json::from_str::<TerminalResumeRelation>("{}").unwrap(),
+            TerminalResumeRelation::default()
+        );
     }
 }

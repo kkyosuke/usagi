@@ -27,14 +27,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{DateTime, Utc};
 use usagi_core::domain::agent::{
     AgentInventory, AgentResumableInventoryItem, AgentResumeRelation, AgentResumeTarget,
     AgentRuntimeInventoryItem, AgentRuntimeInventoryState, ProviderKind, ProviderResumePhase,
     ProviderResumeReason,
 };
 use usagi_core::domain::id::{
-    AgentContinuationRef, OperationId, SessionId, TerminalRef, WorkspaceId,
+    AgentContinuationRef, OperationId, SessionId, TerminalContinuationRef, TerminalRef, WorkspaceId,
 };
+use usagi_core::domain::restore_plan::{
+    RestoreContinuationRef, RestoreItemKind, RestoreResumeTarget, WorkspaceRestorePlan,
+};
+use usagi_core::domain::terminal_launch::{
+    ScreenCheckpointRef, TerminalProfileId, TerminalResumeTarget,
+};
+use usagi_core::infrastructure::ipc::HistorySnapshotReply;
+use usagi_core::usecase::vt_screen::VtScreen;
 
 /// One interrupted Agent conversation projected as its own tab.
 ///
@@ -441,6 +450,183 @@ pub fn accept_replacement(
     Ok(ResumeReplacement {
         continuation: tab.continuation,
         terminal: terminal.clone(),
+    })
+}
+
+/// One interrupted generic terminal lineage projected as a read-only tab
+/// awaiting explicit user resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedTerminalTab {
+    pub continuation: TerminalContinuationRef,
+    pub session_id: Option<SessionId>,
+    pub last_terminal: TerminalRef,
+    pub profile_id: TerminalProfileId,
+    pub reason: Option<String>,
+    pub target: Option<TerminalResumeTarget>,
+}
+
+impl InterruptedTerminalTab {
+    /// Whether an explicit replacement shell can be started for this tab.
+    #[must_use]
+    pub const fn resumable(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// Safe label for the tab strip.
+    #[must_use]
+    pub fn safe_label(&self) -> String {
+        "Terminal (interrupted)".to_owned()
+    }
+
+    /// Non-sensitive detail line shown when the tab is selected.
+    #[must_use]
+    pub fn safe_detail(&self) -> String {
+        if self.target.is_some() {
+            "This terminal was interrupted. Resume opens a fresh shell in the same scope."
+                .to_owned()
+        } else {
+            self.reason
+                .clone()
+                .unwrap_or_else(|| "This terminal cannot be resumed.".to_owned())
+        }
+    }
+}
+
+/// Exact command emitted for an explicit interrupted generic terminal resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedTerminalResumeCommand {
+    pub continuation: TerminalContinuationRef,
+    pub operation: OperationId,
+    pub target: TerminalResumeTarget,
+}
+
+/// Validates and builds one explicit generic terminal resume command.
+///
+/// # Errors
+///
+/// Returns [`ResumeRejection::NotResumable`] when no exact target exists or
+/// [`ResumeRejection::AlreadyInFlight`] when a resume is already running.
+pub fn resume_terminal_command(
+    tab: &InterruptedTerminalTab,
+    in_flight: Option<OperationId>,
+    operation: OperationId,
+) -> Result<InterruptedTerminalResumeCommand, ResumeRejection> {
+    if in_flight.is_some() {
+        return Err(ResumeRejection::AlreadyResuming);
+    }
+    let target = tab.target.clone().ok_or(ResumeRejection::NotResumable)?;
+    Ok(InterruptedTerminalResumeCommand {
+        continuation: tab.continuation,
+        operation,
+        target,
+    })
+}
+
+/// Projects interrupted generic terminals from a daemon [`WorkspaceRestorePlan`].
+///
+/// # Panics
+/// Cannot panic in practice: `"login-shell"` is a compile-time valid
+/// [`TerminalProfileId`] fallback.
+#[must_use]
+pub fn project_interrupted_terminals(
+    plan: &WorkspaceRestorePlan,
+    workspace: WorkspaceId,
+    allowed_sessions: &BTreeSet<SessionId>,
+) -> Vec<InterruptedTerminalTab> {
+    if plan.workspace_id != workspace {
+        return Vec::new();
+    }
+    let mut tabs = Vec::new();
+    for item in &plan.items {
+        if item.kind != RestoreItemKind::Terminal
+            || item.workspace_id != workspace
+            || item.source_terminal.workspace_id != workspace
+            || item.source_terminal.session_id != item.session_id
+            || !item
+                .session_id
+                .is_none_or(|session| allowed_sessions.contains(&session))
+        {
+            continue;
+        }
+        let RestoreContinuationRef::Terminal(continuation) = item.continuation else {
+            continue;
+        };
+        let target = match &item.target {
+            Some(RestoreResumeTarget::Terminal(target)) if item.resumable => Some(target.clone()),
+            _ => None,
+        };
+        let profile_id = target
+            .as_ref()
+            .map(|target| target.profile_id.clone())
+            .or_else(|| TerminalProfileId::new(&item.label).ok())
+            .unwrap_or_else(|| TerminalProfileId::new("login-shell").expect("valid fallback"));
+        tabs.push(InterruptedTerminalTab {
+            continuation,
+            session_id: item.session_id,
+            last_terminal: item.source_terminal.clone(),
+            profile_id,
+            reason: item.reason.clone(),
+            target,
+        });
+    }
+    tabs
+}
+
+/// Extracts committed durable screen checkpoint references from a restore plan.
+#[must_use]
+pub fn extract_screen_checkpoints(
+    plan: &WorkspaceRestorePlan,
+    workspace: WorkspaceId,
+) -> BTreeMap<TerminalRef, ScreenCheckpointRef> {
+    if plan.workspace_id != workspace {
+        return BTreeMap::new();
+    }
+    plan.items
+        .iter()
+        .filter(|item| item.workspace_id == workspace)
+        .filter_map(|item| {
+            item.screen_checkpoint
+                .as_ref()
+                .map(|cp| (item.source_terminal.clone(), cp.clone()))
+        })
+        .collect()
+}
+
+/// Read-only last observed screen rendered for an interrupted tab.
+///
+/// Decoded strictly through [`VtScreen::from_checkpoint`] into unstyled text
+/// rows so no raw escape sequence can ever reach the TUI surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedScreenHistory {
+    pub observed_at: DateTime<Utc>,
+    pub rows: Vec<String>,
+}
+
+impl InterruptedScreenHistory {
+    /// Explicit non-live banner displayed above the read-only last screen.
+    #[must_use]
+    pub fn banner(&self) -> String {
+        format!(
+            "[History · last observed {} · not live]",
+            self.observed_at.format("%Y-%m-%d %H:%M:%S UTC")
+        )
+    }
+}
+
+/// Decodes one verified [`HistorySnapshotReply`] into a read-only
+/// [`InterruptedScreenHistory`].
+///
+/// # Errors
+///
+/// Returns a safe message if the semantic screen checkpoint cannot be decoded.
+pub fn decode_history_screen(
+    reply: &HistorySnapshotReply,
+) -> Result<InterruptedScreenHistory, String> {
+    let screen = VtScreen::from_checkpoint(&reply.checkpoint)
+        .map_err(|_| "persisted screen checkpoint could not be decoded".to_owned())?;
+    Ok(InterruptedScreenHistory {
+        observed_at: reply.observed_at,
+        rows: screen.cells_with_scrollback(),
     })
 }
 
@@ -1322,5 +1508,233 @@ mod tests {
         .unwrap();
         assert_eq!(replacement.clone(), replacement);
         assert_ne!(format!("{replacement:?}"), "");
+    }
+
+    // Single fixture covers terminal projection filtering, resume command fencing, checkpoint extraction, and VT history decoding together.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn interrupted_terminal_projection_resume_command_and_history_screen_decoding() {
+        use chrono::{TimeZone, Utc};
+        use usagi_core::domain::id::{
+            DaemonGeneration, TerminalContinuationRef, TerminalId, TerminalRef,
+            TerminalResumeSourceId, WorkspaceId, WorktreeId,
+        };
+        use usagi_core::domain::restore_plan::{
+            RestoreContinuationRef, RestoreItemKind, RestorePlanItem, RestoreResumeTarget,
+            WorkspaceRestorePlan,
+        };
+        use usagi_core::domain::terminal_launch::{
+            ScreenCheckpointRef, TerminalProfileId, TerminalResumeTarget,
+        };
+        use usagi_core::infrastructure::ipc::HistorySnapshotReply;
+        use usagi_core::usecase::vt_screen::VtScreen;
+
+        use super::{
+            InterruptedScreenHistory, ResumeRejection, decode_history_screen,
+            extract_screen_checkpoints, project_interrupted_terminals, resume_terminal_command,
+        };
+
+        let ws = WorkspaceId::new();
+        let sess = SessionId::new();
+        let wt = WorktreeId::new();
+        let cont_ok = TerminalContinuationRef::new();
+        let cont_unresumable = TerminalContinuationRef::new();
+        let cont_agent = AgentContinuationRef::new();
+        let term_ok = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: ws,
+            session_id: Some(sess),
+            worktree_id: wt,
+        };
+        let term_unresumable = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: ws,
+            session_id: None,
+            worktree_id: wt,
+        };
+        let term_agent = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: ws,
+            session_id: Some(sess),
+            worktree_id: wt,
+        };
+        let cp_ref = ScreenCheckpointRef::new("f".repeat(64), 7, Utc::now()).unwrap();
+        let resume_target = TerminalResumeTarget {
+            workspace_id: ws,
+            session_id: Some(sess),
+            worktree_id: wt,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            profile_revision: 1,
+            continuation: cont_ok,
+            source_id: TerminalResumeSourceId::new(),
+            source_terminal: term_ok.clone(),
+        };
+        let plan = WorkspaceRestorePlan {
+            workspace_id: ws,
+            items: vec![
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: ws,
+                    session_id: Some(sess),
+                    continuation: RestoreContinuationRef::Terminal(cont_ok),
+                    source_terminal: term_ok.clone(),
+                    label: "login-shell".to_owned(),
+                    resumable: true,
+                    reason: None,
+                    target: Some(RestoreResumeTarget::Terminal(resume_target.clone())),
+                    screen_checkpoint: Some(cp_ref.clone()),
+                },
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: ws,
+                    session_id: None,
+                    continuation: RestoreContinuationRef::Terminal(cont_unresumable),
+                    source_terminal: term_unresumable.clone(),
+                    label: "custom-shell".to_owned(),
+                    resumable: false,
+                    reason: Some("missing metadata".to_owned()),
+                    target: None,
+                    screen_checkpoint: None,
+                },
+                // Agent item and dropped session item are skipped by project_interrupted_terminals.
+                RestorePlanItem {
+                    kind: RestoreItemKind::Agent,
+                    workspace_id: ws,
+                    session_id: Some(sess),
+                    continuation: RestoreContinuationRef::Agent(cont_agent),
+                    source_terminal: term_agent.clone(),
+                    label: "codex".to_owned(),
+                    resumable: false,
+                    reason: None,
+                    target: None,
+                    screen_checkpoint: Some(cp_ref.clone()),
+                },
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: ws,
+                    session_id: None,
+                    continuation: RestoreContinuationRef::Agent(AgentContinuationRef::new()),
+                    source_terminal: TerminalRef {
+                        daemon_generation: DaemonGeneration::new(),
+                        terminal_id: TerminalId::new(),
+                        workspace_id: ws,
+                        session_id: None,
+                        worktree_id: wt,
+                    },
+                    label: "mismatched-kind".to_owned(),
+                    resumable: false,
+                    reason: None,
+                    target: None,
+                    screen_checkpoint: None,
+                },
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: ws,
+                    session_id: None,
+                    continuation: RestoreContinuationRef::Terminal(TerminalContinuationRef::new()),
+                    source_terminal: TerminalRef {
+                        daemon_generation: DaemonGeneration::new(),
+                        terminal_id: TerminalId::new(),
+                        workspace_id: ws,
+                        session_id: None,
+                        worktree_id: wt,
+                    },
+                    label: "INVALID PROFILE LABEL!".to_owned(),
+                    resumable: false,
+                    reason: None,
+                    target: None,
+                    screen_checkpoint: None,
+                },
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: ws,
+                    session_id: Some(SessionId::new()),
+                    continuation: RestoreContinuationRef::Terminal(TerminalContinuationRef::new()),
+                    source_terminal: TerminalRef {
+                        daemon_generation: DaemonGeneration::new(),
+                        terminal_id: TerminalId::new(),
+                        workspace_id: ws,
+                        session_id: Some(SessionId::new()),
+                        worktree_id: wt,
+                    },
+                    label: "dropped".to_owned(),
+                    resumable: false,
+                    reason: None,
+                    target: None,
+                    screen_checkpoint: None,
+                },
+            ],
+        };
+
+        let allowed = BTreeSet::from([sess]);
+        assert_eq!(
+            project_interrupted_terminals(&plan, WorkspaceId::new(), &allowed),
+            []
+        );
+        let projected = project_interrupted_terminals(&plan, ws, &allowed);
+        assert_eq!(projected.len(), 3);
+
+        let ok_tab = projected
+            .iter()
+            .find(|t| t.continuation == cont_ok)
+            .unwrap();
+        assert!(ok_tab.resumable());
+        assert_eq!(ok_tab.safe_label(), "Terminal (interrupted)");
+        assert_ne!(ok_tab.safe_detail(), "");
+
+        let no_tab = projected
+            .iter()
+            .find(|t| t.continuation == cont_unresumable)
+            .unwrap();
+        assert!(!no_tab.resumable());
+        assert_eq!(no_tab.safe_detail(), "missing metadata");
+        let mut no_reason = no_tab.clone();
+        no_reason.reason = None;
+        assert!(no_reason.safe_detail().contains("cannot be resumed"));
+
+        let op = OperationId::new();
+        let cmd = resume_terminal_command(ok_tab, None, op).unwrap();
+        assert_eq!(cmd.continuation, cont_ok);
+        assert_eq!(cmd.target, resume_target);
+        assert_eq!(cmd.operation, op);
+        assert_eq!(
+            resume_terminal_command(ok_tab, Some(op), OperationId::new()),
+            Err(ResumeRejection::AlreadyResuming)
+        );
+        assert_eq!(
+            resume_terminal_command(no_tab, None, OperationId::new()),
+            Err(ResumeRejection::NotResumable)
+        );
+
+        // Screen checkpoints map covers both Agent and Terminal items in workspace.
+        assert!(extract_screen_checkpoints(&plan, WorkspaceId::new()).is_empty());
+        let checkpoints = extract_screen_checkpoints(&plan, ws);
+        assert_eq!(checkpoints.len(), 2);
+        assert_eq!(checkpoints.get(&term_ok), Some(&cp_ref));
+        assert_eq!(checkpoints.get(&term_agent), Some(&cp_ref));
+
+        // History screen decode produces escape-stripped rows and deterministic UTC banner.
+        let mut vt = VtScreen::new(4, 30);
+        vt.advance(b"\x1b[31mHELLO-HISTORY\x1b[0m\r\nsecond line");
+        let observed_at = Utc.with_ymd_and_hms(2026, 12, 2, 15, 4, 5).unwrap();
+        let reply = HistorySnapshotReply {
+            terminal: term_ok,
+            observed_at,
+            checkpoint: vt.checkpoint(),
+        };
+        let history: InterruptedScreenHistory = decode_history_screen(&reply).unwrap();
+        assert_eq!(
+            history.banner(),
+            "[History · last observed 2026-12-02 15:04:05 UTC · not live]"
+        );
+        assert!(history.rows.iter().any(|r| r.contains("HELLO-HISTORY")));
+        assert!(history.rows.iter().all(|r| !r.contains('\x1b')));
+
+        let mut bad_reply = reply;
+        bad_reply.checkpoint.schema_version = 999;
+        assert!(decode_history_screen(&bad_reply).is_err());
     }
 }

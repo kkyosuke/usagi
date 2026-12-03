@@ -912,6 +912,7 @@ daemon の process lifecycle と Unix transport は `<data-dir>/daemon/` を使�
 | `runtime-migration.json` | durable atomic JSON | legacy store から shard への一方向 migration の記録。schema、移行した generation、adopt 件数、証明不能だった件数を持つ（[legacy record の adoption](#legacy-record-の-adoption)） |
 | `agents.json.migrated` / `terminals.json.migrated` | 退役した legacy JSON | migration が rename で退役させた legacy whole-snapshot store。bytes は調査用に残るが、どの build も再び読まない |
 | `terminal-visibility.json` | durable atomic JSON | 終了済み terminal tombstone の workspace 横断 visibility ledger（`Observed` / `Dismissed` と compare-and-swap revision）。起動時と retention GC tick で保持中 terminal に prune される |
+| `screens/<terminal-id>/<digest>.json` | immutable private JSON | 稼働中 Agent / generic terminal の永続化済み VT screen checkpoint（schema v1）。SHA-256 digest で content-addressed 保管し、総容量 budget（既定 16 MiB）と retention GC で回収する |
 | `pr-inventory.json` | durable atomic JSON | session ごとの canonical PR、last-known title/state、user-owned pin/dismiss、safe refresh state |
 | `desktop-notifications.json` | durable atomic JSON | desktop notification の発火済み記録（active generation lease 下で atomic JSON として更新） |
 | `user-decisions.json` / `.lock` | durable atomic JSON / lock file | workspace / session の意思決定ログと cross-process 直列化 lock |
@@ -1752,6 +1753,24 @@ bounded observation queue に送る。queue full では reader thread だけを 
 別 client の IPC thread、別 terminal の reader に unbounded allocation を発生させない。queue は FIFO で
 output を drop せず、reader が EOF 後に exit を同じ queue へ送るため、最終 output の後にだけ exit が
 commit される。slow / absent client は polling cursor を持つだけで reader queue の consumer ではない。
+
+### durable screen checkpoint と generic terminal lineage
+
+稼働中の Agent と generic terminal は、`BackgroundWorker::ScreenCheckpoint`（既定 2 秒周期の debounce と
+graceful shutdown 時の最終 flush）によって VT screen のスナップショットを
+`<data-dir>/daemon/screens/<terminal-id>/<digest>.json` へ永続化する。書き込みは 2 段階で行う。まず runtime lock の
+外側で immutable checkpoint file を atomic に永続化し（C1）、その後で該当 durable shard record の
+`screen_checkpoint` 参照（`ScreenCheckpointRef`）を更新する（C2）。これにより `SIGKILL` で途中で落ちても、
+未完成ファイルや不整合ポインタが committed 参照へ露出せず、読み出し側（`HistorySnapshot`）は digest と
+`VtScreen::from_checkpoint` を検証して fail closed できる。retention GC worker は全 owner が参照中の
+`ScreenCheckpointRef` 集合を集め、未参照ファイルと budget（既定 16 MiB）超過分を回収する。
+
+generic terminal の durable record は `TerminalContinuationRef` と `TerminalResumeSourceId` を保持する。
+cold restart や crash 後に `Interrupted` / `ReconcileRequired(IdentityUnknown)` となった generic terminal は
+[`DaemonRequest::RestorePlan`](04-ipc.md#generic-terminal-request) の候補として露出され、明示的な
+[`ResumeTerminal`](04-ipc.md#generic-terminal-request) によって同じ scope と trusted profile の新しい login-shell
+PTY へ置き換わる。元 record は `Reclaimed` へ supersede され、retention backpressure で新 record が拒否された場合は
+元の状態へ rollback する。
 
 ### 共有 viewport（複数 client の geometry）
 
