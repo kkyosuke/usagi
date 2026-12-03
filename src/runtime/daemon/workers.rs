@@ -669,12 +669,16 @@ impl OrphanCleanupPass for AutomaticOrphanCleanup {
         if !self.schedule.due(self.clock.now_ms()) {
             return;
         }
-        if let Some(report) = sleep_idle_agents(&self.data_dir, &self.agent) {
+        let kept_alive = kept_alive_sessions(&self.workspaces);
+        if let Some(report) =
+            sleep_idle_agents_with_exclusions(&self.data_dir, &self.agent, &kept_alive)
+        {
             ErrorLog::record(&report);
         }
-        for line in close_idle_terminals(&self.data_dir, &self.terminal)
-            .into_iter()
-            .flatten()
+        for line in
+            close_idle_terminals_with_exclusions(&self.data_dir, &self.terminal, &kept_alive)
+                .into_iter()
+                .flatten()
         {
             ErrorLog::record(&line);
         }
@@ -728,6 +732,22 @@ impl OrphanCleanupPass for AutomaticOrphanCleanup {
     }
 }
 
+/// Collect every `Available` session marked `keep_alive` across every adopted
+/// workspace so automatic idle Agent sleep and idle Terminal close skip them.
+pub(super) fn kept_alive_sessions(
+    workspaces: &Workspaces,
+) -> BTreeSet<usagi_core::domain::id::SessionId> {
+    let mut kept = BTreeSet::new();
+    for tenant in workspaces.all() {
+        if let Ok(sessions) = tenant.runtime().lock()
+            && let Ok(ids) = sessions.kept_alive_sessions()
+        {
+            kept.extend(ids);
+        }
+    }
+    kept
+}
+
 /// One idle-sleep pass over every Agent this daemon owns, and the line to log
 /// when it did or failed something.
 ///
@@ -735,16 +755,29 @@ impl OrphanCleanupPass for AutomaticOrphanCleanup {
 /// one without a daemon restart. An unreadable settings document sleeps nothing:
 /// it may be hiding a disabled threshold, and leaving an Agent running is the
 /// recoverable side.
+#[cfg(test)]
 pub(super) fn sleep_idle_agents(
     data_dir: &std::path::Path,
     agent: &SharedAgentRuntime,
+) -> Option<String> {
+    sleep_idle_agents_with_exclusions(data_dir, agent, &BTreeSet::new())
+}
+
+/// Like `sleep_idle_agents`, while exempting every session in `excluded`.
+pub(super) fn sleep_idle_agents_with_exclusions(
+    data_dir: &std::path::Path,
+    agent: &SharedAgentRuntime,
+    excluded: &BTreeSet<usagi_core::domain::id::SessionId>,
 ) -> Option<String> {
     let hours = super::Storage::new(data_dir)
         .load_settings()
         .ok()?
         .agent_idle_sleep_hours;
     let threshold = hours.threshold()?;
-    let result = agent.lock().ok()?.sleep_idle_agents(threshold);
+    let result = agent
+        .lock()
+        .ok()?
+        .sleep_idle_agents_excluding(threshold, excluded);
     idle_sleep_report(hours.get(), result)
 }
 
@@ -773,16 +806,29 @@ pub(super) fn idle_sleep_report(
 /// disabled: a close whose child is already reaped but whose save failed is
 /// finished by every pass, whatever the threshold says. That part signals no
 /// process.
+#[cfg(test)]
 pub(super) fn close_idle_terminals(
     data_dir: &std::path::Path,
     terminal: &SharedTerminalRuntime,
+) -> Option<Vec<String>> {
+    close_idle_terminals_with_exclusions(data_dir, terminal, &BTreeSet::new())
+}
+
+/// Like `close_idle_terminals`, while exempting every session in `excluded`.
+pub(super) fn close_idle_terminals_with_exclusions(
+    data_dir: &std::path::Path,
+    terminal: &SharedTerminalRuntime,
+    excluded: &BTreeSet<usagi_core::domain::id::SessionId>,
 ) -> Option<Vec<String>> {
     let hours = super::Storage::new(data_dir)
         .load_settings()
         .map(|settings| settings.terminal_idle_close_hours)
         .ok();
     let threshold = hours.and_then(usagi_core::domain::settings::TerminalIdleCloseHours::threshold);
-    let report = terminal.lock().ok()?.close_idle_terminals(threshold);
+    let report = terminal
+        .lock()
+        .ok()?
+        .close_idle_terminals_excluding(threshold, excluded);
     Some(idle_close_report(
         hours.map_or(0, usagi_core::domain::settings::TerminalIdleCloseHours::get),
         &report,

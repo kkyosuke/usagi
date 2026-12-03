@@ -440,7 +440,19 @@ pub enum SessionCommand {
     },
     /// Stop resumable idle Agents without removing the session worktree.
     Sleep {
+        /// Target session name (required unless --all is specified).
+        #[arg(conflicts_with = "all")]
+        name: Option<String>,
+        /// Sleep every eligible session that is not marked keep-alive.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Exempt a session from automatic idle Agent sleep and idle Terminal close.
+    KeepAlive {
         name: String,
+        /// Turn keep-alive off so automatic idle sleep/close apply again.
+        #[arg(long)]
+        off: bool,
     },
     /// Queue a cache scan or cleanup; --status observes its progress and result.
     Cache {
@@ -637,6 +649,19 @@ fn build_session_create_payload(
     Ok(payload)
 }
 
+fn build_session_sleep_payload(name: Option<&str>, all: bool) -> io::Result<serde_json::Value> {
+    if all {
+        return Ok(serde_json::json!({"all": true}));
+    }
+    let Some(name) = name else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "session name is required unless --all is specified",
+        ));
+    };
+    Ok(serde_json::json!({"name": name}))
+}
+
 impl Run for Session {
     fn run(&self, _out: &mut dyn Write) -> io::Result<RunOutcome> {
         let (action, payload) = match &self.command {
@@ -669,9 +694,14 @@ impl Run for Session {
                     "purge_orphan": purge_orphan,
                 }),
             ),
-            SessionCommand::Sleep { name } => {
-                (SessionAction::Sleep, serde_json::json!({"name": name}))
-            }
+            SessionCommand::Sleep { name, all } => (
+                SessionAction::Sleep,
+                build_session_sleep_payload(name.as_deref(), *all)?,
+            ),
+            SessionCommand::KeepAlive { name, off } => (
+                SessionAction::KeepAlive,
+                serde_json::json!({"name": name, "keep_alive": !off}),
+            ),
             SessionCommand::Cache { apply, status } => (
                 SessionAction::Cache,
                 serde_json::json!({"apply": apply,"status":status}),
@@ -1640,5 +1670,64 @@ mod tests {
         let outcome = RunOutcome::LaunchTui(TuiRequest::Doctor { fix: false });
         assert_eq!(outcome.clone(), outcome);
         assert!(format!("{outcome:?}").contains("Doctor"));
+    }
+
+    #[test]
+    fn session_keep_alive_and_sleep_all_validate_and_forward() {
+        use usagi_core::infrastructure::ipc::{DaemonRequest, SessionAction};
+
+        let on = Cli::try_parse_from(["usagi", "session", "keep-alive", "worker"])
+            .unwrap()
+            .command
+            .unwrap();
+        let mut out = Vec::new();
+        let outcome = on.into_handler("9.9.9").run(&mut out).unwrap();
+        assert!(matches!(
+            outcome,
+            RunOutcome::DaemonRequest(DaemonRequest::Session {
+                action: SessionAction::KeepAlive,
+                payload,
+                ..
+            }) if payload == serde_json::json!({"name": "worker", "keep_alive": true})
+        ));
+
+        let off = Cli::try_parse_from(["usagi", "session", "keep-alive", "worker", "--off"])
+            .unwrap()
+            .command
+            .unwrap();
+        let outcome = off.into_handler("9.9.9").run(&mut out).unwrap();
+        assert!(matches!(
+            outcome,
+            RunOutcome::DaemonRequest(DaemonRequest::Session {
+                action: SessionAction::KeepAlive,
+                payload,
+                ..
+            }) if payload == serde_json::json!({"name": "worker", "keep_alive": false})
+        ));
+
+        let sleep_all = Cli::try_parse_from(["usagi", "session", "sleep", "--all"])
+            .unwrap()
+            .command
+            .unwrap();
+        let outcome = sleep_all.into_handler("9.9.9").run(&mut out).unwrap();
+        assert!(matches!(
+            outcome,
+            RunOutcome::DaemonRequest(DaemonRequest::Session {
+                action: SessionAction::Sleep,
+                payload,
+                ..
+            }) if payload == serde_json::json!({"all": true})
+        ));
+
+        // Bare `session sleep` without name or --all fails with InvalidInput.
+        let bare = Cli::try_parse_from(["usagi", "session", "sleep"])
+            .unwrap()
+            .command
+            .unwrap();
+        let err = bare.into_handler("9.9.9").run(&mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // `session sleep alpha --all` conflicts at clap parse time.
+        assert!(Cli::try_parse_from(["usagi", "session", "sleep", "alpha", "--all"]).is_err());
     }
 }

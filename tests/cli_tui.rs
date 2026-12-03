@@ -2940,3 +2940,99 @@ fn cli_session_create_from_pr_and_issue_fetches_branch_and_seeds_memo() {
         "missing Issue seeded memo: {memos:?}"
     );
 }
+
+#[test]
+fn cli_session_keep_alive_sleep_all_and_cache_status_round_trip() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let roots = tempfile::tempdir().unwrap();
+    let work = roots.path().join("keepalive-workspace");
+    std::fs::create_dir(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    git(&work, &["config", "user.name", "Test"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+    std::fs::write(work.join("README.md"), "hello\n").unwrap();
+    git(&work, &["add", "README.md"]);
+    git(&work, &["commit", "-m", "initial"]);
+
+    let home = short_home();
+    let run_ok = |args: &[&str]| -> String {
+        let os_args: Vec<&std::ffi::OsStr> = args.iter().map(AsRef::as_ref).collect();
+        let output = home
+            .command_at(Channel::Local, &work, &os_args)
+            .output()
+            .expect("run usagi command");
+        assert!(
+            output.status.success(),
+            "usagi {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    run_ok(&["session", "create", "alpha"]);
+    run_ok(&["session", "create", "beta"]);
+
+    // Enable keep-alive on alpha and confirm the returned snapshot reflects it.
+    let enabled: serde_json::Value =
+        serde_json::from_str(&run_ok(&["session", "keep-alive", "alpha"]))
+            .expect("valid keep-alive JSON");
+    assert_eq!(enabled["keep_alive"], true, "{enabled}");
+    let sessions = enabled["sessions"].as_array().unwrap();
+    let alpha = sessions.iter().find(|row| row["name"] == "alpha").unwrap();
+    let beta = sessions.iter().find(|row| row["name"] == "beta").unwrap();
+    assert_eq!(alpha["keep_alive"], true);
+    assert!(
+        !beta
+            .get("keep_alive")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        "{beta}"
+    );
+
+    // Restart the daemon and confirm keep-alive persisted durably on disk.
+    stop_daemon(&home);
+    let after_restart: serde_json::Value =
+        serde_json::from_str(&run_ok(&["session", "keep-alive", "beta", "--off"]))
+            .expect("valid post-restart keep-alive JSON");
+    let alpha_persisted = after_restart["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_persisted["keep_alive"], true);
+
+    // Bulk sleep skips kept-alive alpha and succeeds when no live idle Agent exists.
+    let slept_all: serde_json::Value =
+        serde_json::from_str(&run_ok(&["session", "sleep", "--all"]))
+            .expect("valid sleep --all JSON");
+    assert_eq!(slept_all["all"], true, "{slept_all}");
+    assert_eq!(slept_all["slept"], 0, "{slept_all}");
+
+    // Disable keep-alive on alpha and confirm the snapshot updates.
+    let disabled: serde_json::Value =
+        serde_json::from_str(&run_ok(&["session", "keep-alive", "alpha", "--off"]))
+            .expect("valid keep-alive --off JSON");
+    assert_eq!(disabled["keep_alive"], false, "{disabled}");
+    let alpha_after = disabled["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "alpha")
+        .unwrap();
+    assert!(
+        !alpha_after
+            .get("keep_alive")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        "{alpha_after}"
+    );
+
+    // Cache status returns idle cleanly before any job runs.
+    let cache_status: serde_json::Value =
+        serde_json::from_str(&run_ok(&["session", "cache", "--status"]))
+            .expect("valid cache status JSON");
+    assert_eq!(cache_status["state"], "idle", "{cache_status}");
+
+    stop_daemon(&home);
+}

@@ -835,6 +835,7 @@ impl SessionCommandPort for SnapshotSessionPort {
             agent_resumes: None,
             session_lifecycles: None,
             session_roles: None,
+            session_keep_alives: None,
             revision: None,
             notes_updated_at: None,
             created_session: None,
@@ -1374,6 +1375,7 @@ impl SessionCommandPort for BlockingSessionPort {
             agent_resumes: None,
             session_lifecycles: None,
             session_roles: None,
+            session_keep_alives: None,
             revision: None,
             notes_updated_at: None,
             created_session: None,
@@ -1535,6 +1537,7 @@ impl SessionCommandPort for PanicOnceSessionPort {
             agent_resumes: None,
             session_lifecycles: None,
             session_roles: None,
+            session_keep_alives: None,
             revision: None,
             notes_updated_at: None,
             created_session: None,
@@ -2919,6 +2922,8 @@ struct RecordingSettingsPort {
     environment_saves: usize,
     setup_saves: usize,
     setup_commands: Vec<String>,
+    cache_cleanup_saves: usize,
+    cache_cleanup: usagi_core::domain::session_cache::SessionCachePolicy,
     background: bool,
     fail_save: bool,
 }
@@ -3001,6 +3006,21 @@ impl SettingsPort for RecordingSettingsPort {
         self.setup_commands = commands.to_vec();
         Ok(())
     }
+
+    fn read_workspace_cache_cleanup(
+        &mut self,
+    ) -> io::Result<usagi_core::domain::session_cache::SessionCachePolicy> {
+        Ok(self.cache_cleanup.clone())
+    }
+
+    fn save_workspace_cache_cleanup(
+        &mut self,
+        policy: &usagi_core::domain::session_cache::SessionCachePolicy,
+    ) -> io::Result<()> {
+        self.cache_cleanup_saves += 1;
+        self.cache_cleanup = policy.clone();
+        Ok(())
+    }
 }
 
 // Focus the dirty Save row from Global Config: cycle the theme, then step down to
@@ -3023,9 +3043,10 @@ const CONFIG_SAVE_KEYS: [Key; 13] = [
 ];
 
 // Workspace Config starts on Agent and contains Agent → env → Base branch →
-// Session setup → Team → Memory → Save.
-const WORKSPACE_CONFIG_SAVE_KEYS: [Key; 8] = [
+// Session setup → Cache cleanup → Team → Memory → Save.
+const WORKSPACE_CONFIG_SAVE_KEYS: [Key; 9] = [
     Key::Right,
+    Key::Down,
     Key::Down,
     Key::Down,
     Key::Down,

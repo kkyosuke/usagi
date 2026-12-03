@@ -5315,6 +5315,98 @@ fn the_idle_close_pass_follows_its_own_global_threshold_and_logs_each_close() {
 }
 
 #[test]
+fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
+    use usagi_core::infrastructure::ipc::SessionAction;
+    use usagi_daemon::usecase::session_runtime::SessionRuntimeError;
+
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let data = temporary.path().join("data");
+    let repo = temporary.path().join("repo");
+    let daemon_dir = data.join("daemon");
+    std::fs::create_dir_all(&repo).unwrap();
+    ensure_private_dir_all(&daemon_dir).unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "init"]);
+
+    let generation = DaemonGeneration::new();
+    let tenants = Arc::new(TenantRegistry::new(
+        daemon_dir,
+        FileWorkspaceFences {
+            pid: std::process::id(),
+        },
+        SystemTenantOpener {
+            data_home: data.clone(),
+            generation,
+        },
+        DEFAULT_TENANT_LIMIT,
+    ));
+    let root = paths::canonical_workspace_root(&repo).unwrap();
+    let tenant = tenants.adopt_initial(&root).unwrap();
+    let create = |name: &str| {
+        let op = usagi_core::domain::id::OperationId::new().to_string();
+        let reply = tenant
+            .runtime()
+            .lock()
+            .unwrap()
+            .handle(
+                SessionAction::Create,
+                &op,
+                &serde_json::json!({"name": name}),
+            )
+            .unwrap();
+        let row = reply.body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap();
+        serde_json::from_value::<SessionId>(row["session_id"].clone()).unwrap()
+    };
+    let alpha = create("alpha");
+    let beta = create("beta");
+
+    let workspaces: Workspaces = tenants;
+    assert!(workers::kept_alive_sessions(&workspaces).is_empty());
+
+    dispatch::session::set_session_keep_alive(tenant.runtime(), alpha, true).unwrap();
+    assert_eq!(
+        workers::kept_alive_sessions(&workspaces),
+        std::collections::BTreeSet::from([alpha])
+    );
+
+    let agent = empty_agent_runtime(DispatchStore::new(&data));
+    // `beta` is sleepable (no live Agent -> skipped_sessions == 1), `alpha` is exempt.
+    assert_eq!(
+        dispatch::session::sleep_all_sessions(tenant.runtime(), &agent).unwrap(),
+        (0, 0, 1)
+    );
+    // Single-session sleep on a session with no live Agent surfaces Delivery error.
+    assert!(matches!(
+        dispatch::session::sleep_single_session(&agent, beta),
+        Err(SessionRuntimeError::Delivery(_))
+    ));
+
+    dispatch::session::set_session_keep_alive(tenant.runtime(), alpha, false).unwrap();
+    assert!(workers::kept_alive_sessions(&workspaces).is_empty());
+    assert_eq!(
+        dispatch::session::sleep_all_sessions(tenant.runtime(), &agent).unwrap(),
+        (0, 0, 2)
+    );
+}
+
+#[test]
 fn automatic_orphan_cleanup_is_fenced_by_the_active_control_lease() {
     let gate = AdmissionGate::new(DaemonGeneration::new(), GenerationRole::Active);
     let lease = active_cleanup_lease(&gate).expect("active generation admits cleanup");

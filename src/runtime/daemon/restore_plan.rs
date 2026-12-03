@@ -120,6 +120,7 @@ mod tests {
                 setup_plan: None,
                 delete_plan: None,
                 failure: None,
+                keep_alive: false,
             },
             SessionListLifecycle {
                 session_id: creating,
@@ -134,6 +135,7 @@ mod tests {
                 setup_plan: None,
                 delete_plan: None,
                 failure: None,
+                keep_alive: false,
             },
         ];
         let ids = available_session_ids(sessions);

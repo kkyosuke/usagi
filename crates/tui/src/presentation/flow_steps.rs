@@ -164,6 +164,9 @@ pub(super) fn step_config(
     if config.is_editing_setup_commands() {
         return step_setup_commands_editor(config, key, settings);
     }
+    if config.is_editing_cache_cleanup() {
+        return super::config_setup::step_cache_cleanup_editor(config, key, settings);
+    }
     match key {
         Key::Up | Key::Char('k') => {
             config.previous_field();
@@ -186,6 +189,7 @@ pub(super) fn step_config(
         // second Enter cannot start a second save.
         Key::Enter if config.open_environment(settings) => ConfigStep::Stay,
         Key::Enter if config.open_setup_commands(settings) => ConfigStep::Stay,
+        Key::Enter if config.open_cache_cleanup(settings) => ConfigStep::Stay,
         Key::Enter if config.open_team_picker() => ConfigStep::Stay,
         Key::Enter if config.begin_save() => ConfigStep::Save,
         Key::Escape => ConfigStep::Back,

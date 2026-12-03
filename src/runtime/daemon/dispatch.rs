@@ -1986,6 +1986,7 @@ pub(super) fn session_response_envelope(
                 SessionAction::Clean
                 | SessionAction::Cache
                 | SessionAction::Sleep
+                | SessionAction::KeepAlive
                 | SessionAction::Agents
                 | SessionAction::List
                 | SessionAction::Status

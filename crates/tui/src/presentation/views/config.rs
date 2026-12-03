@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use usagi_core::domain::session_cache::SessionCachePolicy;
 use usagi_core::domain::settings::{
     AgentIdleSleepHours, DefaultModel, EnvBindings, IconMode, ModalSelectionMode, PrAutoOpen,
     Settings, TeamTemplate, TerminalIdleCloseHours, Theme, format_env_bindings,
@@ -131,6 +132,7 @@ pub enum Field {
     PrAutoOpen,
     Environment,
     SessionSetup,
+    CacheCleanup,
     DefaultModel,
     DefaultBranch,
     TeamTemplate,
@@ -176,6 +178,9 @@ pub struct Config {
     setup_commands: Vec<String>,
     setup_commands_editor: Option<EnvironmentSourceEditor>,
     setup_commands_error: Option<String>,
+    cache_cleanup: SessionCachePolicy,
+    cache_cleanup_editor: Option<EnvironmentSourceEditor>,
+    cache_cleanup_error: Option<String>,
     team_picker: Option<TeamPicker>,
 }
 
@@ -213,6 +218,17 @@ impl Config {
         } else {
             Vec::new()
         };
+        let cache_cleanup = if scope == SettingsScope::Workspace {
+            match port.read_workspace_cache_cleanup() {
+                Ok(policy) => policy,
+                Err(cache_error) => {
+                    error = Some(safe_error_notice("Load failed", &cache_error));
+                    SessionCachePolicy::default()
+                }
+            }
+        } else {
+            SessionCachePolicy::default()
+        };
         let draft = available_models
             .first()
             .filter(|_| !available_models.contains(saved.default_model))
@@ -239,6 +255,9 @@ impl Config {
             setup_commands,
             setup_commands_editor: None,
             setup_commands_error: None,
+            cache_cleanup,
+            cache_cleanup_editor: None,
+            cache_cleanup_error: None,
             team_picker: None,
         }
     }
@@ -290,9 +309,10 @@ impl Config {
                 Field::AgentIdleSleep => Field::TerminalIdleClose,
                 Field::TerminalIdleClose => Field::Environment,
                 Field::Environment => Field::DefaultModel,
-                Field::DefaultModel | Field::DefaultBranch | Field::SessionSetup => {
-                    Field::TeamTemplate
-                }
+                Field::DefaultModel
+                | Field::DefaultBranch
+                | Field::SessionSetup
+                | Field::CacheCleanup => Field::TeamTemplate,
                 Field::TeamTemplate => Field::Memory,
                 Field::Memory => Field::PrAutoOpen,
                 Field::PrAutoOpen => Field::Save,
@@ -302,7 +322,8 @@ impl Config {
                 Field::DefaultModel => Field::Environment,
                 Field::Environment => Field::DefaultBranch,
                 Field::DefaultBranch => Field::SessionSetup,
-                Field::SessionSetup => Field::TeamTemplate,
+                Field::SessionSetup => Field::CacheCleanup,
+                Field::CacheCleanup => Field::TeamTemplate,
                 Field::TeamTemplate => Field::Memory,
                 Field::Memory => Field::Save,
                 Field::Save
@@ -335,9 +356,10 @@ impl Config {
                 Field::AgentIdleSleep => Field::TerminalLimit,
                 Field::TerminalIdleClose => Field::AgentIdleSleep,
                 Field::Environment => Field::TerminalIdleClose,
-                Field::DefaultModel | Field::DefaultBranch | Field::SessionSetup => {
-                    Field::Environment
-                }
+                Field::DefaultModel
+                | Field::DefaultBranch
+                | Field::SessionSetup
+                | Field::CacheCleanup => Field::Environment,
                 Field::TeamTemplate => Field::DefaultModel,
                 Field::Memory => Field::TeamTemplate,
                 Field::PrAutoOpen => Field::Memory,
@@ -345,7 +367,8 @@ impl Config {
             },
             SettingsScope::Workspace => match self.field {
                 Field::Environment => Field::DefaultModel,
-                Field::TeamTemplate => Field::SessionSetup,
+                Field::TeamTemplate => Field::CacheCleanup,
+                Field::CacheCleanup => Field::SessionSetup,
                 Field::SessionSetup => Field::DefaultBranch,
                 Field::DefaultBranch => Field::Environment,
                 Field::Memory => Field::TeamTemplate,
@@ -552,7 +575,11 @@ impl Config {
             Field::DefaultModel => self.cycle_default_model(),
             Field::DefaultBranch => self.cycle_default_branch(forward),
             Field::Memory => self.cycle_memory_enabled(),
-            Field::TeamTemplate | Field::Environment | Field::SessionSetup | Field::Save => {
+            Field::TeamTemplate
+            | Field::Environment
+            | Field::SessionSetup
+            | Field::CacheCleanup
+            | Field::Save => {
                 return false;
             }
         }
@@ -754,6 +781,95 @@ impl Config {
         self.setup_commands_error = None;
     }
 
+    /// Whether the session cache cleanup editor currently owns Config input.
+    #[must_use]
+    pub fn is_editing_cache_cleanup(&self) -> bool {
+        self.cache_cleanup_editor.is_some()
+    }
+
+    /// Read the latest workspace cache cleanup policy and open its multiline editor.
+    pub fn open_cache_cleanup(&mut self, port: &mut dyn SettingsPort) -> bool {
+        if self.scope != SettingsScope::Workspace || self.field != Field::CacheCleanup {
+            return false;
+        }
+        match port.read_workspace_cache_cleanup() {
+            Ok(policy) => {
+                self.cache_cleanup_editor = Some(EnvironmentSourceEditor::new(
+                    format_cache_cleanup_source(&policy),
+                ));
+                self.cache_cleanup = policy;
+                self.cache_cleanup_error = None;
+                self.notice = None;
+            }
+            Err(error) => self.notice = Some(safe_error_notice("Load failed", &error)),
+        }
+        true
+    }
+
+    /// Edit the cache cleanup source while its modal owns Config input.
+    pub(in crate::presentation) fn edit_cache_cleanup(&mut self, key: Key) {
+        let editor = self
+            .cache_cleanup_editor
+            .as_mut()
+            .expect("the cache cleanup editor owns Config input");
+        edit_source(editor, &mut self.cache_cleanup_error, key, true);
+    }
+
+    /// Whether Enter should save the cache cleanup policy instead of inserting a newline.
+    #[must_use]
+    pub fn is_cache_cleanup_save_focused(&self) -> bool {
+        self.cache_cleanup_editor
+            .as_ref()
+            .is_some_and(EnvironmentSourceEditor::is_save_focused)
+    }
+
+    /// Persist the current cache cleanup policy synchronously.
+    pub fn save_cache_cleanup(&mut self, port: &mut dyn SettingsPort) -> bool {
+        let Some(policy) = self.cache_cleanup_save_request() else {
+            return false;
+        };
+        let result = port.save_workspace_cache_cleanup(&policy);
+        self.finish_cache_cleanup_save(policy, result)
+    }
+
+    /// Validate and snapshot the cache cleanup policy for an off-thread write.
+    pub fn cache_cleanup_save_request(&mut self) -> Option<SessionCachePolicy> {
+        let editor = self.cache_cleanup_editor.as_ref()?;
+        match parse_cache_cleanup_source(editor.value()) {
+            Ok(policy) => Some(policy),
+            Err(error) => {
+                self.cache_cleanup_error = Some(error);
+                None
+            }
+        }
+    }
+
+    /// Settle a cache cleanup write performed by the caller.
+    pub fn finish_cache_cleanup_save(
+        &mut self,
+        policy: SessionCachePolicy,
+        result: std::io::Result<()>,
+    ) -> bool {
+        match result {
+            Ok(()) => {
+                self.cache_cleanup = policy;
+                self.cache_cleanup_editor = None;
+                self.notice = Some("Cache cleanup saved".to_owned());
+                true
+            }
+            Err(error) => {
+                self.cache_cleanup_error = Some(safe_error_notice("Save failed", &error));
+                false
+            }
+        }
+    }
+
+    /// Discard the cache cleanup modal's unsaved draft.
+    pub fn cancel_cache_cleanup(&mut self) {
+        self.cache_cleanup_editor = None;
+        self.cache_cleanup_error = None;
+    }
+
     /// Returns whether the focused row is the enabled Save action.
     #[must_use]
     pub fn can_save(&self) -> bool {
@@ -894,6 +1010,82 @@ fn parse_setup_commands_source(source: &str) -> Result<Vec<String>, String> {
     Ok(commands)
 }
 
+fn format_cache_cleanup_source(policy: &SessionCachePolicy) -> String {
+    let mut lines = Vec::new();
+    if !policy.paths.is_empty() {
+        let joined = policy
+            .paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("paths = {joined}"));
+    }
+    if let Some(hours) = policy.max_age_hours {
+        lines.push(format!("max_age_hours = {hours}"));
+    }
+    if let Some(bytes) = policy.max_bytes {
+        lines.push(format!("max_bytes = {bytes}"));
+    }
+    lines.join("\n")
+}
+
+fn parse_cache_cleanup_source(source: &str) -> Result<SessionCachePolicy, String> {
+    let mut policy = SessionCachePolicy::default();
+    for (index, raw_line) in source.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
+            return Err(format!("line {}: expected key = value", index + 1));
+        };
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+        match key {
+            "paths" => {
+                policy.paths = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|segment| !segment.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .collect();
+            }
+            "max_age_hours" => {
+                policy.max_age_hours = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse::<u64>().map_err(|_| {
+                        format!(
+                            "line {}: max_age_hours must be a non-negative integer",
+                            index + 1
+                        )
+                    })?)
+                };
+            }
+            "max_bytes" => {
+                policy.max_bytes = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse::<u64>().map_err(|_| {
+                        format!(
+                            "line {}: max_bytes must be a non-negative integer",
+                            index + 1
+                        )
+                    })?)
+                };
+            }
+            other => {
+                let safe_key =
+                    usagi_core::domain::presentation_text::sanitize_presentation_line(other);
+                return Err(format!("line {}: unknown key `{safe_key}`", index + 1));
+            }
+        }
+    }
+    policy.validate().map_err(str::to_owned)?;
+    Ok(policy)
+}
+
 fn safe_error_notice(prefix: &str, error: &impl std::fmt::Display) -> String {
     usagi_core::domain::presentation_text::sanitize_presentation_line(&format!("{prefix}: {error}"))
 }
@@ -921,6 +1113,8 @@ pub fn render(raw_height: usize, raw_width: usize, config: &Config) -> Vec<Strin
         render_environment_over(raw_height, raw_width, &base, config, editor)
     } else if let Some(editor) = config.setup_commands_editor.as_ref() {
         render_setup_commands_over(raw_height, raw_width, &base, config, editor)
+    } else if let Some(editor) = config.cache_cleanup_editor.as_ref() {
+        render_cache_cleanup_over(raw_height, raw_width, &base, config, editor)
     } else if let Some(picker) = config.team_picker {
         render_team_picker_over(raw_height, raw_width, &base, picker)
     } else {
@@ -958,6 +1152,8 @@ pub fn render_over(
         render_environment_over(raw_height, raw_width, &config_base, config, editor)
     } else if let Some(editor) = config.setup_commands_editor.as_ref() {
         render_setup_commands_over(raw_height, raw_width, &config_base, config, editor)
+    } else if let Some(editor) = config.cache_cleanup_editor.as_ref() {
+        render_cache_cleanup_over(raw_height, raw_width, &config_base, config, editor)
     } else if let Some(picker) = config.team_picker {
         render_team_picker_over(raw_height, raw_width, &config_base, picker)
     } else {
@@ -1203,9 +1399,50 @@ fn render_setup_commands_over(
     config: &Config,
     editor: &EnvironmentSourceEditor,
 ) -> Vec<String> {
+    render_workspace_source_over(
+        height,
+        width,
+        base,
+        "Session setup",
+        ("workspace session setup", "one shell command per line"),
+        config.setup_commands_error.as_deref(),
+        editor,
+    )
+}
+
+fn render_cache_cleanup_over(
+    height: usize,
+    width: usize,
+    base: &[String],
+    config: &Config,
+    editor: &EnvironmentSourceEditor,
+) -> Vec<String> {
+    render_workspace_source_over(
+        height,
+        width,
+        base,
+        "Cache cleanup",
+        (
+            "workspace session cache cleanup policy",
+            "paths = target, node_modules | max_age_hours / max_bytes",
+        ),
+        config.cache_cleanup_error.as_deref(),
+        editor,
+    )
+}
+
+fn render_workspace_source_over(
+    height: usize,
+    width: usize,
+    base: &[String],
+    title: &str,
+    captions: (&str, &str),
+    error: Option<&str>,
+    editor: &EnvironmentSourceEditor,
+) -> Vec<String> {
     let mut lines = vec![
-        modal::caption("workspace session setup"),
-        modal::caption("one shell command per line"),
+        modal::caption(captions.0),
+        modal::caption(captions.1),
         String::new(),
     ];
     lines.extend(environment_textarea(
@@ -1215,16 +1452,11 @@ fn render_setup_commands_over(
     ));
     // Keep validation feedback from moving the textarea when it appears.
     lines.push(String::new());
-    lines.push(
-        config
-            .setup_commands_error
-            .as_deref()
-            .map_or_else(String::new, |error| {
-                Role::Danger
-                    .style()
-                    .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH))
-            }),
-    );
+    lines.push(error.map_or_else(String::new, |error| {
+        Role::Danger
+            .style()
+            .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH))
+    }));
     lines.push(String::new());
     let marker = modal::selection_marker(editor.is_save_focused());
     let button = Role::Success.style().bold().paint("[ Save ]");
@@ -1240,14 +1472,7 @@ fn render_setup_commands_over(
     lines.push(modal::footer(
         "Enter: newline/save   Tab: switch   Esc: cancel",
     ));
-    modal::render_over(
-        height,
-        width,
-        base,
-        "Session setup",
-        ENVIRONMENT_INNER_WIDTH,
-        &lines,
-    )
+    modal::render_over(height, width, base, title, ENVIRONMENT_INNER_WIDTH, &lines)
 }
 
 #[derive(Clone, Copy)]
@@ -1336,6 +1561,7 @@ fn workspace_rows(config: &Config) -> Vec<String> {
     lines.insert(environment_index, environment_row(config));
     lines.insert(environment_index + 1, default_branch_row(config));
     lines.insert(environment_index + 2, setup_commands_row(config));
+    lines.insert(environment_index + 3, cache_cleanup_row(config));
     lines
 }
 
@@ -1372,6 +1598,20 @@ fn setup_commands_row(config: &Config) -> String {
         "Session setup",
         &format!("{count} {noun}"),
         config.field() == Field::SessionSetup,
+        false,
+    )
+}
+
+fn cache_cleanup_row(config: &Config) -> String {
+    let label = match config.cache_cleanup.paths.len() {
+        0 => "off".to_owned(),
+        1 => "1 path".to_owned(),
+        count => format!("{count} paths"),
+    };
+    select::bracketed(
+        "Cache cleanup",
+        &label,
+        config.field() == Field::CacheCleanup,
         false,
     )
 }
@@ -1536,20 +1776,25 @@ mod tests {
         EnvironmentSourceEditor, parse_environment_source,
     };
     use std::io;
+    use usagi_core::domain::session_cache::SessionCachePolicy;
     use usagi_core::domain::settings::{
         DefaultModel, IconMode, ModalSelectionMode, PrAutoOpen, Settings, TeamTemplate, Theme,
     };
     use usagi_core::usecase::settings::{SettingsPort, SettingsScope};
 
     #[derive(Default)]
+    #[allow(clippy::struct_excessive_bools)]
     struct FakeSettingsPort {
         global: Settings,
         workspace: Settings,
         setup_commands: Vec<String>,
+        cache_cleanup: SessionCachePolicy,
         fail_read: Option<SettingsScope>,
         fail_save: bool,
         fail_setup_read: bool,
         fail_setup_save: bool,
+        fail_cache_read: bool,
+        fail_cache_save: bool,
     }
 
     impl SettingsPort for FakeSettingsPort {
@@ -1588,10 +1833,25 @@ mod tests {
             self.setup_commands = commands.to_vec();
             Ok(())
         }
+
+        fn read_workspace_cache_cleanup(&mut self) -> io::Result<SessionCachePolicy> {
+            if self.fail_cache_read {
+                return Err(io::Error::other("cache cleanup unavailable"));
+            }
+            Ok(self.cache_cleanup.clone())
+        }
+
+        fn save_workspace_cache_cleanup(&mut self, policy: &SessionCachePolicy) -> io::Result<()> {
+            if self.fail_cache_save {
+                return Err(io::Error::other("cache save unavailable"));
+            }
+            self.cache_cleanup = policy.clone();
+            Ok(())
+        }
     }
 
     fn move_to_field(config: &mut Config, target: Field) {
-        for _ in 0..=13 {
+        for _ in 0..=14 {
             if config.field() == target {
                 break;
             }
@@ -2170,6 +2430,7 @@ mod tests {
         assert!(frame.contains("Memory"));
         assert!(frame.contains("Env") && frame.contains("[ 0 variables ]"));
         assert!(frame.contains("Session setup") && frame.contains("[ 0 commands ]"));
+        assert!(frame.contains("Cache cleanup") && frame.contains("[ off    ]"));
         assert!(!frame.contains("Scope:"));
         assert!(!frame.contains("Theme"));
         assert!(!frame.contains("Modal mode"));
@@ -2187,6 +2448,8 @@ mod tests {
         config.previous_field();
         assert_eq!(config.field(), Field::TeamTemplate);
         config.previous_field();
+        assert_eq!(config.field(), Field::CacheCleanup);
+        config.previous_field();
         assert_eq!(config.field(), Field::SessionSetup);
         config.previous_field();
         assert_eq!(config.field(), Field::DefaultBranch);
@@ -2196,6 +2459,8 @@ mod tests {
         assert_eq!(config.field(), Field::DefaultBranch);
         config.next_field();
         assert_eq!(config.field(), Field::SessionSetup);
+        config.next_field();
+        assert_eq!(config.field(), Field::CacheCleanup);
         config.next_field();
         assert_eq!(config.field(), Field::TeamTemplate);
         config.next_field();
@@ -2223,6 +2488,109 @@ mod tests {
         without_agents.field = Field::ModalSelectionMode;
         without_agents.previous_field();
         assert_eq!(without_agents.field(), Field::Save);
+    }
+
+    #[test]
+    fn workspace_cache_cleanup_editor_validates_saves_and_renders() {
+        let mut port = FakeSettingsPort {
+            cache_cleanup: SessionCachePolicy {
+                paths: vec!["target".into()],
+                max_age_hours: Some(24),
+                max_bytes: None,
+            },
+            ..FakeSettingsPort::default()
+        };
+        let mut config =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        assert!(!config.open_cache_cleanup(&mut port));
+        let frame_rows = render(24, 80, &config);
+        let cache_unfocused = frame_rows
+            .iter()
+            .find(|row| row.contains("Cache cleanup"))
+            .unwrap();
+        assert!(cache_unfocused.contains("[ 1 path ]"));
+        assert!(!cache_unfocused.contains("\u{1b}[1;36m"));
+
+        move_to_field(&mut config, Field::CacheCleanup);
+        assert!(!config.cycle_selected(true));
+        port.cache_cleanup = SessionCachePolicy {
+            paths: vec!["target".into(), "node_modules".into()],
+            max_age_hours: Some(168),
+            max_bytes: Some(1024),
+        };
+        assert!(config.open_cache_cleanup(&mut port));
+        assert!(config.is_editing_cache_cleanup());
+        let modal_frame = render(24, 80, &config).join("\n");
+        assert!(modal_frame.contains("Cache cleanup"));
+        assert!(modal_frame.contains("paths = target, node_modules"));
+        let base = vec!["bg".repeat(40); 24];
+        let over_frame = render_over(24, 80, &base, &config).join("\n");
+        assert!(over_frame.contains("Cache cleanup"));
+
+        config.edit_cache_cleanup(Key::Tab);
+        assert!(config.is_cache_cleanup_save_focused());
+        assert!(config.save_cache_cleanup(&mut port));
+        assert!(!config.is_editing_cache_cleanup());
+        assert_eq!(config.notice(), Some("Cache cleanup saved"));
+        let updated_rows = render(24, 80, &config);
+        let cache_focused = updated_rows
+            .iter()
+            .find(|row| row.contains("Cache cleanup"))
+            .unwrap();
+        assert!(cache_focused.contains("[ 2 paths ]"));
+        assert!(cache_focused.contains("\u{1b}[1;36m"));
+
+        // Invalid syntax and domain validation surface errors without closing the modal.
+        assert!(config.open_cache_cleanup(&mut port));
+        config.edit_cache_cleanup(Key::End);
+        config.edit_cache_cleanup(Key::Enter);
+        config.edit_cache_cleanup(Key::Paste("unknown_key = 1".into()));
+        assert!(!config.save_cache_cleanup(&mut port));
+        assert!(config.is_editing_cache_cleanup());
+        let err_frame = render(24, 80, &config).join("\n");
+        assert!(err_frame.contains("unknown key"));
+
+        config.cancel_cache_cleanup();
+        assert!(!config.is_editing_cache_cleanup());
+        assert!(!config.save_cache_cleanup(&mut port));
+
+        // Direct parser edge cases: comments, empty values, invalid integers, missing `=`, invalid path.
+        let parsed = super::parse_cache_cleanup_source(
+            "# comment\npaths = target\nmax_age_hours =\nmax_bytes = 512\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.paths, vec![std::path::PathBuf::from("target")]);
+        assert_eq!(parsed.max_age_hours, None);
+        assert_eq!(parsed.max_bytes, Some(512));
+        let cleared =
+            super::parse_cache_cleanup_source("paths =\nmax_age_hours =\nmax_bytes =\n").unwrap();
+        assert_eq!(cleared, SessionCachePolicy::default());
+        assert!(super::parse_cache_cleanup_source("missing_equals").is_err());
+        assert!(super::parse_cache_cleanup_source("max_age_hours = abc").is_err());
+        assert!(super::parse_cache_cleanup_source("max_bytes = -1").is_err());
+        assert!(super::parse_cache_cleanup_source("paths = .git\nmax_bytes = 10").is_err());
+        assert!(super::parse_cache_cleanup_source("paths = target").is_err());
+
+        // Read/save IO errors and Global scope refusal.
+        port.fail_cache_save = true;
+        assert!(config.open_cache_cleanup(&mut port));
+        assert!(!config.save_cache_cleanup(&mut port));
+        assert!(config.is_editing_cache_cleanup());
+        config.cancel_cache_cleanup();
+        port.fail_cache_save = false;
+
+        port.fail_cache_read = true;
+        assert!(config.open_cache_cleanup(&mut port));
+        assert!(!config.is_editing_cache_cleanup());
+        assert!(config.notice().unwrap().contains("Load failed"));
+        let failed_load =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        assert!(failed_load.notice().unwrap().contains("Load failed"));
+        port.fail_cache_read = false;
+
+        let mut global = Config::load(&mut port);
+        global.field = Field::CacheCleanup;
+        assert!(!global.open_cache_cleanup(&mut port));
     }
 
     #[test]
@@ -2627,7 +2995,7 @@ mod tests {
         assert_eq!(config.settings().default_branch, None);
 
         assert!(config.cycle_selected(false));
-        for _ in 0..4 {
+        for _ in 0..5 {
             config.next_field();
         }
         assert!(config.begin_save());

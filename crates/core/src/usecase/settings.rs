@@ -91,6 +91,34 @@ pub trait SettingsPort: Send {
             "workspace session setup is unavailable",
         ))
     }
+
+    /// Load the configured regenerable session cache cleanup policy for the
+    /// selected workspace. Stateless adapters default to cleanup disabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the selected workspace config cannot be read.
+    fn read_workspace_cache_cleanup(
+        &mut self,
+    ) -> io::Result<crate::domain::session_cache::SessionCachePolicy> {
+        Ok(crate::domain::session_cache::SessionCachePolicy::default())
+    }
+
+    /// Replace the configured regenerable session cache cleanup policy for the
+    /// selected workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this adapter cannot persist workspace config.
+    fn save_workspace_cache_cleanup(
+        &mut self,
+        _policy: &crate::domain::session_cache::SessionCachePolicy,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "workspace cache cleanup is unavailable",
+        ))
+    }
 }
 
 /// Resolve settings for a Home entry without allowing a damaged preference
@@ -166,6 +194,19 @@ mod tests {
         assert_eq!(
             readable
                 .save_workspace_setup_commands(&["cargo test".to_owned()])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            readable.read_workspace_cache_cleanup().unwrap(),
+            crate::domain::session_cache::SessionCachePolicy::default()
+        );
+        assert_eq!(
+            readable
+                .save_workspace_cache_cleanup(
+                    &crate::domain::session_cache::SessionCachePolicy::default()
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::Unsupported

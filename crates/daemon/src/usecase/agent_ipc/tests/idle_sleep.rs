@@ -423,3 +423,58 @@ fn exiting_or_closing_an_agent_prunes_last_activity_immediately() {
     fixture.agent.close_session(fixture.session).unwrap();
     assert!(fixture.agent.last_activity_ms.is_empty());
 }
+
+#[test]
+fn sleep_idle_agents_excluding_exempts_kept_alive_sessions() {
+    let mut fixture = Fixture::reaping();
+    let kept_session = fixture.session;
+    let (kept_terminal, kept_cred) = fixture.launch();
+    fixture.report(&kept_cred, AgentPhase::Ready);
+
+    let other_session = SessionId::new();
+    fixture.session = other_session;
+    let (other_terminal, other_cred) = fixture.launch();
+    fixture.report(&other_cred, AgentPhase::Ready);
+
+    fixture.advance_hours(25);
+    let excluded = BTreeSet::from([kept_session]);
+    assert_eq!(
+        fixture.agent.sleep_idle_agents_excluding(DAY, &excluded),
+        Ok(1)
+    );
+    assert_eq!(fixture.state(&kept_terminal), RuntimeState::Running);
+    assert_eq!(fixture.state(&other_terminal), RuntimeState::Sleeping);
+}
+
+#[test]
+fn sleep_sessions_sleeps_idle_skips_busy_or_empty_and_surfaces_reap_failures() {
+    let mut fixture = Fixture::reaping();
+    let idle_session = fixture.session;
+    let (idle_terminal, idle_cred) = fixture.launch();
+    fixture.report(&idle_cred, AgentPhase::Ready);
+
+    let busy_session = SessionId::new();
+    fixture.session = busy_session;
+    let (busy_terminal, busy_cred) = fixture.launch();
+    fixture.report(&busy_cred, AgentPhase::Running);
+
+    let empty_session = SessionId::new();
+
+    let (slept_agents, slept_sessions, skipped_sessions) = fixture
+        .agent
+        .sleep_sessions(&[idle_session, busy_session, empty_session])
+        .unwrap();
+    assert_eq!((slept_agents, slept_sessions, skipped_sessions), (1, 1, 2));
+    assert_eq!(fixture.state(&idle_terminal), RuntimeState::Sleeping);
+    assert_eq!(fixture.state(&busy_terminal), RuntimeState::Running);
+
+    // Hard reap failure propagates immediately rather than being counted as skipped.
+    let mut failing = Fixture::new(Pty {
+        terminate_success: false,
+        ..Pty::default()
+    });
+    let fail_session = failing.session;
+    let (_fail_terminal, fail_cred) = failing.launch();
+    failing.report(&fail_cred, AgentPhase::Ready);
+    assert!(failing.agent.sleep_sessions(&[fail_session]).is_err());
+}

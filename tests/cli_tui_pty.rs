@@ -3660,3 +3660,95 @@ fn real_pty_git_diff_modal_opens_switches_mode_and_closes() {
     reader.join().unwrap();
     stop_daemon(&home);
 }
+
+#[test]
+fn real_pty_switch_keep_alive_badge_and_workspace_cache_cleanup_config() {
+    let _serial = serial();
+    let roots = tempfile::tempdir().unwrap();
+    let workspace = roots.path().join("keepalive-tui-workspace");
+    fs::create_dir(&workspace).unwrap();
+
+    git(&workspace, &["init", "-b", "main"]);
+    git(&workspace, &["config", "user.name", "Test"]);
+    git(&workspace, &["config", "user.email", "test@example.com"]);
+    fs::write(workspace.join("tracked.txt"), "hello\n").unwrap();
+    git(&workspace, &["add", "tracked.txt"]);
+    git(&workspace, &["commit", "-m", "initial"]);
+
+    let home = short_home();
+    let registered = home
+        .command_at(
+            Channel::Local,
+            &workspace,
+            &["open".as_ref(), workspace.as_os_str()],
+        )
+        .output()
+        .expect("workspace registers before TUI opens");
+    assert!(registered.status.success());
+    let _session_id = create_session_in(home.path(), &workspace, "alpha");
+
+    let (mut master, slave) = open_pty().unwrap();
+    let reader_master = master.try_clone().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let reader_capture = Arc::clone(&captured);
+    let reader = thread::spawn(move || read_pty_shared(reader_master, &reader_capture));
+
+    let baseline = capture_len(&captured);
+    let mut child = spawn_hop(&home, &workspace, &slave).expect("TUI starts on the PTY");
+    open_registered_workspace(&mut master, &captured, baseline);
+    wait_for_screen_since(&captured, baseline, "alpha");
+
+    // Toggle keep-alive on alpha with `k` in Switch mode and verify the ∞ badge and notice.
+    send(&mut master, b"k");
+    wait_for_screen_since(&captured, baseline, "∞ alpha");
+    wait_for_screen_since(&captured, baseline, "Keep-alive enabled for alpha");
+
+    // Toggle keep-alive back off with `k`.
+    send(&mut master, b"k");
+    wait_for_screen_since(&captured, baseline, "Keep-alive disabled for alpha");
+    wait_for_screen_absent_since(&captured, baseline, "∞ alpha");
+
+    // Run `session cache --status` from Overview and observe the idle notice.
+    send(&mut master, b":");
+    wait_for_screen_since(&captured, baseline, "Overview");
+    send(&mut master, b"session cache --status\r");
+    wait_for_screen_since(&captured, baseline, "Session cache: idle");
+
+    // Open Workspace Config via Overview `config`, edit Cache cleanup, and verify `.usagi/config.toml`.
+    send(&mut master, b":");
+    wait_for_screen_since(&captured, baseline, "Overview");
+    send(&mut master, b"config\r");
+    wait_for_screen_since(&captured, baseline, "Cache cleanup");
+    wait_for_screen_since(&captured, baseline, "[ off    ]");
+
+    // Workspace Config starts on Agent when any CLI is installed, otherwise Env.
+    let cfg_screen = screen_since(&captured, baseline).unwrap_or_default();
+    let has_any_agent = !cfg_screen.contains("none");
+    let steps = if has_any_agent { 4 } else { 3 };
+    for _ in 0..steps {
+        send(&mut master, b"j");
+    }
+    send(&mut master, b"\r");
+    wait_for_screen_since(
+        &captured,
+        baseline,
+        "workspace session cache cleanup policy",
+    );
+    send(&mut master, b"paths = target\rmax_age_hours = 24");
+    send(&mut master, b"\t\r");
+    wait_for_screen_since(&captured, baseline, "Cache cleanup saved");
+    wait_for_screen_since(&captured, baseline, "[ 1 path ]");
+
+    let saved_toml = fs::read_to_string(workspace.join(".usagi/config.toml")).unwrap();
+    assert!(saved_toml.contains("target"), "{saved_toml}");
+    assert!(saved_toml.contains("max_age_hours = 24"), "{saved_toml}");
+
+    // Close Config overlay and quit cleanly.
+    send(&mut master, b"\x1b");
+    wait_for_screen_absent_since(&captured, baseline, "Cache cleanup");
+    assert!(quit_from_switch(&mut master, &mut child, &captured, baseline).success());
+    drop(slave);
+    drop(master);
+    reader.join().unwrap();
+    stop_daemon(&home);
+}

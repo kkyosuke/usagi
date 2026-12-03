@@ -3651,6 +3651,14 @@ impl LifecycleSnapshot {
             .collect()
     }
 
+    /// Sessions currently pinned with keep-alive in this lifecycle snapshot.
+    fn session_keep_alives(&self) -> std::collections::BTreeSet<SessionId> {
+        self.listed_sessions()
+            .filter(|session| session.keep_alive)
+            .map(|session| session.session_id)
+            .collect()
+    }
+
     fn project(
         &self,
         workspace: &Workspace,
@@ -3794,6 +3802,186 @@ fn extract_created_session(body: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn build_session_command_wire(
+    command: SessionCommand,
+) -> Result<(SessionAction, serde_json::Value), String> {
+    match command {
+        SessionCommand::Create {
+            name,
+            role_id,
+            base_ref,
+            github_source,
+        } => Ok((
+            SessionAction::Create,
+            create_session_payload(
+                &name,
+                role_id.as_ref(),
+                base_ref.as_deref(),
+                github_source.as_ref(),
+            ),
+        )),
+        SessionCommand::List => Ok((SessionAction::List, serde_json::json!({}))),
+        SessionCommand::Overview => Ok((SessionAction::Overview, serde_json::json!({}))),
+        SessionCommand::Resume { .. } => {
+            // Resume spawns a runtime the caller must attach to. Only the
+            // controller's `ResumeAgent` effect owns that pending pane, so
+            // this attach-less port refuses instead of spawning blindly.
+            Err("session resume must be handled by the TUI".to_owned())
+        }
+        SessionCommand::Sleep { name } => {
+            Ok((SessionAction::Sleep, serde_json::json!({"name": name})))
+        }
+        SessionCommand::SleepAll => Ok((SessionAction::Sleep, serde_json::json!({"all": true}))),
+        SessionCommand::KeepAlive { name, keep_alive } => Ok((
+            SessionAction::KeepAlive,
+            serde_json::json!({"name": name, "keep_alive": keep_alive}),
+        )),
+        SessionCommand::Cache { apply, status } => Ok((
+            SessionAction::Cache,
+            serde_json::json!({"apply": apply, "status": status}),
+        )),
+        SessionCommand::SelectRemove { .. } => {
+            Err("session selection must be handled by the TUI".to_owned())
+        }
+        SessionCommand::Cleanup => Err("session cleanup must be handled by the TUI".to_owned()),
+        SessionCommand::Remove {
+            name,
+            force,
+            force_delete_branch,
+            purge_orphan,
+        } => Ok((
+            SessionAction::Remove,
+            remove_session_payload(&name, force, force_delete_branch, purge_orphan),
+        )),
+    }
+}
+
+fn format_session_command_message(
+    action: SessionAction,
+    operation_id: &str,
+    revision: u64,
+    body: &serde_json::Value,
+) -> String {
+    match action {
+        SessionAction::KeepAlive => {
+            let name = body
+                .get("keep_alive_session")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("session");
+            let enabled = body
+                .get("keep_alive")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if enabled {
+                format!("Keep-alive enabled for {name}")
+            } else {
+                format!("Keep-alive disabled for {name}")
+            }
+        }
+        SessionAction::Sleep => {
+            let slept = body
+                .get("slept")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let is_all = body
+                .get("all")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if is_all {
+                let skipped = body
+                    .get("skipped_sessions")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if skipped > 0 {
+                    format!("Slept {slept} idle Agent(s) ({skipped} session(s) skipped)")
+                } else {
+                    format!("Slept {slept} idle Agent(s)")
+                }
+            } else if slept == 0 {
+                "No idle Agents to sleep".to_owned()
+            } else {
+                format!("Slept {slept} idle Agent(s)")
+            }
+        }
+        SessionAction::Cache => format_session_cache_notice(body),
+        _ => format!("completed operation {operation_id} (revision {revision})"),
+    }
+}
+
+fn format_session_cache_notice(body: &serde_json::Value) -> String {
+    let state = body.get("state").and_then(serde_json::Value::as_str);
+    let mode = if body
+        .get("apply")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        "apply"
+    } else {
+        "dry-run"
+    };
+    match state {
+        Some("idle") => "Session cache: idle".to_owned(),
+        Some("queued") => format!("Session cache ({mode}) queued; run `session cache --status`"),
+        Some("running") => format!("Session cache ({mode}) running"),
+        Some("failed") => {
+            let reason = body
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(usagi_core::domain::presentation_text::sanitize_presentation_line)
+                .filter(|text| !text.is_empty());
+            match reason {
+                Some(reason) => format!("Session cache failed: {reason}"),
+                None => "Session cache failed".to_owned(),
+            }
+        }
+        Some("completed") => format_completed_cache_result(mode, body.get("result")),
+        _ => "Session cache command completed".to_owned(),
+    }
+}
+
+fn format_completed_cache_result(mode: &str, result: Option<&serde_json::Value>) -> String {
+    let Some(result) = result else {
+        return format!("Session cache ({mode}) completed");
+    };
+    match result.get("mode").and_then(serde_json::Value::as_str) {
+        Some("apply") => {
+            let removed = result
+                .get("removed")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let bytes = result
+                .get("removed_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let deferred = result
+                .get("deferred")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            format!("Session cache applied: {removed} removed ({bytes} bytes, {deferred} deferred)")
+        }
+        Some("dry_run") => {
+            let enabled = result
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if !enabled {
+                return "Session cache dry-run: disabled (configure paths in Workspace Config)"
+                    .to_owned();
+            }
+            let candidates = result
+                .get("candidates")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            let total_bytes = result
+                .get("total_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            format!("Session cache dry-run: {candidates} candidate(s), {total_bytes} bytes")
+        }
+        _ => format!("Session cache ({mode}) completed"),
+    }
+}
+
 #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=production_session_completion_contract
 impl SessionCommandPort for DaemonSessionCommandPort {
     fn rename(
@@ -3813,48 +4001,7 @@ impl SessionCommandPort for DaemonSessionCommandPort {
         _selected: Option<&usagi_core::domain::session::SessionRecord>,
         command: SessionCommand,
     ) -> Result<SessionCommandResult, String> {
-        let (action, payload) = match command {
-            SessionCommand::Create {
-                name,
-                role_id,
-                base_ref,
-                github_source,
-            } => (
-                SessionAction::Create,
-                create_session_payload(
-                    &name,
-                    role_id.as_ref(),
-                    base_ref.as_deref(),
-                    github_source.as_ref(),
-                ),
-            ),
-            SessionCommand::List => (SessionAction::List, serde_json::json!({})),
-            SessionCommand::Overview => (SessionAction::Overview, serde_json::json!({})),
-            SessionCommand::Resume { .. } => {
-                // Resume spawns a runtime the caller must attach to. Only the
-                // controller's `ResumeAgent` effect owns that pending pane, so
-                // this attach-less port refuses instead of spawning blindly.
-                return Err("session resume must be handled by the TUI".to_owned());
-            }
-            SessionCommand::Sleep { name } => {
-                (SessionAction::Sleep, serde_json::json!({"name": name}))
-            }
-            SessionCommand::SelectRemove { .. } => {
-                return Err("session selection must be handled by the TUI".to_owned());
-            }
-            SessionCommand::Cleanup => {
-                return Err("session cleanup must be handled by the TUI".to_owned());
-            }
-            SessionCommand::Remove {
-                name,
-                force,
-                force_delete_branch,
-                purge_orphan,
-            } => (
-                SessionAction::Remove,
-                remove_session_payload(&name, force, force_delete_branch, purge_orphan),
-            ),
-        };
+        let (action, payload) = build_session_command_wire(command)?;
         let operation_id = usagi_core::domain::id::OperationId::new().to_string();
         let mut client = crate::runtime::daemon::policy_client(
             usagi_core::infrastructure::client::ClientPolicy::tui_session(action),
@@ -3873,23 +4020,35 @@ impl SessionCommandPort for DaemonSessionCommandPort {
                 revision,
                 body,
             } => {
+                let message =
+                    format_session_command_message(action, &operation_id, revision, &body);
+                if action == SessionAction::Cache {
+                    return Ok(SessionCommandResult::message(message));
+                }
                 let snapshot = lifecycle_snapshot(&body)?;
                 if action == SessionAction::Create {
                     created_session_hook(&body, &operation_id, revision)?;
                 }
-                let mut result = session_snapshot_result(
-                    format!("completed operation {operation_id} (revision {revision})"),
-                    &snapshot,
-                    workspace,
-                )?;
+                let mut result = session_snapshot_result(message, &snapshot, workspace)?;
                 if action == SessionAction::Create {
                     result.created_session = extract_created_session(&body);
                 }
                 Ok(result)
             }
             DaemonReply::Ok(value) => {
+                if action == SessionAction::Cache {
+                    return Ok(SessionCommandResult::message(format_session_cache_notice(
+                        &value,
+                    )));
+                }
+                let message = match action {
+                    SessionAction::KeepAlive | SessionAction::Sleep => {
+                        format_session_command_message(action, "", 0, &value)
+                    }
+                    _ => "daemon snapshot refreshed".to_owned(),
+                };
                 let snapshot = lifecycle_snapshot(&value)?;
-                session_snapshot_result("daemon snapshot refreshed", &snapshot, workspace)
+                session_snapshot_result(message, &snapshot, workspace)
             }
         }
     }
@@ -4190,6 +4349,30 @@ impl SettingsPort for PersistentSettingsPort {
         WorkspaceSessionConfig::save_setup_commands(workspace.workspace_root(), commands)
             .map_err(io_error)
     }
+
+    fn read_workspace_cache_cleanup(
+        &mut self,
+    ) -> std::io::Result<usagi_core::domain::session_cache::SessionCachePolicy> {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .ok_or_else(|| io_error("session cache cleanup requires an opened workspace"))?;
+        WorkspaceSessionConfig::load(workspace.workspace_root())
+            .map(|config| config.cache_cleanup().clone())
+            .map_err(io_error)
+    }
+
+    fn save_workspace_cache_cleanup(
+        &mut self,
+        policy: &usagi_core::domain::session_cache::SessionCachePolicy,
+    ) -> std::io::Result<()> {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .ok_or_else(|| io_error("session cache cleanup requires an opened workspace"))?;
+        WorkspaceSessionConfig::save_cache_cleanup(workspace.workspace_root(), policy)
+            .map_err(io_error)
+    }
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=real_pty_entry_resize_quit_and_reattach_restore_terminal
@@ -4397,6 +4580,7 @@ fn session_snapshot_result(
         revision: Some(snapshot.revision),
         notes_updated_at: Some(legacy.updated_at),
         created_session: None,
+        session_keep_alives: Some(snapshot.session_keep_alives()),
     })
 }
 
@@ -4479,6 +4663,7 @@ impl FsWorkspaceLoader {
             .map(|session| session.session_id)
             .collect();
         let session_lifecycles = lifecycle.session_lifecycles();
+        let session_keep_alives = lifecycle.session_keep_alives();
         state.sessions = lifecycle.project(&workspace, &state);
         Ok(WorkspaceSnapshot::with_runtime_projection(
             workspace,
@@ -4487,7 +4672,8 @@ impl FsWorkspaceLoader {
             session_ids,
             lifecycle.agent_resumes,
             session_lifecycles,
-        ))
+        )
+        .with_session_keep_alives(session_keep_alives))
     }
 }
 
@@ -10429,6 +10615,7 @@ mod tests {
             parent_session_id: None,
             organization_depth: 0,
             favorite: false,
+            keep_alive: false,
         };
         let frame = runtime.render(
             24,
@@ -10481,5 +10668,276 @@ mod tests {
             Some("pr-42-fix".to_owned())
         );
         assert_eq!(super::extract_created_session(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn session_command_wire_and_message_formatters_cover_keep_alive_sleep_and_cache() {
+        use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
+        use usagi_core::infrastructure::ipc::SessionAction;
+        use usagi_tui::usecase::overview::SessionCommand;
+
+        let pr = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#42").unwrap();
+        assert_eq!(
+            super::build_session_command_wire(SessionCommand::Create {
+                name: "demo".into(),
+                role_id: None,
+                base_ref: Some("refs/heads/main".into()),
+                github_source: Some(pr),
+            })
+            .unwrap(),
+            (
+                SessionAction::Create,
+                serde_json::json!({
+                    "role": null,
+                    "name": "demo",
+                    "base_ref": "refs/heads/main",
+                    "pr": "42",
+                })
+            )
+        );
+        assert_eq!(
+            super::build_session_command_wire(SessionCommand::Create {
+                name: String::new(),
+                role_id: None,
+                base_ref: None,
+                github_source: None,
+            })
+            .unwrap()
+            .1,
+            serde_json::json!({"role": null})
+        );
+        assert_eq!(
+            super::build_session_command_wire(SessionCommand::List)
+                .unwrap()
+                .0,
+            SessionAction::List
+        );
+        assert_eq!(
+            super::build_session_command_wire(SessionCommand::Overview)
+                .unwrap()
+                .0,
+            SessionAction::Overview
+        );
+        assert!(
+            super::build_session_command_wire(SessionCommand::Resume { name: "a".into() }).is_err()
+        );
+        assert_eq!(
+            super::build_session_command_wire(SessionCommand::Sleep { name: "a".into() }).unwrap(),
+            (SessionAction::Sleep, serde_json::json!({"name": "a"}))
+        );
+        assert_eq!(
+            super::build_session_command_wire(SessionCommand::SleepAll).unwrap(),
+            (SessionAction::Sleep, serde_json::json!({"all": true}))
+        );
+        assert_eq!(
+            super::build_session_command_wire(SessionCommand::KeepAlive {
+                name: "a".into(),
+                keep_alive: true,
+            })
+            .unwrap(),
+            (
+                SessionAction::KeepAlive,
+                serde_json::json!({"name": "a", "keep_alive": true})
+            )
+        );
+        assert_eq!(
+            super::build_session_command_wire(SessionCommand::Cache {
+                apply: true,
+                status: false,
+            })
+            .unwrap(),
+            (
+                SessionAction::Cache,
+                serde_json::json!({"apply": true, "status": false})
+            )
+        );
+        assert!(
+            super::build_session_command_wire(SessionCommand::SelectRemove { force: false })
+                .is_err()
+        );
+        assert!(super::build_session_command_wire(SessionCommand::Cleanup).is_err());
+        assert_eq!(
+            super::build_session_command_wire(SessionCommand::Remove {
+                name: "a".into(),
+                force: false,
+                force_delete_branch: false,
+                purge_orphan: false,
+            })
+            .unwrap()
+            .0,
+            SessionAction::Remove
+        );
+    }
+
+    #[test]
+    fn format_session_command_message_and_cache_notice_cover_all_states() {
+        use usagi_core::infrastructure::ipc::SessionAction;
+
+        assert_eq!(
+            super::format_session_command_message(
+                SessionAction::KeepAlive,
+                "op",
+                1,
+                &serde_json::json!({"keep_alive_session": "alpha", "keep_alive": true}),
+            ),
+            "Keep-alive enabled for alpha"
+        );
+        assert_eq!(
+            super::format_session_command_message(
+                SessionAction::KeepAlive,
+                "op",
+                1,
+                &serde_json::json!({"keep_alive": false}),
+            ),
+            "Keep-alive disabled for session"
+        );
+        assert_eq!(
+            super::format_session_command_message(
+                SessionAction::Sleep,
+                "op",
+                1,
+                &serde_json::json!({"slept": 0}),
+            ),
+            "No idle Agents to sleep"
+        );
+        assert_eq!(
+            super::format_session_command_message(
+                SessionAction::Sleep,
+                "op",
+                1,
+                &serde_json::json!({"slept": 2}),
+            ),
+            "Slept 2 idle Agent(s)"
+        );
+        assert_eq!(
+            super::format_session_command_message(
+                SessionAction::Sleep,
+                "op",
+                1,
+                &serde_json::json!({"all": true, "slept": 3, "skipped_sessions": 0}),
+            ),
+            "Slept 3 idle Agent(s)"
+        );
+        assert_eq!(
+            super::format_session_command_message(
+                SessionAction::Sleep,
+                "op",
+                1,
+                &serde_json::json!({"all": true, "slept": 1, "skipped_sessions": 2}),
+            ),
+            "Slept 1 idle Agent(s) (2 session(s) skipped)"
+        );
+        assert_eq!(
+            super::format_session_command_message(
+                SessionAction::Create,
+                "op-1",
+                7,
+                &serde_json::json!({}),
+            ),
+            "completed operation op-1 (revision 7)"
+        );
+        assert_eq!(
+            super::format_session_command_message(
+                SessionAction::Cache,
+                "op",
+                0,
+                &serde_json::json!({"state": "idle"}),
+            ),
+            "Session cache: idle"
+        );
+    }
+
+    #[test]
+    fn format_session_cache_notice_covers_all_job_states() {
+        assert_eq!(
+            super::format_session_cache_notice(
+                &serde_json::json!({"state": "queued", "apply": true})
+            ),
+            "Session cache (apply) queued; run `session cache --status`"
+        );
+        assert_eq!(
+            super::format_session_cache_notice(
+                &serde_json::json!({"state": "running", "apply": false})
+            ),
+            "Session cache (dry-run) running"
+        );
+        assert_eq!(
+            super::format_session_cache_notice(
+                &serde_json::json!({"state": "failed", "error": "bad\nline"})
+            ),
+            "Session cache failed: bad\u{fffd}line"
+        );
+        assert_eq!(
+            super::format_session_cache_notice(&serde_json::json!({"state": "failed"})),
+            "Session cache failed"
+        );
+        assert_eq!(
+            super::format_session_cache_notice(&serde_json::json!({
+                "state": "completed",
+                "apply": true,
+                "result": {"mode": "apply", "removed": 2, "removed_bytes": 4096, "deferred": 1}
+            })),
+            "Session cache applied: 2 removed (4096 bytes, 1 deferred)"
+        );
+        assert_eq!(
+            super::format_session_cache_notice(&serde_json::json!({
+                "state": "completed",
+                "result": {"mode": "dry_run", "enabled": false}
+            })),
+            "Session cache dry-run: disabled (configure paths in Workspace Config)"
+        );
+        assert_eq!(
+            super::format_session_cache_notice(&serde_json::json!({
+                "state": "completed",
+                "result": {"mode": "dry_run", "enabled": true, "candidates": [{}, {}], "total_bytes": 512}
+            })),
+            "Session cache dry-run: 2 candidate(s), 512 bytes"
+        );
+        assert_eq!(
+            super::format_session_cache_notice(&serde_json::json!({
+                "state": "completed",
+                "result": {"mode": "unknown"}
+            })),
+            "Session cache (dry-run) completed"
+        );
+        assert_eq!(
+            super::format_session_cache_notice(&serde_json::json!({"state": "completed"})),
+            "Session cache (dry-run) completed"
+        );
+        assert_eq!(
+            super::format_session_cache_notice(&serde_json::json!({})),
+            "Session cache command completed"
+        );
+    }
+
+    #[test]
+    fn persistent_settings_port_reads_and_saves_cache_cleanup() {
+        use usagi_core::domain::session_cache::SessionCachePolicy;
+        use usagi_core::usecase::settings::SettingsPort as _;
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut port = super::PersistentSettingsPort {
+            storage: super::Storage::new(data_dir.path()),
+            workspace: None,
+        };
+        assert!(port.read_workspace_cache_cleanup().is_err());
+        assert!(
+            port.save_workspace_cache_cleanup(&SessionCachePolicy::default())
+                .is_err()
+        );
+
+        port.select_workspace(workspace.path()).unwrap();
+        assert_eq!(
+            port.read_workspace_cache_cleanup().unwrap(),
+            SessionCachePolicy::default()
+        );
+        let policy = SessionCachePolicy {
+            paths: vec!["target".into()],
+            max_age_hours: Some(24),
+            max_bytes: Some(1024),
+        };
+        port.save_workspace_cache_cleanup(&policy).unwrap();
+        assert_eq!(port.read_workspace_cache_cleanup().unwrap(), policy);
     }
 }

@@ -1063,6 +1063,7 @@ fn closeup_environment_editor_is_composited_over_home() {
         parent_session_id: None,
         organization_depth: 0,
         favorite: false,
+        keep_alive: false,
     }];
     let frame = render_controller_frame(
         20,
@@ -1229,6 +1230,7 @@ fn refresh_requests_coalesce_onto_one_published_snapshot() {
             agent_resumes: None,
             session_lifecycles: None,
             session_roles: None,
+            session_keep_alives: None,
             revision: Some(7),
             notes_updated_at: None,
             created_session: None,
@@ -1282,6 +1284,7 @@ fn refresh_requests_coalesce_onto_one_published_snapshot() {
             agent_resumes: None,
             session_lifecycles: None,
             session_roles: None,
+            session_keep_alives: None,
             revision: Some(8),
             notes_updated_at: None,
             created_session: None,
@@ -1319,6 +1322,7 @@ fn a_failed_or_stale_lane_observation_never_rewrites_the_adopted_snapshot() {
                 agent_resumes: None,
                 session_lifecycles: None,
                 session_roles: None,
+                session_keep_alives: None,
                 revision: Some(3),
                 notes_updated_at: None,
                 created_session: None,

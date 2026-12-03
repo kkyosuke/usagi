@@ -5007,6 +5007,7 @@ mod tests {
             parent_session_id: None,
             organization_depth: 0,
             favorite: false,
+            keep_alive: false,
         };
         let frame = runtime.render(
             20,

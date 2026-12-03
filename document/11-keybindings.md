@@ -176,6 +176,8 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Switch | `Ctrl-A` / `Home` | new session form |
 | Switch | `n` | 選択中 session の memo 編集 |
 | Switch | `r` | 選択中 session の表示名を編集 |
+| Switch | `k` | 選択中 session の keep-alive 保護（自動 sleep / 自動 close 除外）を切り替え |
+| Switch | `s` | 選択中 session の idle Agent を sleep |
 | Rename session | 文字 / paste / `Backspace` | 表示名を編集 |
 | Rename session | `Enter` / `Esc` | 保存 / 取消 |
 | Switch | `:` | Overview palette |

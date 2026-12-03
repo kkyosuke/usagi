@@ -332,6 +332,7 @@ pub(super) fn apply_session_projection(
     agent_resumes: Option<BTreeMap<SessionId, ProviderResumeProjection>>,
     session_lifecycles: Option<BTreeMap<SessionId, SessionLifecycleProjection>>,
     session_roles: Option<BTreeMap<SessionId, SessionRoleProjection>>,
+    session_keep_alives: Option<std::collections::BTreeSet<SessionId>>,
 ) {
     let Some(sessions) = sessions else {
         return;
@@ -369,6 +370,8 @@ pub(super) fn apply_session_projection(
     ui.workspace.set_session_lifecycles(lifecycles);
     ui.workspace
         .set_session_roles(session_roles.unwrap_or_default());
+    ui.workspace
+        .set_session_keep_alives(session_keep_alives.unwrap_or_default());
     if let Some(agent_resumes) = agent_resumes {
         ui.agent_resumes = agent_resumes;
     }
@@ -413,6 +416,9 @@ pub(super) fn drain_session_completions(
             }
             SessionBackendCompletion::Remove { .. }
             | SessionBackendCompletion::Sleep { .. }
+            | SessionBackendCompletion::SleepAll { .. }
+            | SessionBackendCompletion::KeepAlive { .. }
+            | SessionBackendCompletion::Cache { .. }
             | SessionBackendCompletion::Rename { .. } => {}
         }
         // This composition owns the command's skeleton but not its reducer sink:
@@ -578,6 +584,7 @@ pub(super) fn adopt_session_snapshot(
             result.agent_resumes,
             result.session_lifecycles,
             result.session_roles,
+            result.session_keep_alives,
         );
         // An external Agent can start after its session was first observed
         // without changing the lifecycle revision. Use accepted snapshots as
@@ -708,10 +715,22 @@ pub(super) fn emit_session_command_result(
                 before,
                 completions,
             },
-        ) => {
-            completions.emit(AppEvent::Backend(BackendEvent::Sessions(
-                result.session_ids.clone().unwrap_or_else(|| before.clone()),
-            )));
+        ) => emit_sessions_completion(completions, result, before, false),
+        (
+            Ok(result),
+            SessionBackendCompletion::SleepAll {
+                before,
+                completions,
+            }
+            | SessionBackendCompletion::KeepAlive {
+                before,
+                completions,
+            },
+        ) => emit_sessions_completion(completions, result, before, true),
+        (Ok(result), SessionBackendCompletion::Cache { completions }) => {
+            completions.emit(AppEvent::Backend(BackendEvent::Notice(Notice::new(
+                result.message.clone(),
+            ))));
         }
         (
             Err(message),
@@ -729,12 +748,34 @@ pub(super) fn emit_session_command_result(
         (
             Err(message),
             SessionBackendCompletion::Remove { completions, .. }
-            | SessionBackendCompletion::Sleep { completions, .. },
+            | SessionBackendCompletion::Sleep { completions, .. }
+            | SessionBackendCompletion::SleepAll { completions, .. }
+            | SessionBackendCompletion::KeepAlive { completions, .. }
+            | SessionBackendCompletion::Cache { completions },
         ) => {
             completions.emit(AppEvent::Backend(BackendEvent::Notice(Notice::new(
                 safe_session_error(message),
             ))));
         }
+    }
+}
+
+fn emit_sessions_completion(
+    completions: &Completions,
+    result: &SessionCommandResult,
+    before: &[SessionId],
+    emit_notice: bool,
+) {
+    completions.emit(AppEvent::Backend(BackendEvent::Sessions(
+        result
+            .session_ids
+            .clone()
+            .unwrap_or_else(|| before.to_vec()),
+    )));
+    if emit_notice && !result.message.is_empty() {
+        completions.emit(AppEvent::Backend(BackendEvent::Notice(Notice::new(
+            result.message.clone(),
+        ))));
     }
 }
 
@@ -874,6 +915,13 @@ pub(super) fn sync_runtime_sessions(
         effects.extend(
             runtime.apply_event(AppEvent::Backend(BackendEvent::SessionRoles(
                 ui.workspace.session_roles().clone(),
+            ))),
+        );
+    }
+    if runtime.state().keep_alive_sessions() != ui.workspace.session_keep_alives() {
+        effects.extend(
+            runtime.apply_event(AppEvent::Backend(BackendEvent::SessionKeepAlives(
+                ui.workspace.session_keep_alives().clone(),
             ))),
         );
     }

@@ -1308,7 +1308,7 @@ command の subcommand picker を開き、`←` は閉じる。Closeup の候補
 Global Config で保存した Modal mode は、次に開く Overview / Closeup から新しい選択方式が反映される。Terminal PTYs は次の daemon 起動から反映される。Memory の
 MCP公開設定は [MCP server の設定反映](07-mcp.md#tool-面) に従い、MCP再接続後に反映される。
 
-`session create <name>`、`session list`、`session overview`、`session resume <name>`、`session sleep <name>`、`session remove <name> [--force]` は
+`session create <name>`、`session list`、`session overview`、`session resume <name>`、`session sleep <name> | --all`、`session keep-alive <name> [--off]`、`session cache [--apply | --status]`、`session remove <name> [--force]` は
 Overview の実行 port を通じて daemon IPC request になる。この実行 port は起動経路に依存せず、
 Welcome→Open・Welcome の再開・direct な Workspace entry のいずれで開いた workspace でも同じ
 daemon-authoritative な port を通る。screen graph は workspace 起動ごとに port を新しく生成し、
@@ -1339,9 +1339,14 @@ Agent / terminal があれば daemon 側で拒否される。live PTY を破棄�
 live Agent の枠は対象 tab で `Ctrl-D` により Agent を終了して解放する。Esc は操作中を含め modal だけを閉じ、
 既に受理された lifecycle command は取り消さない。
 
-`session sleep <name>` は、対象 session の idle Agent process と PTY を止めて concurrency slot を解放する。
+`session sleep <name>`（および Switch の `s`）は、対象 session の idle Agent process と PTY を止めて concurrency slot を解放する。
 実行できるのは daemon が `ready` または `ended` と観測し、exact provider resume metadata を保持する Agent だけである。
 running / waiting の Agent や再開情報を持たない Agent が 1 件でもあれば、process を止めず request 全体を拒否する。
+`session sleep --all` は workspace 内の available session のうち keep-alive 保護中を除く全対象から、eligible な idle Agent をまとめて sleep する。
+`session keep-alive <name> [--off]`（および Switch の `k`）は、対象 session の keep-alive 保護を切り替える。保護中の session は
+sidebar 行に `∞` マーカーで表示され、[idle Agent の自動 sleep](05-daemon.md#idle-agent-の自動-sleep)、
+[idle Terminal の自動 close](05-daemon.md#idle-terminal-の自動-close)、および `session sleep --all` の対象外になる。
+`session cache [--apply | --status]` は [session 成果物の自動回収](05-daemon.md#session-成果物の自動回収) と同じ daemon job を TUI から計測・回収・状態確認し、結果を notice として表示する。
 sleep は session、worktree、provider conversation を削除せず、phase を `sleeping` として表示する。
 daemon が長時間 idle な Agent を自動で sleep へ移した場合も同じ表示と再開導線になる
 （[idle Agent の自動 sleep](05-daemon.md#idle-agent-の自動-sleep)）。
@@ -1429,6 +1434,16 @@ Workspace Config の `Session setup  [ N commands ]` を選んで Enter を押�
 UI で損失なく表現できない場合は editor を開かず、`.usagi/config.toml` での直接編集を案内する。
 読み込み・検証・保存に失敗した場合は source を上書きせず、安全な error と入力 draft を保持して再試行できる。
 実行時の順序、lifecycle、失敗時の扱いは [daemon の setup command](05-daemon.md#session-作成後の-setup-command) を正本とする。
+
+### cache cleanup editor
+
+Workspace Config の `Cache cleanup  [ off | N paths ]` を選んで Enter を押すと、`.usagi/config.toml` の
+`[session.cache_cleanup]`（`paths`、`max_age_hours`、`max_bytes`）を複数行 textarea で編集できる。
+`paths = target, node_modules` のように `key = value` 形式で記述し、空の状態で保存すると自動回収を無効化する。
+`Tab` で textarea と Save action の focus を切り替え、Save で Enter を押すと domain の安全規則（相対パス限定、
+`.git` / `.usagi` 禁止、重複パス禁止、`paths` 非空時は `max_age_hours` または `max_bytes` 必須）を検証してから
+workspace config の cross-process lock と atomic write で `[session.cache_cleanup]` だけを保存し、他の設定やコメントを保持する。
+Esc は未保存の draft を破棄する。回収条件と daemon の動作は [session 成果物の自動回収](05-daemon.md#session-成果物の自動回収) を正本とする。
 
 ## session garden
 

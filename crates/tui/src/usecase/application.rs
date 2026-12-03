@@ -85,6 +85,8 @@ pub struct WorkspaceSnapshot {
     /// Per-session lifecycle projection keyed by stable daemon session identity,
     /// so the initial Home sidebar shows `Failed` rows and gates their actions.
     pub session_lifecycles: BTreeMap<SessionId, SessionLifecycleProjection>,
+    /// Sessions pinned against automatic idle sleep / terminal idle close.
+    pub session_keep_alives: BTreeSet<SessionId>,
 }
 
 impl WorkspaceSnapshot {
@@ -113,6 +115,7 @@ impl WorkspaceSnapshot {
             session_ids,
             agent_resumes: BTreeMap::new(),
             session_lifecycles: BTreeMap::new(),
+            session_keep_alives: BTreeSet::new(),
         }
     }
 
@@ -143,7 +146,15 @@ impl WorkspaceSnapshot {
             session_ids,
             agent_resumes,
             session_lifecycles,
+            session_keep_alives: BTreeSet::new(),
         }
+    }
+
+    /// Attach the initial keep-alive session set observed in the daemon snapshot.
+    #[must_use]
+    pub fn with_session_keep_alives(mut self, session_keep_alives: BTreeSet<SessionId>) -> Self {
+        self.session_keep_alives = session_keep_alives;
+        self
     }
 }
 

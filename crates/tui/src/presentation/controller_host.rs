@@ -15,9 +15,10 @@ use crate::usecase::application::controller::{
     AppEvent, BackendEvent, Notice, OperationResult, Target,
 };
 use crate::usecase::application::daemon_backend::{
-    AgentPort as BackendAgentPort, Completions, CreateSessionRequest, LaunchAgentRequest,
-    OpenTerminalRequest, RemoveSessionRequest, RenameSessionRequest, ReopenAgentRequest,
-    ResumeAgentRequest, SessionLifecyclePort as BackendSessionLifecyclePort, SleepSessionRequest,
+    AgentPort as BackendAgentPort, Completions, CreateSessionRequest, KeepAliveSessionRequest,
+    LaunchAgentRequest, OpenTerminalRequest, RemoveSessionRequest, RenameSessionRequest,
+    ReopenAgentRequest, ResumeAgentRequest, SessionCacheRequest,
+    SessionLifecyclePort as BackendSessionLifecyclePort, SleepSessionRequest,
 };
 
 /// Actions whose stateful host remains in the terminal loop while
@@ -27,6 +28,9 @@ pub enum ControllerHostAction {
     Refresh(WorkspaceId, Completions),
     Remove(RemoveSessionRequest, Completions),
     Sleep(SleepSessionRequest, Completions),
+    SleepAll(WorkspaceId, Completions),
+    KeepAlive(KeepAliveSessionRequest, Completions),
+    Cache(SessionCacheRequest, Completions),
     Rename(RenameSessionRequest, Completions),
     LaunchAgent(LaunchAgentRequest),
     ResumeAgent(ResumeAgentRequest),
@@ -104,6 +108,39 @@ impl BackendSessionLifecyclePort for ControllerHost {
         if let Err(mpsc::SendError(ControllerHostAction::Sleep(_, completions))) = self
             .0
             .send(ControllerHostAction::Sleep(request, completions))
+        {
+            completions.emit(AppEvent::Backend(BackendEvent::Notice(Notice::new(
+                "session command host is unavailable",
+            ))));
+        }
+    }
+
+    fn sleep_all(&mut self, workspace: WorkspaceId, completions: Completions) {
+        if let Err(mpsc::SendError(ControllerHostAction::SleepAll(_, completions))) = self
+            .0
+            .send(ControllerHostAction::SleepAll(workspace, completions))
+        {
+            completions.emit(AppEvent::Backend(BackendEvent::Notice(Notice::new(
+                "session command host is unavailable",
+            ))));
+        }
+    }
+
+    fn set_keep_alive(&mut self, request: KeepAliveSessionRequest, completions: Completions) {
+        if let Err(mpsc::SendError(ControllerHostAction::KeepAlive(_, completions))) = self
+            .0
+            .send(ControllerHostAction::KeepAlive(request, completions))
+        {
+            completions.emit(AppEvent::Backend(BackendEvent::Notice(Notice::new(
+                "session command host is unavailable",
+            ))));
+        }
+    }
+
+    fn session_cache(&mut self, request: SessionCacheRequest, completions: Completions) {
+        if let Err(mpsc::SendError(ControllerHostAction::Cache(_, completions))) = self
+            .0
+            .send(ControllerHostAction::Cache(request, completions))
         {
             completions.emit(AppEvent::Backend(BackendEvent::Notice(Notice::new(
                 "session command host is unavailable",

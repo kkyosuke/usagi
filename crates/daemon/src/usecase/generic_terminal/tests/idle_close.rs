@@ -769,3 +769,34 @@ fn a_record_that_left_its_closed_state_is_not_forgotten_by_the_retry() {
         Some(TerminalRuntimeState::Reclaimed)
     );
 }
+
+#[test]
+fn close_idle_terminals_excluding_skips_kept_alive_session() {
+    let mut fixture = Fixture::new();
+    let kept_terminal = fixture.launch();
+    let kept_session = kept_terminal.session_id.unwrap();
+    let mut other_req = request();
+    other_req.scope.session_id = Some(SessionId::new());
+    let other_terminal = fixture.launch_in(&other_req);
+    let excluded = BTreeSet::from([kept_session]);
+
+    // Step through an entire day of idle passes with kept_session excluded.
+    let mut closed = Vec::new();
+    for _ in 0..=DAY_STEPS {
+        fixture.advance_minutes(STEP_MINUTES);
+        let report = fixture.coordinator.close_idle_terminals_excluding(
+            Some(DAY),
+            &excluded,
+            &mut fixture.store,
+            &mut fixture.pty,
+        );
+        closed.extend(report.closed);
+    }
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].terminal, other_terminal);
+    assert_eq!(
+        fixture.state(&kept_terminal),
+        Some(TerminalRuntimeState::Running)
+    );
+    assert_eq!(fixture.state(&other_terminal), None);
+}

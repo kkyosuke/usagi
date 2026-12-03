@@ -1520,6 +1520,7 @@ fn overview_config_saves_the_current_workspace_and_returns_to_home() {
         Key::Down,
         Key::Down,
         Key::Down,
+        Key::Down,
         Key::Right,
         Key::Down,
         Key::Enter,
@@ -1701,6 +1702,79 @@ fn production_config_and_source_writes_use_the_responsive_worker_path() {
     assert!(painted.contains("Saving settings…"));
     assert!(painted.contains("Saving environment…"));
     assert!(painted.contains("Saving session setup…"));
+}
+
+#[test]
+fn cache_cleanup_editor_steps_and_responsive_save_cover_sync_and_background() {
+    let mut term = FakeTerminal::with_keys(&[]);
+    let mut settings = RecordingSettingsPort {
+        background: true,
+        ..RecordingSettingsPort::default()
+    };
+    let mut form =
+        Config::load_workspace_with_available_models(&mut settings, AvailableAgentModels::all());
+    for _ in 0..4 {
+        let _ = step_config(&mut form, Key::Down, &mut settings);
+    }
+    let _ = step_config(&mut form, Key::Enter, &mut settings);
+    assert!(form.is_editing_cache_cleanup());
+    assert_eq!(
+        crate::presentation::config_help_context(&form),
+        crate::presentation::views::key_help::Context::CacheCleanupEditor
+    );
+
+    // Invalid draft returns false from save_config_source_responsive without writing.
+    let _ = step_config(&mut form, Key::Paste("bad_line".to_owned()), &mut settings);
+    assert!(!save_config_source_responsive(
+        &mut term,
+        &mut form,
+        &mut settings,
+    ));
+    let _ = step_config(&mut form, Key::Escape, &mut settings);
+    assert!(!form.is_editing_cache_cleanup());
+
+    // Valid draft with background_operations() = true returns SaveSource and paints loading frame.
+    let _ = step_config(&mut form, Key::Enter, &mut settings);
+    let _ = step_config(
+        &mut form,
+        Key::Paste("paths = target\nmax_age_hours = 24".to_owned()),
+        &mut settings,
+    );
+    let _ = step_config(&mut form, Key::Tab, &mut settings);
+    assert!(matches!(
+        step_config(&mut form, Key::Enter, &mut settings),
+        ConfigStep::SaveSource
+    ));
+    assert!(save_config_source_responsive(
+        &mut term,
+        &mut form,
+        &mut settings,
+    ));
+    assert_eq!(settings.cache_cleanup_saves, 1);
+    assert_eq!(
+        settings.cache_cleanup.paths,
+        vec![std::path::PathBuf::from("target")]
+    );
+    let painted = term.frames.iter().flatten().cloned().collect::<String>();
+    assert!(painted.contains("Saving cache cleanup…"));
+
+    // Synchronous path (background = false) saves immediately in step_config and responsive helper.
+    settings.background = false;
+    let _ = step_config(&mut form, Key::Enter, &mut settings);
+    let _ = step_config(&mut form, Key::Tab, &mut settings);
+    assert!(matches!(
+        step_config(&mut form, Key::Enter, &mut settings),
+        ConfigStep::Stay
+    ));
+    assert_eq!(settings.cache_cleanup_saves, 2);
+
+    let _ = step_config(&mut form, Key::Enter, &mut settings);
+    assert!(save_config_source_responsive(
+        &mut term,
+        &mut form,
+        &mut settings,
+    ));
+    assert_eq!(settings.cache_cleanup_saves, 3);
 }
 
 #[test]

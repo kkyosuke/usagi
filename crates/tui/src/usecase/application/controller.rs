@@ -1262,6 +1262,8 @@ pub struct AppState {
     session_names: Vec<String>,
     favorite_sessions: std::collections::BTreeSet<SessionId>,
     session_favorites_revision: u64,
+    keep_alive_sessions: std::collections::BTreeSet<SessionId>,
+    session_keep_alives_revision: u64,
     /// Per-session lifecycle by stable identity, used to gate actions by
     /// capability (attach only when `can_use`). A session absent here is treated
     /// as `Available`, so pre-lifecycle callers keep their behaviour.
@@ -1409,6 +1411,24 @@ impl AppState {
         self.favorite_sessions.contains(&session)
     }
 
+    /// Whether this exact session is pinned against automatic idle sleep / close.
+    #[must_use]
+    pub fn is_keep_alive(&self, session: SessionId) -> bool {
+        self.keep_alive_sessions.contains(&session)
+    }
+
+    /// Daemon-authoritative set of keep-alive pinned sessions.
+    #[must_use]
+    pub fn keep_alive_sessions(&self) -> &std::collections::BTreeSet<SessionId> {
+        &self.keep_alive_sessions
+    }
+
+    /// Local generation for change-driven sidebar keep-alive rendering.
+    #[must_use]
+    pub const fn session_keep_alives_revision(&self) -> u64 {
+        self.session_keep_alives_revision
+    }
+
     /// The first managed session is selected/active when present. An empty Home
     /// starts neutral instead of implicitly selecting the new-session action.
     #[must_use]
@@ -1461,6 +1481,8 @@ impl AppState {
             session_names: Vec::new(),
             favorite_sessions: std::collections::BTreeSet::new(),
             session_favorites_revision: 0,
+            keep_alive_sessions: std::collections::BTreeSet::new(),
+            session_keep_alives_revision: 0,
             session_lifecycles: BTreeMap::new(),
             session_roles: BTreeMap::new(),
             prs: BTreeMap::new(),
@@ -2447,6 +2469,8 @@ impl From<RuntimeEvent<BackendEvent>> for AppEvent {
 pub enum BackendEvent {
     /// Persisted workspace-local session favorites.
     SessionFavorites(std::collections::BTreeSet<SessionId>),
+    /// Daemon-authoritative sessions pinned against automatic idle sleep / close.
+    SessionKeepAlives(std::collections::BTreeSet<SessionId>),
     /// stable identity で表した session snapshot。
     Sessions(Vec<SessionId>),
     /// 表示中 session の name。新規作成の同名 validation にだけ使う advisory copy で、
@@ -2789,6 +2813,22 @@ pub enum Effect {
     SleepSession {
         workspace: WorkspaceId,
         session: SessionId,
+    },
+    /// Stop quiescent resumable Agents across every non-keep-alive available session.
+    SleepAllSessions {
+        workspace: WorkspaceId,
+    },
+    /// Pin or unpin one available session against automatic idle sleep / close.
+    SetSessionKeepAlive {
+        workspace: WorkspaceId,
+        session: SessionId,
+        keep_alive: bool,
+    },
+    /// Run a workspace session-cache dry-run, apply, or status check.
+    RunSessionCache {
+        workspace: WorkspaceId,
+        apply: bool,
+        status: bool,
     },
     /// Clear one local continuation-scoped dismissal. This effect never asks
     /// the daemon to spawn or provider-resume a runtime.
@@ -3232,6 +3272,9 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
     match event {
         BackendEvent::DecisionsUnavailable { workspace } => decision::unavailable(state, workspace),
         BackendEvent::SessionFavorites(favorites) => update_session_favorites(state, favorites),
+        BackendEvent::SessionKeepAlives(keep_alives) => {
+            update_session_keep_alives(state, keep_alives)
+        }
         BackendEvent::Decisions {
             workspace,
             decisions,
@@ -3383,6 +3426,21 @@ fn update_session_favorites(state: &mut AppState, favorites: BTreeSet<SessionId>
     Vec::new()
 }
 
+fn update_session_keep_alives(
+    state: &mut AppState,
+    keep_alives: BTreeSet<SessionId>,
+) -> Vec<Effect> {
+    let filtered: BTreeSet<SessionId> = keep_alives
+        .into_iter()
+        .filter(|id| state.sessions.contains(id))
+        .collect();
+    if state.keep_alive_sessions != filtered {
+        state.keep_alive_sessions = filtered;
+        state.session_keep_alives_revision = state.session_keep_alives_revision.saturating_add(1);
+    }
+    Vec::new()
+}
+
 fn update_backend_notice(state: &mut AppState, notice: Notice) -> Vec<Effect> {
     if let Some(queue) = state.cleanup_queue.as_mut()
         && let Some(failed) = queue.in_flight.take()
@@ -3454,6 +3512,13 @@ fn update_session_snapshot(state: &mut AppState, mut sessions: Vec<SessionId>) -
     // one after it, even when the same stable ID remains visible.
     state.pending_session_click = None;
     let previous_sessions = std::mem::replace(&mut state.sessions, sessions);
+    let before_keep_alive_len = state.keep_alive_sessions.len();
+    state
+        .keep_alive_sessions
+        .retain(|id| state.sessions.contains(id));
+    if state.keep_alive_sessions.len() != before_keep_alive_len {
+        state.session_keep_alives_revision = state.session_keep_alives_revision.saturating_add(1);
+    }
     if state
         .saved_notes
         .as_ref()
@@ -4821,6 +4886,52 @@ fn update_management_key(state: &mut AppState, key: AppKey) -> Vec<Effect> {
                 _ => Vec::new(),
             }
         }
+        AppKey::Char('k')
+            if state.overlay.is_none() && matches!(state.route, Route::Home(HomeMode::Switch)) =>
+        {
+            match state.selected {
+                Selection::Target(Target::Session(session))
+                    if state.sessions.contains(&session) =>
+                {
+                    if !state.session_can_use(session) {
+                        state.notice = Some(Notice::new("session is not available"));
+                        return Vec::new();
+                    }
+                    let keep_alive = !state.is_keep_alive(session);
+                    state.notice = Some(Notice::new(if keep_alive {
+                        "Enabling session keep-alive"
+                    } else {
+                        "Disabling session keep-alive"
+                    }));
+                    vec![Effect::SetSessionKeepAlive {
+                        workspace: state.workspace,
+                        session,
+                        keep_alive,
+                    }]
+                }
+                _ => Vec::new(),
+            }
+        }
+        AppKey::Char('s')
+            if state.overlay.is_none() && matches!(state.route, Route::Home(HomeMode::Switch)) =>
+        {
+            match state.selected {
+                Selection::Target(Target::Session(session))
+                    if state.sessions.contains(&session) =>
+                {
+                    if !state.session_can_use(session) {
+                        state.notice = Some(Notice::new("session is not available"));
+                        return Vec::new();
+                    }
+                    state.notice = Some(Notice::new("Putting idle Agent to sleep"));
+                    vec![Effect::SleepSession {
+                        workspace: state.workspace,
+                        session,
+                    }]
+                }
+                _ => Vec::new(),
+            }
+        }
         AppKey::Char('P')
             if state.route == Route::Home(HomeMode::Switch) && state.overlay.is_none() =>
         {
@@ -5542,15 +5653,9 @@ fn submit_overview_session(state: &mut AppState, arguments: &str) -> Vec<Effect>
         }
         overview::SessionCommand::Resume { name } => {
             state.overlay = None;
-            let Some(index) = state
-                .session_names
-                .iter()
-                .position(|candidate| candidate == &name)
-            else {
-                state.notice = Some(Notice::new("session was not found"));
+            let Some(session) = find_session_by_name(state, &name) else {
                 return Vec::new();
             };
-            let session = state.sessions[index];
             state.notice = Some(Notice::new("Resuming provider conversation"));
             vec![Effect::ResumeAgent {
                 workspace: state.workspace,
@@ -5560,20 +5665,27 @@ fn submit_overview_session(state: &mut AppState, arguments: &str) -> Vec<Effect>
         }
         overview::SessionCommand::Sleep { name } => {
             state.overlay = None;
-            let Some(index) = state
-                .session_names
-                .iter()
-                .position(|candidate| candidate == &name)
-            else {
-                state.notice = Some(Notice::new("session was not found"));
+            let Some(session) = find_session_by_name(state, &name) else {
                 return Vec::new();
             };
-            let session = state.sessions[index];
             state.notice = Some(Notice::new("Putting idle Agent to sleep"));
             vec![Effect::SleepSession {
                 workspace: state.workspace,
                 session,
             }]
+        }
+        overview::SessionCommand::SleepAll => {
+            state.overlay = None;
+            state.notice = Some(Notice::new("Putting idle Agents to sleep"));
+            vec![Effect::SleepAllSessions {
+                workspace: state.workspace,
+            }]
+        }
+        overview::SessionCommand::KeepAlive { name, keep_alive } => {
+            submit_overview_session_keep_alive(state, &name, keep_alive)
+        }
+        overview::SessionCommand::Cache { apply, status } => {
+            submit_overview_session_cache(state, apply, status)
         }
         overview::SessionCommand::SelectRemove { force } => open_remove_selector(state, force),
         overview::SessionCommand::Remove {
@@ -5583,6 +5695,59 @@ fn submit_overview_session(state: &mut AppState, arguments: &str) -> Vec<Effect>
             purge_orphan,
         } => remove_named_session(state, &name, force, force_delete_branch, purge_orphan),
     }
+}
+
+fn find_session_by_name(state: &mut AppState, name: &str) -> Option<SessionId> {
+    let Some(index) = state
+        .session_names
+        .iter()
+        .position(|candidate| candidate == name)
+    else {
+        state.notice = Some(Notice::new("session was not found"));
+        return None;
+    };
+    Some(state.sessions[index])
+}
+
+fn submit_overview_session_keep_alive(
+    state: &mut AppState,
+    name: &str,
+    keep_alive: bool,
+) -> Vec<Effect> {
+    state.overlay = None;
+    let Some(session) = find_session_by_name(state, name) else {
+        return Vec::new();
+    };
+    if !state.session_can_use(session) {
+        state.notice = Some(Notice::new("session is not available"));
+        return Vec::new();
+    }
+    state.notice = Some(Notice::new(if keep_alive {
+        "Enabling session keep-alive"
+    } else {
+        "Disabling session keep-alive"
+    }));
+    vec![Effect::SetSessionKeepAlive {
+        workspace: state.workspace,
+        session,
+        keep_alive,
+    }]
+}
+
+fn submit_overview_session_cache(state: &mut AppState, apply: bool, status: bool) -> Vec<Effect> {
+    state.overlay = None;
+    state.notice = Some(Notice::new(if apply {
+        "Running session cache cleanup"
+    } else if status {
+        "Checking session cache cleanup status"
+    } else {
+        "Previewing session cache cleanup"
+    }));
+    vec![Effect::RunSessionCache {
+        workspace: state.workspace,
+        apply,
+        status,
+    }]
 }
 
 fn open_remove_selector(state: &mut AppState, force: bool) -> Vec<Effect> {

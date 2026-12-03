@@ -101,6 +101,8 @@ pub fn render_home_snapshot(
     frame
 }
 
+type SessionMaterialKey = (u64, Option<SessionId>, u64, u64, u64, u64, u64);
+
 /// Cheap dependency vector for the owned Home projection. Equality is the
 /// admission gate to projection construction; each revision is advanced by its
 /// authoritative controller/daemon source, never by this cache.
@@ -109,7 +111,7 @@ pub(super) struct FrameMaterialKey {
     pub(super) height: usize,
     pub(super) width: usize,
     pub(super) controller: (u64, u64),
-    pub(super) sessions: (u64, Option<SessionId>, u64, u64, u64, u64),
+    pub(super) sessions: SessionMaterialKey,
     pub(super) shell: u64,
     pub(super) metrics: u64,
     pub(super) terminal: (u64, u64, u64, u64),
@@ -551,6 +553,50 @@ pub(super) fn drain_controller_host_actions(
                     ))));
                 }
             }
+            ControllerHostAction::SleepAll(_, completions) => {
+                let before = ui.workspace.session_ids().to_vec();
+                begin_session_command(
+                    ui,
+                    lane,
+                    SessionCommand::SleepAll,
+                    SessionBackendCompletion::SleepAll {
+                        before,
+                        completions,
+                    },
+                );
+            }
+            ControllerHostAction::KeepAlive(request, completions) => {
+                if let Some(name) = session_name_for(ui, request.session) {
+                    let before = ui.workspace.session_ids().to_vec();
+                    begin_session_command(
+                        ui,
+                        lane,
+                        SessionCommand::KeepAlive {
+                            name,
+                            keep_alive: request.keep_alive,
+                        },
+                        SessionBackendCompletion::KeepAlive {
+                            before,
+                            completions,
+                        },
+                    );
+                } else {
+                    completions.emit(AppEvent::Backend(BackendEvent::Notice(Notice::new(
+                        "selected session is no longer available",
+                    ))));
+                }
+            }
+            ControllerHostAction::Cache(request, completions) => {
+                begin_session_command(
+                    ui,
+                    lane,
+                    SessionCommand::Cache {
+                        apply: request.apply,
+                        status: request.status,
+                    },
+                    SessionBackendCompletion::Cache { completions },
+                );
+            }
             ControllerHostAction::LaunchAgent(request) => {
                 let target = request
                     .session
@@ -770,6 +816,7 @@ pub(super) fn drive_workspace_controller(
     let root_cwd = snapshot.workspace.path.clone();
     let agent_resumes = snapshot.agent_resumes.clone();
     let session_lifecycles = snapshot.session_lifecycles.clone();
+    let session_keep_alives = snapshot.session_keep_alives.clone();
     let garden_reduced_motion = backend_factory.garden_reduced_motion();
     let (host, host_rx) = ControllerHost::channel();
     let composition = backend_factory.create(&snapshot, host);
@@ -807,6 +854,7 @@ pub(super) fn drive_workspace_controller(
     let mut workspace =
         WorkspaceView::with_runtime_ids(snapshot.workspace, snapshot.state, session_ids.clone());
     workspace.set_session_lifecycles(session_lifecycles);
+    workspace.set_session_keep_alives(session_keep_alives);
     let mut ui = WorkspaceIoRuntime::new(workspace, composition.session_commands, lane.sender())
         .with_agent_resumes(agent_resumes)
         .with_agent_context(
@@ -903,7 +951,7 @@ pub(super) fn drive_workspace_controller(
     let mut drawn_material: Option<HomeFrameMaterial> = None;
     // Owned daemon row/path material is rebuilt only when its authoritative
     // inputs change. The cache never feeds commands back into the controller.
-    let mut session_material_key: Option<(u64, Option<SessionId>, u64, u64, u64, u64)> = None;
+    let mut session_material_key: Option<SessionMaterialKey> = None;
     let mut sessions: Arc<[ProjectedSession]> = Arc::from([]);
     let mut metrics_sessions = Vec::new();
     let mut terminal_material_key: Option<(Option<TerminalRef>, u64, u64, Geometry)> = None;
@@ -1417,6 +1465,7 @@ pub(super) fn drive_workspace_controller(
             runtime.state().session_order_revision(),
             runtime.state().note_revision(),
             runtime.state().session_favorites_revision(),
+            runtime.state().session_keep_alives_revision(),
         );
         let sessions_changed = session_material_key != Some(next_session_key);
         if sessions_changed {

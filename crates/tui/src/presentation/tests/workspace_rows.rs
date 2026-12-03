@@ -70,10 +70,11 @@ fn workspace_shell_harness_covers_port_absence_projection_and_async_launch_compl
     );
 
     let records = ui.workspace.sessions().to_vec();
-    crate::presentation::apply_session_projection(&mut ui, None, None, None, None, None);
+    crate::presentation::apply_session_projection(&mut ui, None, None, None, None, None, None);
     crate::presentation::apply_session_projection(
         &mut ui,
         Some(records.clone()),
+        None,
         None,
         None,
         None,
@@ -88,6 +89,7 @@ fn workspace_shell_harness_covers_port_absence_projection_and_async_launch_compl
         None,
         None,
         None,
+        None,
     );
     let records = ui.workspace.sessions().to_vec();
     crate::presentation::apply_session_projection(
@@ -96,6 +98,7 @@ fn workspace_shell_harness_covers_port_absence_projection_and_async_launch_compl
         Some(vec![session]),
         Some(std::collections::BTreeMap::new()),
         Some(std::collections::BTreeMap::new()),
+        None,
         None,
     );
     let mut mismatched_runtime = WorkspaceRuntime::new(workspace, Vec::new());
@@ -193,6 +196,7 @@ fn workspace_shell_harness_covers_port_absence_projection_and_async_launch_compl
                 failure_summary: None,
             },
         )])),
+        None,
         None,
     );
 

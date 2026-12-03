@@ -63,6 +63,18 @@ pub enum SessionCommand {
     Sleep {
         name: String,
     },
+    /// Sleep every eligible session that is not marked keep-alive.
+    SleepAll,
+    /// Toggle or explicitly set keep-alive on a named session.
+    KeepAlive {
+        name: String,
+        keep_alive: bool,
+    },
+    /// Queue a cache scan or cleanup, or inspect status.
+    Cache {
+        apply: bool,
+        status: bool,
+    },
     /// Open the session checklist instead of removing the currently selected row.
     SelectRemove {
         force: bool,
@@ -170,8 +182,8 @@ const DEFINITIONS: &[CommandDefinition] = &[
     CommandDefinition {
         info: CommandInfo {
             name: "session",
-            description: "Create, list, resume, select, sleep, clean up, or remove sessions",
-            usage: "session [cleanup|create|list|overview|remove|resume|sleep] [<name>|--pr <ref>|--issue <ref>]",
+            description: "Create, list, resume, sleep, keep-alive, cache, clean up, or remove sessions",
+            usage: "session [cache|cleanup|create|keep-alive|list|overview|remove|resume|sleep] ...",
             long_description: "Manage the sessions that belong to this workspace.",
         },
         factory: |arguments| Command::Session { arguments },
@@ -205,7 +217,15 @@ pub fn parse_clean(arguments: &str) -> Result<CleanCommand, &'static str> {
 /// `session` が受け付ける workspace-level subcommand。実行の解釈は session
 /// handler が所有し、ここは palette の補完候補だけを一元化する。
 const SESSION_SUBCOMMANDS: &[&str] = &[
-    "cleanup", "create", "list", "overview", "remove", "resume", "sleep",
+    "cache",
+    "cleanup",
+    "create",
+    "keep-alive",
+    "list",
+    "overview",
+    "remove",
+    "resume",
+    "sleep",
 ];
 
 /// Overview 固有コマンドの metadata を名前順に返す。
@@ -299,15 +319,63 @@ pub fn parse_session(arguments: &str) -> Result<SessionCommand, &'static str> {
                 name: rest.to_owned(),
             })
         }
-        "sleep" if !rest.is_empty() && !rest.contains(char::is_whitespace) => {
-            Ok(SessionCommand::Sleep {
-                name: rest.to_owned(),
-            })
-        }
-        "resume" | "sleep" if !rest.is_empty() => Err("session name must not contain whitespace"),
-        "resume" | "sleep" => Err("session name is required"),
+        "resume" if !rest.is_empty() => Err("session name must not contain whitespace"),
+        "resume" => Err("session name is required"),
+        "sleep" => parse_sleep(rest),
+        "keep-alive" => parse_keep_alive(rest),
+        "cache" => parse_cache(rest),
         "remove" => parse_remove(rest),
         _ => Err("unknown session command"),
+    }
+}
+
+fn parse_sleep(arguments: &str) -> Result<SessionCommand, &'static str> {
+    if arguments.is_empty() {
+        return Err("session name is required");
+    }
+    if arguments == "--all" {
+        return Ok(SessionCommand::SleepAll);
+    }
+    if arguments.contains(char::is_whitespace) {
+        return Err("session name must not contain whitespace");
+    }
+    Ok(SessionCommand::Sleep {
+        name: arguments.to_owned(),
+    })
+}
+
+fn parse_keep_alive(arguments: &str) -> Result<SessionCommand, &'static str> {
+    match arguments.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [] => Err("session name is required"),
+        [name] if !name.starts_with('-') => Ok(SessionCommand::KeepAlive {
+            name: (*name).to_owned(),
+            keep_alive: true,
+        }),
+        [name, "--off"] | ["--off", name] if !name.starts_with('-') => {
+            Ok(SessionCommand::KeepAlive {
+                name: (*name).to_owned(),
+                keep_alive: false,
+            })
+        }
+        _ => Err("invalid session keep-alive arguments (usage: session keep-alive <name> [--off])"),
+    }
+}
+
+fn parse_cache(arguments: &str) -> Result<SessionCommand, &'static str> {
+    match arguments.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [] => Ok(SessionCommand::Cache {
+            apply: false,
+            status: false,
+        }),
+        ["status" | "--status"] => Ok(SessionCommand::Cache {
+            apply: false,
+            status: true,
+        }),
+        ["apply" | "--apply"] => Ok(SessionCommand::Cache {
+            apply: true,
+            status: false,
+        }),
+        _ => Err("invalid session cache arguments (usage: session cache [status|apply])"),
     }
 }
 
@@ -640,6 +708,11 @@ mod tests {
     #[test]
     fn completes_a_unique_session_subcommand_prefix() {
         assert_eq!(completion("session c"), None);
+        assert_eq!(completion("session ca"), Some("session cache".to_owned()));
+        assert_eq!(
+            completion("session k"),
+            Some("session keep-alive".to_owned())
+        );
         assert_eq!(completion("session cl"), Some("session cleanup".to_owned()));
         assert_eq!(completion("session cr"), Some("session create".to_owned()));
         assert_eq!(completion("session o"), Some("session overview".to_owned()));
@@ -647,6 +720,71 @@ mod tests {
         assert_eq!(completion("session create "), None);
         assert_eq!(completion("session create extra"), None);
         assert_eq!(completion("roles global"), None);
+    }
+
+    #[test]
+    fn parses_session_sleep_all_keep_alive_and_cache() {
+        assert_eq!(parse_session("sleep --all"), Ok(SessionCommand::SleepAll));
+        assert_eq!(
+            parse_session("keep-alive worker"),
+            Ok(SessionCommand::KeepAlive {
+                name: "worker".into(),
+                keep_alive: true,
+            })
+        );
+        for input in ["keep-alive worker --off", "keep-alive --off worker"] {
+            assert_eq!(
+                parse_session(input),
+                Ok(SessionCommand::KeepAlive {
+                    name: "worker".into(),
+                    keep_alive: false,
+                })
+            );
+        }
+        assert_eq!(parse_session("keep-alive"), Err("session name is required"));
+        for bad in [
+            "keep-alive --off",
+            "keep-alive --unknown",
+            "keep-alive --off --other",
+            "keep-alive a b",
+        ] {
+            assert_eq!(
+                parse_session(bad),
+                Err(
+                    "invalid session keep-alive arguments (usage: session keep-alive <name> [--off])"
+                ),
+                "input: {bad}"
+            );
+        }
+        assert_eq!(
+            parse_session("cache"),
+            Ok(SessionCommand::Cache {
+                apply: false,
+                status: false,
+            })
+        );
+        for input in ["cache status", "cache --status"] {
+            assert_eq!(
+                parse_session(input),
+                Ok(SessionCommand::Cache {
+                    apply: false,
+                    status: true,
+                })
+            );
+        }
+        for input in ["cache apply", "cache --apply"] {
+            assert_eq!(
+                parse_session(input),
+                Ok(SessionCommand::Cache {
+                    apply: true,
+                    status: false,
+                })
+            );
+        }
+        assert_eq!(
+            parse_session("cache --apply --status"),
+            Err("invalid session cache arguments (usage: session cache [status|apply])")
+        );
     }
 
     #[test]
