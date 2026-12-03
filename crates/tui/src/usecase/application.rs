@@ -55,6 +55,8 @@ pub mod runtime_ports;
 /// Pure projection of observed role catalogs and repository refs into
 /// create-session choices.
 pub mod session_catalog;
+/// Prompt snippet catalog port for the human TUI.
+pub mod snippets;
 /// Pure http(s) URL detection and validation over the ANSI-free terminal grid.
 pub mod terminal_link;
 /// Rendering wrapper over the shared core VT parser, projecting the screen into
@@ -87,6 +89,8 @@ pub struct WorkspaceSnapshot {
     pub session_lifecycles: BTreeMap<SessionId, SessionLifecycleProjection>,
     /// Sessions pinned against automatic idle sleep / terminal idle close.
     pub session_keep_alives: BTreeSet<SessionId>,
+    /// Workspace-configured provider models available for manual Agent launch.
+    pub configured_agent_models: crate::usecase::agent_command::ConfiguredAgentModels,
 }
 
 impl WorkspaceSnapshot {
@@ -116,6 +120,8 @@ impl WorkspaceSnapshot {
             agent_resumes: BTreeMap::new(),
             session_lifecycles: BTreeMap::new(),
             session_keep_alives: BTreeSet::new(),
+            configured_agent_models: crate::usecase::agent_command::ConfiguredAgentModels::default(
+            ),
         }
     }
 
@@ -147,6 +153,8 @@ impl WorkspaceSnapshot {
             agent_resumes,
             session_lifecycles,
             session_keep_alives: BTreeSet::new(),
+            configured_agent_models: crate::usecase::agent_command::ConfiguredAgentModels::default(
+            ),
         }
     }
 
@@ -154,6 +162,16 @@ impl WorkspaceSnapshot {
     #[must_use]
     pub fn with_session_keep_alives(mut self, session_keep_alives: BTreeSet<SessionId>) -> Self {
         self.session_keep_alives = session_keep_alives;
+        self
+    }
+
+    /// Attach workspace-configured provider models for manual Agent launch pickers.
+    #[must_use]
+    pub fn with_configured_agent_models(
+        mut self,
+        configured_agent_models: crate::usecase::agent_command::ConfiguredAgentModels,
+    ) -> Self {
+        self.configured_agent_models = configured_agent_models;
         self
     }
 }

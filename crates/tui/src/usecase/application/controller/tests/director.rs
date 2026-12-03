@@ -450,6 +450,7 @@ fn director_picker_submits_one_explicit_root_launch_until_matching_finish() {
             session,
             operation_id,
             profile,
+            model: None,
         },
     ] = effects.as_slice()
     else {
@@ -726,4 +727,57 @@ fn an_empty_background_director_preserves_terminal_focus() {
         state.workspace_drawer_focus(),
         Some(WorkspaceDrawerFocus::Terminal)
     );
+}
+
+#[test]
+fn director_new_chooser_steps_across_workspace_configured_models() {
+    let (workspace, _, _) = ids();
+    let mut state = AppState::home(workspace, Vec::new());
+    state.set_agent_models(
+        AvailableModels::new([DefaultModel::Claude, DefaultModel::OpenAi]),
+        DefaultModel::Claude,
+    );
+    state.set_configured_agent_models(crate::usecase::agent_command::ConfiguredAgentModels::new([
+        (
+            DefaultModel::Claude,
+            vec![ModelSelector::new("claude-opus-4-6").unwrap()],
+        ),
+    ]));
+    let _ = update(
+        &mut state,
+        AppEvent::Resize {
+            width: 120,
+            height: 32,
+        },
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::ToggleDirectorDrawer));
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenDirectorNew));
+    assert_eq!(
+        state.director_new(),
+        DirectorNew::Choosing(DefaultModel::Claude)
+    );
+    assert_eq!(state.director_new_model(), None);
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::Down));
+    assert_eq!(
+        state.director_new(),
+        DirectorNew::Choosing(DefaultModel::Claude)
+    );
+    assert_eq!(
+        state.director_new_model().map(ModelSelector::as_str),
+        Some("claude-opus-4-6")
+    );
+
+    let effects = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::LaunchAgent {
+            session: None,
+            profile: Some(profile),
+            model: Some(model),
+            ..
+        }] if profile.as_str() == "claude" && model.as_str() == "claude-opus-4-6"
+    ));
+    assert_eq!(state.director_new(), DirectorNew::Idle);
+    assert_eq!(state.director_new_model(), None);
 }

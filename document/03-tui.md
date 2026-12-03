@@ -13,6 +13,7 @@ v2 TUI の現在の画面遷移、live pane、および TUI-local resume state �
 - [project tab と workspace deck](#project-tab-と-workspace-deck)
 - [統合検索](#統合検索)
 - [Memory の検索](#memory-の検索)
+- [定型プロンプト（Prompt Snippets）](#定型プロンプトprompt-snippets)
 - [横断コマンドパレット](#横断コマンドパレット)
 - [ターミナル出力の横断検索](#ターミナル出力の横断検索)
 - [workspace の離脱と終了](#workspace-の離脱と終了)
@@ -339,6 +340,24 @@ Current session は対象 project / session を絞ってから上限を適用す
 検索・本文読み取り・作成・編集・削除は単一の背景 worker で処理し、入力変更や画面を閉じた後の古い応答は破棄する。
 編集フォーム表示中は `Ctrl-O m` 再押下で下書きを保持し、他の `Ctrl-O` オーバーレイや workspace 切替も下書き破棄を防ぐため案内を出して抑止する。
 保存・削除の実行中はモーダル操作およびグローバル `Ctrl-O` 切替・project bar クリックを抑止して完了を待ち、入力・貼り付け・未割り当てキーを背面の terminal へ送らない。
+
+## 定型プロンプト（Prompt Snippets）
+
+`Ctrl-O e` でグローバルカタログ（`<data_home>/snippets.toml`）と現在の workspace カタログ（`<repo>/.usagi/snippets.toml`）を
+統合表示する Prompt Snippets モーダルを開く。同じ ID のスニペットは workspace 定義がグローバル定義を上書きする
+（一覧に `workspace · overrides global` と表示）。
+
+カタログ形式は `version = 1` の TOML（未知フィールド拒否、最大 1 MiB、symlink・非通常ファイル拒否）で、`[snippets.<id>]` に
+`title`（最大 128 文字、制御文字・双方向制御文字禁止）と `body`（最大 64 KiB、改行・タブ以外の制御文字および双方向制御文字禁止）を持つ。`<id>` は小文字 ASCII kebab-case（1–64 バイト）。
+保存と削除はディレクトリ単位の advisory lock（`StoreLock`）と 1 MiB 上限検査付きの atomic write で保護する。
+
+一覧では ID・タイトル・本文の大文字小文字を区別しない部分一致フィルタと下部プレビューを提供し、確定したスニペット本文は
+フォーカス中の live Agent / terminal へ bracketed paste モードに追従して送信する。新規作成・元の scope での編集・削除確認
+（workspace 上書きを削除するとグローバル定義へ復帰）も同じモーダル内で完結し、編集中・削除確認中の再読込は下書きを保護する。
+キー操作の正本は [11. キーバインド](11-keybindings.md#workspace-画面) を参照する。
+
+フォーカス中の live terminal が無い状態で挿入した場合は、モーダル内に案内メッセージを表示して安全に留まる。
+読み書きは単一の背景 worker で実行し、stale な応答はトークンで破棄する。
 
 ## 横断コマンドパレット
 
@@ -2517,20 +2536,23 @@ tab-less Closeup の action modal に戻る。TUI の Agent / terminal daemon �
 
 Closeup の `agent` は `-m`（長形式 `--model`）で起動する agent CLI を選ぶ。この節が v2 の agent CLI 選択の正本である。
 
-| 入力 | 起動する CLI | daemon profile |
+| 入力 | 起動する CLI | daemon profile / model |
 |---|---|---|
-| `agent` | config の `default_model` | 解決した CLI の profile |
-| `agent -m claude` | Claude Code | `claude` |
-| `agent -m codex` | Codex | `codex` |
-| `agent -m agy` | Google Antigravity CLI | `agy` |
+| `agent` | config の `default_model` | 解決した CLI の profile（既定 model） |
+| `agent -m claude` | Claude Code | `claude`（既定 model） |
+| `agent -m claude:<model>` | Claude Code | `claude` / `.usagi/config.toml` で許可された `<model>` |
+| `agent -m codex` / `codex:<model>` | Codex | `codex` / 既定または許可された `<model>` |
+| `agent -m agy` / `agy:<model>` | Google Antigravity CLI | `agy` / 既定または許可された `<model>` |
 
-- **候補は起動できる CLI だけ**である。合成ルートは起動時に provider CLI を実行せず、executable の PATH lookup
+- **候補は起動できる CLI と workspace 許可モデルだけ**である。合成ルートは起動時に provider CLI を実行せず、executable の PATH lookup
   だけで `AvailableModels` snapshot を一度作り、process lifetime を通して
-  Config、Closeup、Director に同じ値を注入する。Action menu の
-  展開行・Tab 補完・submit 時の検証はすべて同じ集合を使う。候補にならない CLI は表示・補完せず、直接入力しても
-  `that agent CLI is not installed` として拒否する（daemon へ request を送らない）。
+  Config、Closeup、Director に同じ値を注入する。加えて workspace の `.usagi/config.toml`（`[agents.<cli>].models`）で
+  設定された非 `default` モデルを `<cli>:<model>` 候補として Action menu の展開行・Tab 補完・Director の `New` chooser に表示する。
+  候補にならない CLI は `that agent CLI is not installed`、未設定のモデルは `that model is not configured for this agent CLI` として
+  TUI 側で拒否し、daemon 側でも `.usagi/config.toml` の allowlist を fail-closed で再検証する。
   - snapshot は process lifetime を通して固定である。CLI の install を反映するには TUI を起動し直す。
 - **default は config の `default_model`** である。Action menu の展開行は default の行に `(default)` を付ける。
+  `<cli>:default` はモデル未指定と同じく provider CLI の既定モデルを使う。
   default の CLI が install されていない場合は `the configured agent CLI is not installed` として拒否する。
 - daemon が CLI の未認証・readiness 不成立などで起動を拒否した場合は、daemon が返した安全な復旧理由を error modal に
   表示する。protocol rejection を接続失敗へ置き換えないため、`agent -m codex` では install・sign-in を確認して再試行

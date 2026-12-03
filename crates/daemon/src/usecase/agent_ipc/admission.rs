@@ -590,10 +590,28 @@ impl AgentRuntime {
             .dispatch
             .queued_prompt(intent.workspace, intent.session)
             .map_err(map_dispatch_storage_error)?;
+        let selected_model = match &intent.model {
+            Some(model) if model.as_str() != "default" => {
+                let workspace_root = scope
+                    .resolve_available_scope(intent.workspace, None)
+                    .map_err(map_scope_error)?
+                    .working_directory;
+                if !crate::usecase::agent_ipc::WorkspaceAgentConfig::read(&workspace_root)
+                    .allows(profile_id.as_str(), model.as_str())
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::InvalidArgument,
+                        "model is not allowed by workspace agent configuration",
+                    ));
+                }
+                model.clone()
+            }
+            _ => ModelSelector::new("default").expect("literal model selector is canonical"),
+        };
         let request = LaunchRequest {
             profile_id: profile_id.clone(),
             mode: LaunchMode::Interactive,
-            model: None,
+            model: (selected_model.as_str() != "default").then(|| selected_model.clone()),
             resume: false,
             provider_resume: None,
             initial_prompt: queued.as_ref().map(|item| item.prompt.clone()),
@@ -623,7 +641,7 @@ impl AgentRuntime {
                 intent.workspace,
                 intent.session,
                 profile_id,
-                ModelSelector::new("default").expect("literal model selector is canonical"),
+                selected_model,
             )
             .map_err(map_dispatch_storage_error)?;
         if !self.peer_is_stopped_except(worker.agent_id, None)? {

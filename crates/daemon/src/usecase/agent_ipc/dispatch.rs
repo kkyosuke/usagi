@@ -120,6 +120,31 @@ impl AgentRuntime {
         )
     }
 
+    fn verify_new_dispatch_worker(
+        &self,
+        workspace: WorkspaceId,
+        runtime: &AgentProfileId,
+        model: &ModelSelector,
+        scope: &dyn SessionScopeResolver,
+    ) -> Result<(), ProtocolError> {
+        let config = WorkspaceAgentConfig::read(
+            &scope
+                .resolve_available_scope(workspace, None)
+                .map_err(map_scope_error)?
+                .working_directory,
+        );
+        if !config.allows(runtime.as_str(), model.as_str()) {
+            return Err(dispatch_runtime_model_not_allowed());
+        }
+        if !self
+            .locator
+            .is_available(runtime_executable(runtime.as_str()))
+        {
+            return Err(dispatch_runtime_unavailable());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)] // The trusted entry point joins the existing exact worker admission fences.
     pub(super) fn dispatch_with_planned_worker_from(
         &mut self,
@@ -156,6 +181,7 @@ impl AgentRuntime {
             workspace: intent.workspace,
             session: Some(session),
             profile: Some(worker.runtime.clone()),
+            model: None,
         };
         let semantic = usagi_core::infrastructure::ipc::agent_dispatch_semantic_key(
             &intent.session_name,
@@ -206,21 +232,12 @@ impl AgentRuntime {
         }
         self.require_peer_stopped(worker.agent_id)?;
         if matches!(intent.agent, DispatchAgentIntent::New { .. }) {
-            let config = WorkspaceAgentConfig::read(
-                &scope
-                    .resolve_available_scope(intent.workspace, None)
-                    .map_err(map_scope_error)?
-                    .working_directory,
-            );
-            if !config.allows(worker.runtime.as_str(), worker.model.as_str()) {
-                return Err(dispatch_runtime_model_not_allowed());
-            }
-            if !self
-                .locator
-                .is_available(runtime_executable(worker.runtime.as_str()))
-            {
-                return Err(dispatch_runtime_unavailable());
-            }
+            self.verify_new_dispatch_worker(
+                intent.workspace,
+                &worker.runtime,
+                &worker.model,
+                scope,
+            )?;
         }
         let outcome = self.admit_dispatch(
             operation,

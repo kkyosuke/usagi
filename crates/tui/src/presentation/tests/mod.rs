@@ -395,6 +395,7 @@ impl AgentCommandPort for RecordingStreamPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         self.0.lock().unwrap().launches += 1;
         Err("the resident stream port never launches".to_owned())
@@ -499,6 +500,7 @@ impl PaneLaunchCommandPort for GatedLaunchPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         self.gate("launch");
         Ok(AgentPaneAdmission {
@@ -554,6 +556,7 @@ impl PaneLaunchCommandPort for PanickingLaunchPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         assert!(call > 0, "launch client died");
@@ -621,6 +624,7 @@ fn agent_launch(
         session: Some(session),
         profile: None,
         resume: false,
+        model: None,
     }
 }
 
@@ -709,6 +713,7 @@ impl PaneLaunchCommandPort for IdentityRecordingLaunchPort {
         workspace: WorkspaceId,
         session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Ok(AgentPaneAdmission {
             terminal: self.record("agent", operation, workspace, session),
@@ -786,6 +791,7 @@ impl AgentCommandPort for SuccessfulAgentPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Ok(AgentPaneAdmission {
             terminal: self.0.clone(),
@@ -884,6 +890,7 @@ impl AgentCommandPort for BlockingRestorePort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("launch is unavailable".to_owned())
     }
@@ -1042,6 +1049,7 @@ impl PaneLaunchCommandPort for ImmediateTerminalLaunchPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("agent launch is not scripted".to_owned())
     }
@@ -1091,6 +1099,7 @@ impl AgentCommandPort for ChangingTerminalPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("agent launch is not scripted".to_owned())
     }
@@ -1224,6 +1233,7 @@ impl AgentCommandPort for AdmissionCountingRestorePort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("launch is unavailable".to_owned())
     }
@@ -1580,6 +1590,7 @@ impl AgentCommandPort for ScriptedAgentPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Ok(AgentPaneAdmission {
             terminal: self.terminal.clone(),
@@ -1653,6 +1664,7 @@ impl AgentCommandPort for ScrollingAgentPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Ok(AgentPaneAdmission {
             terminal: self.terminal.clone(),
@@ -1699,6 +1711,7 @@ impl AgentCommandPort for WheelRecordingPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Ok(AgentPaneAdmission {
             terminal: self.terminal.clone(),
@@ -1815,6 +1828,7 @@ impl AgentCommandPort for BackgroundLanePort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("unused".to_owned())
     }
@@ -1982,6 +1996,7 @@ impl AgentCommandPort for SharedConnectionPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("this scenario attaches already-launched terminals".to_owned())
     }
@@ -2160,6 +2175,7 @@ impl AgentCommandPort for RestoreInventoryPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("restore never launches".to_owned())
     }
@@ -2228,6 +2244,7 @@ impl AgentCommandPort for SequencedRestorePort {
         _: WorkspaceId,
         _: Option<SessionId>,
         _: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         panic!("restore observation must never launch an Agent")
     }
@@ -2252,6 +2269,7 @@ impl AgentCommandPort for RetryRestorePort {
         _: WorkspaceId,
         _: Option<SessionId>,
         _: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         panic!("restore must never launch an Agent")
     }
@@ -2551,6 +2569,7 @@ impl AgentCommandPort for IdleAgentPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("not launched in this test".to_owned())
     }
@@ -3086,6 +3105,7 @@ impl AgentCommandPort for DefaultTerminalPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("agent launch is unavailable".to_owned())
     }
@@ -3129,6 +3149,7 @@ impl AgentCommandPort for ScriptedExactResumePort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("agent launch is unavailable".to_owned())
     }
@@ -3295,6 +3316,7 @@ impl AgentCommandPort for CountedPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("Agent launch is unavailable".to_owned())
     }
@@ -3307,6 +3329,7 @@ impl PaneLaunchCommandPort for CountedPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("Agent launch is unavailable".to_owned())
     }

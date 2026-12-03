@@ -2702,6 +2702,7 @@ mod deadline_and_retry_tests {
                     workspace: WorkspaceId::new(),
                     session: None,
                     profile: None,
+                    model: None,
                 },
             },
         ];
@@ -3334,6 +3335,7 @@ mod deadline_and_retry_tests {
             workspace,
             session: Some(session),
             profile: None,
+            model: None,
         };
         let key = agent_launch_semantic_key(&intent);
         assert_eq!(key, agent_launch_semantic_key(&intent));
@@ -3341,8 +3343,14 @@ mod deadline_and_retry_tests {
         assert!(key.contains(&session.as_str()));
         assert!(key.ends_with("<default>"));
 
-        // A workspace-root launch, another scope, and another profile are each a
-        // different intent under the same producer identity.
+        let with_model = AgentLaunchIntent {
+            model: Some(crate::domain::agent::ModelSelector::new("claude-opus-4-6").unwrap()),
+            ..intent.clone()
+        };
+        assert!(agent_launch_semantic_key(&with_model).ends_with(":claude-opus-4-6"));
+
+        // A workspace-root launch, another scope, another profile, and another
+        // model are each a different intent under the same producer identity.
         for other in [
             AgentLaunchIntent {
                 session: None,
@@ -3358,8 +3366,9 @@ mod deadline_and_retry_tests {
             },
             AgentLaunchIntent {
                 profile: Some(AgentProfileId::new("codex").unwrap()),
-                ..intent
+                ..intent.clone()
             },
+            with_model,
         ] {
             assert_ne!(key, agent_launch_semantic_key(&other), "{other:?}");
         }
@@ -3399,6 +3408,7 @@ mod deadline_and_retry_tests {
                 workspace: target.workspace_id,
                 session: target.session_id,
                 profile: None,
+                model: None,
             })
         );
         for other in [

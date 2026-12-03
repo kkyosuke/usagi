@@ -561,9 +561,9 @@ Agent runtime inventory は optional な `launch_provenance` を含む。`sessio
 現在の workspace の inventory に `session_name` を添えて返す。field の意味・旧 peer との互換性は
 [Agent の作成元と起動記録](05-daemon.md#agent-の作成元と起動記録)を正本とする。
 
-`agent` kind は daemon 所有の Agent runtime に届く。client は producer-issued `OperationId` と、`WorkspaceId` / optional `SessionId`（省略時は workspace root）/ optional profile ID だけの launch intent を送る。worktree、checkout path、profile 既定値、argv、environment、secret は wire field ではなく、daemon が [managed session scope](05-daemon.md#authority-と-lifecycle) と code-defined adapter registry から解決する。profile を省略すると daemon の既定 policy が選ぶ。
+`agent` kind は daemon 所有の Agent runtime に届く。client は producer-issued `OperationId` と、`WorkspaceId` / optional `SessionId`（省略時は workspace root）/ optional profile ID / optional `model`（省略または `default` 時は provider CLI の既定）だけの launch intent を送る。worktree、checkout path、profile 既定値、argv、environment、secret は wire field ではなく、daemon が [managed session scope](05-daemon.md#authority-と-lifecycle) と code-defined adapter registry から解決する。profile を省略すると daemon の既定 policy が選ぶ。非 `default` の `model` が指定された場合、daemon は trusted workspace root の `.usagi/config.toml`（`[agents.<profile>].models`）で許可されていることを fail-closed で検証し、未許可なら `invalid_argument` を返す。
 
-daemon は intent の `(WorkspaceId, SessionId?)` を [available scope](05-daemon.md#authority-と-lifecycle) の完全一致に解決し、その worktree だけを launch に使う。`SessionId` を省略した intent は workspace root に解決し、cwd を trusted repository root にする。creating / deleting / failed / stale / mismatch の scope、未知 profile、canonical でない `OperationId` は PTY を spawn せず typed safe error になる。
+daemon は intent の `(WorkspaceId, SessionId?)` を [available scope](05-daemon.md#authority-と-lifecycle) の完全一致に解決し、その worktree だけを launch に使う。`SessionId` を省略した intent は workspace root に解決し、cwd を trusted repository root にする。creating / deleting / failed / stale / mismatch の scope、未知 profile、未許可 model、canonical でない `OperationId` は PTY を spawn せず typed safe error になる。
 
 成功した launch は accepted response に producer `OperationId` と durable revision を返し、body に完全な `TerminalRef` と新しい `AgentContinuationRef` を載せる。この `TerminalRef` は operation・workspace・session・worktree・daemon generation・terminal incarnation を fence する。PTY exit を daemon が一度だけ記録すると、同じ semantic intent の再送は成功時に `completed: true` と同じ `TerminalRef` を持つ final response を返す。non-zero exit は安全な `unavailable` final として replay される。同じ `OperationId` を異なる intent で送ると `idempotency_conflict` になる。spawn failure・ambiguous・persist-after-spawn は fenced safe failure（`unavailable` / `ownership_unknown`）として durable に記録され、resend は同じ安全な失敗を replay する。replacement spawn や terminal の推測は行わない。
 
@@ -602,7 +602,7 @@ operation identity を持たないため、body がその final を相関させ�
 | `operation_id` | この答えが属する producer `OperationId` |
 | `semantic_digest` | 受理した intent の canonical semantic key の digest |
 
-canonical semantic key は launch では `(WorkspaceId, SessionId?, profile ID?)`、exact resume では target 全体
+canonical semantic key は launch では `(WorkspaceId, SessionId?, profile ID?, model?)`（`model` 省略時は従来どおり 3 要素形式を維持し、指定時は末尾に `:<model>` を付与）、exact resume では target 全体
 （continuation・source・scope・worktree・runtime・adapter revision）から作る。key の書式は daemon と client が共有する
 1 か所（`usagi-core` の client vocabulary）が持ち、digest は domain-separated hash で
 [terminal input digest](#terminal-input-identity-と-cross-connection-replay) と衝突しない。

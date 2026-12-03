@@ -198,17 +198,20 @@ pub(super) fn director_new_projection(runtime: &WorkspaceRuntime) -> DirectorNew
         DirectorNew::Idle => DirectorNewProjection::Ready,
         DirectorNew::Empty => DirectorNewProjection::Empty,
         DirectorNew::Choosing(selected) => {
-            let candidates = runtime
-                .state()
-                .available_models()
+            let targets = crate::usecase::agent_command::launch_targets(
+                runtime.state().available_models(),
+                runtime.state().configured_agent_models(),
+            );
+            let candidates = targets
                 .iter()
-                .map(|model| model.selector().to_owned())
+                .map(crate::usecase::agent_command::LaunchTarget::token)
                 .collect::<Vec<_>>();
-            let selected = runtime
-                .state()
-                .available_models()
+            let selected = targets
                 .iter()
-                .position(|model| model == selected)
+                .position(|target| {
+                    target.cli == selected
+                        && target.model.as_ref() == runtime.state().director_new_model()
+                })
                 .unwrap_or(0);
 
             DirectorNewProjection::Choosing {
@@ -509,5 +512,38 @@ pub(super) fn complete_director_launch(
             operation,
             succeeded,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use usagi_core::domain::agent::ModelSelector;
+    use usagi_core::domain::id::WorkspaceId;
+    use usagi_core::domain::settings::{AvailableModels, DefaultModel};
+
+    #[test]
+    fn director_new_projection_includes_workspace_configured_models() {
+        let mut runtime = WorkspaceRuntime::new(WorkspaceId::new(), Vec::new());
+        runtime.set_agent_models(
+            AvailableModels::new([DefaultModel::Claude]),
+            DefaultModel::Claude,
+        );
+        runtime.set_configured_agent_models(
+            crate::usecase::agent_command::ConfiguredAgentModels::new([(
+                DefaultModel::Claude,
+                vec![ModelSelector::new("claude-opus-4-6").unwrap()],
+            )]),
+        );
+        let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleDirectorDrawer));
+        let _ = runtime.apply_event(AppEvent::Key(AppKey::OpenDirectorNew));
+        let _ = runtime.apply_event(AppEvent::Key(AppKey::Down));
+        assert_eq!(
+            director_new_projection(&runtime),
+            DirectorNewProjection::Choosing {
+                candidates: vec!["claude".to_owned(), "claude:claude-opus-4-6".to_owned()],
+                selected: 1,
+            }
+        );
     }
 }

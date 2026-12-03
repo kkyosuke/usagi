@@ -32,6 +32,7 @@ fn saturated_launch_sleeps_the_oldest_completed_resumable_agent() {
                 workspace,
                 session: Some(session),
                 profile: None,
+                model: None,
             },
             &FakeScope(Ok(resolved.clone())),
         )
@@ -51,6 +52,7 @@ fn saturated_launch_sleeps_the_oldest_completed_resumable_agent() {
                 workspace,
                 session: Some(session),
                 profile: None,
+                model: None,
             },
             &FakeScope(Ok(resolved)),
         )
@@ -94,4 +96,91 @@ fn integration_diagnosis_admits_only_resumable_or_ownership_unknown_states() {
     ] {
         assert!(!integration_diagnosable_state(state));
     }
+}
+
+#[test]
+fn manual_launch_validates_and_forwards_workspace_configured_model() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".usagi")).unwrap();
+    std::fs::write(
+        dir.path().join(".usagi/config.toml"),
+        "[agents.claude]\nmodels = [\"claude-sonnet-4-6\", \"claude-opus-4-6\"]\n",
+    )
+    .unwrap();
+
+    let workspace = WorkspaceId::new();
+    let session = SessionId::new();
+    let resolved = ResolvedAgentScope {
+        worktree_id: WorktreeId::new(),
+        working_directory: dir.path().to_path_buf(),
+    };
+    let generation = DaemonGeneration::new();
+    let mut agent = AgentRuntime::new(
+        generation,
+        claude_registry(),
+        Store::default(),
+        Journal::default(),
+        Pty::default(),
+        AgentProfileId::new("claude").unwrap(),
+        Geometry { cols: 80, rows: 24 },
+    );
+
+    // Unlisted model is rejected fail-closed before spawning.
+    let err = agent
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: Some(session),
+                profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: Some(ModelSelector::new("unlisted-model").unwrap()),
+            },
+            &FakeScope(Ok(resolved.clone())),
+        )
+        .expect_err("unlisted model must fail closed");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert!(err.message.contains("workspace agent configuration"));
+
+    // Explicit allowed model is admitted and forwarded into LaunchRequest.model.
+    let admitted = agent
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: Some(session),
+                profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: Some(ModelSelector::new("claude-opus-4-6").unwrap()),
+            },
+            &FakeScope(Ok(resolved.clone())),
+        )
+        .expect("configured model admitted");
+    let records = agent.coordinator.snapshot().records;
+    let record = records
+        .iter()
+        .find(|record| record.runtime.terminal == admitted.terminal)
+        .expect("admitted runtime record");
+    assert_eq!(
+        record.launch.request.model,
+        Some(ModelSelector::new("claude-opus-4-6").unwrap())
+    );
+
+    // Explicit "default" delegates to the provider CLI's default (LaunchRequest.model == None).
+    let default_admitted = agent
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: Some(session),
+                profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: Some(ModelSelector::new("default").unwrap()),
+            },
+            &FakeScope(Ok(resolved)),
+        )
+        .expect("explicit default admitted");
+    let records = agent.coordinator.snapshot().records;
+    let default_record = records
+        .iter()
+        .find(|record| record.runtime.terminal == default_admitted.terminal)
+        .expect("default runtime record");
+    assert_eq!(default_record.launch.request.model, None);
 }

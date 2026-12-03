@@ -254,6 +254,7 @@ fn intent(profile: Option<&str>) -> AgentLaunchIntent {
         workspace: WorkspaceId::new(),
         session: Some(SessionId::new()),
         profile: profile.map(|name| AgentProfileId::new(name).unwrap()),
+        model: None,
     }
 }
 

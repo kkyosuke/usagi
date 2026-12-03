@@ -528,13 +528,17 @@ pub struct DaemonMetrics {
 /// The stable scope identity is enough for the daemon to resolve its durable
 /// worktree. A session identity resolves that session's worktree; an absent
 /// session (`None`) resolves the trusted workspace root. An omitted profile
-/// deliberately delegates selection to the daemon's default policy.
+/// deliberately delegates selection to the daemon's default policy, and an
+/// omitted model delegates model selection to the provider CLI's default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentLaunchIntent {
     pub workspace: WorkspaceId,
     /// Owning session; absent for a workspace-root launch.
     pub session: Option<SessionId>,
     pub profile: Option<AgentProfileId>,
+    /// Optional provider model selector validated against workspace configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSelector>,
 }
 
 /// The canonical semantic intent of one Agent launch.
@@ -548,7 +552,7 @@ pub struct AgentLaunchIntent {
 /// the daemon owner and every client compute from.
 #[must_use]
 pub fn agent_launch_semantic_key(intent: &AgentLaunchIntent) -> String {
-    format!(
+    let base = format!(
         "{}:{}:{}",
         intent.workspace.as_str(),
         intent
@@ -558,7 +562,11 @@ pub fn agent_launch_semantic_key(intent: &AgentLaunchIntent) -> String {
             .profile
             .as_ref()
             .map_or_else(|| "<default>".to_owned(), ToString::to_string),
-    )
+    );
+    match &intent.model {
+        Some(model) => format!("{base}:{}", model.as_str()),
+        None => base,
+    }
 }
 
 /// Canonical idempotency meaning of a session dispatch after its exact worker

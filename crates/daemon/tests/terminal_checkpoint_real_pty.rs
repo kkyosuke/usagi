@@ -637,6 +637,7 @@ fn agent_scenario() -> Scenario<AgentOwner> {
                 workspace: WorkspaceId::new(),
                 session: Some(SessionId::new()),
                 profile: None,
+                model: None,
             },
             &FixedAgentScope {
                 worktree_id: WorktreeId::new(),

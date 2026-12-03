@@ -1209,6 +1209,8 @@ pub struct AppState {
     /// availability is injected with [`AvailableModels`]; opening and moving
     /// this picker performs no daemon work.
     director_new: DirectorNew,
+    /// Optional workspace-configured provider model selected in the Director `New` chooser.
+    director_new_model: Option<ModelSelector>,
     /// One root launch submitted from the picker. It remains fenced until the
     /// shell reports the matching completion, so repeated Enter cannot mint a
     /// second operation while the first request is in flight.
@@ -1315,6 +1317,8 @@ pub struct AppState {
     available_models: AvailableModels,
     /// The configured provider a Closeup `agent` without `-m` launches.
     default_model: DefaultModel,
+    /// Workspace-configured provider models available for manual Agent launch.
+    configured_agent_models: agent_command::ConfiguredAgentModels,
     ctrl_c_grace: bool,
     /// Focus of the exit prompt's three buttons. Opening the overlay resets it
     /// to [`ExitChoice::Quit`], so the historical `Ctrl-Q` + `Enter` still ends
@@ -1446,6 +1450,7 @@ impl AppState {
             root_terminal_full_height: false,
             workspace_drawer_focus: None,
             director_new: DirectorNew::Idle,
+            director_new_model: None,
             director_launching: None,
             note_editor: None,
             saved_notes: None,
@@ -1510,6 +1515,7 @@ impl AppState {
             closeup_action_forced: false,
             available_models: AvailableModels::all(),
             default_model: DefaultModel::default(),
+            configured_agent_models: agent_command::ConfiguredAgentModels::default(),
             ctrl_c_grace: false,
             exit_choice: ExitChoice::Quit,
             force_remove_confirmation: None,
@@ -1918,6 +1924,23 @@ impl AppState {
     pub const fn set_agent_models(&mut self, available: AvailableModels, default: DefaultModel) {
         self.available_models = available;
         self.default_model = default;
+    }
+    /// Workspace-configured provider models for manual Agent launch.
+    #[must_use]
+    pub fn configured_agent_models(&self) -> &agent_command::ConfiguredAgentModels {
+        &self.configured_agent_models
+    }
+    /// Apply workspace-configured provider models loaded from `.usagi/config.toml`.
+    pub fn set_configured_agent_models(
+        &mut self,
+        configured: agent_command::ConfiguredAgentModels,
+    ) {
+        self.configured_agent_models = configured;
+    }
+    /// Optional model currently selected in the Director `New` chooser.
+    #[must_use]
+    pub fn director_new_model(&self) -> Option<&ModelSelector> {
+        self.director_new_model.as_ref()
     }
 
     /// Convert the managed active session to the target vocabulary used at
@@ -2801,6 +2824,7 @@ pub enum Effect {
         session: Option<SessionId>,
         operation_id: OperationId,
         profile: Option<AgentProfileId>,
+        model: Option<ModelSelector>,
     },
     /// Explicit provider-native resume for an interrupted session. The daemon
     /// validates retained metadata and creates a new PTY/runtime.
@@ -3058,7 +3082,7 @@ fn update_event(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         }
         AppEvent::DirectorDrawerEmptied => {
             state.director_drawer_open = false;
-            state.director_new = DirectorNew::Idle;
+            reset_director_new(state);
             if state.workspace_drawer_focus == Some(WorkspaceDrawerFocus::Director) {
                 state.workspace_drawer_focus = state
                     .root_terminal_drawer_open
@@ -3852,7 +3876,7 @@ fn update_key(state: &mut AppState, key: AppKey) -> Vec<Effect> {
     if matches!(key, AppKey::ToggleDirectorDrawer) {
         state.director_drawer_open = true;
         state.workspace_drawer_focus = Some(WorkspaceDrawerFocus::Director);
-        state.director_new = DirectorNew::Idle;
+        reset_director_new(state);
         return Vec::new();
     }
 
@@ -3960,41 +3984,40 @@ fn update_director_drawer_key(state: &mut AppState, key: AppKey) -> Vec<Effect> 
             Vec::new()
         }
         (DirectorNew::Choosing(_) | DirectorNew::Empty, AppKey::Escape | AppKey::CtrlC) => {
-            state.director_new = DirectorNew::Idle;
+            reset_director_new(state);
             Vec::new()
         }
-        (DirectorNew::Choosing(selected), AppKey::Up) => {
-            let candidates = state.available_models.iter().collect::<Vec<_>>();
+        (DirectorNew::Choosing(selected), direction @ (AppKey::Up | AppKey::Down)) => {
+            let candidates = agent_command::launch_targets(
+                state.available_models,
+                &state.configured_agent_models,
+            );
             if candidates.is_empty() {
                 state.director_new = DirectorNew::Empty;
+                state.director_new_model = None;
                 return Vec::new();
             }
             let index = candidates
                 .iter()
-                .position(|candidate| *candidate == selected)
+                .position(|candidate| {
+                    candidate.cli == selected && candidate.model == state.director_new_model
+                })
                 .unwrap_or(0);
-            let previous = (index + candidates.len() - 1) % candidates.len();
-            state.director_new = DirectorNew::Choosing(candidates[previous]);
-            Vec::new()
-        }
-        (DirectorNew::Choosing(selected), AppKey::Down) => {
-            let candidates = state.available_models.iter().collect::<Vec<_>>();
-            if candidates.is_empty() {
-                state.director_new = DirectorNew::Empty;
-                return Vec::new();
-            }
-            let index = candidates
-                .iter()
-                .position(|candidate| *candidate == selected)
-                .unwrap_or(0);
-            let next = (index + 1) % candidates.len();
-            state.director_new = DirectorNew::Choosing(candidates[next]);
+            let target_index = if matches!(direction, AppKey::Up) {
+                (index + candidates.len() - 1) % candidates.len()
+            } else {
+                (index + 1) % candidates.len()
+            };
+            let chosen = &candidates[target_index];
+            state.director_new = DirectorNew::Choosing(chosen.cli);
+            state.director_new_model.clone_from(&chosen.model);
             Vec::new()
         }
         (DirectorNew::Choosing(selected), AppKey::Enter)
             if state.director_launching.is_none() && director_picker_shows_selection(state) =>
         {
             let operation_id = OperationId::new();
+            let model = state.director_new_model.take();
             state.director_new = DirectorNew::Idle;
             state.director_launching = Some(operation_id);
 
@@ -4003,6 +4026,7 @@ fn update_director_drawer_key(state: &mut AppState, key: AppKey) -> Vec<Effect> 
                 session: None,
                 operation_id,
                 profile: Some(profile_for(selected)),
+                model,
             }]
         }
         // Empty, submitted, and unsupported drawer input are all inert. In
@@ -4011,6 +4035,11 @@ fn update_director_drawer_key(state: &mut AppState, key: AppKey) -> Vec<Effect> 
         // candidate cannot launch a CLI the operator never saw.
         _ => Vec::new(),
     }
+}
+
+fn reset_director_new(state: &mut AppState) {
+    state.director_new = DirectorNew::Idle;
+    state.director_new_model = None;
 }
 
 fn update_director_shell_key(state: &mut AppState, key: &AppKey) -> Option<Vec<Effect>> {
@@ -4036,7 +4065,7 @@ fn update_director_shell_key(state: &mut AppState, key: &AppKey) -> Option<Vec<E
         state.workspace_drawer_focus = state
             .root_terminal_drawer_open
             .then_some(WorkspaceDrawerFocus::Terminal);
-        state.director_new = DirectorNew::Idle;
+        reset_director_new(state);
         return Some(Vec::new());
     }
     (state.director_launching.is_some() && matches!(key, AppKey::Escape)).then(Vec::new)
@@ -4046,12 +4075,12 @@ fn update_director_route_key(state: &mut AppState, key: &AppKey) -> bool {
     match key {
         AppKey::OpenDirectorOrganization => {
             state.director_route = DirectorRoute::Organization;
-            state.director_new = DirectorNew::Idle;
+            reset_director_new(state);
             true
         }
         AppKey::OpenDirectorConsole => {
             state.director_route = DirectorRoute::Console;
-            state.director_new = DirectorNew::Idle;
+            reset_director_new(state);
             true
         }
         AppKey::DirectorBack => {
@@ -4066,7 +4095,7 @@ fn update_director_route_key(state: &mut AppState, key: &AppKey) -> bool {
 
 fn director_back(state: &mut AppState) {
     if !matches!(state.director_new, DirectorNew::Idle) {
-        state.director_new = DirectorNew::Idle;
+        reset_director_new(state);
         return;
     }
     state.director_route = DirectorRoute::Organization;
@@ -4076,6 +4105,7 @@ fn open_director_new(state: &mut AppState) {
     if state.director_launching.is_some() {
         return;
     }
+    state.director_new_model = None;
     state.director_new = if state.available_models.is_empty() {
         DirectorNew::Empty
     } else {
@@ -5099,7 +5129,7 @@ fn update_management_key(state: &mut AppState, key: AppKey) -> Vec<Effect> {
 /// without taking focus from the Shell, mirroring the Shell toggle inside
 /// Director; a closed one opens and takes focus.
 fn toggle_director_from_root_terminal(state: &mut AppState) {
-    state.director_new = DirectorNew::Idle;
+    reset_director_new(state);
     if state.director_drawer_open {
         state.director_drawer_open = false;
         return;
@@ -5845,23 +5875,25 @@ fn submit_closeup(state: &mut AppState, input: &str) -> Vec<Effect> {
                 None
             }
         },
-        // `agent [-m <cli>]` selects one installed CLI; an omitted `-m` uses the
-        // configured default. A workspace-root Agent (`Target::Root`) runs in
-        // the trusted repository root; a session Agent runs in that session's
-        // worktree. The daemon resolves the checkout path in both cases.
+        // `agent [-m <cli>[:<model>]]` selects one installed CLI and optional
+        // workspace-configured model; an omitted `-m` uses the configured
+        // default. A workspace-root Agent (`Target::Root`) runs in the trusted
+        // repository root; a session Agent runs in that session's worktree.
         closeup::Command::Agent { arguments } => {
-            match agent_command::parse(&arguments, state.default_model, state.available_models) {
+            match agent_command::parse_with_models(
+                &arguments,
+                state.default_model,
+                state.available_models,
+                &state.configured_agent_models,
+            ) {
                 Ok(request) => {
-                    selection = Some(if request.from_default {
-                        format!("{} (default)", request.model.selector())
-                    } else {
-                        request.model.selector().to_owned()
-                    });
+                    selection = Some(request.notice_label());
                     Some(Effect::LaunchAgent {
                         workspace: state.workspace,
                         session: Some(active_session),
                         operation_id: OperationId::new(),
                         profile: Some(profile_for(request.model)),
+                        model: request.runtime_model,
                     })
                 }
                 Err(error) => {

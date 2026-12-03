@@ -1000,3 +1000,34 @@ fn restore_plan_and_history_checkpoint_capabilities_are_advertised_by_default() 
         Capability::WorkspaceRestorePlan.wire_name().to_owned()
     ]));
 }
+
+#[test]
+fn agent_launch_intent_omits_default_model_and_accepts_legacy_json() {
+    use super::AgentLaunchIntent;
+    use crate::domain::agent::ModelSelector;
+    use crate::domain::id::WorkspaceId;
+
+    let workspace = WorkspaceId::new();
+    let legacy = serde_json::json!({
+        "workspace": workspace,
+        "session": null,
+        "profile": null
+    });
+    let parsed: AgentLaunchIntent = serde_json::from_value(legacy).expect("legacy intent parses");
+    assert_eq!(parsed.workspace, workspace);
+    assert_eq!(parsed.model, None);
+    let serialized = serde_json::to_value(&parsed).expect("serialize intent");
+    assert!(
+        serialized.get("model").is_none(),
+        "default model=None must be omitted: {serialized}"
+    );
+
+    let with_model = AgentLaunchIntent {
+        model: Some(ModelSelector::new("claude-sonnet-4-6").expect("valid model")),
+        ..parsed
+    };
+    let roundtrip: AgentLaunchIntent =
+        serde_json::from_value(serde_json::to_value(&with_model).expect("serialize with model"))
+            .expect("roundtrip with model");
+    assert_eq!(roundtrip, with_model);
+}

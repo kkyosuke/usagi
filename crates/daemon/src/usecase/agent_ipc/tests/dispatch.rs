@@ -155,6 +155,7 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         workspace,
         session: Some(session),
         profile: Some(AgentProfileId::new("claude").unwrap()),
+        model: None,
     };
     let operation = OperationId::new().to_string();
     let ticket = runtime
@@ -569,6 +570,7 @@ fn restart_hydrates_file_snapshot_before_dispatch_admission_and_preserves_ledger
                 workspace,
                 session: Some(session),
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(resolved)),
         )
@@ -1130,6 +1132,7 @@ fn completed_dispatch_does_not_receive_no_report_and_wrong_fence_is_noop() {
                 workspace,
                 session: Some(session),
                 profile: Some(worker.runtime.clone()),
+                model: None,
             },
             &dispatch.prompt,
             &worker,

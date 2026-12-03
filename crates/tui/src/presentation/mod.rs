@@ -23,6 +23,7 @@ pub mod live_terminal;
 mod output_search;
 mod restore;
 mod session_commands;
+mod snippets;
 mod startup;
 mod terminal_io;
 pub mod theme;
@@ -533,6 +534,14 @@ pub trait ControllerBackendFactory {
         Box::new(crate::usecase::application::knowledge_search::UnavailableKnowledgeSearch)
     }
 
+    /// Dedicated prompt-snippet catalog port, moved off the frame thread.
+    fn prompt_snippets(
+        &self,
+        _root: &Path,
+    ) -> Box<dyn crate::usecase::application::snippets::PromptSnippetPort> {
+        Box::new(crate::usecase::application::snippets::UnavailablePromptSnippets)
+    }
+
     /// Process-level motion preference resolved by the composition root. Fakes
     /// keep full motion unless a test opts in explicitly.
     fn garden_reduced_motion(&self) -> bool {
@@ -840,6 +849,7 @@ impl AgentCommandPort for UnavailableAgentCommandPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("Agent launch is unavailable.".to_owned())
     }
