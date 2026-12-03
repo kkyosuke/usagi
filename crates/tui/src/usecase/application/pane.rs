@@ -509,9 +509,10 @@ fn event_belongs_to_target(event: &PaneEvent, target: Target) -> bool {
         | PaneEvent::ResumeReplaced { .. }
         | PaneEvent::ResumeFailed { .. }
         | PaneEvent::TerminalResumeStarted { .. }
-        | PaneEvent::TerminalResumeReplaced { .. }
         | PaneEvent::TerminalResumeFailed { .. } => true,
-        PaneEvent::Succeeded { terminal, .. } | PaneEvent::Exited(terminal) => {
+        PaneEvent::Succeeded { terminal, .. }
+        | PaneEvent::Exited(terminal)
+        | PaneEvent::TerminalResumeReplaced { terminal, .. } => {
             target_for_terminal(terminal) == target
         }
         PaneEvent::Request {
@@ -631,6 +632,7 @@ pub enum PaneEvent {
     /// A validated replacement shell turns one resuming generic terminal tab live, in place.
     TerminalResumeReplaced {
         continuation: TerminalContinuationRef,
+        operation: OperationId,
         terminal: TerminalRef,
     },
     /// Generic terminal resume failed; keep the interrupted tab with safe feedback.
@@ -713,8 +715,9 @@ pub fn reduce(state: &mut PaneState, event: PaneEvent) -> Vec<PaneEffect> {
         } => terminal_resume_started(state, continuation, operation),
         PaneEvent::TerminalResumeReplaced {
             continuation,
+            operation,
             terminal,
-        } => terminal_resume_replaced(state, continuation, &terminal),
+        } => terminal_resume_replaced(state, continuation, operation, &terminal),
         PaneEvent::TerminalResumeFailed {
             continuation,
             operation,
@@ -973,11 +976,25 @@ fn terminal_resume_started(
 fn terminal_resume_replaced(
     state: &mut PaneState,
     continuation: TerminalContinuationRef,
+    operation: OperationId,
     terminal: &TerminalRef,
 ) -> Vec<PaneEffect> {
-    let Some(index) = state.tabs.iter().position(|tab| {
-        matches!(tab, PaneTab::InterruptedTerminal(pane) if pane.tab.continuation == continuation)
-    }) else {
+    let Some(index) = state
+        .tabs
+        .iter()
+        .enumerate()
+        .find_map(|(index, tab)| match tab {
+            PaneTab::InterruptedTerminal(pane) if pane.tab.continuation == continuation => {
+                let in_flight = pane.resuming?;
+                super::interrupted_tab::accept_terminal_replacement(
+                    &pane.tab, in_flight, operation, terminal,
+                )
+                .ok()
+                .map(|_| index)
+            }
+            _ => None,
+        })
+    else {
         return Vec::new();
     };
     let selected =
@@ -3329,12 +3346,28 @@ mod tests {
             session_id: Some(sess),
             worktree_id: wt,
         };
+        // Cross-target replacement is fenced out by event_belongs_to_target.
+        let mut wrong_session = replacement.clone();
+        wrong_session.session_id = Some(SessionId::new());
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: c1,
+                    operation: op2,
+                    terminal: wrong_session,
+                },
+            },
+        );
+        // Wrong continuation, wrong operation, and echoed dead terminal are rejected.
         let _ = reduce_registry(
             &mut registry,
             PaneRegistryEvent::Pane {
                 target,
                 event: PaneEvent::TerminalResumeReplaced {
                     continuation: TerminalContinuationRef::new(),
+                    operation: op2,
                     terminal: replacement.clone(),
                 },
             },
@@ -3345,6 +3378,33 @@ mod tests {
                 target,
                 event: PaneEvent::TerminalResumeReplaced {
                     continuation: c1,
+                    operation: OperationId::new(),
+                    terminal: replacement.clone(),
+                },
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: c1,
+                    operation: op2,
+                    terminal: tab1.last_terminal.clone(),
+                },
+            },
+        );
+        assert_eq!(
+            registry.active_pane().selected(),
+            &PaneSelection::Tab(TabSelection::InterruptedTerminal(c1))
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: c1,
+                    operation: op2,
                     terminal: replacement.clone(),
                 },
             },
@@ -3354,8 +3414,9 @@ mod tests {
             &PaneSelection::Tab(TabSelection::Live(replacement.clone()))
         );
 
-        // Restore a second interrupted terminal alongside live tab, replace it in the background
-        // (while live tab stays selected), then cover RestoreBatch when InterruptedTerminal is first.
+        // Restore a second interrupted terminal alongside live tab, verify replacement without
+        // TerminalResumeStarted is ignored, then start resume and replace in the background
+        // (while live tab stays selected).
         let _ = reduce_registry(
             &mut registry,
             PaneRegistryEvent::Pane {
@@ -3372,12 +3433,36 @@ mod tests {
             session_id: Some(sess),
             worktree_id: wt,
         };
+        let bg_op = OperationId::new();
+        let ignored = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: c2,
+                    operation: bg_op,
+                    terminal: bg_replacement.clone(),
+                },
+            },
+        );
+        assert_eq!(ignored, []);
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeStarted {
+                    continuation: c2,
+                    operation: bg_op,
+                },
+            },
+        );
         let bg_effects = reduce_registry(
             &mut registry,
             PaneRegistryEvent::Pane {
                 target,
                 event: PaneEvent::TerminalResumeReplaced {
                     continuation: c2,
+                    operation: bg_op,
                     terminal: bg_replacement,
                 },
             },

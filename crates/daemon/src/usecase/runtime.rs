@@ -1961,11 +1961,9 @@ impl RuntimeCoordinator {
             .values()
             .filter(|record| record.state == RuntimeState::Running)
             .filter_map(|record| {
-                let window = self
-                    .terminals
-                    .output_window(&record.runtime.terminal)
-                    .ok()?;
-                Some((record.runtime.terminal.clone(), window.output_offset))
+                let terminal = &record.runtime.terminal;
+                let window = self.terminals.output_window(terminal).ok()?;
+                Some((terminal.clone(), window.output_offset))
             })
             .collect()
     }
@@ -1990,6 +1988,11 @@ impl RuntimeCoordinator {
 
     /// C2: commits the latest verified durable screen checkpoint pointer onto
     /// the Agent runtime record and persists the snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: the record key is confirmed present in `self.records`
+    /// immediately before updating or rolling back `screen_checkpoint`.
     pub fn record_screen_checkpoint(
         &mut self,
         terminal: &TerminalRef,
@@ -1997,16 +2000,26 @@ impl RuntimeCoordinator {
         store: &mut dyn RuntimeStore,
     ) -> Result<bool, RuntimeError> {
         let missing = self.missing(terminal);
-        let record = self
+        let key = self
             .records
-            .values_mut()
-            .find(|record| record.runtime.terminal.fences(terminal))
+            .iter()
+            .find(|(_, record)| record.runtime.terminal.fences(terminal))
+            .map(|(key, _)| key.clone())
             .ok_or(missing)?;
-        if record.screen_checkpoint.as_ref() == Some(&reference) {
-            return Ok(false);
+        let previous = {
+            let record = self.records.get_mut(&key).expect("located agent record");
+            if record.screen_checkpoint.as_ref() == Some(&reference) {
+                return Ok(false);
+            }
+            record.screen_checkpoint.replace(reference)
+        };
+        if let Err(error) = self.persist(store) {
+            self.records
+                .get_mut(&key)
+                .expect("located agent record")
+                .screen_checkpoint = previous;
+            return Err(error);
         }
-        record.screen_checkpoint = Some(reference);
-        self.persist(store)?;
         Ok(true)
     }
 

@@ -3642,6 +3642,7 @@ fn generic_interrupted_terminal_resume_history_snapshot_and_restore_plan_sync_fl
         resume_result: std::sync::Mutex::new(vec![
             Err("temporary failure".to_owned()),
             Err("stale-op".to_owned()),
+            Ok(source_term.clone()),
             Ok(replacement.clone()),
         ]),
     });
@@ -3740,8 +3741,8 @@ fn generic_interrupted_terminal_resume_history_snapshot_and_restore_plan_sync_fl
     assert_eq!(runtime.active_pane().error(), Some("temporary failure"));
     assert_eq!(runtime.focused_terminal(), None);
 
-    // 4) Second Ctrl-O r succeeds and promotes the tab to live, while a stray
-    //    ResumeTerminal outcome for an unknown operation is ignored cleanly.
+    // 4) Stray ResumeTerminal outcome for an unknown operation is ignored cleanly,
+    //    and an unfenced reply (echoing the dead source terminal) fails closed.
     crate::presentation::enqueue_pane_launch(
         &mut ui,
         PaneLaunch::ResumeTerminal {
@@ -3753,6 +3754,13 @@ fn generic_interrupted_terminal_resume_history_snapshot_and_restore_plan_sync_fl
     crate::presentation::drain_pane_launches(&mut ui, geom);
     let _ = drain_completions(&mut ui, &mut runtime, &mut pending, 1);
 
+    crate::presentation::resume_focused_interrupted_tab(&mut ui, &mut runtime, &mut pending);
+    crate::presentation::drain_pane_launches(&mut ui, geom);
+    let _ = drain_completions(&mut ui, &mut runtime, &mut pending, 1);
+    assert_eq!(runtime.focused_terminal(), None);
+    assert!(runtime.active_pane().error().is_some());
+
+    // 5) Explicit retry succeeds and promotes the tab to live.
     crate::presentation::resume_focused_interrupted_tab(&mut ui, &mut runtime, &mut pending);
     // Repeated press while in flight is rejected locally without enqueueing a second launch.
     crate::presentation::resume_focused_interrupted_tab(&mut ui, &mut runtime, &mut pending);

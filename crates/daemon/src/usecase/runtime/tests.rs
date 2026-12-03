@@ -2880,6 +2880,13 @@ fn runtime_coordinator_screen_checkpoint_lifecycle_and_workspace_projection() {
     assert_eq!(cp.geometry.cols, 80);
 
     let cp_ref = ScreenCheckpointRef::new("b".repeat(64), offset, chrono::Utc::now()).unwrap();
+    // A store failure rolls back the in-memory pointer so a later retry persists it.
+    assert!(
+        coordinator
+            .record_screen_checkpoint(&runtime.terminal, cp_ref.clone(), &mut FailingStore(1))
+            .is_err()
+    );
+    assert_eq!(coordinator.screen_checkpoint_for(&runtime.terminal), None);
     assert!(
         coordinator
             .record_screen_checkpoint(&runtime.terminal, cp_ref.clone(), &mut store)
@@ -2902,10 +2909,9 @@ fn runtime_coordinator_screen_checkpoint_lifecycle_and_workspace_projection() {
         coordinator.screen_checkpoints_in_workspace(runtime.terminal.workspace_id),
         std::collections::BTreeMap::from([(runtime.terminal.clone(), cp_ref.clone())])
     );
-    assert!(
-        coordinator
-            .screen_checkpoints_in_workspace(WorkspaceId::new())
-            .is_empty()
+    assert_eq!(
+        coordinator.screen_checkpoints_in_workspace(WorkspaceId::new()),
+        std::collections::BTreeMap::new()
     );
 
     // Exited runtime stops capturing live checkpoints while keeping committed reference.
@@ -2916,9 +2922,10 @@ fn runtime_coordinator_screen_checkpoint_lifecycle_and_workspace_projection() {
             .is_none()
     );
 
-    // Unknown terminal returns error on record_screen_checkpoint.
+    // Unknown terminal returns None on capture and error on record_screen_checkpoint.
     let mut foreign = runtime.terminal;
     foreign.terminal_id = TerminalId::new();
+    assert!(coordinator.capture_screen_checkpoint(&foreign).is_none());
     assert!(
         coordinator
             .record_screen_checkpoint(&foreign, cp_ref, &mut store)

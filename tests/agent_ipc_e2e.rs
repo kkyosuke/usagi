@@ -4752,7 +4752,8 @@ fn sigkill_restart_restores_screen_checkpoint_and_resumes_generic_terminal_via_r
     let resumed_body = match resumed_reply {
         DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
     };
-    let resumed_terminal = decode_resume_terminal(&resumed_body).expect("resumed terminal decodes");
+    let resumed_terminal =
+        decode_resume_terminal(&resumed_body, resume_op).expect("resumed terminal decodes");
     assert_eq!(resumed_terminal.workspace_id, workspace);
     assert_eq!(resumed_terminal.session_id, Some(session));
     assert_ne!(resumed_terminal.terminal_id, original_terminal.terminal_id);
@@ -4781,7 +4782,8 @@ fn sigkill_restart_restores_screen_checkpoint_and_resumes_generic_terminal_via_r
     let replay_body = match replay_reply {
         DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
     };
-    let replayed_terminal = decode_resume_terminal(&replay_body).expect("replay decodes");
+    let replayed_terminal =
+        decode_resume_terminal(&replay_body, resume_op).expect("replay decodes");
     assert_eq!(replayed_terminal, resumed_terminal);
     assert_eq!(
         fs::read_to_string(&shell_spawns).unwrap().lines().count(),

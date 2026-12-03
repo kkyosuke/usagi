@@ -575,12 +575,25 @@ pub fn resume_terminal_request(
     }
 }
 
-/// Decode the replacement [`TerminalRef`] from a `ResumeTerminal` reply.
+/// Decode the replacement [`TerminalRef`] from a `ResumeTerminal` reply and
+/// fence it against the caller's in-flight `expected_operation`.
 ///
 /// # Errors
 ///
-/// Returns a safe message when the reply does not carry a valid terminal reference.
-pub fn decode_resume_terminal(body: &serde_json::Value) -> Result<TerminalRef, String> {
+/// Returns a safe message when the reply does not carry a valid terminal
+/// reference or a matching `launch_operation`.
+pub fn decode_resume_terminal(
+    body: &serde_json::Value,
+    expected_operation: OperationId,
+) -> Result<TerminalRef, String> {
+    let Some(op_value) = body.get("launch_operation") else {
+        return Err("terminal resume returned no operation id".to_owned());
+    };
+    let launch_operation: OperationId = serde_json::from_value(op_value.clone())
+        .map_err(|_| "terminal resume returned an invalid operation id".to_owned())?;
+    if launch_operation != expected_operation {
+        return Err("terminal resume reply did not match the pending operation".to_owned());
+    }
     let Some(value) = body.get("terminal") else {
         return Err("terminal resume returned no terminal".to_owned());
     };
@@ -662,7 +675,7 @@ mod restore_plan_tests {
     }
 
     #[test]
-    fn restore_plan_resume_terminal_and_history_snapshot_round_trip_and_fail_closed() {
+    fn restore_plan_and_history_snapshot_round_trip_and_fail_closed() {
         let ws = WorkspaceId::new();
         assert_eq!(
             restore_plan_request(ws),
@@ -682,32 +695,6 @@ mod restore_plan_tests {
         );
 
         let terminal = sample_terminal(ws);
-        let target = TerminalResumeTarget {
-            workspace_id: ws,
-            session_id: None,
-            worktree_id: terminal.worktree_id,
-            profile_id: TerminalProfileId::new("login-shell").unwrap(),
-            profile_revision: 1,
-            continuation: TerminalContinuationRef::new(),
-            source_id: TerminalResumeSourceId::new(),
-            source_terminal: terminal.clone(),
-        };
-        let req =
-            resume_terminal_request(OperationId::new(), target, Geometry { cols: 80, rows: 24 });
-        assert!(matches!(
-            req,
-            DaemonRequest::Terminal {
-                action: TerminalAction::ResumeTerminal,
-                ..
-            }
-        ));
-        assert_eq!(
-            decode_resume_terminal(&serde_json::json!({ "terminal": terminal })),
-            Ok(terminal.clone())
-        );
-        assert!(decode_resume_terminal(&serde_json::json!({})).is_err());
-        assert!(decode_resume_terminal(&serde_json::json!({ "terminal": "bad" })).is_err());
-
         let cp_ref = ScreenCheckpointRef::new("a".repeat(64), 10, Utc::now()).unwrap();
         let hist_req = history_snapshot_request(terminal.clone(), cp_ref);
         assert!(matches!(
@@ -741,6 +728,63 @@ mod restore_plan_tests {
         assert!(
             decode_history_snapshot(&serde_json::to_value(&invalid_reply).unwrap(), &terminal)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn resume_terminal_request_and_reply_fence_operation_and_terminal() {
+        let ws = WorkspaceId::new();
+        let terminal = sample_terminal(ws);
+        let target = TerminalResumeTarget {
+            workspace_id: ws,
+            session_id: None,
+            worktree_id: terminal.worktree_id,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            profile_revision: 1,
+            continuation: TerminalContinuationRef::new(),
+            source_id: TerminalResumeSourceId::new(),
+            source_terminal: terminal.clone(),
+        };
+        let op = OperationId::new();
+        let req = resume_terminal_request(op, target, Geometry { cols: 80, rows: 24 });
+        assert!(matches!(
+            req,
+            DaemonRequest::Terminal {
+                action: TerminalAction::ResumeTerminal,
+                ..
+            }
+        ));
+        assert_eq!(
+            decode_resume_terminal(
+                &serde_json::json!({ "terminal": terminal, "launch_operation": op }),
+                op,
+            ),
+            Ok(terminal.clone())
+        );
+        assert!(decode_resume_terminal(&serde_json::json!({ "terminal": terminal }), op).is_err());
+        assert!(
+            decode_resume_terminal(
+                &serde_json::json!({ "terminal": terminal, "launch_operation": "bad" }),
+                op,
+            )
+            .is_err()
+        );
+        assert!(
+            decode_resume_terminal(
+                &serde_json::json!({ "terminal": terminal, "launch_operation": OperationId::new() }),
+                op,
+            )
+            .is_err()
+        );
+        assert!(
+            decode_resume_terminal(&serde_json::json!({ "launch_operation": op }), op).is_err()
+        );
+        assert!(
+            decode_resume_terminal(
+                &serde_json::json!({ "terminal": "bad", "launch_operation": op }),
+                op,
+            )
+            .is_err()
         );
     }
 }

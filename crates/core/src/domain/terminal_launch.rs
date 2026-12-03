@@ -335,7 +335,7 @@ pub struct TerminalResumeRelation {
 #[must_use]
 pub fn canonical_resume_digest(target: &TerminalResumeTarget, cols: u16, rows: u16) -> String {
     format!(
-        "resume-v1|{}|{}|{}|{}|{}|{}|{}|{}|{cols}x{rows}",
+        "resume-v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{cols}x{rows}",
         target.profile_id.as_str(),
         target.profile_revision,
         target.workspace_id.as_str(),
@@ -345,6 +345,7 @@ pub fn canonical_resume_digest(target: &TerminalResumeTarget, cols: u16, rows: u
         target.worktree_id.as_str(),
         target.continuation.as_str(),
         target.source_id.as_str(),
+        target.source_terminal.daemon_generation.as_str(),
         target.source_terminal.terminal_id.as_str(),
     )
 }

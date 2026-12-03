@@ -3755,6 +3755,12 @@ fn render_interrupted_history_pane(
             width,
         )),
     ];
+    if let Some(error) = home.pane_error.as_deref() {
+        rows.push(Role::Danger.style().bold().paint(&widgets::pad_to_width(
+            &widgets::clip_to_width(&format!("  error: {error}"), width),
+            width,
+        )));
+    }
     let body_capacity = height.saturating_sub(rows.len() + 1);
     let start = history.rows.len().saturating_sub(body_capacity);
     for line in &history.rows[start..] {
@@ -5772,6 +5778,7 @@ mod tests {
                 scroll: 0,
                 feedback: None,
             }),
+            interrupted_history: None,
             tabs: Vec::new(),
             pending: false,
             feedback: None,
@@ -10131,12 +10138,14 @@ mod tests {
             .with_pane(&pane)
             .with_interrupted_history(Some(history));
         proj_hist_no_detail.pane_detail = None;
+        proj_hist_no_detail.pane_error = Some("resume refused by daemon".to_owned());
         let out_hist_no_detail = render_home_at(24, 100, &proj_hist_no_detail, now())
             .into_iter()
             .map(|l| strip(&l))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(out_hist_no_detail.contains("agent:"));
+        assert!(out_hist_no_detail.contains("error: resume refused by daemon"));
 
         // 3) Resuming interrupted terminal tab.
         let _ = reduce(

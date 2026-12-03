@@ -13,10 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use usagi_core::domain::id::{TerminalId, TerminalRef};
+use usagi_core::domain::id::{DaemonGeneration, TerminalId, TerminalRef};
 use usagi_core::domain::terminal_launch::ScreenCheckpointRef;
 use usagi_core::usecase::vt_screen::ScreenCheckpoint;
 use usagi_daemon::infrastructure::screen_checkpoint_store::FsScreenCheckpointStore;
+use usagi_daemon::usecase::authority::admission::{AdmissionGate, LeaseClass};
+use usagi_daemon::usecase::authority::registry::{GenerationRegistry, RegistryDocument};
+use usagi_daemon::usecase::generation::GenerationRole;
 use usagi_daemon::usecase::screen_checkpoint::{
     CheckpointThrottle, DEFAULT_CHECKPOINT_MIN_INTERVAL, DEFAULT_CHECKPOINT_QUIESCENCE,
     HistoryCheckpointReader, PersistedScreenCheckpoint, ScreenCheckpointError,
@@ -36,6 +39,9 @@ pub(super) const SCREEN_CHECKPOINT_TICK: Duration = Duration::from_secs(2);
 /// Daemon-wide coordinator owning the immutable screen checkpoint store and
 /// per-terminal throttle state.
 pub(super) struct SharedScreenCheckpointRuntime {
+    /// Outer gate serializing C1/C2 checkpoint persistence against C3 GC so a
+    /// freshly written checkpoint cannot be collected before C2 commits.
+    gc_gate: Mutex<()>,
     service: Mutex<ScreenCheckpointService<FsScreenCheckpointStore>>,
     throttle: Mutex<CheckpointThrottle>,
     started_at: Instant,
@@ -60,6 +66,7 @@ impl SharedScreenCheckpointRuntime {
         quiescence: Duration,
     ) -> Self {
         Self {
+            gc_gate: Mutex::new(()),
             service: Mutex::new(ScreenCheckpointService::new(
                 FsScreenCheckpointStore::new(data_dir),
                 max_total_bytes,
@@ -158,7 +165,7 @@ impl SharedScreenCheckpointRuntime {
         terminal_id: TerminalId,
         captured: Option<(u64, ScreenCheckpoint)>,
         now: Duration,
-        commit: impl FnOnce(ScreenCheckpointRef) -> bool,
+        commit: &mut dyn FnMut(ScreenCheckpointRef) -> Option<bool>,
     ) -> bool {
         let Some((revision, checkpoint)) = captured else {
             return false;
@@ -166,7 +173,9 @@ impl SharedScreenCheckpointRuntime {
         let Ok(reference) = self.persist_one(terminal_id, revision, &checkpoint) else {
             return false;
         };
-        let committed = commit(reference);
+        let Some(committed) = commit(reference) else {
+            return false;
+        };
         self.mark_persisted(terminal_id, revision, now);
         committed
     }
@@ -177,6 +186,10 @@ impl SharedScreenCheckpointRuntime {
         terminal: &SharedTerminalRuntime,
         force_all: bool,
     ) -> usize {
+        let _gc_guard = self
+            .gc_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let agent_live = agent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -197,12 +210,12 @@ impl SharedScreenCheckpointRuntime {
                 target.terminal_id,
                 captured,
                 now,
-                |reference| {
+                &mut |reference| {
                     agent
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .record_screen_checkpoint(&target, reference)
-                        .unwrap_or(false)
+                        .ok()
                 },
             ));
         }
@@ -216,12 +229,12 @@ impl SharedScreenCheckpointRuntime {
                 target.terminal_id,
                 captured,
                 now,
-                |reference| {
+                &mut |reference| {
                     terminal
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .record_screen_checkpoint(&target, reference)
-                        .unwrap_or(false)
+                        .ok()
                 },
             ));
         }
@@ -230,11 +243,31 @@ impl SharedScreenCheckpointRuntime {
     }
 
     /// Collect all unreferenced checkpoint objects after consulting both owners.
+    ///
+    /// Serialized against `persist_pass` via `gc_gate` and gated on sole-active
+    /// generation authority (holding an `ActiveControl` lease while checking
+    /// `GenerationRegistry`) so a rollover never deletes checkpoints belonging
+    /// to another live generation.
     pub(super) fn gc_from_owners(
         &self,
         agent: &SharedAgentRuntime,
         terminal: &SharedTerminalRuntime,
+        gate: &AdmissionGate,
+        registry: &GenerationRegistry,
     ) -> usize {
+        let _gc_guard = self
+            .gc_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(_lease) = gate.acquire(LeaseClass::ActiveControl) else {
+            return 0;
+        };
+        let Ok(snapshot) = registry.load() else {
+            return 0;
+        };
+        if !sole_active_for_screen_gc(snapshot.document(), gate.generation()) {
+            return 0;
+        }
         let mut referenced = agent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -247,6 +280,16 @@ impl SharedScreenCheckpointRuntime {
         );
         self.gc_referenced(&referenced).unwrap_or(0)
     }
+}
+
+fn sole_active_for_screen_gc(
+    document: &RegistryDocument,
+    own_generation: DaemonGeneration,
+) -> bool {
+    document.handoff.is_none()
+        && document.generations.iter().all(|entry| {
+            entry.generation == own_generation || entry.role == GenerationRole::Retired
+        })
 }
 
 fn store_unavailable<T>(_: T) -> ScreenCheckpointError {
@@ -279,28 +322,24 @@ pub(super) fn start_screen_checkpoint_worker(
             let checkpoints = Arc::clone(&checkpoints);
             let agent = Arc::clone(&agent);
             let terminal = Arc::clone(&terminal);
-            move || {
+            Box::new(move || {
                 let _ = checkpoints.persist_due(&agent, &terminal);
-            }
+            })
         },
-        move || {
+        Box::new(move || {
             let _ = checkpoints.flush_all(&agent, &terminal);
-        },
+        }),
         shutdown,
         SCREEN_CHECKPOINT_TICK,
     )
 }
 
-fn spawn_screen_checkpoint_worker<P, F>(
-    mut persist_tick: P,
-    mut flush_on_shutdown: F,
+fn spawn_screen_checkpoint_worker(
+    mut persist_tick: Box<dyn FnMut() + Send>,
+    flush_on_shutdown: Box<dyn FnOnce() + Send>,
     shutdown: Arc<ShutdownRequest>,
     tick: Duration,
-) -> std::io::Result<std::thread::JoinHandle<()>>
-where
-    P: FnMut() + Send + 'static,
-    F: FnMut() + Send + 'static,
-{
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("usagi-screen-checkpoint".to_owned())
         .spawn(move || {
@@ -347,10 +386,6 @@ mod tests {
 
     #[test]
     fn runtime_persists_verifies_throttles_and_gcs_screen_checkpoints() {
-        fn always_commit(_: usagi_core::domain::terminal_launch::ScreenCheckpointRef) -> bool {
-            true
-        }
-
         let tmp = tempfile::tempdir().unwrap();
         let runtime = SharedScreenCheckpointRuntime::open(tmp.path());
 
@@ -396,8 +431,9 @@ mod tests {
             Err(ScreenCheckpointError::Missing)
         );
 
-        // persist_captured handles missing capture, budget failure, and commit outcomes.
-        assert!(!runtime.persist_captured(agent_t.terminal_id, None, now, always_commit));
+        // persist_captured handles missing capture, budget failure, C2 commit failure, and success.
+        let mut commit_ok = |_| Some(true);
+        assert!(!runtime.persist_captured(agent_t.terminal_id, None, now, &mut commit_ok));
         let zero_budget = SharedScreenCheckpointRuntime::with_policy(
             tmp.path(),
             0,
@@ -408,9 +444,19 @@ mod tests {
             agent_t.terminal_id,
             Some((1, cp.clone())),
             now,
-            always_commit,
+            &mut commit_ok,
         ));
-        assert!(runtime.persist_captured(agent_t.terminal_id, Some((13, cp)), now, always_commit));
+        let retry_t = terminal_ref();
+        assert!(!runtime.persist_captured(
+            retry_t.terminal_id,
+            Some((7, cp.clone())),
+            now,
+            &mut |_| None,
+        ));
+        // Because C2 commit failed, retry_t is not marked persisted and remains due immediately.
+        let (due_retry, _, _) = runtime.select_due(&[(retry_t.clone(), 7)], &[], false);
+        assert_eq!(due_retry, vec![retry_t]);
+        assert!(runtime.persist_captured(agent_t.terminal_id, Some((13, cp)), now, &mut commit_ok));
         assert_eq!(
             store_unavailable(()),
             ScreenCheckpointError::StoreUnavailable
@@ -427,15 +473,15 @@ mod tests {
         let shutdown_worker = Arc::clone(&shutdown);
 
         let handle = spawn_screen_checkpoint_worker(
-            move || {
+            Box::new(move || {
                 let count = ticks_worker.fetch_add(1, Ordering::SeqCst) + 1;
                 if count >= 2 {
                     shutdown_worker.request();
                 }
-            },
-            move || {
+            }),
+            Box::new(move || {
                 flushes_worker.fetch_add(1, Ordering::SeqCst);
-            },
+            }),
             Arc::clone(&shutdown),
             Duration::from_millis(2),
         )

@@ -423,6 +423,11 @@ pub(super) fn spawn_ipc_server(
         visibility.clone(),
         Arc::clone(&checkpoints),
         open_runtime_state(data_dir, daemon_generation, &children, terminal_limit)?,
+        fence.gate.clone(),
+        GenerationRegistry::new(
+            GenerationRegistryFile::new(data_dir)?,
+            DEFAULT_GENERATION_LIMIT,
+        ),
         Arc::clone(&shutdown),
     )?);
     background_workers.push(start_lock_watchdog(

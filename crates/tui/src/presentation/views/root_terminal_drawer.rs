@@ -8,6 +8,7 @@
 use crate::presentation::theme::{Role, Style};
 use crate::presentation::views::workspace::TerminalViewProjection;
 use crate::presentation::widgets::{self, modal};
+use crate::usecase::application::interrupted_tab::InterruptedScreenHistory;
 use crate::usecase::application::terminal_selection::TerminalPoint;
 
 /// Header glyph for the workspace-root shell surface.
@@ -25,6 +26,7 @@ pub struct RootTerminalDrawerProjection {
     /// Whether this drawer currently owns workspace input.
     pub focused: bool,
     pub terminal_view: Option<TerminalViewProjection>,
+    pub interrupted_history: Option<InterruptedScreenHistory>,
     pub tabs: Vec<RootTerminalTabProjection>,
     pub pending: bool,
     pub feedback: Option<String>,
@@ -323,6 +325,8 @@ pub fn render_over_for(
             footer,
         ));
         body
+    } else if let Some(history) = &projection.interrupted_history {
+        render_interrupted_history_body(tab_strip, history, inner_width, body_height, footer)
     } else {
         let mut rows = vec![String::new(); body_height];
         if !rows.is_empty() {
@@ -361,6 +365,36 @@ pub fn render_over_for(
         frame[row] = format!("{panel_line}\u{1b}[0m{suffix}");
     }
     frame
+}
+
+fn render_interrupted_history_body(
+    tab_strip: String,
+    history: &InterruptedScreenHistory,
+    inner_width: usize,
+    body_height: usize,
+    footer: &str,
+) -> Vec<String> {
+    let mut rows = vec![String::new(); body_height];
+    if !rows.is_empty() {
+        rows[0] = tab_strip;
+    }
+    if body_height > 1 {
+        rows[1] = Role::Warning
+            .style()
+            .bold()
+            .paint(&widgets::clip_to_width(&history.banner(), inner_width));
+        let content_slots = body_height.saturating_sub(3);
+        let start = history.rows.len().saturating_sub(content_slots);
+        for (offset, line) in history.rows[start..].iter().enumerate() {
+            rows[2 + offset] = Style::new()
+                .dim()
+                .paint(&widgets::clip_to_width(line, inner_width));
+        }
+        rows[body_height - 1] = Style::new()
+            .dim()
+            .paint(&widgets::clip_to_width(footer, inner_width));
+    }
+    rows
 }
 
 fn render_tab_strip(tabs: &[RootTerminalTabProjection], width: usize) -> String {
@@ -478,6 +512,7 @@ mod tests {
                 scroll: 0,
                 feedback: None,
             }),
+            interrupted_history: None,
             tabs: vec![
                 RootTerminalTabProjection {
                     label: "Terminal 1".to_owned(),
@@ -539,6 +574,42 @@ mod tests {
             4
         );
 
+        let history = InterruptedScreenHistory {
+            observed_at: chrono::DateTime::from_timestamp(1_764_676_800, 0).unwrap(),
+            rows: vec!["ROOT-SAVED-LINE".to_owned()],
+        };
+        let hist_proj = RootTerminalDrawerProjection {
+            focused: true,
+            terminal_view: None,
+            interrupted_history: Some(history),
+            tabs: vec![RootTerminalTabProjection {
+                label: "Terminal 1 (interrupted)".to_owned(),
+                selected: true,
+                pending: false,
+            }],
+            pending: false,
+            feedback: Some("resume refused".to_owned()),
+            full_height: false,
+        };
+        let hist_frame = render_over(12, 80, &[], &hist_proj);
+        assert!(
+            hist_frame
+                .iter()
+                .any(|line| strip_ansi(line).contains("ROOT-SAVED-LINE"))
+        );
+        assert!(
+            hist_frame
+                .iter()
+                .any(|line| strip_ansi(line).contains("[History"))
+        );
+        assert!(
+            hist_frame
+                .iter()
+                .any(|line| strip_ansi(line).contains("resume refused"))
+        );
+        // Compact height exercises body_height == 0 in interrupted_history branch.
+        assert_eq!(render_over(4, 80, &[], &hist_proj).len(), 4);
+
         for (pending, message) in [
             (true, "Opening workspace terminal…"),
             (false, "Workspace terminal is unavailable"),
@@ -550,6 +621,7 @@ mod tests {
                 &RootTerminalDrawerProjection {
                     focused: true,
                     terminal_view: None,
+                    interrupted_history: None,
                     tabs: Vec::new(),
                     pending,
                     feedback: Some("terminal feedback".to_owned()),

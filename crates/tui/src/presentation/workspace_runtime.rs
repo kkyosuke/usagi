@@ -1632,18 +1632,16 @@ impl WorkspaceRuntime {
     /// generic terminal), used solely as a read-only key for `HistorySnapshot`.
     #[must_use]
     pub fn focused_interrupted_terminal_ref(&self) -> Option<TerminalRef> {
-        self.focused_interrupted()
-            .map(|tab| tab.last_terminal.clone())
-            .or_else(|| {
-                self.focused_interrupted_terminal()
-                    .map(|tab| tab.last_terminal.clone())
-            })
+        interrupted_terminal_ref_for_pane(self.panes.active_pane())
     }
 
     /// Returns one read-only `(terminal, checkpoint)` fetch to dispatch when
-    /// the focused interrupted tab has a committed checkpoint not yet cached.
+    /// the focused or previewed interrupted tab has a committed checkpoint not
+    /// yet cached.
     pub fn take_pending_history_snapshot(&mut self) -> Option<(TerminalRef, ScreenCheckpointRef)> {
-        let terminal = self.focused_interrupted_terminal_ref()?;
+        let terminal = self
+            .focused_interrupted_terminal_ref()
+            .or_else(|| interrupted_terminal_ref_for_pane(self.preview_pane()))?;
         if self.interrupted_history.contains_key(&terminal)
             || self.interrupted_history_requested.contains(&terminal)
         {
@@ -1673,6 +1671,29 @@ impl WorkspaceRuntime {
     pub fn focused_interrupted_history(&self) -> Option<InterruptedScreenHistory> {
         let terminal = self.focused_interrupted_terminal_ref()?;
         self.interrupted_history.get(&terminal).cloned()
+    }
+
+    /// Cached verified read-only screen history for the right pane currently
+    /// previewed by Home (`preview_pane()`), preventing workspace-drawer
+    /// interrupted tabs from leaking into a session's right pane.
+    #[must_use]
+    pub fn preview_interrupted_history(&self) -> Option<InterruptedScreenHistory> {
+        let terminal = interrupted_terminal_ref_for_pane(self.preview_pane())?;
+        self.interrupted_history.get(&terminal).cloned()
+    }
+
+    /// Cached verified read-only screen history for the selected interrupted
+    /// terminal inside the workspace-root terminal drawer.
+    #[must_use]
+    pub fn root_terminal_interrupted_history(&self) -> Option<InterruptedScreenHistory> {
+        let pane = self.panes.pane(Target::Root(self.state.workspace()))?;
+        matches!(
+            pane.selected(),
+            PaneSelection::Tab(TabSelection::InterruptedTerminal(_))
+        )
+        .then(|| interrupted_terminal_ref_for_pane(pane))
+        .flatten()
+        .and_then(|terminal| self.interrupted_history.get(&terminal).cloned())
     }
 
     /// Start an explicit resume of the selected interrupted generic terminal tab.
@@ -1719,26 +1740,51 @@ impl WorkspaceRuntime {
         }
     }
 
-    /// Replace one resuming interrupted generic terminal tab with its live shell.
+    /// Validate and replace one resuming interrupted generic terminal tab with
+    /// its live shell, failing closed if the reply does not match the in-flight
+    /// operation, target scope, or a fresh non-dead terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResumeRejection`] when the interrupted tab is absent, not
+    /// resuming under `operation`, or `terminal` fails scope/fence validation.
     pub fn complete_terminal_tab_resume_for(
         &mut self,
         target: Target,
         continuation: TerminalContinuationRef,
+        operation: OperationId,
         terminal: &TerminalRef,
-    ) -> Vec<PaneRegistryEffect> {
+    ) -> Result<Vec<PaneRegistryEffect>, ResumeRejection> {
+        let pane = self
+            .panes
+            .pane(target)
+            .and_then(|state| {
+                state.tabs().iter().find_map(|tab| match tab {
+                    PaneTab::InterruptedTerminal(pane) if pane.tab.continuation == continuation => {
+                        Some(pane)
+                    }
+                    _ => None,
+                })
+            })
+            .ok_or(ResumeRejection::OperationMismatch)?;
+        let in_flight = pane.resuming.ok_or(ResumeRejection::OperationMismatch)?;
+        crate::usecase::application::interrupted_tab::accept_terminal_replacement(
+            &pane.tab, in_flight, operation, terminal,
+        )?;
         let effects = reduce_registry(
             &mut self.panes,
             PaneRegistryEvent::Pane {
                 target,
                 event: PaneEvent::TerminalResumeReplaced {
                     continuation,
+                    operation,
                     terminal: terminal.clone(),
                 },
             },
         );
         self.sync_live_pane();
         self.material_revision = self.material_revision.saturating_add(1);
-        effects
+        Ok(effects)
     }
 
     /// Record a safe failure for one interrupted generic terminal resume.
@@ -2314,7 +2360,7 @@ impl WorkspaceRuntime {
         };
         let projection = HomeProjection::from_state(&self.state, workspace_name, sessions)
             .with_pane(self.preview_pane())
-            .with_interrupted_history(self.focused_interrupted_history())
+            .with_interrupted_history(self.preview_interrupted_history())
             .with_metrics(metrics)
             .with_git_diffs(git_diffs)
             .with_terminal_view(home_terminal_view)
@@ -2360,6 +2406,7 @@ impl WorkspaceRuntime {
         RootTerminalDrawerProjection {
             focused: self.state.workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Terminal),
             terminal_view: terminal_view.cloned(),
+            interrupted_history: self.root_terminal_interrupted_history(),
             tabs,
             pending: pane.is_some_and(|pane| {
                 pane.tabs().iter().any(|tab| {
@@ -2370,6 +2417,26 @@ impl WorkspaceRuntime {
             full_height: self.state.root_terminal_full_height(),
         }
     }
+}
+
+fn interrupted_terminal_ref_for_pane(pane: &PaneState) -> Option<TerminalRef> {
+    let PaneSelection::Tab(selected) = pane.selected() else {
+        return None;
+    };
+    pane.tabs().iter().find_map(|tab| match (selected, tab) {
+        (TabSelection::Interrupted(continuation), PaneTab::Interrupted(interrupted))
+            if interrupted.tab.continuation == *continuation =>
+        {
+            Some(interrupted.tab.last_terminal.clone())
+        }
+        (
+            TabSelection::InterruptedTerminal(continuation),
+            PaneTab::InterruptedTerminal(interrupted),
+        ) if interrupted.tab.continuation == *continuation => {
+            Some(interrupted.tab.last_terminal.clone())
+        }
+        _ => None,
+    })
 }
 
 fn root_tab_is_terminal(tab: &PaneTab) -> bool {
@@ -4360,6 +4427,7 @@ mod tests {
             RootTerminalDrawerProjection {
                 focused: true,
                 terminal_view: Some(terminal_view.clone()),
+                interrupted_history: None,
                 tabs: vec![RootTerminalTabProjection {
                     label: "Terminal 1".to_owned(),
                     selected: true,
@@ -4535,6 +4603,7 @@ mod tests {
             RootTerminalDrawerProjection {
                 focused: false,
                 terminal_view: None,
+                interrupted_history: None,
                 tabs: Vec::new(),
                 pending: false,
                 feedback: None,
@@ -6061,7 +6130,8 @@ mod tests {
         let rendered = runtime.render(24, 100, "repo", &[], None, &BTreeMap::new(), None);
         assert_eq!(rendered.len(), 24);
 
-        // Explicit resume starts once, rejects duplicate, handles failure, and replaces on completion.
+        // Explicit resume starts once, rejects duplicate, handles failure, enforces
+        // operation/fence checks on completion, and replaces on valid completion.
         let op1 = OperationId::new();
         let cmd = runtime.resume_selected_terminal_tab(op1).unwrap();
         assert_eq!(cmd.target, target_sess);
@@ -6075,8 +6145,6 @@ mod tests {
             Some(op1),
             "daemon refused".to_owned(),
         );
-        let op2 = OperationId::new();
-        let _ = runtime.resume_selected_terminal_tab(op2).unwrap();
         let live_ref = TerminalRef {
             daemon_generation: DaemonGeneration::new(),
             terminal_id: TerminalId::new(),
@@ -6084,21 +6152,77 @@ mod tests {
             session_id: Some(session),
             worktree_id: wt,
         };
-        let _ = runtime.complete_terminal_tab_resume_for(
-            Target::Session(session),
-            cont_sess,
-            &live_ref,
+        // Completing while not resuming or for an unknown continuation fails closed.
+        assert_eq!(
+            runtime.complete_terminal_tab_resume_for(
+                Target::Session(session),
+                cont_sess,
+                op1,
+                &live_ref,
+            ),
+            Err(ResumeRejection::OperationMismatch)
         );
+        assert_eq!(
+            runtime.complete_terminal_tab_resume_for(
+                Target::Session(session),
+                TerminalContinuationRef::new(),
+                op1,
+                &live_ref,
+            ),
+            Err(ResumeRejection::OperationMismatch)
+        );
+        let op2 = OperationId::new();
+        let _ = runtime.resume_selected_terminal_tab(op2).unwrap();
+        // Mismatched operation or echoed dead terminal fails closed without replacing tab.
+        assert_eq!(
+            runtime.complete_terminal_tab_resume_for(
+                Target::Session(session),
+                cont_sess,
+                OperationId::new(),
+                &live_ref,
+            ),
+            Err(ResumeRejection::OperationMismatch)
+        );
+        assert_eq!(
+            runtime.complete_terminal_tab_resume_for(
+                Target::Session(session),
+                cont_sess,
+                op2,
+                &term_sess,
+            ),
+            Err(ResumeRejection::ReplacementNotFenced)
+        );
+        let _ = runtime
+            .complete_terminal_tab_resume_for(Target::Session(session), cont_sess, op2, &live_ref)
+            .unwrap();
         assert_eq!(runtime.focused_terminal(), Some(live_ref));
 
-        // Open Director drawer first (so root selection is not a terminal) then open Root Terminal
-        // drawer to exercise first_selection_of_kind on InterruptedTerminal, and start resume on
-        // the resumable root terminal to exercise the "(resuming)" drawer label.
+        // Cache history for the root interrupted terminal, then open Director + Root Terminal
+        // drawers while the Session stays selected: root history projects into the Root Terminal
+        // drawer and never leaks into Home's session right pane (`preview_interrupted_history`).
+        let mut root_vt = VtScreen::new(4, 30);
+        root_vt.advance(b"ROOT-ONLY-HISTORY");
+        let root_reply = HistorySnapshotReply {
+            terminal: term_root.clone(),
+            observed_at: Utc.with_ymd_and_hms(2026, 12, 2, 11, 0, 0).unwrap(),
+            checkpoint: root_vt.checkpoint(),
+        };
+        runtime.record_interrupted_history(term_root, Ok(root_reply));
         let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleDirectorDrawer));
         let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleRootTerminalDrawer));
+        assert_eq!(runtime.preview_interrupted_history(), None);
         let root_proj = runtime.root_terminal_projection(None);
         assert_eq!(root_proj.tabs.len(), 2);
         assert!(root_proj.tabs[0].label.contains("interrupted"));
+        assert!(
+            root_proj
+                .interrupted_history
+                .as_ref()
+                .expect("root drawer shows root interrupted history")
+                .rows
+                .iter()
+                .any(|row| row.contains("ROOT-ONLY-HISTORY"))
+        );
         assert_eq!(
             runtime.resume_selected_terminal_tab(OperationId::new()),
             Err(ResumeRejection::NotResumable)

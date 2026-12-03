@@ -475,7 +475,7 @@ impl GenericTerminalCoordinator {
         if self.records.contains_key(&key) {
             return Err(GenericTerminalError::TerminalAlreadyExists);
         }
-        self.ensure_launch_capacity()?;
+        self.ensure_resume_capacity(target)?;
         self.retention
             .reserve(&replacement)
             .map_err(GenericTerminalError::RetentionExhausted)?;
@@ -552,6 +552,7 @@ impl GenericTerminalCoordinator {
             let previous = record.clone();
             record.superseded_by = Some(terminal.clone());
             record.state = TerminalRuntimeState::Reclaimed;
+            record.screen_checkpoint = None;
             Some((source_key.clone(), previous))
         });
         self.records.insert(
@@ -1291,6 +1292,30 @@ impl GenericTerminalCoordinator {
             Ok(())
         }
     }
+
+    /// Checks launch capacity for resuming `target`, crediting the slot
+    /// released when superseding a `ReconcileRequired(IdentityUnknown)` source.
+    pub fn ensure_resume_capacity(
+        &self,
+        target: &TerminalResumeTarget,
+    ) -> Result<(), GenericTerminalError> {
+        let released = usize::from(
+            self.records
+                .get(&target.source_terminal.terminal_id.as_str())
+                .is_some_and(|record| {
+                    record.terminal.fences(&target.source_terminal)
+                        && record.state
+                            == TerminalRuntimeState::ReconcileRequired(
+                                TerminalReconcileState::IdentityUnknown,
+                            )
+                }),
+        );
+        if self.occupied_slots().saturating_sub(released) >= self.limit {
+            Err(GenericTerminalError::ConcurrencyExhausted)
+        } else {
+            Ok(())
+        }
+    }
     fn persist(&self, store: &mut dyn TerminalStore) -> Result<(), GenericTerminalError> {
         store.save(self.snapshot()).map_err(|error| match error {
             StoreError::Unavailable => GenericTerminalError::Store,
@@ -1397,18 +1422,30 @@ impl GenericTerminalCoordinator {
 
     /// C2: commits the latest verified durable screen checkpoint pointer onto
     /// the terminal's owner record and persists the snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `terminal` is confirmed present immediately before
+    /// updating or rolling back `screen_checkpoint`.
     pub fn record_screen_checkpoint(
         &mut self,
         terminal: &TerminalRef,
         reference: ScreenCheckpointRef,
         store: &mut dyn TerminalStore,
     ) -> Result<bool, GenericTerminalError> {
-        let record = self.record_mut(terminal)?;
-        if record.screen_checkpoint.as_ref() == Some(&reference) {
-            return Ok(false);
+        let previous = {
+            let record = self.record_mut(terminal)?;
+            if record.screen_checkpoint.as_ref() == Some(&reference) {
+                return Ok(false);
+            }
+            record.screen_checkpoint.replace(reference)
+        };
+        if let Err(error) = self.persist(store) {
+            self.record_mut(terminal)
+                .expect("located terminal record")
+                .screen_checkpoint = previous;
+            return Err(error);
         }
-        record.screen_checkpoint = Some(reference);
-        self.persist(store)?;
         Ok(true)
     }
 
@@ -3202,5 +3239,82 @@ mod tests {
             ),
             Err(GenericTerminalError::ResumeConflict(_))
         ));
+    }
+
+    #[test]
+    fn resume_at_capacity_credits_identity_unknown_slot_and_checkpoint_rolls_back_on_store_error() {
+        let request = request();
+        let (source_terminal, source_fence) = refs(&request);
+        let mut store = Store::default();
+        let mut live = GenericTerminalCoordinator::new(1, 4096, 8);
+        live.launch(
+            &request,
+            source_terminal.clone(),
+            source_fence,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver,
+            &mut store,
+            &mut Spawner(Ok(process())),
+        )
+        .unwrap();
+
+        // Persist failure rolls back screen_checkpoint so a retry commits cleanly.
+        let cp_ref = usagi_core::domain::terminal_launch::ScreenCheckpointRef::new(
+            "c".repeat(64),
+            12,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let mut failing_store = FailAfter(0);
+        assert_eq!(
+            live.record_screen_checkpoint(&source_terminal, cp_ref.clone(), &mut failing_store),
+            Err(GenericTerminalError::Store)
+        );
+        assert_eq!(live.screen_checkpoint_for(&source_terminal), None);
+        assert_eq!(
+            live.record_screen_checkpoint(&source_terminal, cp_ref.clone(), &mut store),
+            Ok(true)
+        );
+        assert_eq!(live.screen_checkpoint_for(&source_terminal), Some(cp_ref));
+
+        // After restart, the sole slot is occupied by IdentityUnknown.
+        let (snapshot, _) = live.snapshot().reconcile_after_daemon_restart().unwrap();
+        let mut restarted =
+            GenericTerminalCoordinator::from_snapshot(1, 4096, 8, snapshot).unwrap();
+        assert_eq!(restarted.occupied_slots(), 1);
+        assert_eq!(
+            restarted.ensure_launch_capacity(),
+            Err(GenericTerminalError::ConcurrencyExhausted)
+        );
+        let entry = restarted
+            .interrupted_restore_entries(source_terminal.workspace_id)
+            .pop()
+            .expect("reconciled entry");
+        let target = entry.target.expect("resume target");
+
+        // An unknown source does not get slot credit when at capacity.
+        let mut foreign_target = target.clone();
+        foreign_target.source_terminal.terminal_id = TerminalId::new();
+        assert_eq!(
+            restarted.ensure_resume_capacity(&foreign_target),
+            Err(GenericTerminalError::ConcurrencyExhausted)
+        );
+
+        // Resuming the IdentityUnknown source succeeds even at limit == 1,
+        // and supersession releases its old checkpoint pointer.
+        assert_eq!(restarted.ensure_resume_capacity(&target), Ok(()));
+        let (replacement, rep_fence) = refs(&request);
+        restarted
+            .resume_terminal(
+                &target,
+                replacement,
+                rep_fence,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            )
+            .unwrap();
+        assert_eq!(restarted.screen_checkpoint_for(&source_terminal), None);
     }
 }

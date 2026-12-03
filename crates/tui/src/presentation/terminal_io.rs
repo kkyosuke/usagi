@@ -1324,11 +1324,19 @@ pub(super) fn drain_pane_completions_into_runtime(
                 };
                 match result {
                     Ok(terminal) => {
-                        let _ = runtime.complete_terminal_tab_resume_for(
+                        if let Err(rejection) = runtime.complete_terminal_tab_resume_for(
                             target,
                             continuation,
+                            operation,
                             &terminal,
-                        );
+                        ) {
+                            runtime.fail_terminal_tab_resume_for(
+                                target,
+                                continuation,
+                                Some(operation),
+                                rejection.safe_message().to_owned(),
+                            );
+                        }
                     }
                     Err(message) => {
                         runtime.fail_terminal_tab_resume_for(

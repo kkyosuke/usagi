@@ -802,8 +802,8 @@ inventory から消え、その `TerminalRef` への後続 request は `stale_ta
 payload は caller 発行の `operation_id`（`OperationId`）、daemon が発行した opaque `TerminalResumeTarget`、および
 `geometry` を持つ。daemon は target の scope と trusted profile を再解決して新しい login-shell PTY を起動し、
 元の interrupted record を `Reclaimed` へ supersede する。同じ `operation_id` と同一 canonical digest の再送は
-既存の新規 `TerminalRef` を idempotent に replay し、異なる intent や既に supersede 済みの source に対する別 operation は
-`revision_conflict` で拒否する。
+既存の新規 `TerminalRef` を idempotent に replay し、同一 `operation_id` への異なる intent は `idempotency_conflict`、
+既に supersede 済みの source に対する別 operation は `revision_conflict` で拒否する。
 
 `history_snapshot` は interrupted runtime（Agent または generic terminal）の最後の永続化画面を read-only で読む
 request である。payload は `terminal`（`TerminalRef`）と `checkpoint`（`ScreenCheckpointRef`）を持ち、PTY の attach・

@@ -1230,7 +1230,7 @@ impl BackendWorkspaceCommandPort for ProductionWorkspaceCommands {
                         let body = match reply {
                             DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
                         };
-                        decode_resume_terminal(&body)
+                        decode_resume_terminal(&body, operation_id)
                             .map(|_| ())
                             .inspect_err(|reason| {
                                 ErrorLog::record(&tui_error_entry(
@@ -2734,7 +2734,7 @@ impl AgentCommandPort for DaemonAgentCommandPort {
         let body = match reply {
             DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
         };
-        let result = decode_resume_terminal(&body);
+        let result = decode_resume_terminal(&body, operation);
         if let Err(reason) = &result {
             ErrorLog::record(&tui_error_entry("Terminal resume response", reason));
         }

@@ -84,13 +84,13 @@ impl OwnedRuntime {
 ///
 /// | `kind` | class | names a runtime |
 /// |---|---|---|
-/// | `terminal` with `action` `launch` | [`RequestClass::Spawn`] | no |
+/// | `terminal` with `action` `launch` / `resume_terminal` | [`RequestClass::Spawn`] | no |
 /// | `terminal` with `action` `inventory` / `completed_inventory` | [`RequestClass::Inventory`] | no |
-/// | `terminal` with `action` `input_outcome` | [`RequestClass::Read`] | yes |
+/// | `terminal` with `action` `input_outcome` / `history_snapshot` | [`RequestClass::Read`] | yes |
 /// | `terminal`, every other action | [`RequestClass::TerminalIo`] | yes |
 /// | `agent` / `resume_agent` / `resume_agent_headless` / `resume_agent_with_current_integration` | [`RequestClass::Spawn`] | no |
 /// | `agent_inventory` / `agent_workspace_observation` / `diagnose_agents` | [`RequestClass::Inventory`] | no |
-/// | `metrics` / `pr` | [`RequestClass::Read`] | no |
+/// | `metrics` / `pr` / `restore_plan` | [`RequestClass::Read`] | no |
 /// | anything else | [`RequestClass::Control`] | no |
 ///
 /// `input_outcome` is a [`RequestClass::Read`] that names a runtime because it

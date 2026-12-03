@@ -13683,14 +13683,84 @@ fn restore_plan_dispatch_and_screen_checkpoint_runtime_cover_live_and_error_path
             .is_ok()
     );
     // Unreferenced checkpoint object (plus any superseded earlier checkpoint
-    // from persist_due before flush_all) gets GC'd while latest live pointers survive.
+    // from persist_due before flush_all) gets GC'd only when this generation is
+    // the sole active owner (never while draining, on corrupt registry, or
+    // while another non-retired generation is registered).
     let orphan_id = TerminalId::new();
     let mut screen = usagi_core::usecase::vt_screen::VtScreen::new(4, 24);
     screen.advance(b"orphan");
     let orphan_ref = checkpoints
         .persist_one(orphan_id, 1, &screen.checkpoint())
         .unwrap();
-    assert!(checkpoints.gc_from_owners(&agent, &terminal) >= 1);
+    let registry_file = GenerationRegistryFile::new(&data).unwrap();
+    let registry = GenerationRegistry::new(registry_file, DEFAULT_GENERATION_LIMIT);
+    let draining_gate = AdmissionGate::new(
+        generation,
+        usagi_daemon::usecase::generation::GenerationRole::Draining,
+    );
+    assert_eq!(
+        checkpoints.gc_from_owners(&agent, &terminal, &draining_gate, &registry),
+        0
+    );
+    let active_gate = AdmissionGate::new(
+        generation,
+        usagi_daemon::usecase::generation::GenerationRole::Active,
+    );
+    // Corrupt registry fails closed without deleting checkpoints.
+    let generations_path = data.join("daemon/generations.json");
+    std::fs::write(&generations_path, "not-json").unwrap();
+    assert_eq!(
+        checkpoints.gc_from_owners(&agent, &terminal, &active_gate, &registry),
+        0
+    );
+    std::fs::remove_file(&generations_path).unwrap();
+    // A second draining generation blocks GC until it retires.
+    let peer_gen = usagi_core::domain::id::DaemonGeneration::new();
+    let process = usagi_daemon::usecase::generation::ProcessIdentity {
+        pid: std::process::id(),
+        start_identity: "test-proc".to_owned(),
+        process_group: std::process::id(),
+    };
+    let peer_doc = usagi_daemon::usecase::authority::registry::RegistryDocument {
+        schema: usagi_daemon::usecase::authority::registry::REGISTRY_SCHEMA.to_owned(),
+        revision: 1,
+        current: Some(generation),
+        generations: vec![
+            usagi_daemon::usecase::authority::registry::GenerationEntry {
+                generation,
+                role: usagi_daemon::usecase::generation::GenerationRole::Active,
+                endpoint: data.join("daemon/g1.sock").display().to_string(),
+                process: process.clone(),
+                expected_build: current_build(),
+                verified_build: Some(current_build()),
+                revision: 1,
+            },
+            usagi_daemon::usecase::authority::registry::GenerationEntry {
+                generation: peer_gen,
+                role: usagi_daemon::usecase::generation::GenerationRole::Draining,
+                endpoint: data.join("daemon/g2.sock").display().to_string(),
+                process,
+                expected_build: current_build(),
+                verified_build: Some(current_build()),
+                revision: 1,
+            },
+        ],
+        handoff: None,
+        completed_operation: None,
+    };
+    let initial_snap = registry.load().unwrap();
+    let peer_snap = registry.commit(&initial_snap, peer_doc.clone()).unwrap();
+    assert_eq!(
+        checkpoints.gc_from_owners(&agent, &terminal, &active_gate, &registry),
+        0
+    );
+    assert!(checkpoints.load_verified(orphan_id, &orphan_ref).is_ok());
+    // Once the peer is Retired, sole-active GC reclaims unreferenced objects.
+    let mut retired_doc = peer_doc;
+    retired_doc.revision = 2;
+    retired_doc.generations[1].role = usagi_daemon::usecase::generation::GenerationRole::Retired;
+    let _ = registry.commit(&peer_snap, retired_doc).unwrap();
+    assert!(checkpoints.gc_from_owners(&agent, &terminal, &active_gate, &registry) >= 1);
     assert_eq!(
         checkpoints.load_verified(orphan_id, &orphan_ref),
         Err(usagi_daemon::usecase::screen_checkpoint::ScreenCheckpointError::Missing)

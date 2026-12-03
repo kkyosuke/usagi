@@ -170,7 +170,7 @@ impl<R, S, P, Q> GenericTerminalRuntime<R, S, P, Q> {
         }
         geometry(size)?;
         self.coordinator
-            .ensure_launch_capacity()
+            .ensure_resume_capacity(target)
             .map_err(map_error)?;
         let request = TerminalLaunchRequest {
             profile_id: target.profile_id.clone(),
@@ -2958,7 +2958,7 @@ mod tests {
             .code,
             ErrorCode::InvalidArgument
         );
-        resumed_rt.scope.scope = scope;
+        resumed_rt.scope.scope = scope.clone();
 
         // First ResumeTerminal succeeds and returns replayed = false.
         let first = TerminalOwnerPort::handle(
@@ -3045,5 +3045,41 @@ mod tests {
 
         // close_workspace closes both retained workspace terminal records cleanly.
         assert_eq!(resumed_rt.close_workspace(workspace).unwrap(), 2);
+
+        // Reconciled IdentityUnknown at limit = 1 is allowed through profile resolution.
+        let (reconciled, _) = runtime
+            .coordinator
+            .snapshot()
+            .reconcile_after_daemon_restart()
+            .unwrap();
+        let at_limit = GenericTerminalRuntime::from_snapshot_with_retention_and_limit(
+            DaemonGeneration::new(),
+            Resolver,
+            Store::default(),
+            Pty::default(),
+            Scope {
+                scope,
+                working_directory: PathBuf::from("/workspace"),
+            },
+            reconciled,
+            SharedTerminalRetention::new(),
+            1,
+        )
+        .unwrap();
+        let reconciled_target = at_limit
+            .interrupted_restore_entries(workspace)
+            .pop()
+            .unwrap()
+            .target
+            .unwrap();
+        assert!(
+            at_limit
+                .resume_terminal_needs_profile_resolution(
+                    OperationId::new(),
+                    &reconciled_target,
+                    size,
+                )
+                .unwrap()
+        );
     }
 }

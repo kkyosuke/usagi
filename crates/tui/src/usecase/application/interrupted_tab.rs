@@ -522,6 +522,35 @@ pub fn resume_terminal_command(
     })
 }
 
+/// Validates a daemon replacement `TerminalRef` against the interrupted
+/// generic terminal tab's in-flight operation, dead terminal, and exact scope.
+///
+/// # Errors
+///
+/// Returns [`ResumeRejection::OperationMismatch`] for a stale/unmatched
+/// operation, [`ResumeRejection::NotResumable`] when the tab lacks an exact
+/// target, or [`ResumeRejection::ReplacementNotFenced`] when the reply echoes
+/// the dead terminal or crosses workspace/session/worktree scope.
+pub fn accept_terminal_replacement(
+    tab: &InterruptedTerminalTab,
+    in_flight: OperationId,
+    answered: OperationId,
+    terminal: &TerminalRef,
+) -> Result<TerminalRef, ResumeRejection> {
+    if answered != in_flight {
+        return Err(ResumeRejection::OperationMismatch);
+    }
+    let target = tab.target.as_ref().ok_or(ResumeRejection::NotResumable)?;
+    if terminal.fences(&tab.last_terminal)
+        || terminal.workspace_id != target.workspace_id
+        || terminal.session_id != target.session_id
+        || terminal.worktree_id != target.worktree_id
+    {
+        return Err(ResumeRejection::ReplacementNotFenced);
+    }
+    Ok(terminal.clone())
+}
+
 /// Projects interrupted generic terminals from a daemon [`WorkspaceRestorePlan`].
 ///
 /// # Panics
@@ -1707,6 +1736,48 @@ mod tests {
         assert_eq!(
             resume_terminal_command(no_tab, None, OperationId::new()),
             Err(ResumeRejection::NotResumable)
+        );
+
+        let replacement = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: ws,
+            session_id: Some(sess),
+            worktree_id: wt,
+        };
+        assert_eq!(
+            accept_terminal_replacement(ok_tab, op, op, &replacement),
+            Ok(replacement.clone())
+        );
+        assert_eq!(
+            accept_terminal_replacement(ok_tab, op, OperationId::new(), &replacement),
+            Err(ResumeRejection::OperationMismatch)
+        );
+        assert_eq!(
+            accept_terminal_replacement(no_tab, op, op, &replacement),
+            Err(ResumeRejection::NotResumable)
+        );
+        assert_eq!(
+            accept_terminal_replacement(ok_tab, op, op, &term_ok),
+            Err(ResumeRejection::ReplacementNotFenced)
+        );
+        let mut wrong_ws = replacement.clone();
+        wrong_ws.workspace_id = WorkspaceId::new();
+        assert_eq!(
+            accept_terminal_replacement(ok_tab, op, op, &wrong_ws),
+            Err(ResumeRejection::ReplacementNotFenced)
+        );
+        let mut wrong_sess = replacement.clone();
+        wrong_sess.session_id = None;
+        assert_eq!(
+            accept_terminal_replacement(ok_tab, op, op, &wrong_sess),
+            Err(ResumeRejection::ReplacementNotFenced)
+        );
+        let mut wrong_worktree = replacement;
+        wrong_worktree.worktree_id = WorktreeId::new();
+        assert_eq!(
+            accept_terminal_replacement(ok_tab, op, op, &wrong_worktree),
+            Err(ResumeRejection::ReplacementNotFenced)
         );
 
         // Screen checkpoints map covers both Agent and Terminal items in workspace.

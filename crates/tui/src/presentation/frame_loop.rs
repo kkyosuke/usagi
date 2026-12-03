@@ -222,7 +222,7 @@ pub(super) fn home_frame_material_shared(
         .with_shared_git_diffs(git_diffs)
         .with_artifact_counts(artifact_counts)
         .with_shared_terminal_view(managed_terminal_view)
-        .with_interrupted_history(runtime.focused_interrupted_history())
+        .with_interrupted_history(runtime.preview_interrupted_history())
         .with_director_drawer(runtime.director_projection().clone())
         .with_root_terminal_drawer(root_terminal_projection)
         .with_create_pending(create_pending.map(str::to_owned))

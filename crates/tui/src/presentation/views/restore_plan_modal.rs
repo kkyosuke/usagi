@@ -53,7 +53,10 @@ fn body(state: &RestorePlanModal) -> Vec<String> {
     if state.loading {
         lines.push(modal::empty_notice("Loading workspace restore plan…"));
     } else if let Some(error) = &state.error {
-        lines.push(Role::Danger.style().paint(&format!("  {error}")));
+        lines.push(Role::Danger.style().paint(&format!(
+            "  {}",
+            widgets::clip_to_width(error, INNER_WIDTH.saturating_sub(2))
+        )));
     } else if state.rows.is_empty() {
         lines.push(modal::empty_notice(
             "No interrupted Agents or Terminals to restore.",
@@ -68,7 +71,10 @@ fn body(state: &RestorePlanModal) -> Vec<String> {
                 let check = match &row.status {
                     RestoreRowStatus::InFlight => Role::Feature.style().bold().paint("[…]"),
                     RestoreRowStatus::Succeeded => Role::Success.style().bold().paint("[✓]"),
-                    RestoreRowStatus::Failed(_) => Role::Danger.style().bold().paint("[✗]"),
+                    RestoreRowStatus::Failed(_) if row.selected => {
+                        Role::Danger.style().bold().paint("[✗]")
+                    }
+                    RestoreRowStatus::Failed(_) => Role::Danger.style().paint("[ ]"),
                     RestoreRowStatus::Pending if !row.resumable => "[-]".to_owned(),
                     RestoreRowStatus::Pending if row.selected => {
                         Role::Feature.style().bold().paint("[x]")
@@ -263,6 +269,16 @@ mod tests {
                 selected: true,
                 reason: None,
                 status: RestoreRowStatus::Failed("scope unavailable".to_owned()),
+            },
+            RestorePlanRow {
+                kind_badge: "Term",
+                scope_label: "feature-f".to_owned(),
+                label: "login-shell".to_owned(),
+                has_checkpoint: false,
+                resumable: true,
+                selected: false,
+                reason: None,
+                status: RestoreRowStatus::Failed("retry deselected".to_owned()),
             },
         ];
 
