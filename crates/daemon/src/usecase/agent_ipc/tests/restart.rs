@@ -308,6 +308,7 @@ fn doctor_restarts_only_outdated_idle_integration_and_migrates_exact_resume() {
     agent
         .reported_phases
         .insert(runtime_id, AgentPhase::Waiting);
+    agent.note_activity(runtime_id);
     let current_revision = crate::usecase::claude::PROFILE_REVISION;
     let expected = [AgentIntegrationRevision {
         profile_id: AgentProfileId::new("claude").unwrap(),
@@ -353,6 +354,7 @@ fn doctor_restarts_only_outdated_idle_integration_and_migrates_exact_resume() {
     agent
         .reported_phases
         .insert(newcomer_runtime.agent_runtime_id, AgentPhase::Waiting);
+    agent.note_activity(newcomer_runtime.agent_runtime_id);
     let (interrupted, stopped) = agent
         .interrupt_outdated_agents(
             workspace,
@@ -382,6 +384,12 @@ fn doctor_restarts_only_outdated_idle_integration_and_migrates_exact_resume() {
         "an Agent that became outdated after diagnosis is not part of the confirmed selection"
     );
     assert_eq!(agent.mcp_callers.len(), 1);
+    assert!(!agent.last_activity_ms.contains_key(&runtime_id));
+    assert!(
+        agent
+            .last_activity_ms
+            .contains_key(&newcomer_runtime.agent_runtime_id)
+    );
     assert_eq!(
         agent
             .diagnose_integrations(workspace, &expected)

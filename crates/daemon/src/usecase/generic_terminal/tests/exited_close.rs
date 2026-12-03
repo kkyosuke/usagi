@@ -197,3 +197,89 @@ fn a_failed_close_of_an_unsaved_exit_is_finished_by_the_cleanup_pass() {
     assert_eq!(fixture.shard_state(), None);
     assert_eq!(fixture.spawner.0, Vec::new());
 }
+
+#[test]
+fn exit_was_observed_requires_both_persist_after_exit_state_and_registry_exit() {
+    // 1. A record in PersistAfterExit without an observed registry exit must
+    // NOT publish Reclaimed or release its capacity claim without OS proof.
+    let (mut fixture, mut store) = Fixture::launched();
+    fixture
+        .coordinator
+        .record_mut(&fixture.terminal)
+        .unwrap()
+        .state = TerminalRuntimeState::ReconcileRequired(TerminalReconcileState::PersistAfterExit);
+
+    assert_eq!(fixture.close(&mut store), 1);
+    assert_eq!(fixture.claim(), ClaimState::Live);
+    assert_eq!(fixture.shard_state(), Some(ResourceState::OwnershipUnknown));
+
+    // 2. An already-persisted Exited record with an observed registry exit is
+    // not treated as an unsaved exit: if the forget save fails, it stays Exited
+    // and is not queued into `unsaved_closes`.
+    let (mut fixture, mut store) = Fixture::launched();
+    fixture
+        .coordinator
+        .exit(&fixture.terminal, 0, &mut store)
+        .unwrap();
+    assert_eq!(
+        fixture.coordinator.close_session(
+            fixture.request.scope.session_id.unwrap(),
+            &mut FailingStore,
+            &mut fixture.spawner,
+        ),
+        Err(GenericTerminalError::Store)
+    );
+    assert!(fixture.coordinator.unsaved_closes.is_empty());
+    assert_eq!(
+        fixture.coordinator.snapshot().records[0].state,
+        TerminalRuntimeState::Exited
+    );
+}
+
+#[test]
+fn finish_unsaved_closes_only_finishes_records_queued_in_unsaved_closes() {
+    let (mut fixture, _) = Fixture::launched();
+    fixture.exit_without_saving();
+    assert_eq!(
+        fixture.coordinator.close_session(
+            fixture.request.scope.session_id.unwrap(),
+            &mut FailingStore,
+            &mut fixture.spawner,
+        ),
+        Err(GenericTerminalError::Store)
+    );
+
+    // Insert an unrelated `Reclaimed` record that is NOT in `unsaved_closes`.
+    // Retrying the queued unsaved close must forget only the queued terminal.
+    let mut unrelated = fixture.coordinator.snapshot().records[0].clone();
+    unrelated.terminal.terminal_id = usagi_core::domain::id::TerminalId::new();
+    unrelated.state = TerminalRuntimeState::Reclaimed;
+    let unrelated_key = unrelated.terminal.terminal_id.as_str();
+    fixture
+        .coordinator
+        .records
+        .insert(unrelated_key.clone(), unrelated);
+
+    let mut store = Store::default();
+    let report = fixture
+        .coordinator
+        .close_idle_terminals(None, &mut store, &mut fixture.spawner);
+    assert_eq!(report, IdleTerminalCloseReport::default());
+    assert!(
+        !fixture
+            .coordinator
+            .records
+            .contains_key(&fixture.terminal.terminal_id.as_str())
+    );
+    assert!(fixture.coordinator.records.contains_key(&unrelated_key));
+
+    // When neither `unsaved_closes` nor `unsaved_forget` is pending, the retry
+    // pass must not issue a redundant persist.
+    let mut idle_store = Store::default();
+    let report =
+        fixture
+            .coordinator
+            .close_idle_terminals(None, &mut idle_store, &mut fixture.spawner);
+    assert_eq!(report, IdleTerminalCloseReport::default());
+    assert_eq!(idle_store.0.len(), 0);
+}

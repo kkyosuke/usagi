@@ -254,10 +254,14 @@ mod tests {
         assert!(store.toggle(SessionId::new()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
 
-        std::fs::File::create(&path)
-            .unwrap()
-            .set_len(MAX_PREFERENCE_BYTES as u64 + 1)
-            .unwrap();
+        // Valid JSON at the exact byte ceiling succeeds; one byte more is
+        // rejected by the size limit rather than by a parse error.
+        let mut exact = br#"{"sessions":[]}"#.to_vec();
+        exact.resize(MAX_PREFERENCE_BYTES, b' ');
+        std::fs::write(&path, &exact).unwrap();
+        assert!(store.load().unwrap().is_empty());
+        exact.push(b' ');
+        std::fs::write(&path, &exact).unwrap();
         assert!(store.load().is_err());
     }
 

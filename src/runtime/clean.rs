@@ -279,7 +279,7 @@ fn discover() -> io::Result<Discovery> {
 fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -> io::Result<()> {
     match candidate {
         CleanCandidate::Workspace { path } => {
-            if path.exists() {
+            if path_node_may_exist(path) {
                 return Err(io::Error::other("workspace path exists again"));
             }
             usagi_core::usecase::workspace::remove(storage, std::slice::from_ref(path))
@@ -340,7 +340,9 @@ fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -
             let session = candidate
                 .session_name()
                 .ok_or_else(|| io::Error::other("branch is outside the usagi namespace"))?;
-            ensure_unlinked(workspace, session, Some(root))?;
+            let anchor = usagi_core::infrastructure::git::repository_anchor(&SystemGit, root)
+                .map_err(io::Error::other)?;
+            ensure_unlinked(workspace, session, Some(&anchor))?;
             delete_branch(&SystemGit, root, name, force).map_err(io::Error::other)
         }
         CleanCandidate::Capacity {
@@ -972,29 +974,77 @@ fn discover_processes(daemon_dir: &Path) -> Vec<ObservedProcess> {
     // SAFETY: `geteuid` reads the calling process's own effective uid and has
     // no arguments, no allocation, and no failure mode.
     let uid = unsafe { libc::geteuid() };
-    parse_helper_processes(
+    let mut observed = Vec::new();
+    for (pid, role, executable) in parse_helper_processes(
         &String::from_utf8_lossy(&listing.stdout),
         uid,
         std::process::id(),
-    )
-    .into_iter()
-    .map(|(pid, role, executable)| {
+    ) {
+        #[cfg(target_os = "linux")]
+        let verified = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(bytes) => parse_proc_cmdline(&bytes),
+            Err(_) => None,
+        };
+        #[cfg(target_os = "macos")]
+        let verified = {
+            let mut verified = None;
+            if let Ok(pid_c) = libc::c_int::try_from(pid) {
+                let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_c];
+                let mut size: libc::size_t = 0;
+                // SAFETY: querying buffer size with a null output pointer writes
+                // only to `size` for a valid 3-element sysctl MIB.
+                let probed = unsafe {
+                    libc::sysctl(
+                        mib.as_mut_ptr(),
+                        3,
+                        std::ptr::null_mut(),
+                        &raw mut size,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if probed == 0 && (1..=4 * 1024 * 1024).contains(&size) {
+                    let mut buf = vec![0u8; size];
+                    // SAFETY: `buf` has length `size` and is uniquely owned.
+                    let read = unsafe {
+                        libc::sysctl(
+                            mib.as_mut_ptr(),
+                            3,
+                            buf.as_mut_ptr().cast(),
+                            &raw mut size,
+                            std::ptr::null_mut(),
+                            0,
+                        )
+                    };
+                    if read == 0 {
+                        buf.truncate(size);
+                        verified = parse_macos_procargs2(&buf);
+                    }
+                }
+            }
+            verified
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let verified: Option<(HelperRole, PathBuf)> = None;
+        if verified.as_ref() != Some(&(role, executable.clone())) {
+            continue;
+        }
         let start_identity =
             crate::runtime::daemon::process_start_identity(pid).unwrap_or_default();
         let identity = AccountedProcess {
             pid,
             start_identity: start_identity.clone(),
         };
-        ObservedProcess {
+        observed.push(ObservedProcess {
             executable_exists: path_node_may_exist(&executable),
             accounted: accounted.contains(&identity),
             start_identity,
             pid,
             role,
             executable,
-        }
-    })
-    .collect()
+        });
+    }
+    observed
 }
 
 /// Exact process identity this data home still relies on.
@@ -1129,8 +1179,7 @@ fn parse_helper_processes(
             let (owner, args) = rest.trim_start().split_once(char::is_whitespace)?;
             let owner = owner.parse::<u32>().ok()?;
             let (executable, role) = helper_command(args.trim_start())?;
-            (owner == uid && pid != own_pid && Path::new(executable).is_absolute())
-                .then(|| (pid, role, PathBuf::from(executable)))
+            (owner == uid && pid != own_pid).then(|| (pid, role, PathBuf::from(executable)))
         })
         .collect()
 }
@@ -1143,10 +1192,78 @@ fn helper_command(args: &str) -> Option<(&str, HelperRole)> {
         (" daemon bootstrap-broker", HelperRole::Broker),
     ] {
         if let Some(executable) = args.strip_suffix(suffix) {
-            return Some((executable.trim_end(), role));
+            let executable = executable.trim_end();
+            if is_direct_usagi_executable(executable) {
+                return Some((executable, role));
+            }
         }
     }
     None
+}
+
+fn is_direct_usagi_executable(executable: &str) -> bool {
+    let path = Path::new(executable);
+    path.is_absolute()
+        && path.file_name() == Some(std::ffi::OsStr::new("usagi"))
+        && !executable.contains(" /")
+        && !executable.contains('\t')
+}
+
+/// Validate exact kernel-provided `argv` so wrapper processes that merely end
+/// with `daemon serve` or `daemon bootstrap-broker` (including relative-path
+/// wrappers like `/usr/bin/env ./usagi daemon bootstrap-broker`) are never
+/// mistaken for a direct `usagi` helper.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn parse_helper_argv(argv: &[&str]) -> Option<(HelperRole, PathBuf)> {
+    let [argv0, rest @ ..] = argv else {
+        return None;
+    };
+    let path = Path::new(argv0);
+    if !path.is_absolute() || path.file_name() != Some(std::ffi::OsStr::new("usagi")) {
+        return None;
+    }
+    let role = match rest {
+        ["daemon", "serve"] | ["daemon", "serve", "--standby"] => HelperRole::Daemon,
+        ["daemon", "bootstrap-broker"] => HelperRole::Broker,
+        _ => return None,
+    };
+    Some((role, path.to_path_buf()))
+}
+
+/// Parse a Linux `/proc/<pid>/cmdline` NUL-separated `argv` payload.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_cmdline(bytes: &[u8]) -> Option<(HelperRole, PathBuf)> {
+    let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    let argv = trimmed
+        .split(|&byte| byte == 0)
+        .map(std::str::from_utf8)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    parse_helper_argv(&argv)
+}
+
+/// Parse a macOS `CTL_KERN` / `KERN_PROCARGS2` buffer (`i32 argc`, NUL-terminated
+/// `exec_path`, one or more NUL padding bytes, then `argc` NUL-terminated `argv`
+/// strings).
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_procargs2(bytes: &[u8]) -> Option<(HelperRole, PathBuf)> {
+    let (header, rest) = bytes.split_first_chunk::<4>()?;
+    let arg_count = usize::try_from(i32::from_ne_bytes(*header)).ok()?;
+    if !(3..=4).contains(&arg_count) {
+        return None;
+    }
+    let exec_end = rest.iter().position(|&byte| byte == 0)?;
+    let mut tail = &rest[exec_end..];
+    while let Some(next) = tail.strip_prefix(&[0]) {
+        tail = next;
+    }
+    let mut values = Vec::with_capacity(arg_count);
+    for _ in 0..arg_count {
+        let end = tail.iter().position(|&byte| byte == 0)?;
+        values.push(std::str::from_utf8(&tail[..end]).ok()?);
+        tail = &tail[end + 1..];
+    }
+    parse_helper_argv(&values)
 }
 
 struct SystemGit;
@@ -1168,7 +1285,8 @@ mod tests {
     use super::{
         AccountedProcess, GitOutput, GitRunner, acquire_exclusive_fence, clean_exit_code,
         collect_accounted_processes, describe, ensure_data_unlinked, ensure_managed_worktree,
-        parse_helper_processes, remove_daemon_data,
+        parse_helper_argv, parse_helper_processes, parse_macos_procargs2, parse_proc_cmdline,
+        remove_daemon_data,
     };
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -1181,10 +1299,11 @@ mod tests {
     use usagi_daemon::usecase::authority::registry::{GenerationEntry, RegistryDocument};
     use usagi_daemon::usecase::generation::{GenerationRole, ProcessIdentity};
 
-    /// A `ps` listing is the only thing standing between this plan and a signal,
+    /// A `ps` listing is the first filter before kernel `argv` verification,
     /// so it is read conservatively: another user's process, this process, a
-    /// non-absolute executable, and any verb that is not one usagi spawns are all
-    /// outside what the plan can identify well enough to end.
+    /// non-absolute executable, obvious wrapper commands, and any verb that is
+    /// not one usagi spawns are all excluded while legitimate paths containing
+    /// spaces or `" - "` remain eligible for exact `argv` verification.
     #[test]
     fn helper_process_listing_is_read_conservatively() {
         let listing = "\
@@ -1197,6 +1316,12 @@ mod tests {
   107 501 /opt/usagi/bin/usagi mcp
   108 501 /opt/usagi/bin/usagi
   109 501 /Users/alice/Application Support/usagi/bin/usagi daemon serve
+  110 501 /usr/bin/env /opt/usagi/bin/usagi daemon bootstrap-broker
+  111 501 /bin/sh -c /opt/usagi/bin/usagi daemon serve
+  112 501 /usr/bin/rg foo daemon bootstrap-broker
+  113 501 /usr/bin/env\t/opt/usagi/bin/usagi daemon serve
+  114 501 /opt/usagi/bin/other daemon serve
+  115 501 /Users/alice/Projects - Work/usagi/bin/usagi daemon serve
   999 501 /opt/usagi/bin/usagi daemon serve
 not a process line
 ";
@@ -1224,9 +1349,156 @@ not a process line
                     HelperRole::Daemon,
                     PathBuf::from("/Users/alice/Application Support/usagi/bin/usagi")
                 ),
+                (
+                    115,
+                    HelperRole::Daemon,
+                    PathBuf::from("/Users/alice/Projects - Work/usagi/bin/usagi")
+                ),
             ],
-            "only this user's daemon and broker, spawned from an absolute path, \
-             and never this process itself"
+            "only this user's daemon and broker, spawned directly from an absolute usagi path, \
+             and never wrapper commands or this process itself"
+        );
+    }
+
+    #[test]
+    fn proc_cmdline_requires_exact_direct_usagi_argv() {
+        assert_eq!(parse_helper_argv(&[]), None);
+        assert_eq!(
+            parse_proc_cmdline(b"/opt/usagi/bin/usagi\0daemon\0serve\0"),
+            Some((HelperRole::Daemon, PathBuf::from("/opt/usagi/bin/usagi")))
+        );
+        assert_eq!(
+            parse_proc_cmdline(b"/opt/usagi/bin/usagi\0daemon\0serve\0--standby"),
+            Some((HelperRole::Daemon, PathBuf::from("/opt/usagi/bin/usagi")))
+        );
+        assert_eq!(
+            parse_proc_cmdline(b"/opt/usagi/bin/usagi\0daemon\0bootstrap-broker\0"),
+            Some((HelperRole::Broker, PathBuf::from("/opt/usagi/bin/usagi")))
+        );
+        assert_eq!(parse_proc_cmdline(b""), None);
+        assert_eq!(parse_proc_cmdline(b"\xff\0daemon\0serve\0"), None);
+        assert_eq!(
+            parse_proc_cmdline(b"/opt/usagi/bin/usagi\0\xff\0serve\0"),
+            None
+        );
+        assert_eq!(parse_proc_cmdline(b"usagi\0daemon\0serve\0"), None);
+        assert_eq!(
+            parse_proc_cmdline(b"/usr/bin/env\0/opt/usagi/bin/usagi\0daemon\0serve\0"),
+            None
+        );
+        assert_eq!(
+            parse_proc_cmdline(b"/usr/bin/env\0./usagi\0daemon\0bootstrap-broker\0"),
+            None
+        );
+        assert_eq!(
+            parse_proc_cmdline(b"/opt/usagi/bin/usagi\0daemon\0stop\0"),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_procargs2_requires_exact_direct_usagi_argv() {
+        let build = |argc: i32, exec: &[u8], pad: usize, args: &[&[u8]]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&argc.to_ne_bytes());
+            buf.extend_from_slice(exec);
+            buf.extend(std::iter::repeat_n(0u8, pad));
+            for arg in args {
+                buf.extend_from_slice(arg);
+                buf.push(0);
+            }
+            buf.extend_from_slice(b"HOME=/Users/alice\0");
+            buf
+        };
+
+        assert_eq!(
+            parse_macos_procargs2(&build(
+                3,
+                b"/opt/usagi/bin/usagi",
+                3,
+                &[b"/opt/usagi/bin/usagi", b"daemon", b"serve"],
+            )),
+            Some((HelperRole::Daemon, PathBuf::from("/opt/usagi/bin/usagi")))
+        );
+        assert_eq!(
+            parse_macos_procargs2(&build(
+                4,
+                b"/Users/alice/Projects - Work/usagi/bin/usagi",
+                1,
+                &[
+                    b"/Users/alice/Projects - Work/usagi/bin/usagi",
+                    b"daemon",
+                    b"serve",
+                    b"--standby",
+                ],
+            )),
+            Some((
+                HelperRole::Daemon,
+                PathBuf::from("/Users/alice/Projects - Work/usagi/bin/usagi"),
+            ))
+        );
+        assert_eq!(
+            parse_macos_procargs2(&build(
+                3,
+                b"/opt/usagi/bin/usagi",
+                2,
+                &[b"/opt/usagi/bin/usagi", b"daemon", b"bootstrap-broker"],
+            )),
+            Some((HelperRole::Broker, PathBuf::from("/opt/usagi/bin/usagi")))
+        );
+        // Wrapper with relative-path `./usagi` must be rejected by exact argv.
+        assert_eq!(
+            parse_macos_procargs2(&build(
+                4,
+                b"/usr/bin/env",
+                2,
+                &[b"/usr/bin/env", b"./usagi", b"daemon", b"bootstrap-broker"],
+            )),
+            None
+        );
+        // Malformed / out-of-range payloads fail closed.
+        assert_eq!(parse_macos_procargs2(b"\x01\x02"), None);
+        assert_eq!(parse_macos_procargs2(&(-1i32).to_ne_bytes()), None);
+        assert_eq!(
+            parse_macos_procargs2(&build(
+                2,
+                b"/opt/usagi/bin/usagi",
+                1,
+                &[b"/opt/usagi/bin/usagi", b"daemon"],
+            )),
+            None
+        );
+        assert_eq!(
+            parse_macos_procargs2(&build(
+                5,
+                b"/opt/usagi/bin/usagi",
+                1,
+                &[
+                    b"/opt/usagi/bin/usagi",
+                    b"daemon",
+                    b"serve",
+                    b"--standby",
+                    b"extra",
+                ],
+            )),
+            None
+        );
+        let mut no_exec_nul = 3i32.to_ne_bytes().to_vec();
+        no_exec_nul.extend_from_slice(b"/opt/usagi/bin/usagi");
+        assert_eq!(parse_macos_procargs2(&no_exec_nul), None);
+
+        let mut truncated_argv = 3i32.to_ne_bytes().to_vec();
+        truncated_argv.extend_from_slice(b"/opt/usagi/bin/usagi\0/opt/usagi/bin/usagi\0daemon");
+        assert_eq!(parse_macos_procargs2(&truncated_argv), None);
+
+        assert_eq!(
+            parse_macos_procargs2(&build(
+                3,
+                b"/opt/usagi/bin/usagi",
+                1,
+                &[b"/opt/usagi/bin/usagi", b"\xff", b"serve"],
+            )),
+            None
         );
     }
 

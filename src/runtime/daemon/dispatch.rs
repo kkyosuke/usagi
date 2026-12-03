@@ -2146,7 +2146,7 @@ pub(super) fn clean_orphan_session_resources(
     // beside this workspace's own, so the protection does not depend on this
     // daemon holding them.
     let related = || {
-        related_workspace_lifecycles(bound.tenant.state_dir(), &root).map_err(|error| {
+        related_workspace_lifecycles(&SystemGit, bound.tenant.state_dir(), &root).map_err(|error| {
             SessionRuntimeError::DurableFailure(format!(
                 "could not inspect orphan session resources: {error}"
             ))
@@ -2311,7 +2311,17 @@ pub(super) fn clean_orphan_session_resources(
                 name: branch,
                 ..
             } => {
-                if claimed_elsewhere(&related()?, &root, repository, name) {
+                let anchor = match usagi_core::infrastructure::git::repository_anchor(
+                    &SystemGit, repository,
+                ) {
+                    Ok(anchor) => anchor,
+                    Err(error) => {
+                        return Err(SessionRuntimeError::DurableFailure(format!(
+                            "could not inspect orphan session resources: {error}"
+                        )));
+                    }
+                };
+                if claimed_elsewhere(&related()?, &root, &anchor, name) {
                     return Err(SessionRuntimeError::DurableFailure(format!(
                         "orphan cleanup stopped because another workspace now registers \
                          branch \"{branch}\" or its lifecycle document can no longer be read"

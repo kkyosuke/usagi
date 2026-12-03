@@ -183,7 +183,7 @@ fn adopted_in(container: &Path) -> Result<Vec<WorkspaceState>> {
         // Only a real directory can be a subtree. A plain file or a symlink is
         // not something this build wrote, and reading through it would report a
         // filesystem error instead of the miss it actually is.
-        if !dir.is_dir() {
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.file_type().is_dir()) {
             continue;
         }
         // A directory without a recorded root has no authority yet: a partially
@@ -425,22 +425,15 @@ mod tests {
         let daemon = daemon_dir();
         assert_eq!(adopted(daemon.path()).unwrap(), [] as [WorkspaceState; 0]);
 
-        resolve(daemon.path(), Path::new("/workspace/two")).unwrap();
-        resolve(daemon.path(), Path::new("/workspace/one")).unwrap();
+        let two = resolve(daemon.path(), Path::new("/workspace/two")).unwrap();
+        let one = resolve(daemon.path(), Path::new("/workspace/one")).unwrap();
         // A directory without a recorded root has no authority yet, and a plain
-        // file in the container is not a subtree at all.
-        create_private_dir(
-            &daemon
-                .path()
-                .join(paths::WORKSPACE_STATE_DIR)
-                .join("partial"),
-        )
-        .unwrap();
-        std::fs::write(
-            daemon.path().join(paths::WORKSPACE_STATE_DIR).join("stray"),
-            "",
-        )
-        .unwrap();
+        // file or symlink in the container is not a subtree at all.
+        let container = daemon.path().join(paths::WORKSPACE_STATE_DIR);
+        create_private_dir(&container.join("partial")).unwrap();
+        std::fs::write(container.join("stray"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(two.dir(), container.join("link-to-two")).unwrap();
 
         let roots: Vec<_> = adopted(daemon.path())
             .unwrap()
@@ -454,6 +447,7 @@ mod tests {
                 PathBuf::from("/workspace/two")
             ]
         );
+        assert_eq!(siblings(two.dir()).unwrap(), [one]);
     }
 
     #[test]

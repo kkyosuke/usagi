@@ -594,12 +594,7 @@ impl AgentRuntime {
     }
 
     pub(super) fn clear_daemon_restart_authority(&mut self, runtime_ids: &BTreeSet<String>) {
-        self.mcp_callers
-            .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()));
-        self.reported_phases
-            .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
-        self.last_activity_ms
-            .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
+        self.clear_runtime_tracking(runtime_ids);
     }
 
     /// Starts a new daemon-owned runtime for one exact interrupted source. This

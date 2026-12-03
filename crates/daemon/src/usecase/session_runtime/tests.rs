@@ -6474,3 +6474,55 @@ fn temporary_branch_inventory_deletes_each_exact_ref_and_propagates_git_refusals
     }]);
     delete_temporary_branches(&gone, repo, "one", false).unwrap();
 }
+
+#[test]
+fn create_on_existing_failed_or_inflight_session_returns_error_instead_of_ok() {
+    let (_tmp, mut runtime) = runtime(FakeSessionGit::ok());
+    runtime
+        .handle(SessionAction::Create, &operation(), &json!({"name":"one"}))
+        .unwrap();
+
+    // Failed with concrete failure summary -> DurableFailure(summary).
+    let mut state = runtime.state().unwrap();
+    let revision = state.state_revision;
+    state.sessions[0].lifecycle = SessionLifecycle::Failed;
+    state.sessions[0].failure = Some(Failure {
+        stage: FailureStage::Create,
+        summary: "worktree creation failed".into(),
+    });
+    runtime.store.replace_if_revision(revision, &state).unwrap();
+    assert_eq!(
+        runtime
+            .handle(SessionAction::Create, &operation(), &json!({"name":"one"}))
+            .unwrap_err(),
+        SessionRuntimeError::DurableFailure("worktree creation failed".into())
+    );
+
+    // Failed without stored failure detail -> fallback DurableFailure message.
+    let mut state = runtime.state().unwrap();
+    let revision = state.state_revision;
+    state.sessions[0].failure = None;
+    runtime.store.replace_if_revision(revision, &state).unwrap();
+    assert!(matches!(
+        runtime.handle(SessionAction::Create, &operation(), &json!({"name":"one"})),
+        Err(SessionRuntimeError::DurableFailure(message)) if message.contains("failed state")
+    ));
+
+    // In-flight lifecycles -> ScopeUnavailable.
+    for lifecycle in [
+        SessionLifecycle::Creating,
+        SessionLifecycle::Initializing,
+        SessionLifecycle::Deleting,
+    ] {
+        let mut state = runtime.state().unwrap();
+        let revision = state.state_revision;
+        state.sessions[0].lifecycle = lifecycle;
+        runtime.store.replace_if_revision(revision, &state).unwrap();
+        assert_eq!(
+            runtime
+                .handle(SessionAction::Create, &operation(), &json!({"name":"one"}))
+                .unwrap_err(),
+            SessionRuntimeError::ScopeUnavailable
+        );
+    }
+}

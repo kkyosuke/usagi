@@ -160,18 +160,26 @@ fn add_results(
         if remaining == 0 {
             break;
         }
+        let published_for_session = published
+            .iter()
+            .filter(|(session, _)| *session == Some(entry.session_id))
+            .count();
         // A malformed manifest in one session cannot hide another session's questions.
         let Ok(paths) = usagi_core::infrastructure::artifacts::indexed_session_files(
             root,
             &entry.name,
-            remaining,
+            remaining.saturating_add(published_for_session),
         ) else {
             continue;
         };
-        for path in paths.into_iter().filter(|path| {
-            PrimaryResult::valid_artifact(path)
-                && !published.contains(&(Some(entry.session_id), path.clone()))
-        }) {
+        for path in paths
+            .into_iter()
+            .filter(|path| {
+                PrimaryResult::valid_artifact(path)
+                    && !published.contains(&(Some(entry.session_id), path.clone()))
+            })
+            .take(remaining)
+        {
             snapshot.items.push(AttentionItem {
                 key: format!("artifact:{}:{path}", entry.session_id),
                 session: Some(entry.session_id),
@@ -573,5 +581,58 @@ mod tests {
             .items,
             [] as [usagi_core::domain::attention::AttentionItem; 0]
         );
+    }
+
+    #[test]
+    fn already_published_artifacts_do_not_consume_remaining_attention_slots() {
+        let workspace = WorkspaceId::new();
+        let temp = tempfile::tempdir().unwrap();
+        let row = SessionRow {
+            session_id: SessionId::new(),
+            name: "task".into(),
+            lifecycle: SessionLifecycle::Available,
+        };
+        let artifacts = temp.path().join(".usagi/sessions/task/artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::write(
+            artifacts.join(".index.json"),
+            r#"["a-already.md","b-new.md"]"#,
+        )
+        .unwrap();
+        std::fs::write(artifacts.join("a-already.md"), "a").unwrap();
+        std::fs::write(artifacts.join("b-new.md"), "b").unwrap();
+        let store =
+            usagi_core::infrastructure::store::dispatch::DispatchStore::new(temp.path().join("d"));
+        let mut items = (0..ATTENTION_ITEMS_MAX - 2)
+            .map(|i| AttentionItem {
+                key: format!("pad:{i}"),
+                session: None,
+                label: "pad".into(),
+                kind: AttentionKind::System,
+                reason: "pad".into(),
+                target: None,
+                status_unknown: false,
+            })
+            .collect::<Vec<_>>();
+        items.push(AttentionItem {
+            key: "result:already".into(),
+            session: Some(row.session_id),
+            label: "task".into(),
+            kind: AttentionKind::System,
+            reason: "a-already.md".into(),
+            target: Some(AttentionTarget::Result {
+                primary: PrimaryResult::Artifact("a-already.md".into()),
+            }),
+            status_unknown: false,
+        });
+        let mut snapshot = WorkspaceAttention { workspace, items };
+        add_results(&mut snapshot, temp.path(), &[row], &store).unwrap();
+        assert_eq!(snapshot.items.len(), ATTENTION_ITEMS_MAX);
+        assert!(snapshot.items.iter().any(|item| {
+            item.target
+                == Some(AttentionTarget::Result {
+                    primary: PrimaryResult::Artifact("b-new.md".into()),
+                })
+        }));
     }
 }

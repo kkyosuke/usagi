@@ -137,7 +137,7 @@ impl AgentRuntime {
             }
         }
         for (run, ids) in deliveries {
-            if self.prompt_run(run, NOTICE).is_ok() {
+            if self.prompt_run_without_activity(run, NOTICE).is_ok() {
                 notified.extend(ids.into_iter().map(|id| (id, (run, now))));
             }
         }
