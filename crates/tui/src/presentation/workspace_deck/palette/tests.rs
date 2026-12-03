@@ -54,7 +54,7 @@ fn search_disambiguates_context_and_reuses_available_commands() {
             .any(|row| row.identity.action.session() == Some(failed))
     );
     assert!(
-        !all.iter()
+        all.iter()
             .any(|row| matches!(row.identity.action, Action::Command { name: "diff", .. }))
     );
     assert_eq!(

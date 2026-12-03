@@ -346,7 +346,7 @@ Current session は対象 project / session を絞ってから上限を適用す
 | Tab · Agent / Terminal | 観測済みの該当タブを選択。workspace root のタブは対応する drawer を開く |
 | Command | 対象 workspace / session の Overview / Closeup にコマンド名を入力。引数を編集し、もう一度 Enter で通常の実行経路へ進む |
 
-コマンド候補は既存の Overview / Closeup 定義を使う。未実装の `diff` コマンドは候補に含めない。
+コマンド候補は既存の Overview / Closeup 定義（`diff` を含む）を使う。
 削除などの確認は通常の実行経路が担当する。パレットで対象を開くだけでは Agent の起動・再開は行わない。
 
 各候補に種別と project / session の文脈を表示し、project の同名は path で区別する。
@@ -611,9 +611,8 @@ Switch の `←` / `→` は、上部に開いている project tab の安定し
 反対側へ循環し、tab が 1 件だけなら no-op になる。overlay、Closeup、編集欄、Director drawer が
 前面にある間はそれぞれが左右キーを所有し、project tab の移動には使わない。
 
-Overview、Closeup action、PR、preview、text、notes、
-environment、pending user decision、session 作成失敗 dialog は Home の背景を残す overlay として開き、最前面の overlay が入力を受け取る。diff は
-Closeup pane の tab として開く。
+Overview、Closeup action、PR、preview、Git diff、text、notes、
+environment、pending user decision、session 作成失敗 dialog は Home の背景を残す overlay として開き、最前面の overlay が入力を受け取る。
 
 Switch の session 行で `f` を押すと、お気に入り登録・解除を切り替える。お気に入りは名前の前に黄色の `★` を表示する。
 登録は workspace ごとのローカル設定として session の固有 ID に紐づき、再起動後も保持する。同名の session を
@@ -1250,7 +1249,7 @@ create の成功は作成された session を名指す notice を出し、row �
 したがって skeleton が黙って消えることはない。次に開く workspace は factory から fresh port を取得する。
 なお lane は project deck と同じ寿命なので、deck 自体を抜けて project 一覧へ戻ると持ち越しは失われる。
 
-GIF はこの projection に含めない。diff の詳細表示や実行 shortcut は実行可能な daemon command が無いため追加せず、sidebar は read-only の Git summary だけを表示する。既存の Closeup / overlay の入力所有者と操作だけを維持する。
+GIF はこの projection に含めない。sidebar は read-only の Git summary だけを表示し、変更の詳細閲覧は [Git diff](#git-diff) modal で行う。既存の Closeup / overlay の入力所有者と操作を維持する。
 
 狭幅では cursor / active marker、表示名、note icon を優先し、補足行を ANSI-safe・Unicode display width 準拠で
 clip する。viewport は session ごとの 3 行 footprint を使い、mascot の予約より選択中 row を優先する。作成中
@@ -1921,6 +1920,17 @@ workspace 直下の `artifacts/`、`.usagi/sessions/<name>/artifacts/` と `.usa
 たとえば `artifacts/workspace-member-removal/index.html` は `artifact` の一覧から Enter で開ける。
 ファイル一覧は開き直すと更新される。パス逸脱・symlink・特殊ファイルは拒否し、読み込み失敗は一覧内に表示する。
 テキストのサイズ上限・UTF-8 判定・制御文字の無害化は File Preview と共通である。
+
+### Git diff
+
+選択中 session または workspace root の unified diff を読み取り専用の中央モーダルで表示する。入口は workspace 共通の `Ctrl-O u`（選択中 session があればその worktree、なければ workspace root）、Closeup の `diff [base]`、Overview の `diff [base]`、およびコマンドパレットの `diff` である。モーダル内のキー割り当ては [11. キーバインド](11-keybindings.md#modal-と-drawer) を正本とする。
+
+| 比較モード | 内容 |
+|---|---|
+| `Working tree` | `HEAD`（初回 commit 前は index）に対する作業ツリー・staged の変更と untracked 非無視ファイル |
+| `vs <base>` | integration base（`refs/remotes/origin/HEAD` / `refs/heads/main` / `refs/heads/master`、なければ `HEAD`）との merge-base 差分と untracked 非無視ファイル |
+
+広幅端末では左にファイル一覧（状態バッジ `A`/`M`/`D`/`R`/`?` と `+A/-D`）、右に unified diff 本文（追加・削除・hunk ヘッダの配色付き）を並べる。狭幅端末では focus 中のペインを全幅表示する。Git の実行は専用背景 worker で `--no-ext-diff --no-textconv --no-color --unified=3` に制約し、2 秒 timeout・2 MiB 出力上限・最大 200 ファイル・1 ファイル 2,000 行上限で打ち切り、`PreviewAuthority` と request ID で古い応答や削除済み session の結果を拒否する。untracked ファイルは File Preview と同じ安全読込境界を通り、バイナリや 512 KiB 超のファイルは省略通知として一覧に残す。
 
 ## Sidebar mascot
 

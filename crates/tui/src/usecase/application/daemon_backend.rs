@@ -423,6 +423,26 @@ pub trait OverlayPort {
     );
     /// Fence out pending and in-flight preview results when the overlay closes.
     fn cancel_preview(&mut self) {}
+    /// Load a bounded Git diff document for `target` in `mode`.
+    fn load_diff(
+        &mut self,
+        target: Target,
+        request_id: RequestId,
+        _mode: super::controller::DiffMode,
+        completions: Completions,
+    ) {
+        use super::controller::{BackendEvent, SafeError, SafeMessage};
+        completions.emit(AppEvent::Backend(BackendEvent::DiffError {
+            target,
+            request_id,
+            error: SafeError {
+                message: SafeMessage::new("Git diff viewer is unavailable."),
+                error_id: "diff-unavailable".into(),
+            },
+        }));
+    }
+    /// Fence out pending and in-flight diff results when the overlay closes.
+    fn cancel_diff(&mut self) {}
     /// Open a generated artifact after validating its scope.
     fn open_artifact(
         &mut self,
@@ -768,6 +788,15 @@ impl DaemonBackend {
                     .load_preview(target, request_id, path, filter, self.completions());
             }
             Effect::CancelPreview => self.overlay.cancel_preview(),
+            Effect::LoadDiff {
+                target,
+                request_id,
+                mode,
+            } => {
+                self.overlay
+                    .load_diff(target, request_id, mode, self.completions());
+            }
+            Effect::CancelDiff => self.overlay.cancel_diff(),
             Effect::OpenArtifact {
                 target,
                 request_id,
@@ -1824,6 +1853,32 @@ mod tests {
                 operation_id,
                 result: Err(_),
             }) if *workspace == ws && *continuation == cont && *operation_id == op
+        ));
+    }
+
+    #[test]
+    fn default_overlay_port_rejects_diff_load_and_accepts_cancel() {
+        let mut backend = backend();
+        let target = Target::Root(WorkspaceId::new());
+        let request_id = RequestId::new();
+        assert_eq!(
+            backend.dispatch(Effect::LoadDiff {
+                target,
+                request_id,
+                mode: crate::usecase::application::controller::DiffMode::WorkingTree,
+            }),
+            Flow::Continue
+        );
+        assert_eq!(backend.dispatch(Effect::CancelDiff), Flow::Continue);
+        let events = backend.drain_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            AppEvent::Backend(BackendEvent::DiffError {
+                target: t,
+                request_id: r,
+                error,
+            }) if *t == target && *r == request_id && error.error_id == "diff-unavailable"
         ));
     }
 }

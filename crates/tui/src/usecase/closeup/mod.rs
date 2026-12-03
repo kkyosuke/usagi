@@ -67,8 +67,8 @@ const DEFINITIONS: &[CommandDefinition] = &[
     CommandDefinition {
         info: CommandInfo {
             name: "diff",
-            description: "Show the selected session's diff",
-            usage: "diff",
+            description: "Show the selected session's Git diff",
+            usage: "diff [base]",
         },
         factory: |arguments| Command::Diff { arguments },
     },

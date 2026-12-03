@@ -219,6 +219,8 @@ pub enum LiveTerminalAction {
     OpenPullRequests,
     /// Open the active target's file preview (`Ctrl-O v`).
     OpenPreview,
+    /// Open the active target's Git diff viewer (`Ctrl-O u`).
+    OpenDiff,
     /// Open the daemon's pending decisions (`Ctrl-O d`).
     OpenDecisions,
     /// Open the active target's scratchpad (`Ctrl-O s`).
@@ -671,10 +673,11 @@ const PREFIX_SHORTCUTS: &[PrefixShortcut] = &[
     with_help(
         prefix_shortcut!(KeyCode::Char('p'), legacy = 16 => LiveTerminalAction::OpenPullRequests),
         PrefixHelpScope::WorkspaceBase,
-        "Ctrl-O p / v",
-        "Pull Requests / Preview",
+        "Ctrl-O p / v / u",
+        "Pull Requests / Preview / Diff",
     ),
     prefix_shortcut!(KeyCode::Char('v'), legacy = 22 => LiveTerminalAction::OpenPreview),
+    prefix_shortcut!(KeyCode::Char('u'), legacy = 21 => LiveTerminalAction::OpenDiff),
     with_help(
         prefix_shortcut!(KeyCode::Char('f'), legacy = 6 => LiveTerminalAction::OpenUnifiedSearch),
         PrefixHelpScope::Workspace,
@@ -1326,6 +1329,14 @@ mod tests {
                 action: LiveTerminalAction::OpenPreview,
             },
             Case {
+                follow_up: ctrl('u'),
+                action: LiveTerminalAction::OpenDiff,
+            },
+            Case {
+                follow_up: key(KeyCode::Char('u')),
+                action: LiveTerminalAction::OpenDiff,
+            },
+            Case {
                 follow_up: key(KeyCode::Char('f')),
                 action: LiveTerminalAction::OpenUnifiedSearch,
             },
@@ -1583,7 +1594,8 @@ mod tests {
                 'f',
                 LiveInputOutput::Action(LiveTerminalAction::OpenUnifiedSearch),
             ),
-            ('u', LiveInputOutput::Swallowed),
+            ('u', LiveInputOutput::Action(LiveTerminalAction::OpenDiff)),
+            ('h', LiveInputOutput::Swallowed),
         ] {
             let mut classifier = LiveInputClassifier::default();
             assert_eq!(

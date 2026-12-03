@@ -28,6 +28,7 @@ pub enum Command {
     Clean { arguments: String },
     Config { arguments: String },
     Daemon { arguments: String },
+    Diff { arguments: String },
     Env { arguments: String },
     Garden { arguments: String },
     Restore { arguments: String },
@@ -119,6 +120,15 @@ const DEFINITIONS: &[CommandDefinition] = &[
             long_description: "Open the daemon status surface for this workspace.",
         },
         factory: |arguments| Command::Daemon { arguments },
+    },
+    CommandDefinition {
+        info: CommandInfo {
+            name: "diff",
+            description: "Show the workspace root's Git diff",
+            usage: "diff [base]",
+            long_description: "Open the read-only Git diff viewer for this workspace.",
+        },
+        factory: |arguments| Command::Diff { arguments },
     },
     CommandDefinition {
         info: CommandInfo {
@@ -350,6 +360,7 @@ impl Command {
             Self::Clean { .. } => "clean",
             Self::Config { .. } => "config",
             Self::Daemon { .. } => "daemon",
+            Self::Diff { .. } => "diff",
             Self::Env { .. } => "env",
             Self::Garden { .. } => "garden",
             Self::Restore { .. } => "restore",
@@ -428,8 +439,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "artifact", "clean", "config", "daemon", "env", "garden", "restore", "roles",
-                "session"
+                "artifact", "clean", "config", "daemon", "diff", "env", "garden", "restore",
+                "roles", "session"
             ]
         );
         assert!(
@@ -457,6 +468,9 @@ mod tests {
                 Command::Daemon {
                     arguments: String::new()
                 },
+                Command::Diff {
+                    arguments: String::new()
+                },
                 Command::Env {
                     arguments: String::new()
                 },
@@ -475,9 +489,15 @@ mod tests {
             ]
             .map(|command| command.name()),
             [
-                "artifact", "clean", "config", "daemon", "env", "garden", "restore", "roles",
-                "session"
+                "artifact", "clean", "config", "daemon", "diff", "env", "garden", "restore",
+                "roles", "session"
             ]
+        );
+        assert_eq!(
+            interpret("diff base"),
+            Ok(Command::Diff {
+                arguments: "base".to_owned()
+            })
         );
         assert_eq!(
             interpret("restore"),

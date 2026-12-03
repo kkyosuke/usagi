@@ -11,6 +11,8 @@ pub(crate) mod clean;
 pub(crate) mod cli;
 pub(crate) mod clipboard;
 pub(crate) mod daemon;
+pub(crate) mod diff_pump;
+pub(crate) mod diff_viewer;
 pub(crate) mod file_preview;
 pub(crate) mod inventory_pump;
 mod knowledge_search;
