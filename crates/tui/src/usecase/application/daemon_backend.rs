@@ -27,8 +27,8 @@ use usagi_core::domain::user_decision::UserDecisionAnswer;
 use usagi_core::usecase::env::EnvScope;
 
 use super::controller::{
-    AppEvent, DaemonAction, Effect, EnvironmentEntry, PendingToken, PreviewFileFilter,
-    RoleEditorScope, SessionCreateIntent, TabDirection, Target,
+    AppEvent, BackendEvent, DaemonAction, Effect, EnvironmentEntry, PendingToken,
+    PreviewFileFilter, RoleEditorScope, SessionCreateIntent, TabDirection, Target,
 };
 use crate::usecase::overview;
 
@@ -264,6 +264,31 @@ pub trait WorkspaceCommandPort {
         command: overview::Command,
         completions: Completions,
     );
+
+    /// Fetch the read-only post-restart restore plan for `workspace`.
+    fn load_restore_plan(&mut self, workspace: WorkspaceId, completions: Completions) {
+        completions.emit(AppEvent::Backend(BackendEvent::RestorePlanError {
+            workspace,
+            message: "Workspace restore plan is unavailable.".to_owned(),
+        }));
+    }
+
+    /// Execute one explicitly confirmed restore item under its own durable operation.
+    fn execute_restore_item(
+        &mut self,
+        workspace: WorkspaceId,
+        continuation: usagi_core::domain::restore_plan::RestoreContinuationRef,
+        _target: usagi_core::domain::restore_plan::RestoreResumeTarget,
+        operation_id: OperationId,
+        completions: Completions,
+    ) {
+        completions.emit(AppEvent::Backend(BackendEvent::RestoreItemCompleted {
+            workspace,
+            continuation,
+            operation_id,
+            result: Err("Workspace restore execution is unavailable.".to_owned()),
+        }));
+    }
 }
 
 /// Daemon process lifecycle boundary used by the management modal.
@@ -398,6 +423,26 @@ pub trait OverlayPort {
     );
     /// Fence out pending and in-flight preview results when the overlay closes.
     fn cancel_preview(&mut self) {}
+    /// Load a bounded Git diff document for `target` in `mode`.
+    fn load_diff(
+        &mut self,
+        target: Target,
+        request_id: RequestId,
+        _mode: super::controller::DiffMode,
+        completions: Completions,
+    ) {
+        use super::controller::{BackendEvent, SafeError, SafeMessage};
+        completions.emit(AppEvent::Backend(BackendEvent::DiffError {
+            target,
+            request_id,
+            error: SafeError {
+                message: SafeMessage::new("Git diff viewer is unavailable."),
+                error_id: "diff-unavailable".into(),
+            },
+        }));
+    }
+    /// Fence out pending and in-flight diff results when the overlay closes.
+    fn cancel_diff(&mut self) {}
     /// Open a generated artifact after validating its scope.
     fn open_artifact(
         &mut self,
@@ -685,6 +730,24 @@ impl DaemonBackend {
                 self.workspace_commands
                     .execute(workspace, command, self.completions());
             }
+            Effect::LoadRestorePlan { workspace } => {
+                self.workspace_commands
+                    .load_restore_plan(workspace, self.completions());
+            }
+            Effect::ExecuteRestoreItem {
+                workspace,
+                continuation,
+                target,
+                operation_id,
+            } => {
+                self.workspace_commands.execute_restore_item(
+                    workspace,
+                    continuation,
+                    target,
+                    operation_id,
+                    self.completions(),
+                );
+            }
             Effect::DaemonControl {
                 workspace,
                 action,
@@ -725,6 +788,15 @@ impl DaemonBackend {
                     .load_preview(target, request_id, path, filter, self.completions());
             }
             Effect::CancelPreview => self.overlay.cancel_preview(),
+            Effect::LoadDiff {
+                target,
+                request_id,
+                mode,
+            } => {
+                self.overlay
+                    .load_diff(target, request_id, mode, self.completions());
+            }
+            Effect::CancelDiff => self.overlay.cancel_diff(),
             Effect::OpenArtifact {
                 target,
                 request_id,
@@ -1715,6 +1787,98 @@ mod tests {
                 result: Err(_),
                 ..
             })]
+        ));
+    }
+
+    #[test]
+    fn restore_plan_effects_route_through_workspace_command_port_defaults() {
+        let mut backend = backend();
+        let ws = WorkspaceId::new();
+        let wt = usagi_core::domain::id::WorktreeId::new();
+        let cont = usagi_core::domain::restore_plan::RestoreContinuationRef::Terminal(
+            usagi_core::domain::id::TerminalContinuationRef::new(),
+        );
+        let term = usagi_core::domain::id::TerminalRef {
+            daemon_generation: usagi_core::domain::id::DaemonGeneration::new(),
+            terminal_id: usagi_core::domain::id::TerminalId::new(),
+            workspace_id: ws,
+            session_id: None,
+            worktree_id: wt,
+        };
+        let target = usagi_core::domain::restore_plan::RestoreResumeTarget::Terminal(
+            usagi_core::domain::terminal_launch::TerminalResumeTarget {
+                workspace_id: ws,
+                session_id: None,
+                worktree_id: wt,
+                profile_id: usagi_core::domain::terminal_launch::TerminalProfileId::new(
+                    "login-shell",
+                )
+                .unwrap(),
+                profile_revision: 1,
+                continuation: match cont {
+                    usagi_core::domain::restore_plan::RestoreContinuationRef::Terminal(c) => c,
+                    usagi_core::domain::restore_plan::RestoreContinuationRef::Agent(_) => {
+                        unreachable!()
+                    }
+                },
+                source_id: usagi_core::domain::id::TerminalResumeSourceId::new(),
+                source_terminal: term,
+            },
+        );
+        let op = OperationId::new();
+        assert_eq!(
+            backend.dispatch(Effect::LoadRestorePlan { workspace: ws }),
+            Flow::Continue
+        );
+        assert_eq!(
+            backend.dispatch(Effect::ExecuteRestoreItem {
+                workspace: ws,
+                continuation: cont,
+                target,
+                operation_id: op,
+            }),
+            Flow::Continue
+        );
+        let events = backend.drain_events();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            AppEvent::Backend(BackendEvent::RestorePlanError { workspace, .. }) if *workspace == ws
+        ));
+        assert!(matches!(
+            &events[1],
+            AppEvent::Backend(BackendEvent::RestoreItemCompleted {
+                workspace,
+                continuation,
+                operation_id,
+                result: Err(_),
+            }) if *workspace == ws && *continuation == cont && *operation_id == op
+        ));
+    }
+
+    #[test]
+    fn default_overlay_port_rejects_diff_load_and_accepts_cancel() {
+        let mut backend = backend();
+        let target = Target::Root(WorkspaceId::new());
+        let request_id = RequestId::new();
+        assert_eq!(
+            backend.dispatch(Effect::LoadDiff {
+                target,
+                request_id,
+                mode: crate::usecase::application::controller::DiffMode::WorkingTree,
+            }),
+            Flow::Continue
+        );
+        assert_eq!(backend.dispatch(Effect::CancelDiff), Flow::Continue);
+        let events = backend.drain_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            AppEvent::Backend(BackendEvent::DiffError {
+                target: t,
+                request_id: r,
+                error,
+            }) if *t == target && *r == request_id && error.error_id == "diff-unavailable"
         ));
     }
 }

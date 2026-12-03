@@ -127,6 +127,14 @@ resource_id!(
     AgentResumeSourceId,
     "Public opaque identity of one resumable Agent runtime source."
 );
+resource_id!(
+    TerminalContinuationRef,
+    "Public identity of one generic terminal lineage."
+);
+resource_id!(
+    TerminalResumeSourceId,
+    "Public opaque identity of one resumable generic terminal runtime source."
+);
 resource_id!(AgentId, "Identity of one dispatchable Agent incarnation.");
 resource_id!(ClientId, "Identity of one client process.");
 resource_id!(ConnectionId, "Identity of one socket connection.");

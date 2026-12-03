@@ -374,6 +374,15 @@ impl AgentTerminalActor for SharedAgent {
             .lock()
             .map_or_default(|agent| AgentTerminalActor::completed_inventory(&*agent, scope))
     }
+    fn screen_checkpoint_for(
+        &self,
+        terminal: &usagi_core::domain::id::TerminalRef,
+    ) -> Option<usagi_core::domain::terminal_launch::ScreenCheckpointRef> {
+        self.runtime
+            .lock()
+            .ok()
+            .and_then(|agent| AgentTerminalActor::screen_checkpoint_for(&*agent, terminal))
+    }
     fn disconnect(&mut self, _connection: usagi_core::domain::id::ConnectionId) {}
 }
 

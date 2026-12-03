@@ -657,6 +657,14 @@ fn decode_terminal_request(
             )
             | (TerminalAction::Observe, TerminalRequest::Observe { .. })
             | (TerminalAction::Dismiss, TerminalRequest::Dismiss { .. })
+            | (
+                TerminalAction::ResumeTerminal,
+                TerminalRequest::ResumeTerminal { .. }
+            )
+            | (
+                TerminalAction::HistorySnapshot,
+                TerminalRequest::HistorySnapshot { .. }
+            )
     );
     matches.then_some(request).ok_or_else(|| {
         ProtocolError::new(
@@ -687,6 +695,7 @@ pub fn encode_terminal_response(
             json!({ "output": output, "exited": exited })
         }
         TerminalResponse::Snapshot(snapshot) => json!(snapshot.into_frame(wire)),
+        TerminalResponse::HistorySnapshot(reply) => json!(reply),
         TerminalResponse::Detached => json!({}),
         TerminalResponse::Input(ack) => json!({ "ack": ack }),
         TerminalResponse::InputOutcome(Some(ack)) => {
@@ -2425,5 +2434,35 @@ mod tests {
                 } if body.is_null()
             ));
         }
+    }
+
+    #[test]
+    fn encode_terminal_response_round_trips_history_snapshot() {
+        use usagi_core::domain::id::{
+            DaemonGeneration, TerminalId, TerminalRef, WorkspaceId, WorktreeId,
+        };
+        use usagi_core::infrastructure::ipc::HistorySnapshotReply;
+        use usagi_core::usecase::vt_screen::VtScreen;
+
+        let terminal = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: WorkspaceId::new(),
+            session_id: None,
+            worktree_id: WorktreeId::new(),
+        };
+        let reply = HistorySnapshotReply {
+            terminal,
+            observed_at: chrono::Utc::now(),
+            checkpoint: VtScreen::new(24, 80).checkpoint(),
+        };
+        let value = encode_terminal_response(
+            crate::usecase::terminal_owner::TerminalResponse::HistorySnapshot(Box::new(
+                reply.clone(),
+            )),
+            crate::usecase::terminal::SnapshotWire::ScreenCheckpoint,
+        );
+        let decoded: HistorySnapshotReply = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, reply);
     }
 }

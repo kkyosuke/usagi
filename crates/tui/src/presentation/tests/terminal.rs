@@ -691,6 +691,10 @@ fn app_event_from_key_maps_resolved_live_actions_to_reducer_keys() {
         Some(AppEvent::Key(AppKey::OpenPreview))
     );
     assert_eq!(
+        app_event_from_key(Key::Live(LiveTerminalAction::OpenDiff)),
+        Some(AppEvent::Key(AppKey::OpenDiff))
+    );
+    assert_eq!(
         app_event_from_key(Key::Live(LiveTerminalAction::OpenDecisions)),
         Some(AppEvent::Key(AppKey::OpenDecisions))
     );
@@ -3153,7 +3157,10 @@ fn same_tui_reopen_waits_for_fresh_observation_and_preserves_new_generic_pane() 
         .iter()
         .filter_map(|tab| match tab {
             PaneTab::Live(pane) => Some(pane.terminal.clone()),
-            PaneTab::Pending(_) | PaneTab::Ready(_) | PaneTab::Interrupted(_) => None,
+            PaneTab::Pending(_)
+            | PaneTab::Ready(_)
+            | PaneTab::Interrupted(_)
+            | PaneTab::InterruptedTerminal(_) => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(restored, vec![agent_terminal, generic_terminal.clone()]);

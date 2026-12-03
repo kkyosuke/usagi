@@ -40,13 +40,20 @@ fn invalid_identity_and_unusable_sessions_leave_navigation_unchanged() {
             workspace,
             Action::Command {
                 session: Some(session),
-                name: "diff",
+                name: "nonexistent",
             },
         ),
     ] {
         assert!(runtime.activate_palette_action(owner, &action).is_err());
         assert_eq!(runtime.state().route(), Route::Home(HomeMode::Switch));
     }
+    assert!(runtime.palette_action_available(
+        workspace,
+        &Action::Command {
+            session: Some(session),
+            name: "diff",
+        },
+    ));
     let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::SessionLifecycles(
         [(
             session,

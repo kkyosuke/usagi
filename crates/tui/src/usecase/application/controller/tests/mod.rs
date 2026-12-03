@@ -2344,6 +2344,9 @@ fn coverage_contract_exercises_reducer_noop_error_and_reconcile_paths() {
         "session overview",
         "session remove -s",
         "session remove named",
+        "diff",
+        "diff base",
+        "diff invalid",
         "unknown",
     ] {
         state.overlay = Some(Overlay::Overview);
@@ -2354,6 +2357,8 @@ fn coverage_contract_exercises_reducer_noop_error_and_reconcile_paths() {
         "agent too many args",
         "close bad",
         "diff",
+        "diff base",
+        "diff invalid",
         "unknown",
     ] {
         state.overlay = Some(Overlay::Closeup);

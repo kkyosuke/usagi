@@ -56,6 +56,8 @@ pub enum Capability {
     OwnerGenerationRouting,
     GenerationHandoff,
     UserDecisionDelivery,
+    TerminalHistoryCheckpoint,
+    WorkspaceRestorePlan,
 }
 
 /// Stable metadata for one member of the capability vocabulary.
@@ -67,7 +69,7 @@ pub struct CapabilityDescriptor {
 
 impl Capability {
     /// Every capability understood by this build.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::RequestCorrelation,
         Self::PrSnapshot,
         Self::PrSubscription,
@@ -79,6 +81,8 @@ impl Capability {
         Self::OwnerGenerationRouting,
         Self::GenerationHandoff,
         Self::UserDecisionDelivery,
+        Self::TerminalHistoryCheckpoint,
+        Self::WorkspaceRestorePlan,
     ];
 
     /// Stable wire spelling and protocol purpose.
@@ -128,6 +132,14 @@ impl Capability {
             Self::UserDecisionDelivery => CapabilityDescriptor {
                 wire_name: "user-decision.delivery.v1",
                 purpose: "observe decisions without acknowledging them and transfer bounded fragments",
+            },
+            Self::TerminalHistoryCheckpoint => CapabilityDescriptor {
+                wire_name: "terminal.history-checkpoint.v1",
+                purpose: "read verified durable screen checkpoints for interrupted runtimes",
+            },
+            Self::WorkspaceRestorePlan => CapabilityDescriptor {
+                wire_name: "workspace.restore-plan.v1",
+                purpose: "project interrupted Agent and generic terminal lineages for explicit restore",
             },
         }
     }
@@ -569,7 +581,7 @@ const BASE_CLIENT_REQUIRED_CAPABILITIES: [Capability; 3] = [
     Capability::BuildArtifact,
 ];
 
-const BASE_SERVER_ADVERTISED_CAPABILITIES: [Capability; 10] = [
+const BASE_SERVER_ADVERTISED_CAPABILITIES: [Capability; 12] = [
     Capability::RequestCorrelation,
     Capability::PrSnapshot,
     Capability::PrSubscription,
@@ -580,6 +592,8 @@ const BASE_SERVER_ADVERTISED_CAPABILITIES: [Capability; 10] = [
     Capability::WorkspaceFence,
     Capability::OwnerGenerationRouting,
     Capability::UserDecisionDelivery,
+    Capability::TerminalHistoryCheckpoint,
+    Capability::WorkspaceRestorePlan,
 ];
 
 const STANDBY_READINESS_REQUIRED_CAPABILITIES: [Capability; 2] =
@@ -1153,6 +1167,18 @@ pub fn supports_owner_generation_routing(capabilities: &[String]) -> bool {
     capabilities
         .iter()
         .any(|capability| capability == OWNER_GENERATION_ROUTING_CAPABILITY)
+}
+
+/// Whether a peer advertises `terminal.history-checkpoint.v1`.
+#[must_use]
+pub fn supports_terminal_history_checkpoint(capabilities: &[String]) -> bool {
+    Capability::TerminalHistoryCheckpoint.is_advertised_by(capabilities)
+}
+
+/// Whether a peer advertises `workspace.restore-plan.v1`.
+#[must_use]
+pub fn supports_workspace_restore_plan(capabilities: &[String]) -> bool {
+    Capability::WorkspaceRestorePlan.is_advertised_by(capabilities)
 }
 
 /// The semantic digest of one terminal input operation.

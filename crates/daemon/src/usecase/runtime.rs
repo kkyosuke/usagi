@@ -17,12 +17,13 @@ use usagi_core::domain::{
     },
     id::{
         AgentRuntimeRef, ClientId, CompletionFence, ConnectionId, OperationId, SessionId,
-        TerminalRef, WorkspaceId,
+        TerminalId, TerminalRef, WorkspaceId,
     },
-    terminal_launch::TerminalKind,
+    terminal_launch::{ScreenCheckpointRef, TerminalKind},
     terminal_retention::{AdmissionRejection, EvictionReason, FinalLookup, RetainedFinal},
     user_decision::UserDecisionOwner,
 };
+use usagi_core::usecase::vt_screen::ScreenCheckpoint;
 
 pub use super::terminal::{
     SpawnFailure, TerminalReconcileState as ReconcileState, TerminalRuntimeState as RuntimeState,
@@ -95,6 +96,9 @@ pub struct DurableRuntimeRecord {
     /// their new run. They never cross an ordinary fresh-conversation launch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_decision_owner_aliases: Vec<UserDecisionOwner>,
+    /// Latest immutable durable screen checkpoint reference committed for this runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_checkpoint: Option<usagi_core::domain::terminal_launch::ScreenCheckpointRef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -909,6 +913,7 @@ impl RuntimeCoordinator {
                 launch_provenance,
                 user_decision_owner,
                 user_decision_owner_aliases,
+                screen_checkpoint: None,
             },
         );
         std::mem::swap(&mut self.generation, &mut next_generation);
@@ -2024,6 +2029,117 @@ impl RuntimeCoordinator {
                 ReconcileState::IdentityUnknown,
             )),
         }
+    }
+
+    /// Cheap scan of live Agent terminals and their current output revision.
+    #[must_use]
+    pub fn live_screen_revisions(&self) -> Vec<(TerminalRef, u64)> {
+        self.records
+            .values()
+            .filter(|record| record.state == RuntimeState::Running)
+            .filter_map(|record| {
+                let terminal = &record.runtime.terminal;
+                let window = self.terminals.output_window(terminal).ok()?;
+                Some((terminal.clone(), window.output_offset))
+            })
+            .collect()
+    }
+
+    /// Captures the current semantic screen checkpoint for one live Agent
+    /// terminal together with its output revision.
+    #[must_use]
+    pub fn capture_screen_checkpoint(
+        &self,
+        terminal: &TerminalRef,
+    ) -> Option<(u64, ScreenCheckpoint)> {
+        let record = self
+            .records
+            .values()
+            .find(|record| record.runtime.terminal.fences(terminal))?;
+        if record.state != RuntimeState::Running {
+            return None;
+        }
+        let snapshot = self.terminals.snapshot(terminal).ok()?;
+        Some((snapshot.output_offset, *snapshot.screen))
+    }
+
+    /// C2: commits the latest verified durable screen checkpoint pointer onto
+    /// the Agent runtime record and persists the snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: the record key is confirmed present in `self.records`
+    /// immediately before updating or rolling back `screen_checkpoint`.
+    pub fn record_screen_checkpoint(
+        &mut self,
+        terminal: &TerminalRef,
+        reference: ScreenCheckpointRef,
+        store: &mut dyn RuntimeStore,
+    ) -> Result<bool, RuntimeError> {
+        let missing = self.missing(terminal);
+        let key = self
+            .records
+            .iter()
+            .find(|(_, record)| record.runtime.terminal.fences(terminal))
+            .map(|(key, _)| key.clone())
+            .ok_or(missing)?;
+        let previous = {
+            let record = self.records.get_mut(&key).expect("located agent record");
+            if record.screen_checkpoint.as_ref() == Some(&reference) {
+                return Ok(false);
+            }
+            record.screen_checkpoint.replace(reference)
+        };
+        if let Err(error) = self.persist(store) {
+            self.records
+                .get_mut(&key)
+                .expect("located agent record")
+                .screen_checkpoint = previous;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Returns the durable screen checkpoint pointer committed on `terminal`.
+    #[must_use]
+    pub fn screen_checkpoint_for(&self, terminal: &TerminalRef) -> Option<ScreenCheckpointRef> {
+        self.records
+            .values()
+            .find(|record| record.runtime.terminal.fences(terminal))
+            .and_then(|record| record.screen_checkpoint.clone())
+    }
+
+    /// All `(terminal_id, digest)` screen checkpoint objects still referenced
+    /// by retained Agent runtime records.
+    #[must_use]
+    pub fn referenced_screen_checkpoints(&self) -> BTreeSet<(TerminalId, String)> {
+        self.records
+            .values()
+            .filter_map(|record| {
+                record
+                    .screen_checkpoint
+                    .as_ref()
+                    .map(|cp| (record.runtime.terminal.terminal_id, cp.digest.clone()))
+            })
+            .collect()
+    }
+
+    /// Map of durable screen checkpoint pointers for all records in `workspace`.
+    #[must_use]
+    pub fn screen_checkpoints_in_workspace(
+        &self,
+        workspace: WorkspaceId,
+    ) -> BTreeMap<TerminalRef, ScreenCheckpointRef> {
+        self.records
+            .values()
+            .filter(|record| record.runtime.terminal.workspace_id == workspace)
+            .filter_map(|record| {
+                record
+                    .screen_checkpoint
+                    .as_ref()
+                    .map(|cp| (record.runtime.terminal.clone(), cp.clone()))
+            })
+            .collect()
     }
 }
 

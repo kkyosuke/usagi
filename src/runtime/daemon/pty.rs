@@ -771,6 +771,40 @@ impl usagi_daemon::usecase::terminal_owner::TerminalOwner for SharedTerminal {
                     })?;
                 Some(source.prepare(intent.request.scope.workspace_id)?)
             }
+            (
+                Some(source),
+                usagi_core::infrastructure::ipc::TerminalRequest::ResumeTerminal {
+                    operation_id,
+                    target,
+                    geometry,
+                },
+            ) => {
+                {
+                    let mut terminal = self.0.lock().map_err(|_| {
+                        usagi_core::infrastructure::ipc::ProtocolError::new(
+                            usagi_core::infrastructure::ipc::ErrorCode::Unavailable,
+                            "terminal owner is unavailable",
+                        )
+                    })?;
+                    if !terminal.resume_terminal_needs_profile_resolution(
+                        *operation_id,
+                        target,
+                        *geometry,
+                    )? {
+                        return terminal.handle(context, request);
+                    }
+                }
+                let scope = target.scope();
+                SharedTerminalScopeResolver(Arc::clone(&source.workspaces))
+                    .resolve_available_scope(&scope)
+                    .map_err(|_| {
+                        usagi_core::infrastructure::ipc::ProtocolError::new(
+                            usagi_core::infrastructure::ipc::ErrorCode::InvalidArgument,
+                            "requested terminal scope is unavailable",
+                        )
+                    })?;
+                Some(source.prepare(scope.workspace_id)?)
+            }
             _ => None,
         };
         self.0
@@ -799,6 +833,15 @@ impl usagi_daemon::usecase::terminal_owner::TerminalOwner for SharedTerminal {
             |_| Vec::new(),
             |terminal| terminal.completed_inventory(scope),
         )
+    }
+    fn screen_checkpoint_for(
+        &self,
+        terminal: &usagi_core::domain::id::TerminalRef,
+    ) -> Option<usagi_core::domain::terminal_launch::ScreenCheckpointRef> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|owner| owner.screen_checkpoint_for(terminal))
     }
     fn disconnect(&mut self, _connection: usagi_core::domain::id::ConnectionId) {
         // `SharedAgent::disconnect` enqueues the one cleanup operation for both

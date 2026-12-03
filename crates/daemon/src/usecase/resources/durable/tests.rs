@@ -131,6 +131,7 @@ fn agent_record(
         launch_provenance: None,
         user_decision_owner: None,
         user_decision_owner_aliases: Vec::new(),
+        screen_checkpoint: None,
         runtime: AgentRuntimeRef {
             agent_runtime_id: AgentRuntimeId::new(),
             terminal: resource.clone(),
@@ -180,6 +181,11 @@ fn terminal_record(
         state,
         process,
         launch_digest: Some("digest".to_owned()),
+        continuation: None,
+        resume_source: None,
+        resumed_from: None,
+        superseded_by: None,
+        screen_checkpoint: None,
     }
 }
 

@@ -633,6 +633,8 @@ fn every_existing_modal_blocks_director_drawer_entry() {
         Overlay::CreateSessionError,
         Overlay::TerminalLaunchError,
         Overlay::AgentLaunchError,
+        Overlay::RestorePlan,
+        Overlay::Diff,
     ] {
         let mut state = AppState::home(workspace, vec![first]);
         state.overlay = Some(overlay);
@@ -650,6 +652,12 @@ fn every_existing_modal_blocks_director_drawer_entry() {
             Overlay::Preview => {
                 state.preview_overlay =
                     Some(PreviewOverlay::loading(Target::Session(first), Vec::new()));
+            }
+            Overlay::Diff => {
+                state.diff_overlay = Some(DiffOverlay::loading(
+                    Target::Session(first),
+                    DiffMode::WorkingTree,
+                ));
             }
             Overlay::Notes => {
                 state.note_editor = Some(NoteEditor::loading(Target::Session(first)));
@@ -675,6 +683,9 @@ fn every_existing_modal_blocks_director_drawer_entry() {
             }
             Overlay::RemoveSessions => {
                 state.remove_queue = Some(RemoveQueueState::new(Vec::new(), 0, false));
+            }
+            Overlay::RestorePlan => {
+                state.restore_plan = Some(RestorePlanOverlayState::loading());
             }
             Overlay::Overview
             | Overlay::Daemon

@@ -93,6 +93,7 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | `Ctrl-O }` | MoveTabNext | pane tabを次へ並べ替え |
 | `Ctrl-O p` | OpenPullRequests | Pull Request一覧 |
 | `Ctrl-O v` | OpenPreview | File Preview |
+| `Ctrl-O u` | OpenDiff | 選択中 session または workspace root の Git diff を開く |
 | `Ctrl-O m` | OpenKnowledgeSearch | 現在の workspace の Memory 本文を検索・閲覧 |
 | `Ctrl-O f` | OpenUnifiedSearch | 統合検索。`Tab` で All / Terminal / Artifact / Current session を切り替え |
 | `Ctrl-O d` | OpenDecisions | pending Decision一覧 |
@@ -104,7 +105,7 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | `Ctrl-O z` | RootTerminalFullHeight | Shell drawerの高さ切替 |
 | `Ctrl-O n` | DirectorNew | Director の New Conversation。Shell 選択中は新しい terminal tab |
 | `Ctrl-O x` | CloseTab | 選択中pane tabの終了／取消／dismiss |
-| `Ctrl-O r` | ResumeTab | 選択済み interrupted Agent tabの再開／再試行。resume不可なら削除確認 |
+| `Ctrl-O r` | ResumeTab | 選択済み interrupted Agent / generic terminal tabの再開／再試行。Agentがresume不可なら削除確認 |
 | `Ctrl-O ↑` | ScrollUp | retained outputを1行上へ |
 | `Ctrl-O ↓` | ScrollDown | retained outputを1行下へ |
 | `Ctrl-O End` | ScrollBottom | live bottomへ戻る |
@@ -236,6 +237,12 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Cleanup queue | `Space` | mark |
 | Cleanup queue | `a` / `A` | 全選択 / 全解除 |
 | Cleanup queue | `Enter` / `Esc` | remove開始 / close |
+| Restore plan | `↑` / `↓` / `j` / `k` | 復帰候補の選択 |
+| Restore plan | `Space` | 選択項目の復帰対象を切替 |
+| Restore plan | `a` / `A` | resume可能項目を全選択 / 全解除 |
+| Restore plan | `Enter` | 選択済み項目の復帰を開始／失敗項目を再試行 |
+| Restore plan | `r` / `R` | restore planを再取得 |
+| Restore plan | `Esc` / `q` | close |
 | Pull Request | `←` / `→` | status tab |
 | Pull Request | `↑` / `↓` | PR選択 |
 | Pull Request | `c` | URL copy |
@@ -246,6 +253,10 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Preview file finder | `↑` / `↓` / `Enter` / `Esc` | file選択 / preview（Artifact一覧では外部表示、Tabで本文） / close |
 | Preview document | `↑` / `↓` / `Esc` | scroll / file一覧へ戻る |
 | Preview document | `/`、`n` / `N`、`l`、`w`、`Tab` | 本文検索開始、次 / 前の一致、行番号切替、折り返し切替、Artifact外部表示 |
+| Git diff | `Tab` / `Enter` | file 一覧と patch 表示の focus 切替 / file 選択から patch へ移動 |
+| Git diff | `↑` / `k`、`↓` / `j`、`PgUp` / `PgDn`、`g` / `Home` / `G` | file 選択または patch の縦移動（先頭 / 末尾を含む） |
+| Git diff | `[` / `]`、`←` / `h`、`→` / `l` | 前 / 次の hunk へ移動、patch の横スクロール |
+| Git diff | `b` / `r` / `Esc` / `q` | Working tree と base 比較の切替 / 再読込 / 閉じる |
 | Scratchpad | 文字 / paste | メモ本文を編集（複数行 paste 対応） |
 | Scratchpad | 矢印 / `Home` | メモのカーソル移動 |
 | Scratchpad | `Enter` | 改行。読み込み失敗時は再試行 |

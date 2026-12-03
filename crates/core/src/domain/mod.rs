@@ -16,6 +16,7 @@ pub mod pr_inventory;
 pub mod presentation_text;
 pub mod pullrequest;
 pub mod recent;
+pub mod restore_plan;
 pub mod role;
 pub mod session;
 pub mod session_cache;

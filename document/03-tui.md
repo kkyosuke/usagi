@@ -346,7 +346,7 @@ Current session は対象 project / session を絞ってから上限を適用す
 | Tab · Agent / Terminal | 観測済みの該当タブを選択。workspace root のタブは対応する drawer を開く |
 | Command | 対象 workspace / session の Overview / Closeup にコマンド名を入力。引数を編集し、もう一度 Enter で通常の実行経路へ進む |
 
-コマンド候補は既存の Overview / Closeup 定義を使う。未実装の `diff` コマンドは候補に含めない。
+コマンド候補は既存の Overview / Closeup 定義（`diff` を含む）を使う。
 削除などの確認は通常の実行経路が担当する。パレットで対象を開くだけでは Agent の起動・再開は行わない。
 
 各候補に種別と project / session の文脈を表示し、project の同名は path で区別する。
@@ -611,9 +611,8 @@ Switch の `←` / `→` は、上部に開いている project tab の安定し
 反対側へ循環し、tab が 1 件だけなら no-op になる。overlay、Closeup、編集欄、Director drawer が
 前面にある間はそれぞれが左右キーを所有し、project tab の移動には使わない。
 
-Overview、Closeup action、PR、preview、text、notes、
-environment、pending user decision、session 作成失敗 dialog は Home の背景を残す overlay として開き、最前面の overlay が入力を受け取る。diff は
-Closeup pane の tab として開く。
+Overview、Closeup action、PR、preview、Git diff、text、notes、
+environment、pending user decision、session 作成失敗 dialog は Home の背景を残す overlay として開き、最前面の overlay が入力を受け取る。
 
 Switch の session 行で `f` を押すと、お気に入り登録・解除を切り替える。お気に入りは名前の前に黄色の `★` を表示する。
 登録は workspace ごとのローカル設定として session の固有 ID に紐づき、再起動後も保持する。同名の session を
@@ -1250,7 +1249,7 @@ create の成功は作成された session を名指す notice を出し、row �
 したがって skeleton が黙って消えることはない。次に開く workspace は factory から fresh port を取得する。
 なお lane は project deck と同じ寿命なので、deck 自体を抜けて project 一覧へ戻ると持ち越しは失われる。
 
-GIF はこの projection に含めない。diff の詳細表示や実行 shortcut は実行可能な daemon command が無いため追加せず、sidebar は read-only の Git summary だけを表示する。既存の Closeup / overlay の入力所有者と操作だけを維持する。
+GIF はこの projection に含めない。sidebar は read-only の Git summary だけを表示し、変更の詳細閲覧は [Git diff](#git-diff) modal で行う。既存の Closeup / overlay の入力所有者と操作を維持する。
 
 狭幅では cursor / active marker、表示名、note icon を優先し、補足行を ANSI-safe・Unicode display width 準拠で
 clip する。viewport は session ごとの 3 行 footprint を使い、mascot の予約より選択中 row を優先する。作成中
@@ -1305,6 +1304,7 @@ command の subcommand picker を開き、`←` は閉じる。Closeup の候補
 `roles [workspace|global]` は versioned `roles.toml` の source editor を開く。Ctrl-S は effective catalog として検証して atomic 保存し、validation error は source draft を失わず inline 表示する。Tab は layer を切り替えて保存済み source を読み直す。14 行の表示窓は ↑ / ↓ で 1 行、PageUp / PageDown で 1 ページ移動し、読み込み時と末尾への追記時は source の末尾へ自動追従する。
 `clean` は daemon lifecycle に紐付かない managed worktree / `usagi/*` branch と、dispatch run が既に failed なのに pre-spawn の `reserved` runtime だけが残った Agent reservation を dry-run で数える。daemon restart がその予約を `reconcile_required(identity_unknown)` へ変換した場合も同じ候補として数える。`clean --apply` は merged branch と clean worktree だけを削除し、dirty worktree、unmerged branch、失敗済み Agent reservation は `clean --apply --force` の二重の明示がある場合だけ回収する。Agent reservation は matching `OperationId` の dispatch run が failed、runtime が `reserved` または `reconcile_required(identity_unknown)`、process identity が未設定、という全条件を daemon が再確認し、running runtime や process identity を持つ曖昧な runtime を候補にしない。処理は workspace fence を保持する daemon 内で inventory と lifecycle を再照合して実行し、途中で session が active になった Git resource には作用しない。active daemon は保持中の全 workspace へ同じ non-force cleanup を 5 分ごとに適用するため、merged branch と clean worktree は手動実行なしでも回収される。dirty / unmerged resource と失敗済み Agent reservation は自動回収せず、引き続き明示的な `clean --apply --force` を必要とする。棚卸しする repository の決め方（mirror 構成の nested repository を含む）は [orphan Git resource の棚卸し](05-daemon.md#orphan-git-resource-の棚卸し)が正本である。
 `session cleanup` は session として登録中の worktree を対象にする別の操作である。resident PR lane の snapshot に dismissed でない PR が1件以上あり、そのすべてが Merged、Agent phase が absent または done、daemon lifecycle が remove 可能な session だけを queue に並べる。Space で個別選択、`a` で全件選択、Enter で開始し、Esc は queue を閉じる。各 remove は force を付けず、daemon の削除結果から対象 `SessionId` が消えた snapshot を受け取った場合だけ、選択済みの次の identity を再検証して送る。PR が open / closed へ変わった row、Agent が再開した row、削除不能になった row は dispatch 前に候補から外す。dirty worktree、未マージ branch、稼働中 terminal など daemon が拒否した場合は安全な notice を queue に残して自動継続を止める。
+`restore` は引数を取らず、daemon の [`DaemonRequest::RestorePlan`](04-ipc.md#generic-terminal-request) を読み取り専用で取得して **Restore Plan modal** を開く。modal は workspace root と各 session に残る interrupted / sleeping Agent と interrupted generic terminal を一覧し（利用不能 session に属する項目は `resumable: false` として表示を残し最後の画面を確認できる）、永続化済み screen checkpoint の有無を `[screen]` で示す。開いただけでは一切起動せず、`Space` で個別選択、`a` で resume 可能な項目を全選択・全解除し、`Enter` の明示確定で選択済み項目ごとに独立した `OperationId` を割り当てて個別に resume（Agent は `ResumeAgent`、generic terminal は `ResumeTerminal`）を実行する。一部が失敗しても他項目の結果を保持し、失敗項目は `Enter` で新しい `OperationId` により再試行でき、`r` で最新 plan を再取得する。
 Global Config で保存した Modal mode は、次に開く Overview / Closeup から新しい選択方式が反映される。Terminal PTYs は次の daemon 起動から反映される。Memory の
 MCP公開設定は [MCP server の設定反映](07-mcp.md#tool-面) に従い、MCP再接続後に反映される。
 
@@ -1920,6 +1920,17 @@ workspace 直下の `artifacts/`、`.usagi/sessions/<name>/artifacts/` と `.usa
 たとえば `artifacts/workspace-member-removal/index.html` は `artifact` の一覧から Enter で開ける。
 ファイル一覧は開き直すと更新される。パス逸脱・symlink・特殊ファイルは拒否し、読み込み失敗は一覧内に表示する。
 テキストのサイズ上限・UTF-8 判定・制御文字の無害化は File Preview と共通である。
+
+### Git diff
+
+選択中 session または workspace root の unified diff を読み取り専用の中央モーダルで表示する。入口は workspace 共通の `Ctrl-O u`（選択中 session があればその worktree、なければ workspace root）、Closeup の `diff [base]`、Overview の `diff [base]`、およびコマンドパレットの `diff` である。モーダル内のキー割り当ては [11. キーバインド](11-keybindings.md#modal-と-drawer) を正本とする。
+
+| 比較モード | 内容 |
+|---|---|
+| `Working tree` | `HEAD` に対する作業ツリー・staged の変更（初回 commit 前は index の staged 変更）と untracked 非無視ファイル |
+| `vs <base>` | integration base（`refs/remotes/origin/HEAD` / `refs/heads/main` / `refs/heads/master`、なければ `HEAD`）との merge-base 差分と untracked 非無視ファイル |
+
+広幅端末では左にファイル一覧（状態バッジ `A`/`M`/`D`/`R`/`?` と `+A/-D`）、右に unified diff 本文（追加・削除・hunk ヘッダの配色付き）を並べる。狭幅端末では focus 中のペインを全幅表示する。Git の実行は専用背景 worker で `-c core.quotePath=false --no-ext-diff --no-textconv --no-color --unified=3 --src-prefix=a/ --dst-prefix=b/` に制約し、2 秒 timeout・2 MiB 出力上限・最大 200 ファイル・1 ファイル 2,000 行上限で打ち切り、`PreviewAuthority` と request ID で古い応答や削除済み session の結果を拒否する。untracked ファイルは File Preview と同じ安全読込境界を通り、バイナリや 512 KiB 超のファイルは省略通知として一覧に残す。
 
 ## Sidebar mascot
 
@@ -2805,6 +2816,23 @@ planned な `daemon restart` は旧 generation の PTY を保持したまま con
 （[4. IPC の owner generation routing](04-ipc.md#owner-generation-routing)）。TUI client の routing は同 IPC 契約、
 rollover 自体の起動は [daemon の planned replacement](05-daemon.md#planned-replacement)の責務であり、
 本 projection は crash / cold restart を旧 PTY の継続と偽らないことだけを保証する。
+
+### interrupted generic terminal と最後の画面履歴
+
+daemon の cold restart や crash 後に残った generic terminal は、[`DaemonRequest::RestorePlan`](04-ipc.md#generic-terminal-request)
+の同期結果から target ごとの pane registry へ interrupted generic terminal tab（`Terminal (interrupted)` / resume 中は `Terminal (resuming)`）
+として投影される。generic terminal の interrupted tab は選択しただけでは自動起動しない。
+
+interrupted Agent tab・interrupted generic terminal tab のいずれでも、daemon が永続化済み screen checkpoint
+（`ScreenCheckpointRef`）を保持している場合、その tab をフォーカスしたタイミングで read-only の
+[`HistorySnapshot`](04-ipc.md#generic-terminal-request) を off-thread で 1 回取得する。応答は
+`VtScreen::from_checkpoint` で検証し、エスケープシーケンスを除去したプレーンテキスト行として、先頭に
+`[History · last observed YYYY-MM-DD HH:MM:SS UTC · not live]` のバナーを添えて右ペインへ表示する。
+live PTY のように入力を受け付けたり、継続中と誤認させる表示にはしない。
+
+フォーカス中の interrupted generic terminal tab で明示的に resume を実行すると（キー操作は
+[11. キーバインド](11-keybindings.md#workspace-共通コマンド)）、新しい `OperationId` で `ResumeTerminal` を送り、
+daemon が返した新しい live shell の `TerminalRef` で同じ tab を置き換える。
 
 ## feedback と終了
 

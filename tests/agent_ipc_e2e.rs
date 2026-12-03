@@ -4567,3 +4567,257 @@ fn wait_for_dead(pid: u64) {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// Proposal 16 end-to-end verification against the shipping daemon binary:
+/// a live generic terminal persists a screen checkpoint, survives a hard
+/// `SIGKILL` daemon crash as an interrupted entry in `DaemonRequest::RestorePlan`,
+/// renders its verified read-only screen via `TerminalAction::HistorySnapshot`,
+/// and resumes cleanly (with idempotent replay and conflict on supersede) via
+/// `TerminalAction::ResumeTerminal`.
+#[test]
+#[allow(clippy::too_many_lines)] // One SIGKILL -> restart -> history -> resume E2E flow.
+fn sigkill_restart_restores_screen_checkpoint_and_resumes_generic_terminal_via_restore_plan() {
+    use usagi_core::domain::restore_plan::{
+        RestoreItemKind, RestoreResumeTarget, WorkspaceRestorePlan,
+    };
+    use usagi_tui::infrastructure::daemon_reply::{
+        decode_history_snapshot, decode_restore_plan, decode_resume_terminal,
+        history_snapshot_request, restore_plan_request, resume_terminal_request,
+    };
+    use usagi_tui::usecase::application::interrupted_tab::decode_history_screen;
+    use usagi_tui::usecase::application::terminal_session::Geometry;
+
+    let _serial = serial();
+    let repo = fixture_repo();
+    let home = short_dir("usagi-p16-");
+    let bin = home.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let shell_spawns = home.path().join("shell-spawns");
+    let shell = home.path().join("fixture-shell.sh");
+    fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\nprintf 'spawn\\n' >> {}\nprintf 'CHECKPOINT-MARKER-42\\r\\n'\nwhile IFS= read -r line; do\n  printf 'echo:%s\\r\\n' \"$line\"\ndone\n",
+            shell_quote(shell_spawns.to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let data_dir = channel_data_dir(home.path());
+    let daemon = start_daemon(repo.path(), home.path(), &bin, Some(&shell));
+    let mut first = client(&data_dir);
+    let (workspace, session, worktree_id) = available_scope(&mut first);
+
+    let launch_op = OperationId::new();
+    let launch_intent = TerminalLaunchIntent {
+        request: TerminalLaunchRequest {
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            scope: TerminalLaunchScope {
+                workspace_id: workspace,
+                session_id: Some(session),
+                worktree_id,
+            },
+        },
+        geometry: TerminalGeometry { cols: 80, rows: 24 },
+        launch_operation: Some(launch_op),
+    };
+    let launch_reply = first
+        .request(DaemonRequest::Terminal {
+            action: TerminalAction::Launch,
+            payload: serde_json::to_value(TerminalRequest::Launch {
+                intent: launch_intent,
+            })
+            .unwrap(),
+        })
+        .expect("generic terminal launch succeeds");
+    let launch_body = match launch_reply {
+        DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+    };
+    let original_terminal: TerminalRef =
+        serde_json::from_value(launch_body["terminal"].clone()).unwrap();
+    wait_for_terminal_text(&mut first, &original_terminal, "CHECKPOINT-MARKER-42");
+
+    // Wait for the background ScreenCheckpoint worker to commit the screen
+    // checkpoint reference into the durable terminal shard record.
+    let checkpoint_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let has_checkpoint = durable_records(&data_dir).iter().any(|record| {
+            record["terminal"]["terminal_id"]
+                == serde_json::Value::String(original_terminal.terminal_id.to_string())
+                && record["screen_checkpoint"].is_object()
+        });
+        if has_checkpoint {
+            break;
+        }
+        assert!(
+            Instant::now() < checkpoint_deadline,
+            "screen checkpoint was not persisted before SIGKILL: {:?}",
+            durable_records(&data_dir)
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        fs::read_to_string(&shell_spawns).unwrap().lines().count(),
+        1
+    );
+
+    // Hard crash: SIGKILL via Daemon::drop (no graceful shutdown).
+    drop(first);
+    drop(daemon);
+
+    // Cold restart with a fresh daemon generation.
+    let _restarted = spawn_daemon(repo.path(), home.path(), &bin, Some(&shell));
+    let mut restarted_client = client(&data_dir);
+
+    // Reading the restore plan must not auto-spawn anything.
+    let plan_reply = restarted_client
+        .request(restore_plan_request(workspace))
+        .expect("restore plan succeeds after cold restart");
+    let plan_body = match plan_reply {
+        DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+    };
+    let plan: WorkspaceRestorePlan =
+        decode_restore_plan(&plan_body, workspace).expect("restore plan decodes");
+    assert_eq!(plan.workspace_id, workspace);
+    assert_eq!(plan.items.len(), 1, "unexpected restore plan: {plan:?}");
+    let item = &plan.items[0];
+    assert_eq!(item.kind, RestoreItemKind::Terminal);
+    assert_eq!(item.session_id, Some(session));
+    assert_eq!(item.source_terminal, original_terminal);
+    assert!(
+        item.resumable,
+        "interrupted generic terminal should be resumable: {item:?}"
+    );
+    let checkpoint_ref = item
+        .screen_checkpoint
+        .clone()
+        .expect("persisted screen checkpoint reference must be exposed in restore plan");
+    let resume_target = match item.target.clone() {
+        Some(RestoreResumeTarget::Terminal(target)) => target,
+        other => panic!("expected terminal resume target, got {other:?}"),
+    };
+    assert_eq!(
+        fs::read_to_string(&shell_spawns).unwrap().lines().count(),
+        1,
+        "cold restart and restore plan read must never auto-spawn a shell"
+    );
+
+    // Read-only HistorySnapshot returns the verified last screen without spawning.
+    let history_reply = restarted_client
+        .request(history_snapshot_request(
+            original_terminal.clone(),
+            checkpoint_ref,
+        ))
+        .expect("history snapshot succeeds for committed checkpoint");
+    let history_body = match history_reply {
+        DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+    };
+    let decoded_reply =
+        decode_history_snapshot(&history_body, &original_terminal).expect("history reply decodes");
+    let screen_history =
+        decode_history_screen(&decoded_reply).expect("checkpoint decodes into VT screen");
+    assert!(
+        screen_history
+            .banner()
+            .starts_with("[History · last observed ")
+            && screen_history.banner().ends_with(" UTC · not live]"),
+        "unexpected history banner: {}",
+        screen_history.banner()
+    );
+    assert!(
+        screen_history
+            .rows
+            .iter()
+            .any(|row| row.contains("CHECKPOINT-MARKER-42")),
+        "expected marker in persisted screen history rows: {:?}",
+        screen_history.rows
+    );
+    assert_eq!(
+        fs::read_to_string(&shell_spawns).unwrap().lines().count(),
+        1,
+        "history snapshot must remain strictly read-only"
+    );
+
+    // Explicit ResumeTerminal launches exactly one replacement live shell.
+    let resume_op = OperationId::new();
+    let geometry = Geometry { cols: 80, rows: 24 };
+    let resumed_reply = restarted_client
+        .request(resume_terminal_request(
+            resume_op,
+            resume_target.clone(),
+            geometry,
+        ))
+        .expect("explicit terminal resume succeeds");
+    let resumed_body = match resumed_reply {
+        DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+    };
+    let resumed_terminal =
+        decode_resume_terminal(&resumed_body, resume_op).expect("resumed terminal decodes");
+    assert_eq!(resumed_terminal.workspace_id, workspace);
+    assert_eq!(resumed_terminal.session_id, Some(session));
+    assert_ne!(resumed_terminal.terminal_id, original_terminal.terminal_id);
+    assert_ne!(
+        resumed_terminal.daemon_generation,
+        original_terminal.daemon_generation
+    );
+    wait_for_terminal_text(
+        &mut restarted_client,
+        &resumed_terminal,
+        "CHECKPOINT-MARKER-42",
+    );
+    assert_eq!(
+        fs::read_to_string(&shell_spawns).unwrap().lines().count(),
+        2
+    );
+
+    // Idempotent replay with the same operation returns the exact same replacement.
+    let replay_reply = restarted_client
+        .request(resume_terminal_request(
+            resume_op,
+            resume_target.clone(),
+            geometry,
+        ))
+        .expect("idempotent terminal resume replay succeeds");
+    let replay_body = match replay_reply {
+        DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+    };
+    let replayed_terminal =
+        decode_resume_terminal(&replay_body, resume_op).expect("replay decodes");
+    assert_eq!(replayed_terminal, resumed_terminal);
+    assert_eq!(
+        fs::read_to_string(&shell_spawns).unwrap().lines().count(),
+        2,
+        "idempotent replay must not spawn a third shell"
+    );
+
+    // A second distinct operation against the superseded source is rejected with Conflict.
+    let conflict = restarted_client
+        .request(resume_terminal_request(
+            OperationId::new(),
+            resume_target,
+            geometry,
+        ))
+        .expect_err("resuming an already superseded source must fail");
+    assert!(
+        matches!(
+            conflict,
+            ClientError::Protocol(ref err) if err.code == ErrorCode::RevisionConflict
+        ),
+        "expected RevisionConflict error, got {conflict:?}"
+    );
+
+    // After resume, the superseded terminal no longer appears in the restore plan.
+    let after_reply = restarted_client
+        .request(restore_plan_request(workspace))
+        .expect("restore plan succeeds after resume");
+    let after_body = match after_reply {
+        DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+    };
+    let after_plan = decode_restore_plan(&after_body, workspace).expect("after plan decodes");
+    assert!(
+        after_plan.items.is_empty(),
+        "resumed terminal should leave restore plan empty: {after_plan:?}"
+    );
+    assert_no_daemon_panic(&data_dir, "proposal 16 sigkill restore E2E");
+}

@@ -12,6 +12,8 @@ mod notifications;
 mod pending_update;
 mod pty;
 mod restart_intent;
+mod restore_plan;
+mod screen_checkpoint;
 mod secure_path;
 #[cfg(any(target_os = "macos", test))]
 mod service_context;

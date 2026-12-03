@@ -280,6 +280,10 @@ fn port(
             || Ok(Vec::new()),
         ),
         preview_pump: PreviewPump::spawn(load_preview, access(root, workspace, Arc::clone(&roots))),
+        diff_pump: DiffPump::spawn(
+            Box::new(load_diff),
+            access(root, workspace, Arc::clone(&roots)),
+        ),
         artifact_opener: crate::runtime::artifact_opener::ArtifactOpener::spawn(
             Box::new(Browser {
                 opened: Arc::clone(&opened),
@@ -706,4 +710,61 @@ fn native_artifact_error_reaches_the_visible_home_and_text_preview_without_losin
         opened.lock().unwrap().is_empty(),
         "an unsupported file must never reach the browser"
     );
+}
+
+#[test]
+fn diff_overlay_publishes_loaded_and_error_completions() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = WorkspaceId::new();
+    let (mut port, _) = port(dir.path(), workspace, &[]);
+    let (load_completions, _) = Completions::channel();
+    let (completions, rx) = Completions::channel();
+    let target = Target::Root(workspace);
+    let request_id = RequestId::new();
+    port.load_diff(
+        target,
+        request_id,
+        usagi_tui::usecase::application::controller::DiffMode::WorkingTree,
+        load_completions,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let err_event = loop {
+        port.poll(&completions);
+        if let Ok(event) = rx.try_recv() {
+            break event;
+        }
+        assert!(Instant::now() < deadline, "diff error did not arrive");
+        std::thread::yield_now();
+    };
+    assert!(matches!(
+        err_event,
+        AppEvent::Backend(BackendEvent::DiffError {
+            target: t,
+            request_id: r,
+            ..
+        }) if t == target && r == request_id
+    ));
+    let ok_id = RequestId::new();
+    ProductionOverlayPort::publish_diff(
+        DiffCompletion {
+            target,
+            request_id: ok_id,
+            result: Ok(usagi_tui::usecase::application::controller::DiffDocument {
+                mode: usagi_tui::usecase::application::controller::DiffMode::WorkingTree,
+                base_label: "HEAD".to_owned(),
+                files: Vec::new(),
+                truncated: false,
+            }),
+        },
+        &completions,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AppEvent::Backend(BackendEvent::DiffLoaded {
+            target: t,
+            request_id: r,
+            ..
+        }) if t == target && r == ok_id
+    ));
+    port.cancel_diff();
 }

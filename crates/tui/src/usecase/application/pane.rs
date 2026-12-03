@@ -6,10 +6,12 @@
 
 use std::collections::BTreeMap;
 
-use usagi_core::domain::id::{AgentContinuationRef, OperationId, TerminalRef};
+use usagi_core::domain::id::{
+    AgentContinuationRef, OperationId, TerminalContinuationRef, TerminalRef,
+};
 
 use super::controller::{TabDirection, Target};
-use super::interrupted_tab::InterruptedTab;
+use super::interrupted_tab::{InterruptedTab, InterruptedTerminalTab};
 
 /// Closeup tab が表示する terminal 種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,14 @@ pub struct InterruptedPane {
     pub resuming: Option<OperationId>,
 }
 
+/// One interrupted generic terminal lineage shown as a read-only tab awaiting
+/// explicit user resume (`ResumeTerminal`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedTerminalPane {
+    pub tab: InterruptedTerminalTab,
+    pub resuming: Option<OperationId>,
+}
+
 /// Closeup tab。pending は operation、live は terminal incarnation で識別する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneTab {
@@ -71,6 +81,8 @@ pub enum PaneTab {
     Ready(PendingPane),
     /// An interrupted Agent conversation awaiting an explicit resume (#510).
     Interrupted(InterruptedPane),
+    /// An interrupted generic terminal awaiting an explicit replacement shell.
+    InterruptedTerminal(InterruptedTerminalPane),
 }
 
 impl PaneTab {
@@ -82,6 +94,9 @@ impl PaneTab {
             Self::Live(live) => TabSelection::Live(live.terminal.clone()),
             Self::Ready(ready) => TabSelection::Ready(ready.operation),
             Self::Interrupted(pane) => TabSelection::Interrupted(pane.tab.continuation),
+            Self::InterruptedTerminal(pane) => {
+                TabSelection::InterruptedTerminal(pane.tab.continuation)
+            }
         }
     }
 }
@@ -98,6 +113,8 @@ pub enum TabSelection {
     /// An interrupted Agent conversation, keyed by its durable lineage so the
     /// selection survives inventory refresh and its own resume.
     Interrupted(AgentContinuationRef),
+    /// An interrupted generic terminal, keyed by its durable lineage.
+    InterruptedTerminal(TerminalContinuationRef),
 }
 
 /// attach 判断に必要な TUI-local の選択位置。
@@ -304,7 +321,10 @@ impl PaneRegistry {
             .flat_map(|entry| entry.pane.tabs())
             .filter_map(|tab| match tab {
                 PaneTab::Live(live) => Some(live.terminal.clone()),
-                PaneTab::Pending(_) | PaneTab::Ready(_) | PaneTab::Interrupted(_) => None,
+                PaneTab::Pending(_)
+                | PaneTab::Ready(_)
+                | PaneTab::Interrupted(_)
+                | PaneTab::InterruptedTerminal(_) => None,
             })
             .collect()
     }
@@ -322,7 +342,10 @@ impl PaneRegistry {
                 PaneTab::Interrupted(pane) => {
                     Some((pane.tab.continuation, pane.tab.last_terminal.clone()))
                 }
-                PaneTab::Pending(_) | PaneTab::Live(_) | PaneTab::Ready(_) => None,
+                PaneTab::Pending(_)
+                | PaneTab::Live(_)
+                | PaneTab::Ready(_)
+                | PaneTab::InterruptedTerminal(_) => None,
             })
             .collect()
     }
@@ -484,8 +507,12 @@ fn event_belongs_to_target(event: &PaneEvent, target: Target) -> bool {
         | PaneEvent::DismissInterrupted { .. }
         | PaneEvent::ResumeStarted { .. }
         | PaneEvent::ResumeReplaced { .. }
-        | PaneEvent::ResumeFailed { .. } => true,
-        PaneEvent::Succeeded { terminal, .. } | PaneEvent::Exited(terminal) => {
+        | PaneEvent::ResumeFailed { .. }
+        | PaneEvent::TerminalResumeStarted { .. }
+        | PaneEvent::TerminalResumeFailed { .. } => true,
+        PaneEvent::Succeeded { terminal, .. }
+        | PaneEvent::Exited(terminal)
+        | PaneEvent::TerminalResumeReplaced { terminal, .. } => {
             target_for_terminal(terminal) == target
         }
         PaneEvent::Request {
@@ -500,6 +527,9 @@ fn event_belongs_to_target(event: &PaneEvent, target: Target) -> bool {
         PaneEvent::RestoreInterrupted { tabs } => {
             tabs.iter().all(|tab| target_for_interrupted(tab) == target)
         }
+        PaneEvent::RestoreInterruptedTerminals { tabs } => tabs
+            .iter()
+            .all(|tab| target_for_interrupted_terminal(tab) == target),
     }
 }
 
@@ -592,6 +622,25 @@ pub enum PaneEvent {
         operation: Option<OperationId>,
         message: String,
     },
+    /// Merge one target's projected interrupted generic terminals.
+    RestoreInterruptedTerminals { tabs: Vec<InterruptedTerminalTab> },
+    /// The user explicitly resumed one interrupted generic terminal under `operation`.
+    TerminalResumeStarted {
+        continuation: TerminalContinuationRef,
+        operation: OperationId,
+    },
+    /// A validated replacement shell turns one resuming generic terminal tab live, in place.
+    TerminalResumeReplaced {
+        continuation: TerminalContinuationRef,
+        operation: OperationId,
+        terminal: TerminalRef,
+    },
+    /// Generic terminal resume failed; keep the interrupted tab with safe feedback.
+    TerminalResumeFailed {
+        continuation: TerminalContinuationRef,
+        operation: Option<OperationId>,
+        message: String,
+    },
 }
 
 /// reducer が adapter / route reducer へ返す局所 effect。
@@ -657,6 +706,23 @@ pub fn reduce(state: &mut PaneState, event: PaneEvent) -> Vec<PaneEffect> {
             operation,
             message,
         } => resume_failed(state, continuation, operation, message),
+        PaneEvent::RestoreInterruptedTerminals { tabs } => {
+            restore_interrupted_terminals(state, tabs)
+        }
+        PaneEvent::TerminalResumeStarted {
+            continuation,
+            operation,
+        } => terminal_resume_started(state, continuation, operation),
+        PaneEvent::TerminalResumeReplaced {
+            continuation,
+            operation,
+            terminal,
+        } => terminal_resume_replaced(state, continuation, operation, &terminal),
+        PaneEvent::TerminalResumeFailed {
+            continuation,
+            operation,
+            message,
+        } => terminal_resume_failed(state, continuation, operation, message),
     }
 }
 
@@ -677,7 +743,10 @@ fn restore_interrupted(state: &mut PaneState, tabs: Vec<InterruptedTab>) -> Vec<
         .iter()
         .find_map(|tab| match tab {
             PaneTab::Interrupted(pane) => Some(target_for_interrupted(&pane.tab)),
-            PaneTab::Pending(_) | PaneTab::Live(_) | PaneTab::Ready(_) => None,
+            PaneTab::Pending(_)
+            | PaneTab::Live(_)
+            | PaneTab::Ready(_)
+            | PaneTab::InterruptedTerminal(_) => None,
         })
         .or_else(|| projected.first().map(target_for_interrupted));
     state.tabs.retain(|tab| match tab {
@@ -690,12 +759,16 @@ fn restore_interrupted(state: &mut PaneState, tabs: Vec<InterruptedTab>) -> Vec<
                     .iter()
                     .any(|fresh| fresh.continuation == pane.tab.continuation)
         }
-        PaneTab::Pending(_) | PaneTab::Live(_) | PaneTab::Ready(_) => true,
+        PaneTab::Pending(_)
+        | PaneTab::Live(_)
+        | PaneTab::Ready(_)
+        | PaneTab::InterruptedTerminal(_) => true,
     });
     for fresh in projected {
         if let Some(existing) = state.tabs.iter_mut().find_map(|tab| match tab {
             PaneTab::Interrupted(pane) if pane.tab.continuation == fresh.continuation => Some(pane),
             PaneTab::Interrupted(_)
+            | PaneTab::InterruptedTerminal(_)
             | PaneTab::Pending(_)
             | PaneTab::Live(_)
             | PaneTab::Ready(_) => None,
@@ -707,6 +780,73 @@ fn restore_interrupted(state: &mut PaneState, tabs: Vec<InterruptedTab>) -> Vec<
             tab: fresh,
             resuming: None,
         }));
+    }
+    repair_selection_after_interrupted_restore(state, fallback);
+    Vec::new()
+}
+
+fn target_for_interrupted_terminal(tab: &InterruptedTerminalTab) -> Target {
+    match tab.session_id {
+        Some(session) => Target::Session(session),
+        None => Target::Root(tab.last_terminal.workspace_id),
+    }
+}
+
+fn restore_interrupted_terminals(
+    state: &mut PaneState,
+    tabs: Vec<InterruptedTerminalTab>,
+) -> Vec<PaneEffect> {
+    let mut projected: Vec<InterruptedTerminalTab> = Vec::new();
+    for tab in tabs {
+        if !projected
+            .iter()
+            .any(|current| current.continuation == tab.continuation)
+        {
+            projected.push(tab);
+        }
+    }
+    let fallback = state
+        .tabs
+        .iter()
+        .find_map(|tab| match tab {
+            PaneTab::InterruptedTerminal(pane) => Some(target_for_interrupted_terminal(&pane.tab)),
+            PaneTab::Pending(_)
+            | PaneTab::Live(_)
+            | PaneTab::Ready(_)
+            | PaneTab::Interrupted(_) => None,
+        })
+        .or_else(|| projected.first().map(target_for_interrupted_terminal));
+    state.tabs.retain(|tab| match tab {
+        PaneTab::InterruptedTerminal(pane) => {
+            pane.resuming.is_some()
+                || projected
+                    .iter()
+                    .any(|fresh| fresh.continuation == pane.tab.continuation)
+        }
+        PaneTab::Pending(_) | PaneTab::Live(_) | PaneTab::Ready(_) | PaneTab::Interrupted(_) => {
+            true
+        }
+    });
+    for fresh in projected {
+        if let Some(existing) = state.tabs.iter_mut().find_map(|tab| match tab {
+            PaneTab::InterruptedTerminal(pane) if pane.tab.continuation == fresh.continuation => {
+                Some(pane)
+            }
+            PaneTab::InterruptedTerminal(_)
+            | PaneTab::Interrupted(_)
+            | PaneTab::Pending(_)
+            | PaneTab::Live(_)
+            | PaneTab::Ready(_) => None,
+        }) {
+            existing.tab = fresh;
+            continue;
+        }
+        state
+            .tabs
+            .push(PaneTab::InterruptedTerminal(InterruptedTerminalPane {
+                tab: fresh,
+                resuming: None,
+            }));
     }
     repair_selection_after_interrupted_restore(state, fallback);
     Vec::new()
@@ -726,7 +866,7 @@ fn repair_selection_after_interrupted_restore(state: &mut PaneState, fallback: O
         state.selected = selection_for(tab);
     } else if matches!(
         state.selected,
-        PaneSelection::Tab(TabSelection::Interrupted(_))
+        PaneSelection::Tab(TabSelection::Interrupted(_) | TabSelection::InterruptedTerminal(_))
     ) {
         state.selected = PaneSelection::Target(
             fallback.expect("a removed interrupted selection had an interrupted tab"),
@@ -740,9 +880,25 @@ fn interrupted_mut(
 ) -> Option<&mut InterruptedPane> {
     state.tabs.iter_mut().find_map(|tab| match tab {
         PaneTab::Interrupted(pane) if pane.tab.continuation == continuation => Some(pane),
-        PaneTab::Interrupted(_) | PaneTab::Pending(_) | PaneTab::Live(_) | PaneTab::Ready(_) => {
-            None
-        }
+        PaneTab::Interrupted(_)
+        | PaneTab::InterruptedTerminal(_)
+        | PaneTab::Pending(_)
+        | PaneTab::Live(_)
+        | PaneTab::Ready(_) => None,
+    })
+}
+
+fn interrupted_terminal_mut(
+    state: &mut PaneState,
+    continuation: TerminalContinuationRef,
+) -> Option<&mut InterruptedTerminalPane> {
+    state.tabs.iter_mut().find_map(|tab| match tab {
+        PaneTab::InterruptedTerminal(pane) if pane.tab.continuation == continuation => Some(pane),
+        PaneTab::InterruptedTerminal(_)
+        | PaneTab::Interrupted(_)
+        | PaneTab::Pending(_)
+        | PaneTab::Live(_)
+        | PaneTab::Ready(_) => None,
     })
 }
 
@@ -804,6 +960,75 @@ fn resume_failed(
     Vec::new()
 }
 
+fn terminal_resume_started(
+    state: &mut PaneState,
+    continuation: TerminalContinuationRef,
+    operation: OperationId,
+) -> Vec<PaneEffect> {
+    let Some(pane) = interrupted_terminal_mut(state, continuation) else {
+        return Vec::new();
+    };
+    pane.resuming = Some(operation);
+    state.error = None;
+    Vec::new()
+}
+
+fn terminal_resume_replaced(
+    state: &mut PaneState,
+    continuation: TerminalContinuationRef,
+    operation: OperationId,
+    terminal: &TerminalRef,
+) -> Vec<PaneEffect> {
+    let Some(index) = state
+        .tabs
+        .iter()
+        .enumerate()
+        .find_map(|(index, tab)| match tab {
+            PaneTab::InterruptedTerminal(pane) if pane.tab.continuation == continuation => {
+                let in_flight = pane.resuming?;
+                super::interrupted_tab::accept_terminal_replacement(
+                    &pane.tab, in_flight, operation, terminal,
+                )
+                .ok()
+                .map(|_| index)
+            }
+            _ => None,
+        })
+    else {
+        return Vec::new();
+    };
+    let selected =
+        state.selected == PaneSelection::Tab(TabSelection::InterruptedTerminal(continuation));
+    state.tabs[index] = PaneTab::Live(LivePane {
+        terminal: terminal.clone(),
+        kind: PaneKind::Terminal,
+    });
+    if selected {
+        state.selected = PaneSelection::Tab(TabSelection::Live(terminal.clone()));
+    }
+    state.error = None;
+    selected
+        .then(|| PaneEffect::Attach(terminal.clone()))
+        .into_iter()
+        .collect()
+}
+
+fn terminal_resume_failed(
+    state: &mut PaneState,
+    continuation: TerminalContinuationRef,
+    operation: Option<OperationId>,
+    message: String,
+) -> Vec<PaneEffect> {
+    let Some(pane) = interrupted_terminal_mut(state, continuation) else {
+        return Vec::new();
+    };
+    if pane.resuming == operation {
+        pane.resuming = None;
+    }
+    state.error = Some(message);
+    Vec::new()
+}
+
 fn reorder_selected(state: &mut PaneState, direction: TabDirection) -> Vec<PaneEffect> {
     if state.tabs.len() < 2 {
         return Vec::new();
@@ -845,6 +1070,7 @@ fn close_selected(state: &mut PaneState) -> Vec<PaneEffect> {
         },
         PaneTab::Ready(ready) => ready.target,
         PaneTab::Interrupted(pane) => target_for_interrupted(&pane.tab),
+        PaneTab::InterruptedTerminal(pane) => target_for_interrupted_terminal(&pane.tab),
     };
     if state.tabs.is_empty() {
         state.selected = PaneSelection::Target(target);
@@ -908,7 +1134,8 @@ fn succeed(
                 PaneTab::Pending(_)
                 | PaneTab::Live(_)
                 | PaneTab::Ready(_)
-                | PaneTab::Interrupted(_) => None,
+                | PaneTab::Interrupted(_)
+                | PaneTab::InterruptedTerminal(_) => None,
             })
     else {
         return Vec::new();
@@ -963,7 +1190,8 @@ fn resolve(state: &mut PaneState, operation: OperationId) -> Vec<PaneEffect> {
             PaneTab::Pending(_)
             | PaneTab::Live(_)
             | PaneTab::Ready(_)
-            | PaneTab::Interrupted(_) => None,
+            | PaneTab::Interrupted(_)
+            | PaneTab::InterruptedTerminal(_) => None,
         })
     else {
         return Vec::new();
@@ -991,7 +1219,8 @@ fn fail(state: &mut PaneState, operation: OperationId, message: String) -> Vec<P
             PaneTab::Pending(_)
             | PaneTab::Live(_)
             | PaneTab::Ready(_)
-            | PaneTab::Interrupted(_) => None,
+            | PaneTab::Interrupted(_)
+            | PaneTab::InterruptedTerminal(_) => None,
         })
     else {
         return Vec::new();
@@ -1075,6 +1304,7 @@ fn restore_batch(
             PaneTab::Live(live) => target_for_terminal(&live.terminal),
             PaneTab::Ready(ready) => ready.target,
             PaneTab::Interrupted(pane) => target_for_interrupted(&pane.tab),
+            PaneTab::InterruptedTerminal(pane) => target_for_interrupted_terminal(&pane.tab),
         });
         let mut retained = std::mem::take(&mut state.tabs);
         let mut ordered = unique.into_iter().map(PaneTab::Live).collect::<Vec<_>>();
@@ -1086,7 +1316,10 @@ fn restore_batch(
         retained.retain(|tab| {
             matches!(
                 tab,
-                PaneTab::Pending(_) | PaneTab::Ready(_) | PaneTab::Interrupted(_)
+                PaneTab::Pending(_)
+                    | PaneTab::Ready(_)
+                    | PaneTab::Interrupted(_)
+                    | PaneTab::InterruptedTerminal(_)
             )
         });
         ordered.extend(retained);
@@ -1117,7 +1350,8 @@ fn restore_batch(
                             PaneSelection::Tab(
                                 TabSelection::Pending(_)
                                 | TabSelection::Ready(_)
-                                | TabSelection::Interrupted(_),
+                                | TabSelection::Interrupted(_)
+                                | TabSelection::InterruptedTerminal(_),
                             ) => unreachable!("a tab selection without a target-scoped tab"),
                         },
                     ))
@@ -2366,7 +2600,10 @@ mod tests {
             .iter()
             .filter_map(|tab| match tab {
                 PaneTab::Interrupted(pane) => Some(pane.tab.continuation),
-                PaneTab::Pending(_) | PaneTab::Live(_) | PaneTab::Ready(_) => None,
+                PaneTab::Pending(_)
+                | PaneTab::Live(_)
+                | PaneTab::Ready(_)
+                | PaneTab::InterruptedTerminal(_) => None,
             })
             .collect()
     }
@@ -2375,6 +2612,7 @@ mod tests {
         state.tabs().iter().find_map(|tab| match tab {
             PaneTab::Interrupted(pane) if pane.tab.continuation == continuation => pane.resuming,
             PaneTab::Interrupted(_)
+            | PaneTab::InterruptedTerminal(_)
             | PaneTab::Pending(_)
             | PaneTab::Live(_)
             | PaneTab::Ready(_) => None,
@@ -2917,6 +3155,400 @@ mod tests {
                 selected: None,
                 replace_order: true,
             },
+        );
+    }
+
+    // Single lifecycle test walks restore, dedupe, resume start/fail/replace, background replace, batch preservation, and close on one registry.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn interrupted_generic_terminal_tabs_restore_dedupe_resume_fail_reorder_and_close() {
+        use crate::usecase::application::interrupted_tab::InterruptedTerminalTab;
+        use usagi_core::domain::id::{
+            DaemonGeneration, TerminalContinuationRef, TerminalId, TerminalResumeSourceId,
+            WorkspaceId, WorktreeId,
+        };
+        use usagi_core::domain::terminal_launch::{TerminalProfileId, TerminalResumeTarget};
+
+        let ws = WorkspaceId::new();
+        let sess = SessionId::new();
+        let wt = WorktreeId::new();
+        let target = Target::Session(sess);
+
+        let make_tab = |cont: TerminalContinuationRef, sess_opt: Option<SessionId>| {
+            let term = TerminalRef {
+                daemon_generation: DaemonGeneration::new(),
+                terminal_id: TerminalId::new(),
+                workspace_id: ws,
+                session_id: sess_opt,
+                worktree_id: wt,
+            };
+            InterruptedTerminalTab {
+                session_id: sess_opt,
+                continuation: cont,
+                last_terminal: term.clone(),
+                profile_id: TerminalProfileId::new("login-shell").unwrap(),
+                target: Some(TerminalResumeTarget {
+                    workspace_id: ws,
+                    session_id: sess_opt,
+                    worktree_id: wt,
+                    profile_id: TerminalProfileId::new("login-shell").unwrap(),
+                    profile_revision: 1,
+                    continuation: cont,
+                    source_id: TerminalResumeSourceId::new(),
+                    source_terminal: term,
+                }),
+                reason: Some("ready".to_owned()),
+            }
+        };
+
+        let c1 = TerminalContinuationRef::new();
+        let c2 = TerminalContinuationRef::new();
+        let tab1 = make_tab(c1, Some(sess));
+        let tab2 = make_tab(c2, Some(sess));
+        let root_tab = make_tab(TerminalContinuationRef::new(), None);
+
+        let mut registry = PaneRegistry::new(target);
+        // Wrong-scope interrupted terminal batch is refused by event_belongs_to_target.
+        assert_eq!(
+            reduce_registry(
+                &mut registry,
+                PaneRegistryEvent::Pane {
+                    target,
+                    event: PaneEvent::RestoreInterruptedTerminals {
+                        tabs: vec![root_tab],
+                    },
+                },
+            ),
+            []
+        );
+        assert_eq!(registry.active_pane().tabs(), []);
+
+        // Restoring with duplicate continuation deduplicates and selects the first tab.
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::RestoreInterruptedTerminals {
+                    tabs: vec![tab1.clone(), tab1.clone(), tab2.clone()],
+                },
+            },
+        );
+        assert_eq!(registry.active_pane().tabs().len(), 2);
+        assert_eq!(
+            registry.active_pane().selected(),
+            &PaneSelection::Tab(TabSelection::InterruptedTerminal(c1))
+        );
+
+        // Reorder moves c1 past c2 while keeping selection on c1.
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::ReorderSelected(TabDirection::Next),
+            },
+        );
+        assert_eq!(
+            registry.active_pane().tabs()[1].selection(),
+            TabSelection::InterruptedTerminal(c1)
+        );
+
+        // Start resume on c1; refreshing with empty batch preserves in-flight resuming tab.
+        let op1 = OperationId::new();
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeStarted {
+                    continuation: c1,
+                    operation: op1,
+                },
+            },
+        );
+        // Unknown continuation is a safe no-op.
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeStarted {
+                    continuation: TerminalContinuationRef::new(),
+                    operation: OperationId::new(),
+                },
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::RestoreInterruptedTerminals {
+                    tabs: vec![tab1.clone()],
+                },
+            },
+        );
+        // c2 dropped since it wasn't resuming; c1 kept with resuming op1.
+        assert_eq!(registry.active_pane().tabs().len(), 1);
+        assert_eq!(
+            registry.active_pane().selected(),
+            &PaneSelection::Tab(TabSelection::InterruptedTerminal(c1))
+        );
+
+        // Failure with mismatched operation keeps resuming op; matching op clears it and sets feedback.
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeFailed {
+                    continuation: c1,
+                    operation: Some(OperationId::new()),
+                    message: "duplicate".to_owned(),
+                },
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeFailed {
+                    continuation: c1,
+                    operation: Some(op1),
+                    message: "failed once".to_owned(),
+                },
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeFailed {
+                    continuation: TerminalContinuationRef::new(),
+                    operation: None,
+                    message: "missing".to_owned(),
+                },
+            },
+        );
+        assert_eq!(registry.active_pane().error(), Some("failed once"));
+
+        // Re-start resume and replace in place with live TerminalRef.
+        let op2 = OperationId::new();
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeStarted {
+                    continuation: c1,
+                    operation: op2,
+                },
+            },
+        );
+        let replacement = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: ws,
+            session_id: Some(sess),
+            worktree_id: wt,
+        };
+        // Cross-target replacement is fenced out by event_belongs_to_target.
+        let mut wrong_session = replacement.clone();
+        wrong_session.session_id = Some(SessionId::new());
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: c1,
+                    operation: op2,
+                    terminal: wrong_session,
+                },
+            },
+        );
+        // Wrong continuation, wrong operation, and echoed dead terminal are rejected.
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: TerminalContinuationRef::new(),
+                    operation: op2,
+                    terminal: replacement.clone(),
+                },
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: c1,
+                    operation: OperationId::new(),
+                    terminal: replacement.clone(),
+                },
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: c1,
+                    operation: op2,
+                    terminal: tab1.last_terminal.clone(),
+                },
+            },
+        );
+        assert_eq!(
+            registry.active_pane().selected(),
+            &PaneSelection::Tab(TabSelection::InterruptedTerminal(c1))
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: c1,
+                    operation: op2,
+                    terminal: replacement.clone(),
+                },
+            },
+        );
+        assert_eq!(
+            registry.active_pane().selected(),
+            &PaneSelection::Tab(TabSelection::Live(replacement.clone()))
+        );
+
+        // Restore a second interrupted terminal alongside live tab, verify replacement without
+        // TerminalResumeStarted is ignored, then start resume and replace in the background
+        // (while live tab stays selected).
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::RestoreInterruptedTerminals {
+                    tabs: vec![tab2.clone()],
+                },
+            },
+        );
+        let bg_replacement = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: ws,
+            session_id: Some(sess),
+            worktree_id: wt,
+        };
+        let bg_op = OperationId::new();
+        let ignored = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: c2,
+                    operation: bg_op,
+                    terminal: bg_replacement.clone(),
+                },
+            },
+        );
+        assert_eq!(ignored, []);
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeStarted {
+                    continuation: c2,
+                    operation: bg_op,
+                },
+            },
+        );
+        let bg_effects = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::TerminalResumeReplaced {
+                    continuation: c2,
+                    operation: bg_op,
+                    terminal: bg_replacement,
+                },
+            },
+        );
+        assert_eq!(bg_effects, []);
+        assert_eq!(
+            registry.active_pane().selected(),
+            &PaneSelection::Tab(TabSelection::Live(replacement.clone()))
+        );
+
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::RestoreInterruptedTerminals {
+                    tabs: vec![tab2.clone()],
+                },
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::RestoreBatch {
+                    panes: vec![LivePane {
+                        terminal: replacement,
+                        kind: PaneKind::Terminal,
+                    }],
+                    selected: None,
+                    replace_order: true,
+                },
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::Select(PaneSelection::Tab(TabSelection::InterruptedTerminal(c2))),
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::CloseSelected,
+            },
+        );
+        assert_eq!(registry.active_pane().tabs().len(), 1);
+
+        // Removing the selected interrupted terminal when a batch removes it falls back to target,
+        // and RestoreBatch with replace_order=true when InterruptedTerminal is first preserves it.
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::CloseSelected,
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::RestoreInterruptedTerminals { tabs: vec![tab2] },
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::RestoreBatch {
+                    panes: Vec::new(),
+                    selected: None,
+                    replace_order: true,
+                },
+            },
+        );
+        let _ = reduce_registry(
+            &mut registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::RestoreInterruptedTerminals { tabs: Vec::new() },
+            },
+        );
+        assert_eq!(
+            registry.active_pane().selected(),
+            &PaneSelection::Target(target)
         );
     }
 }
