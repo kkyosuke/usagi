@@ -312,6 +312,9 @@ pub(super) struct StandbyIpc<'a> {
     /// at bind time in the `standby` role and never activated here: promoting it
     /// is the handoff's job, in a process that has taken the authority.
     pub(super) gate: RefCell<Option<AdmissionGate>>,
+    /// The lifecycle record written if this standby promoted to active, cleared
+    /// on shutdown via [`StandbyEndpoint::finish_promoted`].
+    pub(super) promoted: Arc<Mutex<Option<DaemonRecord>>>,
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=a_standby_registers_beside_the_active_generation_without_publishing_a_locator
@@ -333,6 +336,7 @@ impl<'a> StandbyIpc<'a> {
             listener: Arc::new(Mutex::new(None)),
             cleanup: RefCell::new(None),
             gate: RefCell::new(None),
+            promoted: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -447,12 +451,16 @@ impl StandbyEndpoint for StandbyIpc<'_> {
                 .map_err(|_| std::io::Error::other("daemon standby accept loop panicked")),
             None => Ok(()),
         };
-        let cleanup = match self.cleanup.borrow().as_ref() {
-            // A standby never published `current.json`, so this only ever removes
-            // its own socket: the token refuses to touch a locator that names
-            // another generation.
-            Some(cleanup) => cleanup.retire(),
-            None => Ok(()),
+        let cleanup = if self.data_dir.exists() {
+            match self.cleanup.borrow().as_ref() {
+                // A standby never published `current.json`, so this only ever removes
+                // its own socket: the token refuses to touch a locator that names
+                // another generation.
+                Some(cleanup) => cleanup.retire(),
+                None => Ok(()),
+            }
+        } else {
+            Ok(())
         };
         if cleanup.is_ok() {
             if let Ok(mut listener) = self.listener.lock() {
@@ -461,6 +469,33 @@ impl StandbyEndpoint for StandbyIpc<'_> {
             self.cleanup.borrow_mut().take();
         }
         joined.and(cleanup)
+    }
+
+    fn is_promoted(&self) -> bool {
+        match self.promoted.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(_) => false,
+        }
+    }
+
+    fn finish_promoted(&self) -> std::io::Result<()> {
+        let record = match self.promoted.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => {
+                return Err(std::io::Error::other("standby promoted lock is poisoned"));
+            }
+        };
+        let Some(record) = record else {
+            return Ok(());
+        };
+        if !self.data_dir.exists() {
+            return Ok(());
+        }
+        let _ = DaemonRecordStore::new(FsRecordFile {
+            path: self.data_dir.join("daemon").join("daemon.json"),
+        })
+        .clear_if(&record)?;
+        Ok(())
     }
 }
 
@@ -868,6 +903,9 @@ impl StandbyAuthority for StandbyRegistryAuthority<'_> {
         // is a successor with nothing to succeed.
         let active = self.active_generation()?;
         let process = own_process_identity(self.pid)?;
+        // Record before the CAS so a partial failure after the registry write
+        // still releases this generation on unwind.
+        *self.registered.borrow_mut() = Some(generation);
         prepare_standby(
             &self.registry()?,
             &UnixStandbyProbe {
@@ -880,7 +918,6 @@ impl StandbyAuthority for StandbyRegistryAuthority<'_> {
             &self.build,
         )
         .map_err(std::io::Error::other)?;
-        *self.registered.borrow_mut() = Some(generation);
         ErrorLog::record(&format!(
             "daemon standby {generation} verified for active generation {active}"
         ));
@@ -893,6 +930,7 @@ impl StandbyAuthority for StandbyRegistryAuthority<'_> {
             self.endpoint.hydrate()?.0,
             self.build.clone(),
             Arc::clone(&self.endpoint.worker),
+            Arc::clone(&self.endpoint.promoted),
             self.endpoint.shutdown.clone(),
         )
     }
@@ -901,6 +939,9 @@ impl StandbyAuthority for StandbyRegistryAuthority<'_> {
         let Some(generation) = *self.registered.borrow() else {
             return Ok(());
         };
+        if !self.data_dir.exists() {
+            return Ok(());
+        }
         release_authority(&self.registry()?, generation).map_err(std::io::Error::other)
     }
 }
@@ -995,6 +1036,12 @@ impl StandbyProbe for UnixStandbyProbe<'_> {
     }
 }
 
+const ZERO_LOCK_WAIT: super::instance_lock::PrivateLockWait =
+    super::instance_lock::PrivateLockWait {
+        limit: Duration::ZERO,
+        poll: Duration::from_millis(1),
+    };
+
 /// Start the only standby custody supervisor.
 ///
 /// A standby holds neither the instance lock nor a lifecycle record, so the
@@ -1002,7 +1049,8 @@ impl StandbyProbe for UnixStandbyProbe<'_> {
 /// is the whole of its authority: recovery that fails an abandoned handoff closed
 /// retires every generation, and the standby it retired must exit rather than
 /// keep a socket a future rollover might trust.
-#[allow(clippy::too_many_arguments)] // Promotion carries the exact process, endpoint, runtime root, and both shutdown domains.
+// Promotion carries the exact process, endpoint, runtime root, promoted record slot, and both shutdown domains.
+#[allow(clippy::too_many_arguments)]
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_standby_stands_down_with_its_incumbent_so_the_next_start_succeeds
 pub(super) fn start_standby_custody_worker(
     data_dir: PathBuf,
@@ -1011,55 +1059,102 @@ pub(super) fn start_standby_custody_worker(
     workspace_root: PathBuf,
     build: BuildIdentity,
     worker: Arc<Mutex<Option<std::thread::JoinHandle<SecureUnixListener>>>>,
+    promoted_record: Arc<Mutex<Option<DaemonRecord>>>,
     shutdown: StandbyShutdownDomains,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("usagi-daemon-standby-custody".to_string())
         .spawn(move || {
             let _panic = shutdown.process_panic_guard();
-            let mut promoted = false;
+            let lock_path = data_dir.join("daemon").join("daemon.lock");
+            let fence_path = paths::workspace_fence_path(&workspace_root);
+            let aliased = super::instance_lock::lock_paths_alias(&lock_path, &fence_path);
+            let (mut instance_lock, mut workspace_fence, mut promoted) = (None, None, false);
             while !shutdown.process.is_requested() {
-                // An unreadable registry is uncertainty, not a loss: it never
-                // terminates a standby that may still hold its entry.
-                if let Ok(Some(document)) = read_registry_document(&data_dir) {
-                    if !promoted && document.role(generation) == Some(GenerationRole::Active) {
-                        match promote_standby_generation(
-                            &data_dir,
-                            &workspace_root,
-                            generation,
-                            &process,
-                            &build,
-                            &worker,
-                            &shutdown,
-                        ) {
-                            Ok(()) => promoted = true,
-                            Err(error) => {
-                                ErrorLog::record(&format!(
-                                    "daemon standby promotion failed: {error}"
-                                ));
-                                shutdown.request_process();
-                                return;
+                match read_registry_document(&data_dir) {
+                    Ok(Some(document)) => {
+                        if !promoted && document.role(generation) == Some(GenerationRole::Active) {
+                            match promote_standby_generation(
+                                &data_dir,
+                                &workspace_root,
+                                generation,
+                                &process,
+                                &build,
+                                &worker,
+                                &shutdown,
+                            ) {
+                                Ok(record) => {
+                                    if let Ok(mut guard) = promoted_record.lock() {
+                                        *guard = Some(record);
+                                    }
+                                    promoted = true;
+                                }
+                                Err(error) => {
+                                    ErrorLog::record(&format!(
+                                        "daemon standby promotion failed: {error}"
+                                    ));
+                                    shutdown.request_process();
+                                    return;
+                                }
                             }
                         }
+                        if promoted {
+                            let active = document.role(generation) == Some(GenerationRole::Active);
+                            if active && instance_lock.is_none() {
+                                instance_lock = super::instance_lock::lock_private_exclusive(
+                                    &lock_path,
+                                    "daemon instance lock",
+                                    super::instance_lock::PrivateLockModePolicy::OwnerLegacy0644,
+                                    ZERO_LOCK_WAIT,
+                                )
+                                .ok();
+                            }
+                            if !aliased && active && workspace_fence.is_none() {
+                                let fence = super::FileWorkspaceFence {
+                                    path: fence_path.clone(),
+                                    workspace: workspace_root.clone(),
+                                    pid: process.pid,
+                                    patience: Duration::ZERO,
+                                    held: Mutex::new(None),
+                                };
+                                if matches!(
+                                    super::WorkspaceFence::acquire(&fence),
+                                    Ok(super::WorkspaceFenceOutcome::Acquired)
+                                ) {
+                                    workspace_fence = Some(fence);
+                                }
+                            } else if !active {
+                                workspace_fence = None;
+                            }
+                        }
+                        if let StandbyCustody::Lost(loss) = evaluate_custody(
+                            &document,
+                            generation,
+                            &process,
+                            &mut observe_generation_process,
+                        ) {
+                            ErrorLog::record(&format!(
+                                "daemon standby custody lost ({}); shutting down",
+                                loss.reason()
+                            ));
+                            shutdown.request_process();
+                            return;
+                        }
                     }
-                    if let StandbyCustody::Lost(loss) = evaluate_custody(
-                        &document,
-                        generation,
-                        &process,
-                        &mut observe_generation_process,
-                    ) {
-                        ErrorLog::record(&format!(
-                            "daemon standby custody lost ({}); shutting down",
-                            loss.reason()
-                        ));
+                    Ok(None) => {
+                        ErrorLog::record(
+                            "daemon standby custody lost (generation registry absent); shutting down",
+                        );
                         shutdown.request_process();
                         return;
                     }
+                    Err(_) => {}
                 }
                 if shutdown.process.wait_for_tick(STANDBY_CUSTODY_TICK) {
                     break;
                 }
             }
+            drop((workspace_fence, instance_lock));
         })
         .map(|_| ())
 }
@@ -1076,7 +1171,7 @@ pub(super) fn promote_standby_generation(
     build: &BuildIdentity,
     worker: &Mutex<Option<std::thread::JoinHandle<SecureUnixListener>>>,
     shutdown: &StandbyShutdownDomains,
-) -> std::io::Result<()> {
+) -> std::io::Result<DaemonRecord> {
     shutdown.request_replacement();
     let standby = worker
         .lock()
@@ -1088,29 +1183,35 @@ pub(super) fn promote_standby_generation(
         .map_err(|_| std::io::Error::other("daemon standby accept loop panicked"))?;
 
     let record = DaemonRecord::identified(process.pid, process.start_identity.clone());
-    DaemonRecordStore::new(FsRecordFile {
+    let record_store = DaemonRecordStore::new(FsRecordFile {
         path: data_dir.join("daemon/daemon.json"),
-    })
-    .save(&record)?;
+    });
+    record_store.save(&record)?;
     let wire = usagi_core::infrastructure::ipc::DaemonGeneration(generation.as_str());
-    let active = spawn_ipc_server(
+    let active = match spawn_ipc_server(
         listener,
         &wire,
         data_dir,
         workspace_root,
         build,
-        record,
+        record.clone(),
         None,
         RuntimeHydration::AgentResumeHistory,
-        // A standby holds neither the workspace fence nor the instance lock, so
-        // a generation promoted from one has no startup fence to give back.
+        // A standby starts without the workspace fence or instance lock; the
+        // custody worker takes them opportunistically once the predecessor exits.
         None,
         Arc::clone(&shutdown.process),
-    )?;
+    ) {
+        Ok(active) => active,
+        Err(error) => {
+            let _ = record_store.clear_if(&record);
+            return Err(error);
+        }
+    };
     *worker
         .lock()
         .map_err(|_| std::io::Error::other("standby worker lock is poisoned"))? = Some(active);
-    Ok(())
+    Ok(record)
 }
 
 /// Whether a recorded generation process is still exactly the process recorded.

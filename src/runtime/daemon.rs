@@ -1937,6 +1937,9 @@ impl GenerationAuthority for RegistryAuthority<'_> {
                 )
             })?;
         let process = own_process_identity(self.pid)?;
+        // Record before the CAS so a partial failure after the registry write
+        // still releases this generation on unwind.
+        *self.claimed.borrow_mut() = Some(generation);
         let claimed = claim_authority(
             &self.registry()?,
             &OwnedCurrentLocator {
@@ -1960,7 +1963,6 @@ impl GenerationAuthority for RegistryAuthority<'_> {
                 claimed.recovery
             ));
         }
-        *self.claimed.borrow_mut() = Some(generation);
         Ok(())
     }
 
@@ -1968,6 +1970,9 @@ impl GenerationAuthority for RegistryAuthority<'_> {
         let Some(generation) = *self.claimed.borrow() else {
             return Ok(());
         };
+        if !self.data_dir.exists() {
+            return Ok(());
+        }
         release_authority(&self.registry()?, generation).map_err(std::io::Error::other)
     }
 }

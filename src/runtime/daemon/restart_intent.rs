@@ -256,4 +256,72 @@ mod tests {
         assert!(intent.apply(&mut pending).unwrap());
         assert!(pending.agents.iter().all(|item| !item.continue_work));
     }
+
+    #[test]
+    fn apply_enforces_exact_agent_runtime_limit_and_non_empty_runtimes() {
+        let workspace = usagi_core::domain::id::WorkspaceId::new();
+        let template = daemon_restart_plan(workspace).agents[0].clone();
+        let build_plan = |count: usize| DaemonRestartAgentPlan {
+            agents: (0..count)
+                .map(|_| {
+                    let mut item = template.clone();
+                    item.runtime.agent_runtime_id = usagi_core::domain::id::AgentRuntimeId::new();
+                    item.target.runtime_id = item.runtime.agent_runtime_id;
+                    item.phase = AgentPhase::Running;
+                    item
+                })
+                .collect(),
+        };
+
+        // Empty runtimes list is rejected even if pending is also empty.
+        let operation = super::super::OperationId("limit-boundary".to_owned());
+        let generation = template.runtime.terminal.daemon_generation;
+        let mut empty_pending = PendingDaemonAgentRestart::new(
+            &operation,
+            generation,
+            std::path::PathBuf::from("/workspace"),
+            &DaemonRestartAgentPlan { agents: Vec::new() },
+        );
+        let empty_intent = RestartIntent {
+            schema_version: 1,
+            operation_id: operation.0.clone(),
+            from_generation: generation,
+            runtimes: Vec::new(),
+        };
+        assert_eq!(
+            empty_intent.apply(&mut empty_pending).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Exactly AGENT_RUNTIME_LIMIT runtimes is accepted.
+        let at_limit_plan = build_plan(AGENT_RUNTIME_LIMIT);
+        let mut at_limit_pending = PendingDaemonAgentRestart::new(
+            &operation,
+            generation,
+            std::path::PathBuf::from("/workspace"),
+            &at_limit_plan,
+        );
+        for item in &mut at_limit_pending.agents {
+            item.continue_work = false;
+        }
+        let at_limit_intent = RestartIntent::new(&operation.0, &at_limit_plan).unwrap();
+        assert!(at_limit_intent.apply(&mut at_limit_pending).unwrap());
+
+        // AGENT_RUNTIME_LIMIT + 1 runtimes is rejected even when pending matches.
+        let over_limit_plan = build_plan(AGENT_RUNTIME_LIMIT + 1);
+        let mut over_limit_pending = PendingDaemonAgentRestart::new(
+            &operation,
+            generation,
+            std::path::PathBuf::from("/workspace"),
+            &over_limit_plan,
+        );
+        let over_limit_intent = RestartIntent::new(&operation.0, &over_limit_plan).unwrap();
+        assert_eq!(
+            over_limit_intent
+                .apply(&mut over_limit_pending)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }

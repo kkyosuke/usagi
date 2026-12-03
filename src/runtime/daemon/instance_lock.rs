@@ -417,6 +417,40 @@ impl Drop for LockedPrivateFile {
     }
 }
 
+enum LockAttempt {
+    Acquired,
+    Contended,
+}
+
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    )
+}
+
+fn try_lock_with_retry(
+    wait: PrivateLockWait,
+    try_lock: &mut dyn FnMut() -> std::io::Result<()>,
+) -> std::io::Result<LockAttempt> {
+    let deadline = Instant::now() + wait.limit;
+    loop {
+        match try_lock() {
+            Ok(()) => return Ok(LockAttempt::Acquired),
+            Err(error) if !is_lock_contention(&error) => return Err(error),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(wait.poll),
+            Err(_) => return Ok(LockAttempt::Contended),
+        }
+    }
+}
+
+fn try_lock_file_with_retry(
+    file: &std::fs::File,
+    wait: PrivateLockWait,
+) -> std::io::Result<LockAttempt> {
+    try_lock_with_retry(wait, &mut || FileExt::try_lock_exclusive(file))
+}
+
 pub(super) fn lock_private_exclusive(
     path: &Path,
     label: &str,
@@ -424,18 +458,14 @@ pub(super) fn lock_private_exclusive(
     wait: PrivateLockWait,
 ) -> std::io::Result<LockedPrivateFile> {
     let file = open_private_lock(path, label, mode_policy)?;
-    let deadline = Instant::now() + wait.limit;
-    loop {
-        match FileExt::try_lock_exclusive(&file) {
-            Ok(()) => break,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(wait.poll),
-            Err(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    format!("{label} is held by another process"),
-                ));
-            }
-        }
+    if matches!(
+        try_lock_file_with_retry(&file, wait)?,
+        LockAttempt::Contended
+    ) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("{label} is held by another process"),
+        ));
     }
     let locked = LockedPrivateFile(file);
     #[cfg(test)]
@@ -703,37 +733,37 @@ impl WorkspaceFence for FileWorkspaceFence {
             "daemon workspace fence",
             PrivateLockModePolicy::OwnerLegacy0644,
         )?;
-        let deadline = Instant::now() + self.patience;
-        loop {
-            match FileExt::try_lock_exclusive(&file) {
-                Ok(()) => {
-                    #[cfg(test)]
-                    wait_private_lock_after_flock_barrier(&self.path);
-                    if let Err(error) =
-                        verify_private_lock_path(&self.path, &file, "daemon workspace fence")
-                            .and_then(|()| write_owner_hint(&file, self.pid))
-                    {
-                        let _ = FileExt::unlock(&file);
-                        return Err(error);
-                    }
-                    *self
-                        .held
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(file);
-                    return Ok(WorkspaceFenceOutcome::Acquired);
+        match try_lock_file_with_retry(
+            &file,
+            PrivateLockWait {
+                limit: self.patience,
+                poll: POLL,
+            },
+        )? {
+            LockAttempt::Acquired => {
+                #[cfg(test)]
+                wait_private_lock_after_flock_barrier(&self.path);
+                if let Err(error) =
+                    verify_private_lock_path(&self.path, &file, "daemon workspace fence")
+                        .and_then(|()| write_owner_hint(&file, self.pid))
+                {
+                    let _ = FileExt::unlock(&file);
+                    return Err(error);
                 }
-                Err(_) if Instant::now() < deadline => std::thread::sleep(POLL),
-                Err(_) => {
-                    return Ok(WorkspaceFenceOutcome::Held {
-                        workspace: self.workspace.display().to_string(),
-                        // The hint is diagnostic only. An empty or garbled line
-                        // (a holder killed before publishing) yields no pid, and a
-                        // holder mid-write can still show the departed owner's.
-                        // Neither changes the refusal, which the `flock` decides.
-                        owner: read_owner_hint(&file),
-                    });
-                }
+                *self
+                    .held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(file);
+                Ok(WorkspaceFenceOutcome::Acquired)
             }
+            LockAttempt::Contended => Ok(WorkspaceFenceOutcome::Held {
+                workspace: self.workspace.display().to_string(),
+                // The hint is diagnostic only. An empty or garbled line
+                // (a holder killed before publishing) yields no pid, and a
+                // holder mid-write can still show the departed owner's.
+                // Neither changes the refusal, which the `flock` decides.
+                owner: read_owner_hint(&file),
+            }),
         }
     }
 }
@@ -751,24 +781,26 @@ impl InstanceLock for FileInstanceLock {
             "daemon instance lock",
             PrivateLockModePolicy::OwnerLegacy0644,
         )?;
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            match FileExt::try_lock_exclusive(&file) {
-                Ok(()) => {
-                    #[cfg(test)]
-                    wait_private_lock_after_flock_barrier(&self.path);
-                    if let Err(error) =
-                        verify_private_lock_path(&self.path, &file, "daemon instance lock")
-                    {
-                        let _ = FileExt::unlock(&file);
-                        return Err(error);
-                    }
-                    *self.held.borrow_mut() = Some(file);
-                    return Ok(true);
+        match try_lock_file_with_retry(
+            &file,
+            PrivateLockWait {
+                limit: TIMEOUT,
+                poll: POLL,
+            },
+        )? {
+            LockAttempt::Acquired => {
+                #[cfg(test)]
+                wait_private_lock_after_flock_barrier(&self.path);
+                if let Err(error) =
+                    verify_private_lock_path(&self.path, &file, "daemon instance lock")
+                {
+                    let _ = FileExt::unlock(&file);
+                    return Err(error);
                 }
-                Err(_) if Instant::now() < deadline => std::thread::sleep(POLL),
-                Err(_) => return Ok(false),
+                *self.held.borrow_mut() = Some(file);
+                Ok(true)
             }
+            LockAttempt::Contended => Ok(false),
         }
     }
 }
@@ -849,4 +881,55 @@ pub(super) fn acquire_lifecycle_lock_io_within(
             wait,
         )
     })()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_lock_with_retry_retries_contention_and_propagates_non_contention_errors() {
+        let wait = PrivateLockWait {
+            limit: Duration::from_millis(50),
+            poll: Duration::from_millis(1),
+        };
+        let mut attempts = 0;
+        assert!(matches!(
+            try_lock_with_retry(wait, &mut || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                    2 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                    _ => Ok(()),
+                }
+            })
+            .unwrap(),
+            LockAttempt::Acquired
+        ));
+        assert_eq!(attempts, 3);
+
+        let zero_wait = PrivateLockWait {
+            limit: Duration::ZERO,
+            poll: Duration::from_millis(1),
+        };
+        assert!(matches!(
+            try_lock_with_retry(zero_wait, &mut || {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            })
+            .unwrap(),
+            LockAttempt::Contended
+        ));
+
+        let mut error_attempts = 0;
+        assert_eq!(
+            try_lock_with_retry(wait, &mut || {
+                error_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            })
+            .err()
+            .map(|err| err.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(error_attempts, 1);
+    }
 }
