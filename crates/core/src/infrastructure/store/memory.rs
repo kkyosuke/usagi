@@ -1248,6 +1248,11 @@ mod tests {
 
     #[test]
     fn rejects_trailing_separators_and_case_insensitive_toc_names_without_creating_lock_or_dirty() {
+        let _guard = crate::test_support::process_env_guard();
+        let logs = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var(crate::infrastructure::paths::DATA_DIR_ENV, logs.path());
+        }
         let tmp = tempfile::tempdir().unwrap();
         let store = MemoryStore::new(tmp.path());
         for bad in ["sub/", "sub/.", "a\\b", "memory", "Memory", "MeMoRy"] {
@@ -1292,6 +1297,9 @@ mod tests {
             .collect();
         assert_eq!(lenient_names, vec!["keep"]);
         assert_eq!(store.scan_sources_lenient().unwrap().len(), 1);
+        unsafe {
+            std::env::remove_var(crate::infrastructure::paths::DATA_DIR_ENV);
+        }
     }
 
     #[test]

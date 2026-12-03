@@ -1925,6 +1925,8 @@ impl RegistryAuthority<'_> {
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_started_daemon_registers_its_generation_and_retires_it_on_stop
 impl GenerationAuthority for RegistryAuthority<'_> {
     fn claim(&self) -> std::io::Result<()> {
+        use usagi_daemon::usecase::authority::activation::ClaimFailure;
+
         let bound = self.ready.bound_endpoint().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1957,19 +1959,12 @@ impl GenerationAuthority for RegistryAuthority<'_> {
                 *self.claimed.borrow_mut() = Some(generation);
                 claimed
             }
-            Err(error) => {
-                // Only `Locator` failed *after* the registry CAS named this
-                // generation active; `Recovery` and `Registry` never wrote it,
-                // so recording `claimed` for them would make `release()` fail
-                // on a corrupt registry and leave a stale `daemon.json` behind.
-                if matches!(
-                    error,
-                    usagi_daemon::usecase::authority::activation::ClaimFailure::Locator(_)
-                ) {
-                    *self.claimed.borrow_mut() = Some(generation);
-                }
-                return Err(error.into());
+            Err(ClaimFailure::Locator(error)) => {
+                // Registry CAS named this generation active before locator failed.
+                *self.claimed.borrow_mut() = Some(generation);
+                return Err(ClaimFailure::Locator(error).into());
             }
+            Err(error) => return Err(error.into()),
         };
         // A start that had to reconcile something is a diagnosable event: an
         // abandoned handoff, a repaired locator, or an authority that had to be
@@ -1987,11 +1982,9 @@ impl GenerationAuthority for RegistryAuthority<'_> {
         let Some(generation) = *self.claimed.borrow() else {
             return Ok(());
         };
-        if !self.data_dir.exists() {
-            *self.claimed.borrow_mut() = None;
-            return Ok(());
+        if self.data_dir.exists() {
+            release_authority(&self.registry()?, generation).map_err(std::io::Error::other)?;
         }
-        release_authority(&self.registry()?, generation).map_err(std::io::Error::other)?;
         *self.claimed.borrow_mut() = None;
         Ok(())
     }
@@ -4339,10 +4332,8 @@ fn recover_stale_client_endpoint_with(
         }
     }
 
-    // A promoted standby may not have acquired `daemon.lock` yet when its
-    // draining predecessor exits. Check the durable registry before retiring
-    // endpoints or clearing `daemon.json` so a live promoted owner is never
-    // displaced.
+    // A promoted standby may not hold `daemon.lock` yet after its predecessor
+    // exits; keep a live verified active generation intact.
     if let Ok(Some(document)) = read_registry_document(data_dir)
         && let Some(active) = document.active()
         && observe_generation_process(&active.process)
