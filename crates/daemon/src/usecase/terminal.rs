@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use usagi_core::domain::id::{ClientId, ConnectionId, OperationId, RequestId, TerminalRef};
 use usagi_core::infrastructure::ipc::{TERMINAL_CHECKPOINT_REVISION, terminal_input_digest};
 use usagi_core::usecase::vt_screen::{
-    CHECKPOINT_BYTES_MAX, COLS_MAX, ROWS_MAX, ScreenCheckpoint, VtScreen,
+    ActiveBuffer, CHECKPOINT_BYTES_MAX, COLS_MAX, ROWS_MAX, ScreenCheckpoint, VtScreen,
 };
 
 /// Maximum terminal bytes retained for attach/resync and incremental replay.
@@ -820,7 +820,7 @@ impl TerminalRegistry {
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
         let (rows, cols) = screen_dimensions(geometry);
         self.make_room_for_grid(geometry, None);
-        ensure_screen_geometry_fits(geometry, self.screen_budgets(), 0)?;
+        ensure_screen_geometry_fits(geometry, ActiveBuffer::Primary, self.screen_budgets(), 0)?;
         let screen = VtScreen::new(rows, cols);
         let screen_cells = screen.retained_cells();
         recount(&RETAINED_SCREEN_CELLS, 0, screen_cells);
@@ -876,31 +876,39 @@ impl TerminalRegistry {
     ) -> Result<Attached, RegistryError> {
         let checkpoint_bytes_limit = self.checkpoint_bytes_limit;
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
-        if let Some(viewport) = viewport {
-            // The shared geometry is at most what this window asks for.
-            self.make_room_for_grid(viewport, Some(reference));
-        }
-        let budgets = self.screen_budgets();
-        let entry = self.entry_mut(reference)?;
+        let _ = self.entry(reference)?;
+        let entry_key = key(reference);
+        let client = if let Some((client, writer)) = client {
+            {
+                let entry = self
+                    .entries
+                    .get_mut(&entry_key)
+                    .expect("attached entry belongs to this registry");
+                let seen = entry.geometry;
+                entry
+                    .viewports
+                    .entry(client)
+                    .and_modify(|held| held.requested = viewport.or(held.requested))
+                    .or_insert(ClientViewport {
+                        requested: viewport,
+                        seen,
+                    });
+            }
+            self.reconcile_key(&entry_key, Some(&client), writer);
+            Some(client)
+        } else {
+            None
+        };
+        let entry = self
+            .entries
+            .get_mut(&entry_key)
+            .expect("attached entry belongs to this registry");
         let existing = entry
             .attachments
             .iter()
             .find_map(|(subscription, attachment)| {
                 (attachment.connection == connection).then_some(*subscription)
             });
-        let client = client.map(|(client, writer)| {
-            let seen = entry.geometry;
-            entry
-                .viewports
-                .entry(client)
-                .and_modify(|held| held.requested = viewport.or(held.requested))
-                .or_insert(ClientViewport {
-                    requested: viewport,
-                    seen,
-                });
-            reconcile_geometry(entry, Some(&client), writer, budgets);
-            client
-        });
         let snapshot = snapshot(entry, checkpoint_bytes_limit)?;
         // The client leaves with a screen at this geometry, so it is no longer
         // out of date with the shared PTY even if a peer moved it earlier.
@@ -967,38 +975,43 @@ impl TerminalRegistry {
         writer: &mut dyn PtyWriter,
     ) -> Result<(), RegistryError> {
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
-        let budgets = self.screen_budgets();
-        let entry = self.entry_mut(reference)?;
-        match entry.attachments.get(&subscription) {
-            Some(attachment) if attachment.connection == connection => {
-                entry.attachments.remove(&subscription);
-                // The window that was holding the shared viewport down is gone.
-                reconcile_geometry(entry, None, writer, budgets);
-                Ok(())
+        let entry_key = {
+            let entry = self.entry_mut(reference)?;
+            match entry.attachments.get(&subscription) {
+                Some(attachment) if attachment.connection == connection => {
+                    entry.attachments.remove(&subscription);
+                    key(reference)
+                }
+                _ => return Err(RegistryError::UnknownSubscription),
             }
-            _ => Err(RegistryError::UnknownSubscription),
-        }
+        };
+        // The window that was holding the shared viewport down is gone.
+        self.reconcile_key(&entry_key, None, writer);
+        Ok(())
     }
 
     /// Releases only this connection's subscriptions.  It intentionally leaves
     /// the PTY, output journal and process ownership alive.
     pub fn disconnect(&mut self, connection: ConnectionId, writer: &mut dyn PtyWriter) {
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
-        let budgets = self.screen_budgets();
-        for entry in self.entries.values_mut() {
+        let mut reconcile = Vec::new();
+        for (entry_key, entry) in &mut self.entries {
             let before = entry.attachments.len();
             entry
                 .attachments
                 .retain(|_, attachment| attachment.connection != connection);
             // A window that went away stops constraining the terminals it shared.
             if entry.attachments.len() != before {
-                reconcile_geometry(entry, None, writer, budgets);
+                reconcile.push(entry_key.clone());
             }
             // The epoch-local sequence ledger dies with its connection, exactly
             // as the client's `input_seq` restarts on a fresh transport. Durable
             // operation finals are unaffected: they are what a reconnecting
             // client still has to be able to resolve.
             entry.inputs.retain(|(owner, _), _| *owner != connection);
+        }
+        for entry_key in reconcile {
+            self.reconcile_key(&entry_key, None, writer);
         }
     }
 
@@ -1014,16 +1027,19 @@ impl TerminalRegistry {
         writer: &mut dyn PtyWriter,
     ) {
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
-        let budgets = self.screen_budgets();
-        for entry in self.entries.values_mut() {
+        let mut reconcile = Vec::new();
+        for (entry_key, entry) in &mut self.entries {
             let before = entry.attachments.len();
             entry
                 .attachments
                 .retain(|_, attachment| live.contains(&attachment.connection));
             if entry.attachments.len() != before {
-                reconcile_geometry(entry, None, writer, budgets);
+                reconcile.push(entry_key.clone());
             }
             entry.inputs.retain(|(owner, _), _| live.contains(owner));
+        }
+        for entry_key in reconcile {
+            self.reconcile_key(&entry_key, None, writer);
         }
     }
 
@@ -1192,33 +1208,42 @@ impl TerminalRegistry {
         // old or the new geometry with its matching revision, never a mix.
         let checkpoint_bytes_limit = self.checkpoint_bytes_limit;
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
-        // The shared geometry is at most what this request asks for.
-        self.make_room_for_grid(geometry, Some(reference));
-        let budgets = self.screen_budgets();
-        let entry = self.entry_mut(reference)?;
-        if entry.exited.is_some() {
-            return Err(RegistryError::Exited);
-        }
-        let previous = entry.geometry;
-        // The request states what this window wants; the terminal takes the
-        // smallest request among the windows sharing it, so this is a request
-        // and not a command (#681).
-        if let Some(client) = client {
-            entry
-                .viewports
-                .entry(*client)
-                .and_modify(|viewport| viewport.requested = Some(geometry))
-                .or_insert(ClientViewport {
-                    requested: Some(geometry),
-                    seen: entry.geometry,
-                });
-            prune_viewports(entry, Some(client));
-        }
-        // With windows attached, their shared minimum decides; with none — an
-        // internal caller on a terminal nobody is watching — the request stands.
-        let target = requested_geometry(entry).unwrap_or(geometry);
-        if target != entry.geometry {
-            ensure_screen_geometry_fits(target, budgets, entry.screen_cells)?;
+        let entry_key = key(reference);
+        let (previous, target) = {
+            let entry = self.entry_mut(reference)?;
+            if entry.exited.is_some() {
+                return Err(RegistryError::Exited);
+            }
+            let previous = entry.geometry;
+            // The request states what this window wants; the terminal takes the
+            // smallest request among the windows sharing it, so this is a request
+            // and not a command (#681).
+            if let Some(client) = client {
+                entry
+                    .viewports
+                    .entry(*client)
+                    .and_modify(|viewport| viewport.requested = Some(geometry))
+                    .or_insert(ClientViewport {
+                        requested: Some(geometry),
+                        seen: entry.geometry,
+                    });
+                prune_viewports(entry, Some(client));
+            }
+            // With windows attached, their shared minimum decides; with none — an
+            // internal caller on a terminal nobody is watching — the request stands.
+            let target = requested_geometry(entry).unwrap_or(geometry);
+            (previous, target)
+        };
+        if target != previous {
+            self.make_room_for_grid(target, Some(&entry_key));
+            let budgets = self.screen_budgets();
+            let entry = self.entry(reference)?;
+            ensure_screen_geometry_fits(
+                target,
+                entry.screen.active_buffer(),
+                budgets,
+                entry.screen_cells,
+            )?;
             writer
                 .resize(reference, target)
                 .map_err(|_| RegistryError::PtyResizeFailed)?;
@@ -1506,13 +1531,69 @@ impl TerminalRegistry {
             .sum()
     }
 
+    /// Applies the shared viewport policy to one existing entry: resolves the
+    /// per-dimension minimum of attached clients, reclaims scrollback only for
+    /// a geometry change that actually happens, and reads fresh screen budgets
+    /// so multi-terminal sweeps cannot breach the process ceiling.
+    ///
+    /// A geometry that did not move commits nothing: no PTY call, no revision,
+    /// and therefore no resync for the clients already at that size. A PTY that
+    /// refuses the new size leaves the committed geometry untouched, so the
+    /// next reconcile tries again rather than letting clients decode at a size
+    /// the PTY never took.
+    fn reconcile_key(
+        &mut self,
+        entry_key: &str,
+        requester: Option<&ClientId>,
+        writer: &mut dyn PtyWriter,
+    ) {
+        let target = {
+            let entry = self
+                .entries
+                .get_mut(entry_key)
+                .expect("reconciled entry belongs to this registry");
+            if entry.exited.is_some() {
+                return;
+            }
+            // `requester` is the client being served right now. Its attachment is
+            // recorded only after the snapshot it is about to receive is captured, so
+            // without this it would prune the very claim this call is applying.
+            prune_viewports(entry, requester);
+            match requested_geometry(entry) {
+                Some(geometry) if geometry != entry.geometry => geometry,
+                _ => return,
+            }
+        };
+        let reference = self.entries[entry_key].reference.clone();
+        self.make_room_for_grid(target, Some(entry_key));
+        let budgets = self.screen_budgets();
+        let entry = self
+            .entries
+            .get_mut(entry_key)
+            .expect("reconciled entry belongs to this registry");
+        if ensure_screen_geometry_fits(
+            target,
+            entry.screen.active_buffer(),
+            budgets,
+            entry.screen_cells,
+        )
+        .is_err()
+        {
+            return;
+        }
+        if writer.resize(&reference, target).is_err() {
+            return;
+        }
+        commit_geometry(entry, target, budgets);
+    }
+
     /// Reclaims scrollback from this registry's other screens when `geometry`'s
     /// visible grid does not fit what the process ceiling leaves.
     ///
-    /// `resized` is the terminal taking the grid, or `None` for a registration.
-    /// Its own cells are replaced rather than added, and its own history never
-    /// stands in the way of its grid, so it neither counts against the
-    /// allowance nor pays.
+    /// `resized_key` is the live entry taking the grid, or `None` for a
+    /// registration. Its own cells are replaced rather than added, and its own
+    /// history never stands in the way of its grid, so it neither counts
+    /// against the allowance nor pays.
     ///
     /// History is capped below the ceiling by the grid reserve, but past that
     /// reserve a grid still has to displace history. Exited screens are kept
@@ -1523,20 +1604,12 @@ impl TerminalRegistry {
     /// window is attached to, then the ones somebody is looking at; within each
     /// group the largest pays first. No visible grid is touched, so a screen
     /// stays drawable.
-    fn make_room_for_grid(&mut self, geometry: Geometry, resized: Option<&TerminalRef>) {
-        // A terminal that cannot take the grid — a stale reference, or one whose
-        // process exited — is about to be refused or left as it is, so nobody
-        // else's history is spent on it.
-        let resized = match resized.map(|reference| self.entry(reference)) {
-            Some(Ok(entry)) if entry.exited.is_none() => Some(entry),
-            Some(_) => return,
-            None => None,
-        };
+    fn make_room_for_grid(&mut self, geometry: Geometry, resized_key: Option<&str>) {
+        let resized = resized_key.and_then(|entry_key| self.entries.get(entry_key));
         let own_cells = resized.map_or(0, |entry| entry.screen_cells);
-        let own_key = resized.map(|entry| key(&entry.reference));
+        let buffer = resized.map_or(ActiveBuffer::Primary, |entry| entry.screen.active_buffer());
         let budgets = self.screen_budgets();
-        let (rows, cols) = screen_dimensions(geometry);
-        let visible = counted(rows.saturating_mul(cols));
+        let visible = counted(visible_grid_cells(geometry, buffer));
         let elsewhere = budgets.retained_cells.saturating_sub(counted(own_cells));
         let available = counted(budgets.process_aggregate).saturating_sub(elsewhere);
         if visible <= available || visible > counted(budgets.per_terminal) {
@@ -1545,7 +1618,7 @@ impl TerminalRegistry {
         let mut order = self
             .entries
             .iter()
-            .filter(|(key, _)| own_key.as_ref() != Some(*key))
+            .filter(|(key, _)| resized_key != Some(key.as_str()))
             .map(|(key, entry)| {
                 (
                     entry.exited.is_none(),
@@ -1616,48 +1689,6 @@ fn key(reference: &TerminalRef) -> String {
     reference.terminal_id.as_str()
 }
 
-/// Applies the shared viewport policy: the PTY takes the per-dimension minimum
-/// of what the clients still attached to this terminal asked for.
-///
-/// This is what keeps two windows of different sizes on one terminal readable.
-/// The smallest attached pane wins, so every client can render the authoritative
-/// screen without clipping it, and the surplus rows/columns of a larger pane
-/// stay blank (#681). Clients whose attachment is gone are dropped first, so
-/// closing the small window gives the terminal back to the large one.
-///
-/// A geometry that did not move commits nothing: no PTY call, no revision, and
-/// therefore no resync for the clients already at that size. A PTY that refuses
-/// the new size leaves the committed geometry untouched, so the next reconcile
-/// tries again rather than letting clients decode at a size the PTY never took.
-fn reconcile_geometry(
-    entry: &mut Entry,
-    requester: Option<&ClientId>,
-    writer: &mut dyn PtyWriter,
-    budgets: ScreenBudgets,
-) {
-    if entry.exited.is_some() {
-        return;
-    }
-    // `requester` is the client being served right now. Its attachment is
-    // recorded only after the snapshot it is about to receive is captured, so
-    // without this it would prune the very claim this call is applying.
-    prune_viewports(entry, requester);
-    let Some(geometry) = requested_geometry(entry) else {
-        return;
-    };
-    if geometry == entry.geometry {
-        return;
-    }
-    if ensure_screen_geometry_fits(geometry, budgets, entry.screen_cells).is_err() {
-        return;
-    }
-    let reference = entry.reference.clone();
-    if writer.resize(&reference, geometry).is_err() {
-        return;
-    }
-    commit_geometry(entry, geometry, budgets);
-}
-
 /// Drops the viewports of clients that no longer hold an attachment, keeping
 /// `requester` — the client being served right now, whose attachment may not be
 /// recorded yet, or which is stating a viewport on a different lane than the one
@@ -1713,6 +1744,20 @@ fn screen_dimensions(geometry: Geometry) -> (usize, usize) {
     )
 }
 
+/// Cells required for the non-reclaimable visible grid(s) at `geometry`.
+///
+/// While the alternate screen is active, [`VtScreen::resize`] resizes both the
+/// active alternate grid and the saved primary grid, and neither can be trimmed
+/// by scrollback eviction.
+fn visible_grid_cells(geometry: Geometry, buffer: ActiveBuffer) -> usize {
+    let (rows, cols) = screen_dimensions(geometry);
+    let grids = match buffer {
+        ActiveBuffer::Primary => 1,
+        ActiveBuffer::Alternate => 2,
+    };
+    rows.saturating_mul(cols).saturating_mul(grids)
+}
+
 fn counted(cells: usize) -> u64 {
     u64::try_from(cells).unwrap_or(u64::MAX)
 }
@@ -1755,11 +1800,11 @@ struct ScreenBudgets {
 /// total for resize because that screen is replaced rather than added.
 fn ensure_screen_geometry_fits(
     geometry: Geometry,
+    buffer: ActiveBuffer,
     budgets: ScreenBudgets,
     current_cells: usize,
 ) -> Result<(), RegistryError> {
-    let (rows, cols) = screen_dimensions(geometry);
-    let visible = rows.saturating_mul(cols);
+    let visible = visible_grid_cells(geometry, buffer);
     let retained_elsewhere = budgets
         .retained_cells
         .saturating_sub(counted(current_cells));

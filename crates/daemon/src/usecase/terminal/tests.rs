@@ -2157,3 +2157,186 @@ fn resize_and_exit_follow_final_output() {
         Err(RegistryError::Exited)
     );
 }
+
+#[test]
+fn disconnect_and_retain_live_connections_respect_process_aggregate_budget() {
+    let small = Geometry { cols: 4, rows: 4 };
+    let wide = Geometry { cols: 16, rows: 4 };
+
+    for use_retain in [false, true] {
+        let mut registry =
+            TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2).with_screen_cell_budgets(100, 100);
+        let first = reference();
+        let second = reference();
+        registry.register(first.clone(), small).unwrap();
+        registry.register(second.clone(), small).unwrap();
+
+        let narrow_conn = ConnectionId::new();
+        let narrow_client = ClientId::new();
+        let wide_conn = ConnectionId::new();
+        let wide_client = ClientId::new();
+        let mut writer = Writer::default();
+        for terminal in [&first, &second] {
+            registry
+                .attach_for_client(
+                    terminal,
+                    narrow_conn,
+                    narrow_client,
+                    Some(small),
+                    &mut writer,
+                )
+                .unwrap();
+            registry
+                .attach_for_client(terminal, wide_conn, wide_client, Some(wide), &mut writer)
+                .unwrap();
+        }
+        assert_eq!(registry.retained_screen_cells(), 32);
+
+        if use_retain {
+            registry.retain_live_connections(&BTreeSet::from([wide_conn]), &mut writer);
+        } else {
+            registry.disconnect(narrow_conn, &mut writer);
+        }
+
+        // Only one terminal can expand to 64 cells within the 100-cell ceiling;
+        // the second must observe the updated retained total and remain 16.
+        assert_eq!(registry.retained_screen_cells(), 80);
+        let geometries = [
+            registry.snapshot(&first).unwrap().geometry,
+            registry.snapshot(&second).unwrap().geometry,
+        ];
+        assert_eq!(geometries.iter().filter(|&&g| g == wide).count(), 1);
+        assert_eq!(geometries.iter().filter(|&&g| g == small).count(), 1);
+    }
+}
+
+#[test]
+fn alternate_screen_resize_accounts_for_both_visible_grids() {
+    let grid = Geometry { cols: 4, rows: 4 };
+    let medium = Geometry { cols: 6, rows: 4 };
+
+    // Per-terminal limit: 40 cells admits 4x4*2=32, but refuses 6x4*2=48 even
+    // though a single grid would only be 24 cells.
+    let mut registry =
+        TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2).with_screen_cell_budgets(40, 96);
+    let busy = reference();
+    let pane = reference();
+    registry.register(busy.clone(), grid).unwrap();
+    registry.register(pane.clone(), grid).unwrap();
+    registry
+        .append_output(&pane, b"\x1b[?1049h".to_vec())
+        .unwrap();
+    registry.append_output(&busy, numbered_lines(40)).unwrap();
+    let busy_before = registry.entries[&key(&busy)].screen_cells;
+    let mut writer = Writer::default();
+    assert_eq!(
+        registry.resize(&pane, medium, None, &mut writer),
+        Err(RegistryError::ScreenBudgetExceeded)
+    );
+    assert_eq!(writer.resized, [] as [Geometry; 0]);
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, busy_before);
+
+    // Aggregate limit: 6x4 in alternate screen requires 48 visible cells, so
+    // growing from 32 to 48 reclaims 16 cells of history from `busy` instead of
+    // overflowing the 96-cell process ceiling.
+    let mut registry =
+        TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2).with_screen_cell_budgets(64, 96);
+    let busy = reference();
+    let pane = reference();
+    registry.register(busy.clone(), grid).unwrap();
+    registry.register(pane.clone(), grid).unwrap();
+    registry
+        .append_output(&pane, b"\x1b[?1049h".to_vec())
+        .unwrap();
+    registry.append_output(&busy, numbered_lines(40)).unwrap();
+    assert_eq!(registry.retained_screen_cells(), 96);
+
+    let resized = registry.resize(&pane, medium, None, &mut writer).unwrap();
+    assert_eq!(resized.geometry, medium);
+    assert_eq!(registry.entries[&key(&pane)].screen_cells, 48);
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 48);
+    assert_eq!(registry.retained_screen_cells(), 96);
+}
+
+#[test]
+fn shared_resize_reclaims_for_resolved_target_and_exact_per_terminal_limit() {
+    assert_eq!(SCREEN_CELLS_GRID_RESERVE, 512 * 1024);
+
+    let small = Geometry { cols: 4, rows: 4 };
+    let target = Geometry { cols: 8, rows: 4 };
+    let huge = Geometry {
+        cols: 100,
+        rows: 100,
+    };
+
+    // Saturate the 64-cell aggregate ceiling with `busy` (16 grid + 16 history
+    // = 32 == per_terminal), `anchor` (16 grid), and `pane` (16 grid).
+    let mut registry =
+        TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2).with_screen_cell_budgets(32, 64);
+    let busy = reference();
+    let anchor = reference();
+    let pane = reference();
+    registry.register(busy.clone(), small).unwrap();
+    registry.register(anchor.clone(), small).unwrap();
+    registry.register(pane.clone(), small).unwrap();
+    registry.append_output(&busy, numbered_lines(40)).unwrap();
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 32);
+    assert_eq!(registry.retained_screen_cells(), 64);
+
+    // A resize clamped by a smaller peer leaves geometry unchanged and must not
+    // evict other screens' scrollback.
+    let mut writer = Writer::default();
+    let c_small = ClientId::new();
+    let c_wide = ClientId::new();
+    registry
+        .attach_for_client(
+            &pane,
+            ConnectionId::new(),
+            c_small,
+            Some(small),
+            &mut writer,
+        )
+        .unwrap();
+    registry
+        .attach_for_client(
+            &pane,
+            ConnectionId::new(),
+            c_wide,
+            Some(target),
+            &mut writer,
+        )
+        .unwrap();
+    registry
+        .resize(&pane, target, Some(&c_wide), &mut writer)
+        .unwrap();
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 32);
+
+    // When `c_small` asks for a huge viewport, the shared target is `target`
+    // (32 cells == `per_terminal`), so `busy`'s 16 history cells are reclaimed
+    // and the resize succeeds instead of bailing on the raw huge geometry.
+    let resized = registry
+        .resize(&pane, huge, Some(&c_small), &mut writer)
+        .unwrap();
+    assert_eq!(resized.geometry, target);
+    assert_eq!(registry.entries[&key(&pane)].screen_cells, 32);
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 16);
+    assert_eq!(registry.retained_screen_cells(), 64);
+
+    // A target strictly above `per_terminal` (36 > 32) is refused without
+    // reclaiming history from other screens.
+    let mut registry =
+        TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2).with_screen_cell_budgets(32, 64);
+    let busy = reference();
+    let anchor = reference();
+    let pane = reference();
+    registry.register(busy.clone(), small).unwrap();
+    registry.register(anchor.clone(), small).unwrap();
+    registry.register(pane.clone(), small).unwrap();
+    registry.append_output(&busy, numbered_lines(40)).unwrap();
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 32);
+    assert_eq!(
+        registry.resize(&pane, Geometry { cols: 9, rows: 4 }, None, &mut writer),
+        Err(RegistryError::ScreenBudgetExceeded)
+    );
+    assert_eq!(registry.entries[&key(&busy)].screen_cells, 32);
+}

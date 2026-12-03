@@ -375,3 +375,57 @@ fn a_prompt_for_a_terminal_without_a_runtime_records_no_activity() {
     let _ = fixture.agent.submit_live_prompt(&foreign, "hello");
     assert!(fixture.agent.last_activity_ms.is_empty());
 }
+
+#[test]
+fn decision_answer_reminders_do_not_reset_the_idle_sleep_clock() {
+    use usagi_core::domain::id::UserDecisionId;
+
+    let mut fixture = Fixture::reaping();
+    let (terminal, credential) = fixture.launch();
+    fixture.report(&credential, AgentPhase::Ready);
+    let owner = fixture.agent.mcp_user_decision_owner(&credential).unwrap();
+    let id = UserDecisionId::new();
+    let unread = BTreeMap::from([(id, owner)]);
+    let mut notified = BTreeMap::new();
+    let base = std::time::Instant::now();
+
+    // Repeated automated reminders over 24 hours must not keep an unresponsive
+    // agent awake forever.
+    for hour in [6, 12, 18, 23] {
+        fixture.advance_hours(if hour == 6 {
+            6
+        } else if hour == 23 {
+            5
+        } else {
+            6
+        });
+        fixture.agent.notify_decision_answers(
+            &unread,
+            &mut notified,
+            base + Duration::from_hours(hour),
+        );
+        assert_eq!(notified.len(), 1);
+    }
+    fixture.advance_hours(1);
+    assert_eq!(fixture.agent.sleep_idle_agents(DAY), Ok(1));
+    assert_eq!(fixture.state(&terminal), RuntimeState::Sleeping);
+    assert!(fixture.agent.last_activity_ms.is_empty());
+}
+
+#[test]
+fn exiting_or_closing_an_agent_prunes_last_activity_immediately() {
+    let mut fixture = Fixture::reaping();
+    let (terminal, credential) = fixture.launch();
+    fixture.report(&credential, AgentPhase::Ready);
+    assert_eq!(fixture.agent.last_activity_ms.len(), 1);
+
+    fixture.agent.exit(&terminal, 0).unwrap();
+    assert!(fixture.agent.last_activity_ms.is_empty());
+
+    let (_terminal2, credential2) = fixture.launch();
+    fixture.report(&credential2, AgentPhase::Ready);
+    assert_eq!(fixture.agent.last_activity_ms.len(), 1);
+
+    fixture.agent.close_session(fixture.session).unwrap();
+    assert!(fixture.agent.last_activity_ms.is_empty());
+}

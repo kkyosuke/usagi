@@ -502,6 +502,8 @@ impl AgentRuntime {
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id));
         self.reported_phases
             .retain(|runtime, _| !runtime_ids.contains(runtime));
+        self.last_activity_ms
+            .retain(|runtime, _| !runtime_ids.contains(runtime));
     }
 
     #[must_use]
@@ -1274,6 +1276,8 @@ impl AgentRuntime {
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()));
         self.reported_phases
             .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
+        self.last_activity_ms
+            .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
         Ok(slept)
     }
 
@@ -1973,6 +1977,7 @@ impl AgentRuntime {
         self.mcp_callers
             .retain(|_, caller| caller.runtime.agent_runtime_id != runtime.agent_runtime_id);
         self.reported_phases.remove(&runtime.agent_runtime_id);
+        self.last_activity_ms.remove(&runtime.agent_runtime_id);
         self.prune_operations(Utc::now());
         Ok(())
     }

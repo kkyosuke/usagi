@@ -171,6 +171,26 @@ impl AgentRuntime {
         operation: OperationId,
         prompt: &str,
     ) -> Result<PromptDelivery, ProtocolError> {
+        self.prompt_run_with_activity(operation, prompt, true)
+    }
+
+    /// Delivers an automated reminder to a live operation without resetting its
+    /// idle-sleep clock. Real progress resets the clock when the agent emits
+    /// output or reports a lifecycle hook.
+    pub(super) fn prompt_run_without_activity(
+        &mut self,
+        operation: OperationId,
+        prompt: &str,
+    ) -> Result<PromptDelivery, ProtocolError> {
+        self.prompt_run_with_activity(operation, prompt, false)
+    }
+
+    fn prompt_run_with_activity(
+        &mut self,
+        operation: OperationId,
+        prompt: &str,
+        record_activity: bool,
+    ) -> Result<PromptDelivery, ProtocolError> {
         if prompt.trim().is_empty() {
             return Err(ProtocolError::new(
                 ErrorCode::InvalidArgument,
@@ -188,7 +208,7 @@ impl AgentRuntime {
             .ok_or_else(|| {
                 ProtocolError::new(ErrorCode::Unavailable, "target agent run is no longer live")
             })?;
-        self.submit_live_prompt(&terminal, prompt)?;
+        self.write_live_prompt(&terminal, prompt, record_activity)?;
         Ok(PromptDelivery {
             delivered_to: "live",
             queued: false,
@@ -208,9 +228,20 @@ impl AgentRuntime {
         terminal: &TerminalRef,
         prompt: &str,
     ) -> Result<(), ProtocolError> {
+        self.write_live_prompt(terminal, prompt, true)
+    }
+
+    fn write_live_prompt(
+        &mut self,
+        terminal: &TerminalRef,
+        prompt: &str,
+        record_activity: bool,
+    ) -> Result<(), ProtocolError> {
         let failed = |_| ProtocolError::new(ErrorCode::Unavailable, "live prompt delivery failed");
-        // A prompt on its way is activity before the provider's hook reports it.
-        if let Some(runtime) = self.coordinator.runtime_for_terminal(terminal) {
+        // A prompt on its way is activity before the provider's hook reports
+        // it, except for automated reminder retries that must not keep an
+        // unattended agent awake indefinitely.
+        if record_activity && let Some(runtime) = self.coordinator.runtime_for_terminal(terminal) {
             self.note_activity(runtime.agent_runtime_id);
         }
         self.pty.select_terminal(terminal);
