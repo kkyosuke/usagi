@@ -194,17 +194,19 @@ pub fn is_repo_root(path: &Path) -> bool {
     path.join(".git").exists()
 }
 
-/// The nearest enclosing Git repository root of `path`, or `path` itself when
-/// no ancestor carries a `.git` entry.
+/// The top-level Git repository root that Git resolves for `path`, or `path`
+/// itself when `path` is outside any Git work tree or Git cannot be invoked.
 ///
-/// Sibling subdirectories opened as separate workspaces inside one enclosing
-/// repository share that repository's `usagi/*` branches even though neither
-/// workspace path is an ancestor of the other.
+/// Using [`probe_repository`] instead of checking for a `.git` path on disk
+/// guarantees that sibling discovery, inventory observation, and pre-delete
+/// cross-workspace checks agree even when a subdirectory or ancestor carries a
+/// stray or damaged `.git` entry that Git ignores while walking upwards.
 #[must_use]
-pub fn repository_anchor(path: &Path) -> PathBuf {
-    path.ancestors()
-        .find(|ancestor| is_repo_root(ancestor))
-        .map_or_else(|| path.to_path_buf(), Path::to_path_buf)
+pub fn repository_anchor(git: &dyn GitRunner, path: &Path) -> PathBuf {
+    match probe_repository(git, path) {
+        Ok((RepositoryResolution::TopLevel | RepositoryResolution::Enclosed, toplevel)) => toplevel,
+        Ok((RepositoryResolution::Unresolved, _)) | Err(_) => path.to_path_buf(),
+    }
 }
 
 /// Whether a directory entry is never mirrored into a session tree.
@@ -518,21 +520,44 @@ mod tests {
 
     #[test]
     fn the_empty_relative_path_names_the_base_itself() {
+        use crate::infrastructure::git::testkit::{FakeGitRunner, fail, ok};
+
+        struct ErrorGit;
+        impl GitRunner for ErrorGit {
+            fn run(
+                &self,
+                _repo: &Path,
+                _args: &[&str],
+            ) -> anyhow::Result<crate::infrastructure::git::GitOutput> {
+                anyhow::bail!("git unavailable")
+            }
+        }
+
         let base = Path::new("/workspace");
         assert_eq!(join_repository(base, Path::new("")), base);
         assert_eq!(
             join_repository(base, Path::new("group/repo")),
             Path::new("/workspace/group/repo")
         );
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("monorepo");
-        let sub = repo.join("packages/frontend");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(&sub).unwrap();
-        assert_eq!(repository_anchor(&repo), repo);
-        assert_eq!(repository_anchor(&sub), repo);
+        let git = FakeGitRunner::new(vec![
+            ok("true\n"),
+            ok("true\n../../\n"),
+            fail("not a git repository"),
+        ]);
         assert_eq!(
-            repository_anchor(Path::new("/nonexistent/ws")),
+            repository_anchor(&git, Path::new("/monorepo")),
+            PathBuf::from("/monorepo")
+        );
+        assert_eq!(
+            repository_anchor(&git, Path::new("/monorepo/packages/frontend")),
+            PathBuf::from("/monorepo")
+        );
+        assert_eq!(
+            repository_anchor(&git, Path::new("/outside")),
+            PathBuf::from("/outside")
+        );
+        assert_eq!(
+            repository_anchor(&ErrorGit, Path::new("/nonexistent/ws")),
             PathBuf::from("/nonexistent/ws")
         );
         assert_eq!(

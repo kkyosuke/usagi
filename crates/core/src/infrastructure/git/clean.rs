@@ -59,10 +59,11 @@ pub fn workspace_lifecycle(state: &workspace_state::WorkspaceState) -> DaemonWor
 ///
 /// Returns an error when the adopted workspaces cannot be enumerated.
 pub fn related_workspace_lifecycles(
+    git: &dyn GitRunner,
     state_dir: &Path,
     workspace: &Path,
 ) -> Result<Vec<DaemonWorkspaceData>> {
-    let anchor = repository_anchor(workspace);
+    let anchor = repository_anchor(git, workspace);
     Ok(workspace_state::siblings(state_dir)?
         .into_iter()
         .filter(|state| {
@@ -235,7 +236,8 @@ mod tests {
         )
         .unwrap();
 
-        let related = related_workspace_lifecycles(own.dir(), Path::new("/ws/alpha")).unwrap();
+        let related =
+            related_workspace_lifecycles(&RealGit, own.dir(), Path::new("/ws/alpha")).unwrap();
         let names = |names: &[&str]| {
             Some(
                 names
@@ -344,7 +346,8 @@ mod tests {
         let container = daemon.path().join("not-a-directory");
         std::fs::write(&container, "").unwrap();
         let error =
-            related_workspace_lifecycles(&container.join("own"), Path::new("/ws")).unwrap_err();
+            related_workspace_lifecycles(&RealGit, &container.join("own"), Path::new("/ws"))
+                .unwrap_err();
         assert!(format!("{error:#}").contains("could not read"), "{error:#}");
     }
 
@@ -378,13 +381,22 @@ mod tests {
         adopt(daemon.path(), backend.to_str().unwrap(), &["backend-live"]);
         adopt(daemon.path(), unrelated.to_str().unwrap(), &["elsewhere"]);
 
-        let related = related_workspace_lifecycles(front_state.dir(), &frontend).unwrap();
+        let related = related_workspace_lifecycles(&RealGit, front_state.dir(), &frontend).unwrap();
         assert_eq!(related.len(), 1);
         assert_eq!(related[0].root, backend);
         assert_eq!(
             related[0].sessions,
             Some(BTreeSet::from(["backend-live".to_owned()]))
         );
+
+        // Even when `frontend` carries a stray empty `.git/` directory that Git
+        // ignores while resolving upwards to `monorepo`, sibling discovery and
+        // observation still agree on `monorepo`.
+        std::fs::create_dir_all(frontend.join(".git")).unwrap();
+        let related_with_stray =
+            related_workspace_lifecycles(&RealGit, front_state.dir(), &frontend).unwrap();
+        assert_eq!(related_with_stray.len(), 1);
+        assert_eq!(related_with_stray[0].root, backend);
 
         let observed = super::observe_workspace(&RealGit, &frontend).unwrap();
         assert_eq!(observed.len(), 1);

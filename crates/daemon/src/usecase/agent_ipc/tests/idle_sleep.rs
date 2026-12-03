@@ -392,13 +392,7 @@ fn decision_answer_reminders_do_not_reset_the_idle_sleep_clock() {
     // Repeated automated reminders over 24 hours must not keep an unresponsive
     // agent awake forever.
     for hour in [6, 12, 18, 23] {
-        fixture.advance_hours(if hour == 6 {
-            6
-        } else if hour == 23 {
-            5
-        } else {
-            6
-        });
+        fixture.advance_hours(if hour == 23 { 5 } else { 6 });
         fixture.agent.notify_decision_answers(
             &unread,
             &mut notified,

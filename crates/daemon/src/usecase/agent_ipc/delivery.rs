@@ -175,8 +175,9 @@ impl AgentRuntime {
     }
 
     /// Delivers an automated reminder to a live operation without resetting its
-    /// idle-sleep clock. Real progress resets the clock when the agent emits
-    /// output or reports a lifecycle hook.
+    /// idle-sleep clock. Real progress resets the clock when the agent reports
+    /// a lifecycle hook or when a client attaches, writes input, or delivers a
+    /// non-reminder prompt.
     pub(super) fn prompt_run_without_activity(
         &mut self,
         operation: OperationId,

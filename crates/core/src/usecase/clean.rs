@@ -575,7 +575,10 @@ fn plan_repository_group(
         match unreadable {
             // Another workspace keeps its sessions' branches in this
             // repository, and nothing says which names those are. The
-            // branch may belong to one of them, so it stays.
+            // branch may belong to one of them, so it stays. Report the
+            // enclosing `git_root` here for clarity, whereas an actionable
+            // `CleanCandidate::Branch` keeps `representative.root` so its
+            // wire `CleanTarget` matches the bound workspace daemon.
             Some(workspace) => withheld.push(WithheldBranch {
                 root: git_root.to_path_buf(),
                 name: branch_name.to_owned(),

@@ -1573,6 +1573,8 @@ impl AgentRuntime {
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()));
         self.reported_phases
             .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
+        self.last_activity_ms
+            .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
         Ok((result, diagnosis))
     }
 
