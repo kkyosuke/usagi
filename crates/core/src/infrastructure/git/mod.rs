@@ -24,7 +24,7 @@ pub mod worktree;
 pub use clean::{observe_workspace, related_workspace_lifecycles, workspace_lifecycle};
 pub use clone::clone;
 pub use diff::{DiffStatus, diff_status};
-pub use environment::confined_git_command;
+pub use environment::{confine_git_environment, confined_git_command};
 pub use runner::{GitOutput, GitRunner};
 pub use workspace_repositories::{
     NESTED_REPOSITORY_PROBE, RepositoryResolution, is_linked_worktree, is_repo_root,

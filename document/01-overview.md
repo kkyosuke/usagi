@@ -100,7 +100,7 @@ TUI の cleanup と自動回収は [3. TUI](03-tui.md) を参照する。
 
 | コマンド | 動作 |
 |---|---|
-| `usagi session create <name> [--role <id>] [--base <ref>]` | managed session を作る。base は fully-qualified local / remote-tracking ref |
+| `usagi session create [name] [--role <id>] [--base <ref>] [--pr <ref> \| --issue <ref>]` | managed session を作る。`--pr` / `--issue` 指定時は `name` 省略可（PR/Issue から命名・初期メモ投入、`--pr` は `origin` から PR head を取得して base にする） |
 | `usagi session remove <name> [--force [--purge-orphan]]` | managed session の削除を daemon に要求する。診断済み integrity orphan の破棄には両 flag が必要 |
 | `usagi session sleep <name>` | 再開可能で idle な Agent の process / PTY を止め、session と会話履歴を保持する |
 | `usagi session agents` | 現在の workspace の Agent runtime を session 名・状態・作成元・起動履歴とともに JSON で列挙する |

@@ -488,6 +488,68 @@ fn create_session_form_rejects_a_duplicate_of_a_displayed_session() {
 }
 
 #[test]
+fn create_session_form_accepts_inline_github_pr_and_issue_refs() {
+    use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
+
+    let worker_id = usagi_core::domain::role::RoleId::new("worker").unwrap();
+    let roles = SessionRoleCatalog {
+        roles: vec![RoleChoice {
+            id: worker_id.clone(),
+            summary: "Worker".to_owned(),
+        }],
+        default: Some(worker_id.clone()),
+    };
+    let branches = SessionBranchCatalog {
+        branches: vec![BranchChoice {
+            label: "local:main".to_owned(),
+            refname: "refs/heads/main".to_owned(),
+        }],
+        default: Some("refs/heads/main".to_owned()),
+    };
+    let mut pr_form = CreateSessionForm::with_catalogs(Vec::new(), &roles, &branches);
+    pr_form.paste("pr#42");
+    assert!(pr_form.error().is_none());
+    let pr_intent = pr_form.request().expect("pr#42 creates PR intent");
+    assert_eq!(pr_intent.name, "");
+    assert_eq!(pr_intent.base_ref, None);
+    assert_eq!(pr_intent.role_id, Some(worker_id.clone()));
+    assert_eq!(
+        pr_intent.github_source,
+        Some(GitHubSourceRef {
+            kind: GitHubSourceKind::PullRequest,
+            number: 42,
+            repository: None,
+        })
+    );
+
+    let mut issue_form = CreateSessionForm::with_catalogs(Vec::new(), &roles, &branches);
+    issue_form.paste("https://github.com/kkyosuke/usagi/issues/9");
+    assert!(issue_form.error().is_none());
+    let issue_intent = issue_form
+        .request()
+        .expect("issue URL creates Issue intent");
+    assert_eq!(issue_intent.name, "");
+    assert_eq!(issue_intent.base_ref.as_deref(), Some("refs/heads/main"));
+    assert_eq!(issue_intent.role_id, Some(worker_id));
+    assert_eq!(
+        issue_intent.github_source,
+        Some(GitHubSourceRef {
+            kind: GitHubSourceKind::Issue,
+            number: 9,
+            repository: Some("kkyosuke/usagi".to_owned()),
+        })
+    );
+
+    let mut bad_form = CreateSessionForm::new(Vec::new());
+    bad_form.paste("pr#abc");
+    assert!(bad_form.error().is_none());
+    assert_eq!(
+        bad_form.request().unwrap_err().message,
+        "invalid PR/Issue ref"
+    );
+}
+
+#[test]
 fn open_create_session_seeds_the_form_with_displayed_names() {
     let workspace = WorkspaceId::new();
     let mut state = AppState::home(workspace, Vec::new());

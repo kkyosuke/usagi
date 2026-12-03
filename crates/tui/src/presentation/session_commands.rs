@@ -237,6 +237,20 @@ enum SessionOperation {
     Rename { session: SessionId, name: String },
 }
 
+pub(super) fn pending_create_label(
+    name: &str,
+    github_source: Option<&usagi_core::domain::github_source::GitHubSourceRef>,
+) -> String {
+    if name.is_empty() {
+        github_source.map_or_else(
+            String::new,
+            usagi_core::domain::github_source::GitHubSourceRef::short_label,
+        )
+    } else {
+        name.to_owned()
+    }
+}
+
 fn begin_session_operation(
     ui: &mut WorkspaceIoRuntime,
     lane: &mut SessionCommandLane,
@@ -244,12 +258,16 @@ fn begin_session_operation(
     completion: SessionBackendCompletion,
 ) -> bool {
     let workspace = ui.workspace.record().clone();
-    let create_name =
-        if let SessionOperation::Command(SessionCommand::Create { name, .. }) = &command {
-            Some(name.clone())
-        } else {
-            None
-        };
+    let create_name = if let SessionOperation::Command(SessionCommand::Create {
+        name,
+        github_source,
+        ..
+    }) = &command
+    {
+        Some(pending_create_label(name, github_source.as_ref()))
+    } else {
+        None
+    };
     let removing = if let SessionBackendCompletion::Remove { session, .. } = &completion {
         Some(*session)
     } else {
@@ -422,7 +440,7 @@ pub(super) fn drain_session_completions(
 /// successful one leaves nothing on screen to explain. Everything it needs comes
 /// from the completion itself, so no state that died with a composition can make
 /// the report wrong.
-fn carried_outcome(completion: &SessionCommandCompletion) -> Option<CarriedOutcome> {
+pub(super) fn carried_outcome(completion: &SessionCommandCompletion) -> Option<CarriedOutcome> {
     let safe_error = completion
         .result
         .as_ref()
@@ -437,8 +455,18 @@ fn carried_outcome(completion: &SessionCommandCompletion) -> Option<CarriedOutco
         .is_ok_and(|result| created_session_id(result, name, before).is_some());
     let error = safe_error
         .or_else(|| (!created).then(|| "daemon did not return the created session".to_owned()));
+    let resolved_name = if name.is_empty() {
+        completion
+            .result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.created_session.clone())
+            .unwrap_or_default()
+    } else {
+        name.clone()
+    };
     Some(CarriedOutcome::Create {
-        name: name.clone(),
+        name: resolved_name,
         error,
     })
 }
@@ -605,10 +633,20 @@ fn created_session_id(
     if !runtime_identities_are_valid(sessions.len(), ids) {
         return None;
     }
+    let target_name = if name.is_empty() {
+        result.created_session.as_deref()
+    } else {
+        Some(name)
+    };
+    let Some(target_name) = target_name else {
+        let mut added = ids.iter().filter(|id| !before.contains(id));
+        let id = added.next()?;
+        return added.next().is_none().then_some(*id);
+    };
     let mut matches = sessions
         .iter()
         .zip(ids)
-        .filter(|(record, _)| record.name == name);
+        .filter(|(record, _)| record.name == target_name);
     let (_, id) = matches.next()?;
     (matches.next().is_none() && !before.contains(id)).then_some(*id)
 }

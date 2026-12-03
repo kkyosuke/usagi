@@ -627,6 +627,11 @@ fn tools_call(
     {
         return protocol::error(id, error_code::INVALID_PARAMS, &message);
     }
+    if descriptor.route() == ToolRoute::Session(SessionAction::Create)
+        && let Err(message) = validate_session_create_arguments(&arguments)
+    {
+        return protocol::error(id, error_code::INVALID_PARAMS, message);
+    }
     apply_caller_policy(
         descriptor.caller_policy(),
         &mut arguments,
@@ -645,6 +650,52 @@ fn tools_call(
         capabilities.caller_credential,
         capabilities.memory_root,
     )
+}
+
+fn validate_session_create_arguments(arguments: &Value) -> Result<(), &'static str> {
+    use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
+    use usagi_core::domain::session_lifecycle::validate_session_name;
+
+    let name = arguments
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let pr = arguments
+        .get("pr")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let issue = arguments
+        .get("issue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let has_base_ref = arguments
+        .get("base_ref")
+        .is_some_and(|value| !value.is_null());
+
+    if let Some(name) = name {
+        validate_session_name(name).map_err(|_| "name must be a valid session name")?;
+    }
+    if pr.is_some() && issue.is_some() {
+        return Err("pr and issue cannot both be specified");
+    }
+    if pr.is_some() && has_base_ref {
+        return Err("base_ref cannot be combined with pr");
+    }
+    if let Some(raw) = pr {
+        GitHubSourceRef::parse(GitHubSourceKind::PullRequest, raw)
+            .map_err(|_| "pr must be a valid GitHub PR number or URL")?;
+    }
+    if let Some(raw) = issue {
+        GitHubSourceRef::parse(GitHubSourceKind::Issue, raw)
+            .map_err(|_| "issue must be a valid GitHub Issue number or URL")?;
+    }
+    if name.is_none() && pr.is_none() && issue.is_none() {
+        return Err("one of name, pr, or issue is required");
+    }
+    Ok(())
 }
 
 fn execute_tool(
@@ -1048,7 +1099,13 @@ mod tests {
             .iter()
             .find(|tool| tool.descriptor.name() == name)
             .unwrap();
-        value(&tool.schema)
+        let mut generated = value(&tool.schema);
+        if name == "session_create"
+            && let Some(object) = generated.as_object_mut()
+        {
+            object.insert("name".to_owned(), serde_json::json!("value"));
+        }
+        generated
     }
 
     fn initialize(line: &str) -> Value {
@@ -1904,6 +1961,89 @@ mod tests {
             .unwrap();
             assert_eq!(client.requests.len(), 1);
             assert!(String::from_utf8(out).unwrap().contains("content"));
+        }
+    }
+
+    #[test]
+    fn session_create_validates_pr_issue_and_name_at_mcp_boundary() {
+        for invalid_args in [
+            serde_json::json!({}),
+            serde_json::json!({"name": "   "}),
+            serde_json::json!({"name": "bad/name"}),
+            serde_json::json!({"pr": "1", "issue": "2"}),
+            serde_json::json!({"pr": "1", "base_ref": "refs/heads/main"}),
+            serde_json::json!({"pr": "not-a-pr"}),
+            serde_json::json!({"issue": "https://github.com/o/r/pull/1"}),
+        ] {
+            let request = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"session_create","arguments":{invalid_args}}}}}"#
+            ) + "\n";
+            let input = initialized_input(&request);
+            let mut out = Vec::new();
+            let mut client = RecordingClient {
+                reply: Ok(DaemonReply::Accepted {
+                    operation_id: "op".into(),
+                    revision: 1,
+                    body: serde_json::json!(null),
+                }),
+                requests: vec![],
+            };
+            serve_with_client_and_snapshot(
+                input.as_bytes(),
+                &mut out,
+                "9.9.9",
+                &mut client,
+                &RuntimeModelSnapshot::default(),
+            )
+            .unwrap();
+            assert!(
+                client.requests.is_empty(),
+                "invalid args {invalid_args} must be rejected before calling daemon"
+            );
+            let output = String::from_utf8(out).unwrap();
+            let response: Value = serde_json::from_str(output.lines().last().unwrap()).unwrap();
+            assert_eq!(
+                response["error"]["code"],
+                super::error_code::INVALID_PARAMS,
+                "expected INVALID_PARAMS for {invalid_args}: {response}"
+            );
+        }
+
+        for valid_args in [
+            serde_json::json!({"pr": "#42"}),
+            serde_json::json!({"issue": "9", "base_ref": "refs/heads/main", "name": "custom"}),
+        ] {
+            let request = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"session_create","arguments":{valid_args}}}}}"#
+            ) + "\n";
+            let input = initialized_input(&request);
+            let mut out = Vec::new();
+            let mut client = RecordingClient {
+                reply: Ok(DaemonReply::Accepted {
+                    operation_id: "op".into(),
+                    revision: 4,
+                    body: serde_json::json!(null),
+                }),
+                requests: vec![],
+            };
+            serve_with_client_and_snapshot(
+                input.as_bytes(),
+                &mut out,
+                "9.9.9",
+                &mut client,
+                &RuntimeModelSnapshot::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                client.requests.len(),
+                1,
+                "expected forwarding for {valid_args}"
+            );
+            assert!(
+                String::from_utf8(out)
+                    .unwrap()
+                    .contains("accepted operation op")
+            );
         }
     }
 

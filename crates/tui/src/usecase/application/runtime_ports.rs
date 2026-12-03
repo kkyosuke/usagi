@@ -154,6 +154,9 @@ pub struct SessionCommandResult {
     pub revision: Option<u64>,
     /// Timestamp of the annotation store read with these sidebar rows.
     pub notes_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Daemon-confirmed session name created by `SessionAction::Create`, used
+    /// when the client omitted a manual name (for example PR/Issue-seeded sessions).
+    pub created_session: Option<String>,
 }
 
 impl SessionCommandResult {
@@ -169,6 +172,7 @@ impl SessionCommandResult {
             session_roles: None,
             revision: None,
             notes_updated_at: None,
+            created_session: None,
         }
     }
 }

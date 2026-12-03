@@ -385,11 +385,33 @@ impl CreateSessionForm {
     /// 同名は即座に
     /// 行の下の error として見せる。draft は決して失わない。
     fn revalidate(&mut self) {
+        if usagi_core::domain::github_source::GitHubSourceRef::parse_inline(&self.name).is_some() {
+            self.error = None;
+            return;
+        }
         self.error = validate_session_name_live(&self.name, &self.existing);
     }
 
     /// submit（Enter）時の検証。空名はここで初めて error になる。
     fn request(&mut self) -> Result<SessionCreateIntent, Notice> {
+        let role_id = self.selected_role().map(|role| role.id.clone());
+        if let Some(parsed) =
+            usagi_core::domain::github_source::GitHubSourceRef::parse_inline(&self.name)
+        {
+            let source = parsed.map_err(|_| Notice::new("invalid PR/Issue ref"))?;
+            let base_ref = (source.kind
+                == usagi_core::domain::github_source::GitHubSourceKind::Issue)
+                .then(|| self.selected_branch().map(|branch| branch.refname.clone()))
+                .flatten();
+            return Ok(SessionCreateIntent {
+                name: String::new(),
+                base_ref,
+                profile: None,
+                model: None,
+                role_id,
+                github_source: Some(source),
+            });
+        }
         // 空名は submit 時にだけ弾く（入力途中は error にしない）。非空の name は
         // 不正文字・64 文字超過・既知 worktree との同名を local validation で拒否する。
         let name = required_create_value(&self.name, "session name is required")?;
@@ -401,7 +423,8 @@ impl CreateSessionForm {
             base_ref: self.selected_branch().map(|branch| branch.refname.clone()),
             profile: None,
             model: None,
-            role_id: self.selected_role().map(|role| role.id.clone()),
+            role_id,
+            github_source: None,
         })
     }
 }
@@ -447,6 +470,8 @@ pub struct SessionCreateIntent {
     pub model: Option<ModelSelector>,
     /// Only the selector crosses to the daemon; definitions stay in `roles.toml`.
     pub role_id: Option<RoleId>,
+    /// Optional GitHub PR or Issue seeding the session name, base ref, and memo.
+    pub github_source: Option<usagi_core::domain::github_source::GitHubSourceRef>,
 }
 
 fn required_create_value(value: &str, message: &str) -> Result<String, Notice> {
@@ -5483,6 +5508,7 @@ fn submit_overview_session(state: &mut AppState, arguments: &str) -> Vec<Effect>
             name,
             role_id,
             base_ref,
+            github_source,
         } => {
             state.overlay = None;
             request_create_session(
@@ -5493,6 +5519,7 @@ fn submit_overview_session(state: &mut AppState, arguments: &str) -> Vec<Effect>
                     profile: None,
                     model: None,
                     role_id,
+                    github_source,
                 },
             )
         }

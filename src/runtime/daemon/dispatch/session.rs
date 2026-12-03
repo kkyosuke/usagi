@@ -430,29 +430,70 @@ pub(super) fn dispatch_session_action(
         // readers (session list, terminal poll, user-decision list) on the
         // daemon. The fast durable transitions still run under the lock.
         SessionAction::Create => {
-            authorize_create_or_reuse(string("name")?)?;
-            let mut create_payload = payload.clone();
-            create_payload["parent_session_id"] =
-                serde_json::json!(caller.and_then(|caller| caller.session_id));
-            create_payload["creator_agent_id"] =
-                serde_json::json!(caller.map(|caller| caller.agent_id));
-            create_payload["creator_continuation"] = serde_json::json!(
-                authenticated_caller
-                    .as_ref()
-                    .and_then(|caller| caller.continuation)
+            let caller_context = super::github_source::CreateCallerContext::from_authenticated(
+                authenticated_caller.as_ref(),
             );
-            let mut created =
-                perform_create(bound.sessions(), &SystemGit, operation_id, &create_payload)?;
-            let id =
-                record_session_lineage(agent, bound_workspace()?, &created.body, string("name")?)?;
-            if caller.is_some()
-                && let Some(sessions) = created
-                    .body
-                    .get_mut("sessions")
-                    .and_then(serde_json::Value::as_array_mut)
-            {
-                sessions
-                    .retain(|session| session.get("session_id") == Some(&serde_json::json!(id)));
+            let (mut created, effective_name, resolved_source) =
+                match super::github_source::extract_create_source_request(payload)? {
+                    super::github_source::CreateSourceRequest::Named(name) => {
+                        authorize_create_or_reuse(&name)?;
+                        let create_payload = super::github_source::build_create_payload(
+                            payload,
+                            &name,
+                            None,
+                            caller_context,
+                            None,
+                        );
+                        let created = perform_create(
+                            bound.sessions(),
+                            &SystemGit,
+                            operation_id,
+                            &create_payload,
+                        )?;
+                        (created, Some(name), None)
+                    }
+                    super::github_source::CreateSourceRequest::FromGitHub {
+                        explicit_name,
+                        source,
+                    } => {
+                        let outcome = super::github_source::perform_github_source_create(
+                            bound.sessions(),
+                            &SystemGit,
+                            bound.tenant.root(),
+                            super::github_source::GitHubCreateRequest {
+                                operation_id,
+                                payload,
+                                explicit_name,
+                                source: &source,
+                                caller: caller_context,
+                            },
+                            &authorize_create_or_reuse,
+                        )?;
+                        (outcome.reply, outcome.effective_name, outcome.resolved)
+                    }
+                };
+            let mut target_id = None;
+            if let Some(effective_name) = effective_name {
+                let id = record_session_lineage(
+                    agent,
+                    bound_workspace()?,
+                    &created.body,
+                    &effective_name,
+                )?;
+                target_id = Some(id);
+                created.body["created_session"] = serde_json::json!(&effective_name);
+                if let Some(resolved) = resolved_source.as_ref() {
+                    super::github_source::seed_session_memo(
+                        bound.tenant.root(),
+                        id,
+                        &resolved.initial_memo,
+                    );
+                    created.body["source"] =
+                        super::github_source::source_summary_json(&resolved.metadata);
+                }
+            }
+            if caller.is_some() {
+                super::github_source::scope_create_reply_for_caller(&mut created.body, target_id);
             }
             Ok(created)
         }

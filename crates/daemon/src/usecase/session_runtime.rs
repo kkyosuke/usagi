@@ -652,6 +652,57 @@ fn lock_runtime(
     runtime.lock().map_err(|_| SessionRuntimeError::Storage)
 }
 
+/// Ownership and naming constraints verified when replaying a prepared
+/// GitHub-seeded `SessionAction::Create` operation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PreparedCreateReplayScope<'a> {
+    /// Stable GitHub source idempotency suffix expected on the journaled create.
+    pub expected_source_key: &'a str,
+    /// Caller-supplied explicit session name, preserving original casing.
+    pub explicit_name: Option<&'a str>,
+    /// Parent session scope of an authenticated MCP caller, if any.
+    pub parent_session_id: Option<SessionId>,
+    /// Authenticated MCP caller agent identity, if any.
+    pub creator_agent_id: Option<AgentId>,
+}
+
+/// Serializes a direct create by `operation_id` and replays any already-journaled
+/// outcome matching `replay_scope` before running `prepare`.
+///
+/// This prevents a client retry while attempt 1 is still fetching a GitHub
+/// PR/Issue from running concurrent `git fetch` commands on the same ref, and
+/// avoids re-querying `gh` (or colliding if the PR title changed) when replaying
+/// an already-completed operation.
+///
+/// # Errors
+///
+/// Returns `IdempotencyConflict` if `operation_id` was already journaled under a
+/// different request, or any admission/prepare/storage error.
+pub fn perform_create_with_prepare<T, F>(
+    runtime: &Mutex<SessionRuntime>,
+    git: &dyn GitRunner,
+    operation_id: &str,
+    replay_scope: PreparedCreateReplayScope<'_>,
+    prepare: F,
+) -> Result<(SessionReply, Option<String>, Option<T>), SessionRuntimeError>
+where
+    F: FnOnce() -> Result<(Value, T), SessionRuntimeError>,
+{
+    let id = OperationId::parse(operation_id).map_err(|_| SessionRuntimeError::InvalidOperation)?;
+    let create_lock = lock_runtime(runtime)?.create_lock(id);
+    let _create = create_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((reply, session_name)) =
+        lock_runtime(runtime)?.replay_prepared_create(id, replay_scope)?
+    {
+        return Ok((reply, session_name, None));
+    }
+    let (payload, prepared) = prepare()?;
+    let reply = perform_create_locked(runtime, git, CreateOrigin::Direct, operation_id, &payload)?;
+    Ok((reply, None, Some(prepared)))
+}
+
 fn perform_create_from(
     runtime: &Mutex<SessionRuntime>,
     git: &dyn GitRunner,
@@ -666,6 +717,16 @@ fn perform_create_from(
     let _create = create_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    perform_create_locked(runtime, git, origin, operation_id, payload)
+}
+
+fn perform_create_locked(
+    runtime: &Mutex<SessionRuntime>,
+    git: &dyn GitRunner,
+    origin: CreateOrigin,
+    operation_id: &str,
+    payload: &Value,
+) -> Result<SessionReply, SessionRuntimeError> {
     let pre_orphan = pre_inspect_create_orphan(runtime, git, payload)?;
     let step = lock_runtime(runtime)?.begin_create_with_orphan(
         origin,
@@ -1829,8 +1890,9 @@ impl SessionRuntime {
         let setup_commands = WorkspaceSessionConfig::read(&self.repo_root)
             .setup_commands()
             .to_vec();
+        let github_source_key = payload.get("github_source_key").and_then(Value::as_str);
         let request_key = |continuation| {
-            create_semantic_key(
+            let key = create_semantic_key(
                 origin,
                 &name,
                 role_id.as_ref(),
@@ -1838,7 +1900,11 @@ impl SessionRuntime {
                 creator_agent_id,
                 continuation,
                 base_ref.as_deref(),
-            )
+            );
+            match github_source_key {
+                Some(source_key) => format!("{key}:github={source_key}"),
+                None => key,
+            }
         };
         let semantic_key = request_key(creator_continuation);
         if let Some(existing) = before
@@ -2480,6 +2546,51 @@ impl SessionRuntime {
             revision: operation.progress_revision,
             body: snapshot(state, self.root_worktree_id),
         })
+    }
+
+    fn replay_prepared_create(
+        &self,
+        operation_id: OperationId,
+        scope: PreparedCreateReplayScope<'_>,
+    ) -> Result<Option<(SessionReply, Option<String>)>, SessionRuntimeError> {
+        let before = self.state()?;
+        let Some(existing) = before
+            .operations
+            .iter()
+            .find(|op| op.operation_id == operation_id)
+        else {
+            return Ok(None);
+        };
+        let suffix = format!(":github={}", scope.expected_source_key);
+        if !existing.semantic_key.starts_with("create:")
+            || !existing.semantic_key.ends_with(&suffix)
+        {
+            return Err(SessionRuntimeError::IdempotencyConflict);
+        }
+        let reply = self.replay(&before, existing)?;
+        let session_name = existing
+            .semantic_key
+            .strip_prefix("create:")
+            .and_then(|rest| rest.split(':').next())
+            .and_then(|parsed_name| {
+                // Derived names are always lowercase; explicit names are authenticated
+                // verbatim in `expected_source_key` so exact case can be checked directly.
+                let candidate_name = scope.explicit_name.unwrap_or(parsed_name);
+                before
+                    .sessions
+                    .iter()
+                    .find(|session| {
+                        session.name == candidate_name
+                            && session.lifecycle
+                                == usagi_core::domain::session_lifecycle::SessionLifecycle::Available
+                            && scope.creator_agent_id.is_none_or(|agent_id| {
+                                session.parent_session_id == scope.parent_session_id
+                                    && session.creator_agent_id == Some(agent_id)
+                            })
+                    })
+                    .map(|session| session.name.clone())
+            });
+        Ok(Some((reply, session_name)))
     }
 
     fn create_lock(&mut self, id: OperationId) -> Arc<Mutex<()>> {

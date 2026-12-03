@@ -96,7 +96,7 @@ status / revision / merge-base 等の観測を 2 秒、worktree 作成等の eff
 `session create <name>` は workspace root が Git repository なら session root をその repository の
 worktree にする。create payload の `base_ref` は `refs/heads/` または `refs/remotes/` で始まる
 fully-qualified branch ref だけを受け付け、その ref が指す検証済み commit から `usagi/<name>` を作る。
-省略時は `HEAD` を使う。root が Git repository でない場合は、`.usagi/` と `.git` を除いて workspace を再帰的に
+省略時は `HEAD` を使う。create payload に optional な `pr` または `issue`（正の番号・`#番号`・`https://github.com/<owner>/<repo>/(pull|issues)/<番号>`、同時指定および `pr` と `base_ref` の併用は拒否）を渡した場合は、daemon が `GIT_*` と `GH_REPO` を confine した bounded な `gh pr view` / `gh issue view`（10 秒 timeout・256 KiB 上限）でメタデータを取得する。`pr` に URL でリポジトリが明示された場合は `origin` remote と一致しない別リポジトリの PR を `gh` 呼び出し前に拒否し、応答番号の不一致も拒否する。`name` 省略時は `pr-<番号>-<slug>` / `issue-<番号>-<slug>`（64 文字上限）を自動導出し、`pr` のときは認可検証の後に単一 Git repository workspace でのみ confined `git fetch --no-tags origin +refs/pull/<番号>/head:refs/remotes/origin/pr/<番号>`（30 秒 timeout・64 KiB 上限）で取得した ref を `base_ref` に渡す（multi-repo / 非 Git workspace は作成前に拒否する）。同一 `operation_id` の再送は create lock 配下で journal 済み結果を先頭 replay するため、再送時に `gh` / `git fetch` を二重実行しない。作成完了後、セッションにまだメモ entry が存在しない場合に限りタイトル・URL・作成者・ブランチ・本文抜粋を初期メモとして原子的に保存する。root が Git repository でない場合は、`.usagi/` と `.git` を除いて workspace を再帰的に
 mirror する。走査中に見つけた各 Git repository は session tree 内の同じ相対 path に `usagi/<name>` branch
 の worktree として作成し、plain file と directory は copy する。既存 linked worktree（`.git` が file）は
 source に含めない。remove は mirror 内の worktree を子から順に Git で除去してから copied entries を除去する。

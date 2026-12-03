@@ -6526,3 +6526,173 @@ fn create_on_existing_failed_or_inflight_session_returns_error_instead_of_ok() {
         );
     }
 }
+
+#[test]
+fn replay_prepared_create_validates_prefix_suffix_lifecycle_and_case() {
+    let (_tmp, mut runtime) = runtime(FakeSessionGit::ok());
+    for name in ["alpha", "FixPR42", "deleting", "failed"] {
+        runtime
+            .handle(SessionAction::Create, &operation(), &json!({"name": name}))
+            .unwrap();
+    }
+    let (live_op, mixed_op, deleting_op, failed_op, removed_op, non_create_op) = (
+        OperationId::new(),
+        OperationId::new(),
+        OperationId::new(),
+        OperationId::new(),
+        OperationId::new(),
+        OperationId::new(),
+    );
+    let mut state = runtime.state().unwrap();
+    let revision = state.state_revision;
+    state
+        .sessions
+        .iter_mut()
+        .find(|session| session.name == "deleting")
+        .unwrap()
+        .lifecycle = SessionLifecycle::Deleting;
+    state
+        .sessions
+        .iter_mut()
+        .find(|session| session.name == "failed")
+        .unwrap()
+        .lifecycle = SessionLifecycle::Failed;
+    for (op_id, key) in [
+        (live_op, "create:alpha:github=pr:42"),
+        (mixed_op, "create:fixpr42:github=pr:77"),
+        (deleting_op, "create:deleting:github=pr:91"),
+        (failed_op, "create:failed:github=pr:92"),
+        (removed_op, "create:gone:github=pr:99"),
+        (non_create_op, "remove:alpha:github=pr:42"),
+    ] {
+        state.operations.push(OperationJournal {
+            operation_id: op_id,
+            owner_daemon_generation: DaemonGeneration::new(),
+            status: OperationStatus::Succeeded,
+            execution_attempt: 1,
+            progress_revision: revision,
+            semantic_key: key.to_owned(),
+        });
+    }
+    runtime.store.replace_if_revision(revision, &state).unwrap();
+
+    let scope = |key: &'static str, explicit: Option<&'static str>| PreparedCreateReplayScope {
+        expected_source_key: key,
+        explicit_name: explicit,
+        parent_session_id: None,
+        creator_agent_id: None,
+    };
+
+    assert_eq!(
+        runtime
+            .replay_prepared_create(live_op, scope("pr:42", None))
+            .unwrap()
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(
+        runtime
+            .replay_prepared_create(mixed_op, scope("pr:77", Some("FixPR42")))
+            .unwrap()
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("FixPR42")
+    );
+    for (op_id, key) in [
+        (removed_op, "pr:99"),
+        (deleting_op, "pr:91"),
+        (failed_op, "pr:92"),
+    ] {
+        assert_eq!(
+            runtime
+                .replay_prepared_create(op_id, scope(key, None))
+                .unwrap()
+                .unwrap()
+                .1,
+            None
+        );
+    }
+    assert_eq!(
+        runtime
+            .replay_prepared_create(live_op, scope("pr:99", None))
+            .unwrap_err(),
+        SessionRuntimeError::IdempotencyConflict
+    );
+    assert_eq!(
+        runtime
+            .replay_prepared_create(non_create_op, scope("pr:42", None))
+            .unwrap_err(),
+        SessionRuntimeError::IdempotencyConflict
+    );
+}
+
+#[test]
+fn replay_prepared_create_enforces_mcp_caller_ownership() {
+    let (_tmp, mut runtime) = runtime(FakeSessionGit::ok());
+    let agent_a = AgentId::new();
+    let agent_b = AgentId::new();
+    let parent_a = SessionId::new();
+    let parent_b = SessionId::new();
+    runtime
+        .handle(
+            SessionAction::Create,
+            &operation(),
+            &json!({
+                "name": "owned",
+                "parent_session_id": parent_a,
+                "creator_agent_id": agent_a,
+            }),
+        )
+        .unwrap();
+    let owned_op = OperationId::new();
+    let mut state = runtime.state().unwrap();
+    let revision = state.state_revision;
+    state.operations.push(OperationJournal {
+        operation_id: owned_op,
+        owner_daemon_generation: DaemonGeneration::new(),
+        status: OperationStatus::Succeeded,
+        execution_attempt: 1,
+        progress_revision: revision,
+        semantic_key: "create:owned:github=pr:88".to_owned(),
+    });
+    runtime.store.replace_if_revision(revision, &state).unwrap();
+
+    assert_eq!(
+        runtime
+            .replay_prepared_create(
+                owned_op,
+                PreparedCreateReplayScope {
+                    expected_source_key: "pr:88",
+                    explicit_name: None,
+                    parent_session_id: Some(parent_a),
+                    creator_agent_id: Some(agent_a),
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("owned")
+    );
+    for (parent, agent) in [(Some(parent_a), agent_b), (Some(parent_b), agent_a)] {
+        assert_eq!(
+            runtime
+                .replay_prepared_create(
+                    owned_op,
+                    PreparedCreateReplayScope {
+                        expected_source_key: "pr:88",
+                        explicit_name: None,
+                        parent_session_id: parent,
+                        creator_agent_id: Some(agent),
+                    },
+                )
+                .unwrap()
+                .unwrap()
+                .1,
+            None
+        );
+    }
+}

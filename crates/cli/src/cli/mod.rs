@@ -413,13 +413,20 @@ pub enum SessionCommand {
     /// Inspect Agent creation and launch origins in the current workspace.
     Agents,
     Create {
-        name: String,
+        /// Session name. Optional when `--pr` or `--issue` is provided.
+        name: Option<String>,
         /// Stable session role selected from the effective role catalog.
         #[arg(long)]
         role: Option<String>,
         /// Fully-qualified local or remote-tracking ref used as the base.
-        #[arg(long = "base")]
+        #[arg(long = "base", conflicts_with = "pr")]
         base_ref: Option<String>,
+        /// GitHub Pull Request number or URL used to seed the session branch and memo.
+        #[arg(long, conflicts_with = "issue")]
+        pr: Option<String>,
+        /// GitHub Issue number or URL used to seed the session name and memo.
+        #[arg(long, conflicts_with = "pr")]
+        issue: Option<String>,
     },
     Remove {
         name: String,
@@ -595,6 +602,41 @@ struct Session {
     command: SessionCommand,
 }
 
+fn build_session_create_payload(
+    name: Option<&str>,
+    role: Option<&str>,
+    base_ref: Option<&str>,
+    pr: Option<&str>,
+    issue: Option<&str>,
+) -> io::Result<serde_json::Value> {
+    use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
+
+    if name.is_none() && pr.is_none() && issue.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "session name is required unless --pr or --issue is specified",
+        ));
+    }
+    let mut payload = serde_json::json!({"role": role});
+    if let Some(name) = name {
+        payload["name"] = serde_json::json!(name);
+    }
+    if let Some(base_ref) = base_ref {
+        payload["base_ref"] = serde_json::json!(base_ref);
+    }
+    if let Some(pr) = pr {
+        let parsed = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, pr)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        payload["pr"] = serde_json::json!(parsed.wire_value());
+    }
+    if let Some(issue) = issue {
+        let parsed = GitHubSourceRef::parse(GitHubSourceKind::Issue, issue)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        payload["issue"] = serde_json::json!(parsed.wire_value());
+    }
+    Ok(payload)
+}
+
 impl Run for Session {
     fn run(&self, _out: &mut dyn Write) -> io::Result<RunOutcome> {
         let (action, payload) = match &self.command {
@@ -603,13 +645,18 @@ impl Run for Session {
                 name,
                 role,
                 base_ref,
-            } => {
-                let mut payload = serde_json::json!({"name": name, "role": role});
-                if let Some(base_ref) = base_ref {
-                    payload["base_ref"] = serde_json::json!(base_ref);
-                }
-                (SessionAction::Create, payload)
-            }
+                pr,
+                issue,
+            } => (
+                SessionAction::Create,
+                build_session_create_payload(
+                    name.as_deref(),
+                    role.as_deref(),
+                    base_ref.as_deref(),
+                    pr.as_deref(),
+                    issue.as_deref(),
+                )?,
+            ),
             SessionCommand::Remove {
                 name,
                 force,
@@ -1172,9 +1219,11 @@ mod tests {
         }
         assert!(matches!(
             SessionCommand::Create {
-                name: "a".into(),
+                name: Some("a".into()),
                 role: None,
                 base_ref: None,
+                pr: None,
+                issue: None,
             },
             SessionCommand::Create { .. }
         ));
@@ -1297,6 +1346,96 @@ mod tests {
                 "base_ref":"refs/remotes/origin/main"
             })
         ));
+    }
+
+    #[test]
+    fn session_create_pr_and_issue_flags_validate_and_forward() {
+        let parsed_pr = Cli::try_parse_from(["usagi", "session", "create", "--pr", "#42"])
+            .unwrap()
+            .command
+            .unwrap();
+        let (outcome, _) = super::execute(parsed_pr);
+        assert!(matches!(
+            outcome,
+            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                action: usagi_core::infrastructure::ipc::SessionAction::Create,
+                payload,
+                ..
+            }) if payload == serde_json::json!({"role": null, "pr": "42"})
+        ));
+
+        let parsed_issue = Cli::try_parse_from([
+            "usagi",
+            "session",
+            "create",
+            "custom-bug",
+            "--issue",
+            "https://github.com/kkyosuke/usagi/issues/77",
+        ])
+        .unwrap()
+        .command
+        .unwrap();
+        let (outcome, _) = super::execute(parsed_issue);
+        assert!(matches!(
+            outcome,
+            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                action: usagi_core::infrastructure::ipc::SessionAction::Create,
+                payload,
+                ..
+            }) if payload == serde_json::json!({
+                "name": "custom-bug",
+                "role": null,
+                "issue": "https://github.com/kkyosuke/usagi/issues/77"
+            })
+        ));
+
+        // Conflicting flag combinations are rejected by clap.
+        assert!(
+            Cli::try_parse_from(["usagi", "session", "create", "--pr", "1", "--issue", "2"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "usagi",
+                "session",
+                "create",
+                "--pr",
+                "1",
+                "--base",
+                "refs/heads/main"
+            ])
+            .is_err()
+        );
+
+        // Missing name + source, or malformed pr/issue reference fails with InvalidInput.
+        for command in [
+            SessionCommand::Create {
+                name: None,
+                role: None,
+                base_ref: None,
+                pr: None,
+                issue: None,
+            },
+            SessionCommand::Create {
+                name: None,
+                role: None,
+                base_ref: None,
+                pr: Some("not-a-pr".into()),
+                issue: None,
+            },
+            SessionCommand::Create {
+                name: None,
+                role: None,
+                base_ref: None,
+                pr: None,
+                issue: Some("https://github.com/o/r/pull/1".into()),
+            },
+        ] {
+            assert_eq!(
+                Session { command }.run(&mut Vec::new()).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]

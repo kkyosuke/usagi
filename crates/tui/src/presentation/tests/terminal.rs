@@ -804,6 +804,7 @@ fn controller_host_executor_routes_busy_launch_terminal_and_tab_actions() {
                 profile: None,
                 model: None,
                 role_id: None,
+                github_source: None,
             },
         },
         Effect::RefreshSessions { workspace },
