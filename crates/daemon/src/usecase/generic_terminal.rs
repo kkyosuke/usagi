@@ -834,7 +834,7 @@ impl GenericTerminalCoordinator {
         spawner: &mut dyn GenericPtySpawner,
     ) -> Result<usize, GenericTerminalError> {
         self.close_matching(
-            |record| record.terminal.workspace_id == workspace,
+            &|record| record.terminal.workspace_id == workspace,
             store,
             spawner,
         )
@@ -855,7 +855,7 @@ impl GenericTerminalCoordinator {
         spawner: &mut dyn GenericPtySpawner,
     ) -> Result<usize, GenericTerminalError> {
         self.close_matching(
-            |record| record.terminal.session_id == Some(session),
+            &|record| record.terminal.session_id == Some(session),
             store,
             spawner,
         )
@@ -863,7 +863,7 @@ impl GenericTerminalCoordinator {
 
     fn close_matching(
         &mut self,
-        selected: impl Fn(&DurableTerminalRecord) -> bool,
+        selected: &dyn Fn(&DurableTerminalRecord) -> bool,
         store: &mut dyn TerminalStore,
         spawner: &mut dyn GenericPtySpawner,
     ) -> Result<usize, GenericTerminalError> {
@@ -1023,7 +1023,7 @@ impl GenericTerminalCoordinator {
             // a terminal record, which the following passes save and forget,
             // or none: that shell is closed and must not be reported as a
             // terminal that is still running.
-            let _ = self.close_matching(|record| record.terminal == terminal, store, spawner);
+            let _ = self.close_matching(&|record| record.terminal == terminal, store, spawner);
             let state = self
                 .records
                 .get(&terminal.terminal_id.as_str())
@@ -1062,7 +1062,7 @@ impl GenericTerminalCoordinator {
                 continue;
             }
             let _ = self.close_matching(
-                |record| {
+                &|record| {
                     record.terminal.terminal_id.as_str() == key
                         && record.state == TerminalRuntimeState::Reclaimed
                 },
