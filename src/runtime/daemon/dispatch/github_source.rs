@@ -312,14 +312,20 @@ fn perform_github_source_create_with(
         caller,
     } = request;
     let source_key = github_source_replay_key(payload, explicit_name.as_deref(), source, caller);
+    let replay_scope = usagi_daemon::usecase::session_runtime::PreparedCreateReplayScope {
+        expected_source_key: &source_key,
+        explicit_name: explicit_name.as_deref(),
+        parent_session_id: caller.parent_session_id,
+        creator_agent_id: caller.creator_agent_id,
+    };
     let (reply, replayed_name, prepared) =
-        perform_create_with_prepare(runtime, git, operation_id, &source_key, || {
+        perform_create_with_prepare(runtime, git, operation_id, replay_scope, || {
             if let Some(name) = explicit_name.as_deref() {
                 authorize(name)?;
             }
             let looked_up = lookup(workspace_root, source)?;
-            let effective_name = if let Some(name) = explicit_name {
-                name
+            let effective_name = if let Some(name) = explicit_name.as_deref() {
+                name.to_owned()
             } else {
                 authorize(&looked_up.default_name)?;
                 looked_up.default_name.clone()
