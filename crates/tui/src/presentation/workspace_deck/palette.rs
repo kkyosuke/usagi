@@ -108,9 +108,7 @@ pub(super) fn rows(slots: &[WorkspaceSlot], query: &str) -> Vec<Row> {
                 &session.label,
                 "Open session",
             ));
-            for command in closeup::commands().filter(|command| command.name != "diff") {
-                // Diff currently has no executable command; use the same command
-                // registry for every operation that the Closeup can execute.
+            for command in closeup::commands() {
                 rows.push(row(
                     slot,
                     Action::Command {

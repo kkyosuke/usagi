@@ -38,6 +38,7 @@ use crate::presentation::views::cleanup_modal::{self, CleanupEntry, CleanupModal
 use crate::presentation::views::closeup_modal::{self, CloseupModal};
 use crate::presentation::views::daemon_modal;
 use crate::presentation::views::decision_modal;
+use crate::presentation::views::diff_modal;
 use crate::presentation::views::director_drawer::{self, DIRECTOR_ICON, DirectorDrawerProjection};
 use crate::presentation::views::overview_modal::{self, OverviewModal};
 use crate::presentation::views::pr_modal::{self, PrModal};
@@ -53,8 +54,9 @@ use crate::presentation::views::text_overlay::{self, OverlayDocument, TextOverla
 use crate::presentation::widgets;
 pub use crate::presentation::widgets::live_terminal::TerminalViewProjection;
 use crate::usecase::application::controller::{
-    AppState, CreateSessionForm, Feedback, GardenClick, HomeMode, Notice, Overlay, PrOverlay,
-    PreviewOverlay, RestoreItemStatus, Selection, SessionRoleProjection, Target, TargetPhase,
+    AppState, CreateSessionForm, DiffOverlay, Feedback, GardenClick, HomeMode, Notice, Overlay,
+    PrOverlay, PreviewOverlay, RestoreItemStatus, Selection, SessionRoleProjection, Target,
+    TargetPhase,
 };
 use crate::usecase::application::interrupted_tab::InterruptedScreenHistory;
 use crate::usecase::application::metrics::{ArtifactCount, GitDiff};
@@ -410,6 +412,8 @@ pub struct HomeProjection {
     pr_overlay: Option<PrOverlay>,
     /// Open file preview overlay projection, drawn above the frame.
     preview_overlay: Option<PreviewOverlay>,
+    /// Open Git diff viewer overlay projection, drawn above the frame.
+    diff_overlay: Option<DiffOverlay>,
     /// Merge-confirmed cleanup queue projected with current session labels.
     cleanup_queue: Option<CleanupModal>,
     /// Explicit removal checklist projected with current session labels.
@@ -876,6 +880,10 @@ impl HomeProjection {
             preview_overlay: state
                 .preview_overlay()
                 .filter(|_| state.overlay() == Some(Overlay::Preview))
+                .cloned(),
+            diff_overlay: state
+                .diff_overlay()
+                .filter(|_| state.overlay() == Some(Overlay::Diff))
                 .cloned(),
             cleanup_queue,
             remove_queue,
@@ -1428,6 +1436,7 @@ impl HomeProjection {
             && self.overview_modal.is_none()
             && self.pr_overlay.is_none()
             && self.preview_overlay.is_none()
+            && self.diff_overlay.is_none()
             && self.decision_overlay.is_none()
             && self.remove_queue.is_none()
     }
@@ -2730,6 +2739,8 @@ fn render_home_modals(
         render_pr_overlay(height, width, &frame, overlay)
     } else if let Some(overlay) = &home.preview_overlay {
         render_preview_overlay(height, width, &frame, overlay)
+    } else if let Some(overlay) = &home.diff_overlay {
+        diff_modal::render_over(height, width, &frame, overlay)
     } else if let Some(overlay) = &home.decision_overlay {
         decision_modal::render_over(
             height,
@@ -7656,6 +7667,15 @@ mod tests {
         assert!(ready.contains("Heading"));
         assert!(ready.contains("content line"));
 
+        let mut diff_state = AppState::home(WorkspaceId::new(), vec![session]);
+        let _ = update(&mut diff_state, AppEvent::Key(AppKey::OpenDiff));
+        let diff_frame = joined_home(&HomeProjection::from_state(
+            &diff_state,
+            "work",
+            &[projected_session(session, "session", "/work/session")],
+        ));
+        assert!(diff_frame.contains("Git diff"));
+
         let request_id = state.preview_overlay().unwrap().request_id();
         let _ = update(
             &mut state,
@@ -8882,6 +8902,14 @@ mod tests {
             .with_pane(&pane)
             .with_terminal_view(live_view());
         assert!(!drawer.right_pane_focused());
+
+        // The Git diff modal also owns input and unfocuses the live Closeup pane behind it.
+        let _ = update(&mut state, AppEvent::Key(AppKey::ToggleDirectorDrawer));
+        let _ = update(&mut state, AppEvent::Key(AppKey::OpenDiff));
+        let diff_open = HomeProjection::from_state(&state, "work", &sessions)
+            .with_pane(&pane)
+            .with_terminal_view(live_view());
+        assert!(!diff_open.right_pane_focused());
     }
 
     #[test]

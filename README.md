@@ -138,7 +138,7 @@ TUI が開いたら、次の順に進めます。
 
 1. `+ new session` から作業名と base branch を選ぶ。
 2. 作成した session で `agent` または `terminal` を実行する。
-3. [File Preview](document/03-tui.md#file-preview)、Diff と PR の状態を確認しながら作業する。
+3. [File Preview](document/03-tui.md#file-preview)、[Git diff](document/03-tui.md#git-diff) と PR の状態を確認しながら作業する。
 
 Agent・terminal の出力では、表のセル内で折り返した URL も[クリックしてブラウザで開けます](document/03-tui.md#live-terminal-の出力表示と入力)。
 

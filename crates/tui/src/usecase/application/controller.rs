@@ -7,12 +7,17 @@
 
 mod decision;
 use decision::update_decision_editor;
+mod diff;
 mod new;
 mod notes;
 mod preview;
 mod pull_requests;
 mod rename;
 mod restore_plan;
+pub use diff::{
+    DiffDocument, DiffFile, DiffFileStatus, DiffLine, DiffLineKind, DiffMode, DiffOverlay,
+    DiffPaneFocus,
+};
 pub use rename::RenameSessionForm;
 pub use restore_plan::{RestoreItemStatus, RestorePlanEntry, RestorePlanOverlayState};
 
@@ -109,6 +114,8 @@ pub enum Overlay {
     Prs,
     /// Selected session's repository file finder and read-only text preview.
     Preview,
+    /// Read-only Git unified diff viewer for the active session or workspace root.
+    Diff,
     /// session 作成が accept 後に失敗したことを伝える dialog。表示は safe message だけ。
     CreateSessionError,
     /// terminal の起動要求が失敗したことを伝える dialog。表示は safe message だけ。
@@ -1211,6 +1218,7 @@ pub struct AppState {
     remove_queue: Option<RemoveQueueState>,
     restore_plan: Option<RestorePlanOverlayState>,
     preview_overlay: Option<PreviewOverlay>,
+    diff_overlay: Option<DiffOverlay>,
     /// Recently opened preview files per target, newest first. The finder shows
     /// them before anything is typed, so they outlive one overlay.
     preview_recent: Vec<(Target, Vec<String>)>,
@@ -1414,6 +1422,7 @@ impl AppState {
             remove_queue: None,
             restore_plan: None,
             preview_overlay: None,
+            diff_overlay: None,
             preview_recent: Vec::new(),
             create_session: None,
             rename_session: None,
@@ -1660,6 +1669,11 @@ impl AppState {
     #[must_use]
     pub fn preview_overlay(&self) -> Option<&PreviewOverlay> {
         self.preview_overlay.as_ref()
+    }
+
+    #[must_use]
+    pub fn diff_overlay(&self) -> Option<&DiffOverlay> {
+        self.diff_overlay.as_ref()
     }
     /// navigation cursor。
     #[must_use]
@@ -2111,6 +2125,8 @@ pub enum AppKey {
     OpenPullRequest(PrIdentity),
     /// Open the selected session's file preview overlay.
     OpenPreview,
+    /// Open the selected session's or workspace root's Git diff viewer (`Ctrl-O u`).
+    OpenDiff,
     /// Open the selected session's artifacts, or the workspace-wide inventory.
     OpenArtifacts,
     /// Open the daemon's durable pending decision list.
@@ -2559,6 +2575,18 @@ pub enum BackendEvent {
         filter: PreviewFileFilter,
         error: SafeError,
     },
+    /// Bounded Git diff document returned by the overlay data owner.
+    DiffLoaded {
+        target: Target,
+        request_id: RequestId,
+        document: DiffDocument,
+    },
+    /// A safe Git diff load failure for one target and request.
+    DiffError {
+        target: Target,
+        request_id: RequestId,
+        error: SafeError,
+    },
     /// Native viewer result, fenced independently from finder/document reads.
     ArtifactOpenFinished {
         target: Target,
@@ -2785,6 +2813,14 @@ pub enum Effect {
     },
     /// Discard pending and in-flight preview work after leaving the overlay.
     CancelPreview,
+    /// Load a bounded Git diff document for `target` in `mode`.
+    LoadDiff {
+        target: Target,
+        request_id: RequestId,
+        mode: DiffMode,
+    },
+    /// Discard pending and in-flight diff work after leaving the overlay.
+    CancelDiff,
     /// Open a selected generated artifact using the platform viewer.
     OpenArtifact {
         target: Target,
@@ -2846,13 +2882,18 @@ fn reconcile_modal_surfaces(state: &mut AppState) -> Vec<Effect> {
     }) {
         state.pr_focus = None;
     }
-    // Dropping the preview also ends the scan behind it, like every other way
-    // the overlay closes. `take` keeps this to the drop that happens here: the
-    // Escape paths have already cleared the overlay and cancelled their own.
+    // Dropping the preview or diff overlay also ends the scan behind it, like
+    // every other way the overlay closes. `take` keeps this to the drop that
+    // happens here: the Escape paths have already cleared the overlay and
+    // cancelled their own.
+    let mut effects = Vec::new();
     if state.overlay != Some(Overlay::Preview) && state.preview_overlay.take().is_some() {
-        return vec![Effect::CancelPreview];
+        effects.push(Effect::CancelPreview);
     }
-    Vec::new()
+    if state.overlay != Some(Overlay::Diff) && state.diff_overlay.take().is_some() {
+        effects.push(Effect::CancelDiff);
+    }
+    effects
 }
 
 #[must_use]
@@ -3196,6 +3237,8 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
         | BackendEvent::PullRequestsError { .. }
         | BackendEvent::PreviewLoaded { .. }
         | BackendEvent::PreviewError { .. }
+        | BackendEvent::DiffLoaded { .. }
+        | BackendEvent::DiffError { .. }
         | BackendEvent::ArtifactOpenFinished { .. }) => {
             let _ = update_editor_backend(state, &event);
             // 候補が届いた直後の選択にも側 pane を追随させる。
@@ -3678,6 +3721,20 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
                 overlay.loading = false;
                 overlay.error = Some(error.clone());
             }
+        }
+        BackendEvent::DiffLoaded {
+            target,
+            request_id,
+            document,
+        } => {
+            diff::apply_diff_loaded(state, *target, *request_id, document.clone());
+        }
+        BackendEvent::DiffError {
+            target,
+            request_id,
+            error,
+        } => {
+            diff::apply_diff_error(state, *target, *request_id, error.clone());
         }
         _ => return false,
     }
@@ -4359,6 +4416,7 @@ fn update_overlay(state: &mut AppState, overlay: Overlay, key: AppKey) -> Vec<Ef
         // other key is inert while the create-failure dialog owns input.
         Overlay::Prs => pull_requests::update_key(state, &key),
         Overlay::Preview => preview::update_preview_overlay(state, &key),
+        Overlay::Diff => diff::update_diff_overlay(state, &key),
         Overlay::Overview if matches!(key, AppKey::Escape) => {
             state.overlay = None;
             Vec::new()
@@ -4830,6 +4888,7 @@ fn update_management_key(state: &mut AppState, key: AppKey) -> Vec<Effect> {
         AppKey::OpenPrs => pull_requests::open(state),
         AppKey::OpenPullRequest(identity) => pull_requests::open_identity(state, &identity),
         AppKey::OpenPreview => open_preview(state),
+        AppKey::OpenDiff => open_diff(state),
         AppKey::OpenArtifacts => {
             let target = state
                 .file_preview_target()
@@ -4975,6 +5034,7 @@ fn update_root_terminal_drawer_key(state: &mut AppState, key: &AppKey) -> Vec<Ef
         | AppKey::OpenPrs
         | AppKey::OpenPullRequest(_)
         | AppKey::OpenPreview
+        | AppKey::OpenDiff
         | AppKey::OpenArtifacts
         | AppKey::OpenDecisions
         | AppKey::OpenDecision(_)
@@ -5272,6 +5332,38 @@ fn open_preview(state: &mut AppState) -> Vec<Effect> {
     }]
 }
 
+fn open_diff(state: &mut AppState) -> Vec<Effect> {
+    let target = state
+        .file_preview_target()
+        .unwrap_or(Target::Root(state.workspace));
+    open_diff_for_target(state, target, DiffMode::WorkingTree)
+}
+
+fn open_diff_for_target(state: &mut AppState, target: Target, mode: DiffMode) -> Vec<Effect> {
+    let overlay = DiffOverlay::loading(target, mode);
+    let request_id = overlay.request_id();
+    state.closeup_action_forced = false;
+    state.overlay = Some(Overlay::Diff);
+    state.diff_overlay = Some(overlay);
+    state.pr_overlay = None;
+    state.notice = None;
+    vec![Effect::LoadDiff {
+        target,
+        request_id,
+        mode,
+    }]
+}
+
+fn submit_diff_command(state: &mut AppState, target: Target, arguments: &str) -> Vec<Effect> {
+    match DiffMode::parse_arguments(arguments) {
+        Ok(mode) => open_diff_for_target(state, target, mode),
+        Err(message) => {
+            state.notice = Some(Notice::new(message));
+            Vec::new()
+        }
+    }
+}
+
 fn submit_overview(state: &mut AppState, input: &str) -> Vec<Effect> {
     if state.overlay != Some(Overlay::Overview) {
         return Vec::new();
@@ -5290,6 +5382,9 @@ fn submit_overview(state: &mut AppState, input: &str) -> Vec<Effect> {
                 state.notice = Some(Notice::new("daemon takes no arguments (usage: daemon)"));
             }
             Vec::new()
+        }
+        Ok(overview::Command::Diff { arguments }) => {
+            submit_diff_command(state, Target::Root(state.workspace), &arguments)
         }
         Ok(overview::Command::Clean { arguments }) => {
             if overview::parse_clean(&arguments).is_err() {
@@ -5598,9 +5693,8 @@ fn submit_closeup(state: &mut AppState, input: &str) -> Vec<Effect> {
         closeup::Command::Artifacts { arguments } => {
             return open_artifacts(state, active_target, &arguments);
         }
-        closeup::Command::Diff { .. } => {
-            state.notice = Some(Notice::new(format!("{command_name} is not available")));
-            None
+        closeup::Command::Diff { arguments } => {
+            return submit_diff_command(state, active_target, &arguments);
         }
         // `env` owns the workspace-scoped editor rather than a per-session effect,
         // so it opens the editor and returns before the shared dismiss/notice tail.

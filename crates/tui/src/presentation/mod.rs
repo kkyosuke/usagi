@@ -2397,6 +2397,7 @@ fn resolve_workspace_help_context(state: WorkspaceHelpState) -> KeyHelpContext {
             Overlay::Prs => KeyHelpContext::PullRequests,
             Overlay::Preview if state.artifacts_open => KeyHelpContext::Artifacts,
             Overlay::Preview => KeyHelpContext::Preview,
+            Overlay::Diff => KeyHelpContext::Diff,
             Overlay::CreateSessionError => KeyHelpContext::CreateSessionError,
             Overlay::TerminalLaunchError => KeyHelpContext::TerminalLaunchError,
             Overlay::AgentLaunchError => KeyHelpContext::AgentLaunchError,

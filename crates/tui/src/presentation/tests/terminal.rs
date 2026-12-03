@@ -691,6 +691,10 @@ fn app_event_from_key_maps_resolved_live_actions_to_reducer_keys() {
         Some(AppEvent::Key(AppKey::OpenPreview))
     );
     assert_eq!(
+        app_event_from_key(Key::Live(LiveTerminalAction::OpenDiff)),
+        Some(AppEvent::Key(AppKey::OpenDiff))
+    );
+    assert_eq!(
         app_event_from_key(Key::Live(LiveTerminalAction::OpenDecisions)),
         Some(AppEvent::Key(AppKey::OpenDecisions))
     );

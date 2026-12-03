@@ -123,6 +123,8 @@ use usagi_tui::usecase::terminal_input::{LiveInputClassifier, RuntimeEvent};
 use crate::runtime::agent_tab_intent::FileAgentTabIntentStore;
 use crate::runtime::clipboard::PlatformClipboard;
 use crate::runtime::daemon::LaneClient;
+use crate::runtime::diff_pump::{DiffCompletion, DiffPump};
+use crate::runtime::diff_viewer::{DiffViewerError, load_diff};
 use crate::runtime::file_preview::{FilePreviewError, load_preview};
 use crate::runtime::inventory_pump::TerminalInventoryPump;
 use crate::runtime::platform_child_reaper::PlatformChildReaper;
@@ -684,6 +686,7 @@ struct ProductionOverlayPort {
     pr_sessions: Arc<Mutex<Vec<SessionId>>>,
     pr_pump: RefreshPump<PrObservations>,
     preview_pump: PreviewPump,
+    diff_pump: DiffPump,
     artifact_opener: crate::runtime::artifact_opener::ArtifactOpener,
     browser: PlatformBrowserOpener,
     clipboard: PlatformClipboard,
@@ -745,6 +748,30 @@ impl ProductionOverlayPort {
         };
         completions.emit(AppEvent::Backend(event));
     }
+
+    fn publish_diff(completion: DiffCompletion, completions: &Completions) {
+        let DiffCompletion {
+            target,
+            request_id,
+            result,
+        } = completion;
+        let event = match result {
+            Ok(document) => BackendEvent::DiffLoaded {
+                target,
+                request_id,
+                document,
+            },
+            Err(error) => BackendEvent::DiffError {
+                target,
+                request_id,
+                error: SafeError {
+                    message: SafeMessage::new(error.message()),
+                    error_id: error.error_id().to_owned(),
+                },
+            },
+        };
+        completions.emit(AppEvent::Backend(event));
+    }
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=production_backend_factory_effect_matrix
@@ -755,6 +782,9 @@ impl BackendOverlayPort for ProductionOverlayPort {
         }
         if let Some(completion) = self.preview_pump.take() {
             Self::publish_preview(completion, completions);
+        }
+        if let Some(completion) = self.diff_pump.take() {
+            Self::publish_diff(completion, completions);
         }
     }
 
@@ -843,6 +873,31 @@ impl BackendOverlayPort for ProductionOverlayPort {
 
     fn cancel_preview(&mut self) {
         self.preview_pump.cancel();
+    }
+
+    fn load_diff(
+        &mut self,
+        target: Target,
+        request_id: RequestId,
+        mode: usagi_tui::usecase::application::controller::DiffMode,
+        completions: Completions,
+    ) {
+        let Ok(root) = self.target_root(target) else {
+            Self::publish_diff(
+                DiffCompletion {
+                    target,
+                    request_id,
+                    result: Err(DiffViewerError::ScopeUnavailable),
+                },
+                &completions,
+            );
+            return;
+        };
+        self.diff_pump.request(target, request_id, mode, root);
+    }
+
+    fn cancel_diff(&mut self) {
+        self.diff_pump.cancel();
     }
 
     fn open_pull_request(&mut self, url: String, completions: Completions) {
@@ -1377,6 +1432,53 @@ impl ProductionBackendFactory {
             _ => super::knowledge_search::KnowledgeSearch::new(root),
         }
     }
+
+    fn build_overlay_port(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        sessions: preview_access::PreviewRoots,
+    ) -> ProductionOverlayPort {
+        let pr_sessions = Arc::new(Mutex::new(snapshot.session_ids.clone()));
+        let pr_pump = spawn_pr_pump(snapshot.workspace.path.clone(), Arc::clone(&pr_sessions));
+        ProductionOverlayPort {
+            root: snapshot.workspace.path.clone(),
+            sessions: Arc::clone(&sessions),
+            pr_sessions,
+            pr_pump,
+            preview_pump: PreviewPump::spawn(
+                load_preview,
+                Box::new(preview_access::PreviewAccess::new(
+                    snapshot.workspace_id,
+                    snapshot.workspace.path.clone(),
+                    Arc::clone(&sessions),
+                )),
+            ),
+            diff_pump: DiffPump::spawn(
+                Box::new(load_diff),
+                Box::new(preview_access::PreviewAccess::new(
+                    snapshot.workspace_id,
+                    snapshot.workspace.path.clone(),
+                    Arc::clone(&sessions),
+                )),
+            ),
+            artifact_opener: crate::runtime::artifact_opener::ArtifactOpener::spawn(
+                Box::new(
+                    crate::runtime::artifact_viewer::PlatformArtifactViewer::new(
+                        self.helper_reaper.clone(),
+                    ),
+                ),
+                Box::new(preview_access::PreviewAccess::new(
+                    snapshot.workspace_id,
+                    snapshot.workspace.path.clone(),
+                    sessions,
+                )),
+            ),
+            browser: PlatformBrowserOpener {
+                reaper: self.helper_reaper.clone(),
+            },
+            clipboard: PlatformClipboard,
+        }
+    }
 }
 
 fn reduced_motion_from_environment(value: Option<&std::ffi::OsStr>) -> bool {
@@ -1434,8 +1536,6 @@ impl ControllerBackendFactory for ProductionBackendFactory {
             SettingsEnvironmentStore::new(data_dir.clone(), &snapshot.workspace.path),
             data_dir.clone(),
         );
-        let pr_sessions = Arc::new(Mutex::new(snapshot.session_ids.clone()));
-        let pr_pump = spawn_pr_pump(snapshot.workspace.path.clone(), Arc::clone(&pr_sessions));
         let mut backend = DaemonBackend::new(
             Box::new(host.clone()),
             Box::new(host),
@@ -1456,36 +1556,7 @@ impl ControllerBackendFactory for ProductionBackendFactory {
             pump: spawn_decision_pump(snapshot.workspace.path.clone()),
             reported_failure: false,
         }))
-        .with_overlay(Box::new(ProductionOverlayPort {
-            root: snapshot.workspace.path.clone(),
-            sessions: Arc::clone(&sessions),
-            pr_sessions,
-            pr_pump,
-            preview_pump: PreviewPump::spawn(
-                load_preview,
-                Box::new(preview_access::PreviewAccess::new(
-                    snapshot.workspace_id,
-                    snapshot.workspace.path.clone(),
-                    Arc::clone(&sessions),
-                )),
-            ),
-            artifact_opener: crate::runtime::artifact_opener::ArtifactOpener::spawn(
-                Box::new(
-                    crate::runtime::artifact_viewer::PlatformArtifactViewer::new(
-                        self.helper_reaper.clone(),
-                    ),
-                ),
-                Box::new(preview_access::PreviewAccess::new(
-                    snapshot.workspace_id,
-                    snapshot.workspace.path.clone(),
-                    sessions,
-                )),
-            ),
-            browser: PlatformBrowserOpener {
-                reaper: self.helper_reaper.clone(),
-            },
-            clipboard: PlatformClipboard,
-        }));
+        .with_overlay(Box::new(self.build_overlay_port(snapshot, sessions)));
         backend
             .dispatch(usagi_tui::usecase::application::controller::Effect::LoadSessionPreferences);
         let (restore_connection, restore_publisher) =

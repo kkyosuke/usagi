@@ -90,7 +90,7 @@ impl WorkspaceRuntime {
             Action::Command {
                 session: Some(_),
                 name,
-            } => closeup::commands().any(|command| command.name == *name && command.name != "diff"),
+            } => closeup::commands().any(|command| command.name == *name),
             Action::Command {
                 session: None,
                 name,

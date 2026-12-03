@@ -3589,3 +3589,74 @@ fn real_pty_director_drawer_holds_scrolled_rows_while_the_root_agent_writes() {
     drop(master);
     reader.join().unwrap();
 }
+
+#[test]
+fn real_pty_git_diff_modal_opens_switches_mode_and_closes() {
+    let _serial = serial();
+    let home = short_home();
+    let roots = tempfile::tempdir().unwrap();
+    let workspace = roots.path().join("diff-modal-workspace");
+    fs::create_dir(&workspace).unwrap();
+
+    git(&workspace, &["init", "-b", "main"]);
+    git(&workspace, &["config", "user.name", "Test"]);
+    git(&workspace, &["config", "user.email", "test@example.com"]);
+    fs::write(workspace.join("tracked.txt"), "base-line\n").unwrap();
+    git(&workspace, &["add", "tracked.txt"]);
+    git(&workspace, &["commit", "-m", "initial"]);
+
+    git(&workspace, &["checkout", "-b", "feature"]);
+    fs::write(workspace.join("tracked.txt"), "base-line\nbranch-line\n").unwrap();
+    git(&workspace, &["commit", "-am", "feature commit"]);
+
+    fs::write(
+        workspace.join("tracked.txt"),
+        "base-line\nbranch-line\nworking-line\n",
+    )
+    .unwrap();
+    fs::write(workspace.join("fresh.txt"), "untracked-line\n").unwrap();
+
+    let registered = home
+        .command_at(
+            Channel::Local,
+            &workspace,
+            &["open".as_ref(), workspace.as_os_str()],
+        )
+        .output()
+        .expect("workspace registers before the TUI opens it");
+    assert!(registered.status.success());
+
+    let (mut master, slave) = open_pty().unwrap();
+    let reader_master = master.try_clone().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let reader_capture = Arc::clone(&captured);
+    let reader = thread::spawn(move || read_pty_shared(reader_master, &reader_capture));
+
+    let baseline = capture_len(&captured);
+    let mut child = spawn_hop(&home, &workspace, &slave).expect("TUI starts on the PTY");
+    open_registered_workspace(&mut master, &captured, baseline);
+
+    // Open Git diff modal via Ctrl-O u and verify Working tree file list + untracked file.
+    send(&mut master, b"\x0fu");
+    wait_for_screen_since(&captured, baseline, "Git diff");
+    wait_for_screen_since(&captured, baseline, "tracked.txt");
+    wait_for_screen_since(&captured, baseline, "fresh.txt");
+
+    // Focus the patch pane via Tab and inspect the working-tree hunk.
+    send(&mut master, b"\t");
+    wait_for_screen_since(&captured, baseline, "+working-line");
+
+    // Toggle to vs base and verify merge-base diff against refs/heads/main.
+    send(&mut master, b"b");
+    wait_for_screen_since(&captured, baseline, "[vs refs/heads/main]");
+    wait_for_screen_since(&captured, baseline, "+branch-line");
+
+    // Close modal cleanly and quit.
+    send(&mut master, b"q");
+    wait_for_screen_absent_since(&captured, baseline, "Tab focus");
+    assert!(quit_from_switch(&mut master, &mut child, &captured, baseline).success());
+    drop(slave);
+    drop(master);
+    reader.join().unwrap();
+    stop_daemon(&home);
+}

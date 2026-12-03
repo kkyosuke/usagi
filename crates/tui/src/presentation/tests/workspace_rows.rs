@@ -1150,6 +1150,7 @@ fn workspace_help_resolver_covers_every_frontmost_surface() {
         (Overlay::RemoveSessions, HelpContext::RemoveSessions),
         (Overlay::Prs, HelpContext::PullRequests),
         (Overlay::Preview, HelpContext::Preview),
+        (Overlay::Diff, HelpContext::Diff),
         (Overlay::CreateSessionError, HelpContext::CreateSessionError),
         (
             Overlay::TerminalLaunchError,
