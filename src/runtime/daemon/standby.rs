@@ -1180,6 +1180,11 @@ pub(super) fn promote_standby_generation(
     let Ok(mut state) = worker_state.lock() else {
         return Err(std::io::Error::other("standby worker lock is poisoned"));
     };
+    if shutdown.process.is_requested() {
+        return Err(std::io::Error::other(
+            "daemon standby shutdown requested during promotion",
+        ));
+    }
     shutdown.request_replacement();
     let Some(standby) = state.worker.take() else {
         return Err(std::io::Error::other("standby accept loop is unavailable"));

@@ -1640,10 +1640,7 @@ mod tests {
         drop(registry.adopt(Path::new("/workspace/one")).unwrap());
         let cleanup = registry.begin_retire(Path::new("/workspace/one")).unwrap();
         let err = registry.adopt(Path::new("/workspace/one")).unwrap_err();
-        assert!(
-            matches!(err, AdoptError::Storage(ref msg) if msg.contains("retiring")),
-            "{err:?}"
-        );
+        assert!(matches!(err, AdoptError::Storage(ref msg) if msg.contains("retiring")));
         assert_eq!(live.load(Ordering::SeqCst), 1);
         registry.cancel_retire(Path::new("/workspace/one"));
         drop(cleanup);

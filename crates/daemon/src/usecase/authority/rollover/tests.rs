@@ -1099,6 +1099,28 @@ fn rollover_recovery_between_w1_and_w2_settles_barrier_without_publishing() {
     assert_eq!(outcome, RolloverOutcome::AlreadyCompleted);
     assert!(world5.gate.is_durably_draining());
     assert_eq!(world5.locator.publishes(), vec![]);
+
+    // 6. Calling without a local gate (e.g., external orchestrator) also returns
+    //    AlreadyCompleted cleanly without publishing when W1 is aborted before W2.
+    let world6 = world();
+    let op6 = operation("aborted-without-gate");
+    let outcome = execute_rollover_with(
+        &world6.store,
+        &world6.locator,
+        None,
+        &op6,
+        Some(world6.old),
+        world6.next,
+        &mut |step| {
+            if step == HandoffStep::BeforeRegistryCommit {
+                recover(&world6.store, &world6.locator, &mut both_alive).unwrap();
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome, RolloverOutcome::AlreadyCompleted);
+    assert_eq!(world6.locator.publishes(), vec![]);
 }
 
 #[test]

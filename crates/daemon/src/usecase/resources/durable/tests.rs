@@ -2842,7 +2842,7 @@ fn standby_hydrate_skips_legacy_migration_and_gone_claim_releases() {
 }
 
 #[test]
-fn draining_generation_skips_foreign_release_and_preserves_unconsumed_exit_outbox_on_gc() {
+fn draining_generation_skips_foreign_release() {
     let world = World::new();
     let foreign = DaemonGeneration::new();
     let foreign_res = terminal(foreign);
@@ -2860,16 +2860,47 @@ fn draining_generation_skips_foreign_release_and_preserves_unconsumed_exit_outbo
         .unwrap();
 
     let draining_gen = DaemonGeneration::new();
-    let own_res = terminal(draining_gen);
-    let own_op = OperationId::new();
     let mut draining_store = ShardedTerminalStore::new(world.role(
         draining_gen,
         GenerationRole::Draining,
-        ObservedChildren::new().with(93, "start-93"),
+        ObservedChildren::new(),
     ));
-    // First register own running record (creates claim + Running shard entry),
-    // and include a foreign terminated record in the same snapshot: Draining
-    // must NOT release the foreign claim directly in the allocator.
+    draining_store
+        .save(terminal_snapshot(vec![terminal_record(
+            &foreign_res,
+            foreign_op,
+            TerminalRuntimeState::Reclaimed,
+            None,
+        )]))
+        .unwrap();
+    assert_eq!(
+        world.allocator().claim(&foreign_res).unwrap().state,
+        ClaimState::Live
+    );
+}
+
+#[test]
+fn draining_generation_preserves_unconsumed_exit_outbox_on_gc() {
+    let world = World::new();
+    let draining_gen = DaemonGeneration::new();
+    let own_res = terminal(draining_gen);
+    let own_op = OperationId::new();
+    let sibling_res = terminal(draining_gen);
+    let sibling_live = terminal_record(
+        &sibling_res,
+        OperationId::new(),
+        TerminalRuntimeState::Running,
+        Some(process(94, "start-94")),
+    );
+    let mut draining_store = ShardedTerminalStore::new(
+        world.role(
+            draining_gen,
+            GenerationRole::Draining,
+            ObservedChildren::new()
+                .with(93, "start-93")
+                .with(94, "start-94"),
+        ),
+    );
     draining_store
         .save(terminal_snapshot(vec![
             terminal_record(
@@ -2878,28 +2909,21 @@ fn draining_generation_skips_foreign_release_and_preserves_unconsumed_exit_outbo
                 TerminalRuntimeState::Running,
                 Some(process(93, "start-93")),
             ),
-            terminal_record(
-                &foreign_res,
-                foreign_op,
-                TerminalRuntimeState::Reclaimed,
-                None,
-            ),
+            sibling_live.clone(),
         ]))
         .unwrap();
-    assert_eq!(
-        world.allocator().claim(&foreign_res).unwrap().state,
-        ClaimState::Live,
-        "draining generation must not write foreign releases to the allocator"
-    );
 
-    // Transition own record to Exited -> publishes Exit event in draining outbox.
+    // Transition own_res to Exited -> publishes Exit event in draining outbox.
     draining_store
-        .save(terminal_snapshot(vec![terminal_record(
-            &own_res,
-            own_op,
-            TerminalRuntimeState::Exited,
-            Some(process(93, "start-93")),
-        )]))
+        .save(terminal_snapshot(vec![
+            terminal_record(
+                &own_res,
+                own_op,
+                TerminalRuntimeState::Exited,
+                Some(process(93, "start-93")),
+            ),
+            sibling_live.clone(),
+        ]))
         .unwrap();
     assert_eq!(world.shard(draining_gen).unacked_outbox(), 1);
     assert_eq!(
@@ -2907,16 +2931,15 @@ fn draining_generation_skips_foreign_release_and_preserves_unconsumed_exit_outbo
         ClaimState::Live
     );
 
-    // Now GC removes own_res from the snapshot BEFORE Active consumes the outbox.
-    draining_store.save(terminal_snapshot(vec![])).unwrap();
-    assert_eq!(
-        world.shard(draining_gen).unacked_outbox(),
-        1,
-        "forget_absent must preserve the unconsumed Exit event in outbox"
-    );
+    // GC removes own_res BEFORE Active consumes the outbox, keeping sibling_res
+    // intact so both matching and non-matching entries are visited.
+    draining_store
+        .save(terminal_snapshot(vec![sibling_live]))
+        .unwrap();
+    let shard = world.shard(draining_gen);
+    assert_eq!(shard.unacked_outbox(), 1);
     assert!(
-        world
-            .shard(draining_gen)
+        shard
             .resources
             .iter()
             .find(|r| r.resource == own_res)
@@ -2924,13 +2947,29 @@ fn draining_generation_skips_foreign_release_and_preserves_unconsumed_exit_outbo
             .payload
             .is_none()
     );
+    assert!(
+        shard
+            .resources
+            .iter()
+            .find(|r| r.resource == sibling_res)
+            .unwrap()
+            .payload
+            .is_some()
+    );
 
     // Once the Active generation consumes retained shards, the capacity claim is released.
-    let active = world.state(DaemonGeneration::new(), ObservedChildren::new());
+    let active = world.state(
+        DaemonGeneration::new(),
+        ObservedChildren::new().with(94, "start-94"),
+    );
     active.hydrate().unwrap();
     assert_eq!(
         world.allocator().claim(&own_res).unwrap().state,
         ClaimState::Released
+    );
+    assert_eq!(
+        world.allocator().claim(&sibling_res).unwrap().state,
+        ClaimState::Live
     );
 }
 

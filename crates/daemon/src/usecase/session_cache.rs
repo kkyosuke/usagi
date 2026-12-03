@@ -454,11 +454,7 @@ mod tests {
                         PathBuf::from("root/sub"),
                     ])
                 } else {
-                    assert_eq!(
-                        path,
-                        Path::new("root/sub"),
-                        "cyclic directory must not recurse"
-                    );
+                    assert_eq!(path, Path::new("root/sub"));
                     Ok(vec![
                         PathBuf::from("root/sub/loop"),
                         PathBuf::from("root/sub/nested"),
