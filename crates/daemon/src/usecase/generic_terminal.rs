@@ -901,13 +901,14 @@ impl GenericTerminalCoordinator {
                 TerminalReconcileState::OrphanRunning,
             ));
         }
-        // Session/workspace teardown is the explicit acknowledgement for any
-        // remaining non-live target (such as `Reserved` or post-restart
-        // `IdentityUnknown`), so project `Reclaimed` before the crash-fence
-        // save releases their global capacity claims.
+        // A `Reserved` record never spawned an OS child (or rolled back after a
+        // definite spawn failure whose persist failed), so teardown may safely
+        // release its global capacity claim as `Reclaimed`. `ReconcileRequired`
+        // records without observed exit must NOT be projected to `Reclaimed` so
+        // the durable shard fences them as `OwnershipUnknown` until OS proof.
         for record in &targets {
             let retained = self.record_mut(&record.terminal)?;
-            if retained.state != TerminalRuntimeState::Reclaimed {
+            if retained.state == TerminalRuntimeState::Reserved {
                 retained.state = TerminalRuntimeState::Reclaimed;
                 retained.process = None;
                 self.unsaved_closes
@@ -2808,12 +2809,24 @@ mod tests {
             )
             .unwrap();
         assert!(closed >= 1);
+        assert_eq!(
+            store.0[0]
+                .records
+                .iter()
+                .find(|record| record.terminal == fail_save_t)
+                .unwrap()
+                .state,
+            TerminalRuntimeState::Reclaimed
+        );
         assert!(
             store.0[0]
                 .records
                 .iter()
                 .filter(|record| record.terminal.workspace_id == req.scope.workspace_id)
-                .all(|record| record.state == TerminalRuntimeState::Reclaimed)
+                .all(|record| matches!(
+                    record.state,
+                    TerminalRuntimeState::Exited | TerminalRuntimeState::Reclaimed
+                ))
         );
         assert!(
             store
