@@ -1783,6 +1783,7 @@ mod tests {
     use usagi_core::usecase::settings::{SettingsPort, SettingsScope};
 
     #[derive(Default)]
+    // Test double tracks independent per-operation failure flags across settings and workspace config editors.
     #[allow(clippy::struct_excessive_bools)]
     struct FakeSettingsPort {
         global: Settings,

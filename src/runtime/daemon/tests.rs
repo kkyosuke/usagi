@@ -5378,12 +5378,15 @@ fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
     let beta = create("beta");
 
     let workspaces: Workspaces = tenants;
-    assert!(workers::kept_alive_sessions(&workspaces).is_empty());
+    assert_eq!(
+        workers::kept_alive_sessions(&workspaces),
+        Some(std::collections::BTreeSet::new())
+    );
 
     dispatch::session::set_session_keep_alive(tenant.runtime(), alpha, true).unwrap();
     assert_eq!(
         workers::kept_alive_sessions(&workspaces),
-        std::collections::BTreeSet::from([alpha])
+        Some(std::collections::BTreeSet::from([alpha]))
     );
 
     let agent = empty_agent_runtime(DispatchStore::new(&data));
@@ -5399,11 +5402,46 @@ fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
     ));
 
     dispatch::session::set_session_keep_alive(tenant.runtime(), alpha, false).unwrap();
-    assert!(workers::kept_alive_sessions(&workspaces).is_empty());
+    assert_eq!(
+        workers::kept_alive_sessions(&workspaces),
+        Some(std::collections::BTreeSet::new())
+    );
     assert_eq!(
         dispatch::session::sleep_all_sessions(tenant.runtime(), &agent).unwrap(),
         (0, 0, 2)
     );
+
+    // Corrupting the workspace session lifecycle store fails closed (`None`).
+    std::fs::write(tenant.state_dir().join("sessions.json"), "{invalid json").unwrap();
+    assert_eq!(workers::kept_alive_sessions(&workspaces), None);
+}
+
+#[test]
+fn sleep_and_keep_alive_parsers_trim_and_reject_blank_names() {
+    use usagi_daemon::usecase::session_runtime::SessionRuntimeError;
+
+    assert_eq!(
+        dispatch::session::parse_sleep_request(&serde_json::json!({"name": " alpha "}), false),
+        Ok(dispatch::session::SleepRequest::Named("alpha".to_owned()))
+    );
+    assert!(matches!(
+        dispatch::session::parse_sleep_request(&serde_json::json!({"name": "   "}), false),
+        Err(SessionRuntimeError::InvalidRequest)
+    ));
+    assert_eq!(
+        dispatch::session::parse_keep_alive_request(
+            &serde_json::json!({"name": " alpha ", "keep_alive": true}),
+            false,
+        ),
+        Ok(("alpha".to_owned(), true))
+    );
+    assert!(matches!(
+        dispatch::session::parse_keep_alive_request(
+            &serde_json::json!({"name": "  ", "keep_alive": true}),
+            false,
+        ),
+        Err(SessionRuntimeError::InvalidRequest)
+    ));
 }
 
 #[test]

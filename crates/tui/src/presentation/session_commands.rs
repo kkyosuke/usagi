@@ -710,15 +710,15 @@ pub(super) fn emit_session_command_result(
                 before,
                 completions,
                 ..
-            }
-            | SessionBackendCompletion::Sleep {
-                before,
-                completions,
             },
         ) => emit_sessions_completion(completions, result, before, false),
         (
             Ok(result),
-            SessionBackendCompletion::SleepAll {
+            SessionBackendCompletion::Sleep {
+                before,
+                completions,
+            }
+            | SessionBackendCompletion::SleepAll {
                 before,
                 completions,
             }

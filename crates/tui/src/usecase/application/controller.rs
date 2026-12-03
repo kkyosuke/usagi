@@ -5668,6 +5668,10 @@ fn submit_overview_session(state: &mut AppState, arguments: &str) -> Vec<Effect>
             let Some(session) = find_session_by_name(state, &name) else {
                 return Vec::new();
             };
+            if !state.session_can_use(session) {
+                state.notice = Some(Notice::new("session is not available"));
+                return Vec::new();
+            }
             state.notice = Some(Notice::new("Putting idle Agent to sleep"));
             vec![Effect::SleepSession {
                 workspace: state.workspace,
@@ -5698,15 +5702,16 @@ fn submit_overview_session(state: &mut AppState, arguments: &str) -> Vec<Effect>
 }
 
 fn find_session_by_name(state: &mut AppState, name: &str) -> Option<SessionId> {
-    let Some(index) = state
+    let Some(session) = state
         .session_names
         .iter()
         .position(|candidate| candidate == name)
+        .and_then(|index| state.sessions.get(index).copied())
     else {
         state.notice = Some(Notice::new("session was not found"));
         return None;
     };
-    Some(state.sessions[index])
+    Some(session)
 }
 
 fn submit_overview_session_keep_alive(

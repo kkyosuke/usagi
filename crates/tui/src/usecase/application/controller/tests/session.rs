@@ -2904,3 +2904,58 @@ fn inbox_question_failures_and_cancellation_do_not_open_other_questions() {
     );
     assert!(state.notice().is_some());
 }
+
+#[test]
+fn switch_keep_alive_sleep_shortcuts_and_overview_lookup_handle_missing_and_unavailable_sessions() {
+    let (workspace, first, _) = ids();
+
+    // Switch `k` and `s` on a workspace with no session selected (Selection::NewSession) are no-ops.
+    let mut empty = AppState::home(workspace, Vec::new());
+    assert_eq!(
+        update(&mut empty, AppEvent::Key(AppKey::Char('k'))),
+        [] as [Effect; 0]
+    );
+    assert_eq!(
+        update(&mut empty, AppEvent::Key(AppKey::Char('s'))),
+        [] as [Effect; 0]
+    );
+
+    // Extra orphan entry in `session_names` beyond `sessions.len()` does not panic and reports not found.
+    let mut state = AppState::home(workspace, vec![first]);
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::SessionNames(vec![
+            "alpha".to_owned(),
+            "orphan-worktree".to_owned(),
+        ])),
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitOverview(
+                "session keep-alive orphan-worktree".to_owned()
+            )),
+        ),
+        [] as [Effect; 0]
+    );
+    assert_eq!(state.notice().unwrap().message, "session was not found");
+
+    // Overview `session sleep` refuses a session whose lifecycle is not usable (e.g. Deleting).
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::SessionLifecycles(BTreeMap::from([(
+            first,
+            lifecycle(SessionLifecycle::Deleting),
+        )]))),
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitOverview("session sleep alpha".to_owned())),
+        ),
+        [] as [Effect; 0]
+    );
+    assert_eq!(state.notice().unwrap().message, "session is not available");
+}

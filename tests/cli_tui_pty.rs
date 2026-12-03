@@ -3723,7 +3723,9 @@ fn real_pty_switch_keep_alive_badge_and_workspace_cache_cleanup_config() {
 
     // Workspace Config starts on Agent when any CLI is installed, otherwise Env.
     let cfg_screen = screen_since(&captured, baseline).unwrap_or_default();
-    let has_any_agent = !cfg_screen.contains("none");
+    let has_any_agent = !cfg_screen
+        .lines()
+        .any(|line| line.contains("Agent") && line.contains("none"));
     let steps = if has_any_agent { 4 } else { 3 };
     for _ in 0..steps {
         send(&mut master, b"j");

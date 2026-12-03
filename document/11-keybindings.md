@@ -156,6 +156,11 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | Session setup editor | 矢印、`Home` / `End` | caret移動 |
 | Session setup editor | 文字 / paste / `Backspace` / `Delete` | 1行1commandのsource編集 |
 | Session setup editor | `Esc` | cancel |
+| Cache cleanup editor | `Enter` | textareaでは改行、Saveでは保存 |
+| Cache cleanup editor | `Tab` | textarea / Save移動 |
+| Cache cleanup editor | 矢印、`Home` / `End` | caret移動 |
+| Cache cleanup editor | 文字 / paste / `Backspace` / `Delete` | `paths` / `max_age_hours` / `min_free_gb` のsource編集 |
+| Cache cleanup editor | `Esc` | cancel |
 | Roles editor | `Tab` | global / workspace scope |
 | Roles editor | `Ctrl-S` | 保存 |
 | Roles editor | `↑` / `↓`、`PgUp` / `PgDn` | 行 / page移動 |

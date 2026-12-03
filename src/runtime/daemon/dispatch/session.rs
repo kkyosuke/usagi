@@ -1185,6 +1185,8 @@ pub(in crate::runtime::daemon) fn parse_sleep_request(
     let name = payload
         .get("name")
         .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .ok_or(SessionRuntimeError::InvalidRequest)?;
     Ok(SleepRequest::Named(name.to_owned()))
 }
@@ -1199,6 +1201,8 @@ pub(in crate::runtime::daemon) fn parse_keep_alive_request(
     let name = payload
         .get("name")
         .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .ok_or(SessionRuntimeError::InvalidRequest)?;
     let keep_alive = payload
         .get("keep_alive")

@@ -10940,4 +10940,24 @@ mod tests {
         port.save_workspace_cache_cleanup(&policy).unwrap();
         assert_eq!(port.read_workspace_cache_cleanup().unwrap(), policy);
     }
+
+    #[test]
+    fn lifecycle_snapshot_extracts_keep_alive_session_ids() {
+        let mut kept = ManagedSession::adopt_available("alpha".into(), chrono::Utc::now());
+        kept.keep_alive = true;
+        let kept_id = kept.session_id;
+        let normal = ManagedSession::adopt_available("beta".into(), chrono::Utc::now());
+        let snapshot = super::LifecycleSnapshot {
+            workspace_id: WorkspaceId::new(),
+            root_worktree_id: usagi_core::domain::id::WorktreeId::new(),
+            revision: 1,
+            sessions: vec![kept, normal],
+            agent_resumes: BTreeMap::new(),
+            session_roles: BTreeMap::new(),
+        };
+        assert_eq!(
+            snapshot.session_keep_alives(),
+            std::collections::BTreeSet::from([kept_id])
+        );
+    }
 }

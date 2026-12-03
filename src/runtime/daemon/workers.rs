@@ -669,18 +669,19 @@ impl OrphanCleanupPass for AutomaticOrphanCleanup {
         if !self.schedule.due(self.clock.now_ms()) {
             return;
         }
-        let kept_alive = kept_alive_sessions(&self.workspaces);
-        if let Some(report) =
-            sleep_idle_agents_with_exclusions(&self.data_dir, &self.agent, &kept_alive)
-        {
-            ErrorLog::record(&report);
-        }
-        for line in
-            close_idle_terminals_with_exclusions(&self.data_dir, &self.terminal, &kept_alive)
-                .into_iter()
-                .flatten()
-        {
-            ErrorLog::record(&line);
+        if let Some(kept_alive) = kept_alive_sessions(&self.workspaces) {
+            if let Some(report) =
+                sleep_idle_agents_with_exclusions(&self.data_dir, &self.agent, &kept_alive)
+            {
+                ErrorLog::record(&report);
+            }
+            for line in
+                close_idle_terminals_with_exclusions(&self.data_dir, &self.terminal, &kept_alive)
+                    .into_iter()
+                    .flatten()
+            {
+                ErrorLog::record(&line);
+            }
         }
         let tenants = self.workspaces.all();
         let active_workspaces = tenants
@@ -734,18 +735,19 @@ impl OrphanCleanupPass for AutomaticOrphanCleanup {
 
 /// Collect every `Available` session marked `keep_alive` across every adopted
 /// workspace so automatic idle Agent sleep and idle Terminal close skip them.
+/// Fails closed (`None`) if any workspace's session store cannot be inspected,
+/// leaving idle Agents and Terminals running rather than risking sleeping a
+/// protected session.
 pub(super) fn kept_alive_sessions(
     workspaces: &Workspaces,
-) -> BTreeSet<usagi_core::domain::id::SessionId> {
+) -> Option<BTreeSet<usagi_core::domain::id::SessionId>> {
     let mut kept = BTreeSet::new();
     for tenant in workspaces.all() {
-        if let Ok(sessions) = tenant.runtime().lock()
-            && let Ok(ids) = sessions.kept_alive_sessions()
-        {
-            kept.extend(ids);
-        }
+        let sessions = tenant.runtime().lock().ok()?;
+        let ids = sessions.kept_alive_sessions().ok()?;
+        kept.extend(ids);
     }
-    kept
+    Some(kept)
 }
 
 /// One idle-sleep pass over every Agent this daemon owns, and the line to log
