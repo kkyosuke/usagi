@@ -204,10 +204,25 @@ fn production_initialize_instructions_follow_caller_mode_and_enabled_families() 
         .to_owned();
     assert!(manual_instructions.contains("手動接続"));
     assert!(manual_instructions.contains("`session_create`"));
+    assert!(manual_instructions.contains("`agent_resume_inventory`"));
+    assert!(manual_instructions.contains("`session_resume`"));
     assert!(manual_instructions.contains("`memory_search`"));
+    assert!(manual_instructions.contains("daemon が起動した Agent 内からのみ"));
     assert!(manual_instructions.contains("usagi://guides/orchestration"));
     assert!(!manual_instructions.contains("session_delegate_brief"));
     assert!(!manual_instructions.contains("user_decision_request"));
+
+    // Confirm workspace-wide resume inventory advertised in manual instructions
+    // really succeeds over a manual `usagi mcp` connection.
+    let list = tool_text(&mcp.tool("session_list", &json!({})));
+    let workspace_id = list["workspace_id"]
+        .as_str()
+        .expect("session_list returns workspace_id");
+    let inventory = mcp.tool(
+        "agent_resume_inventory",
+        &json!({"workspace_id": workspace_id}),
+    );
+    assert!(inventory.get("error").is_none(), "{inventory}");
 
     let guide = mcp.request(
         "resources/read",
@@ -225,6 +240,7 @@ fn production_initialize_instructions_follow_caller_mode_and_enabled_families() 
         .as_str()
         .expect("claimed MCP child initialize returns instructions");
     assert!(authenticated_instructions.contains("自身が作成した直下 session"));
+    assert!(authenticated_instructions.contains("managed session 専用"));
     assert!(authenticated_instructions.contains("`session_delegate_brief`"));
     assert!(authenticated_instructions.contains("`user_decision_request`"));
     assert!(authenticated_instructions.contains("`artifact_publish`"));

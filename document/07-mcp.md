@@ -147,10 +147,10 @@ serve ループが応答するメソッドは次のとおり。1 行 = 1 メッ�
 
 | 条件 | `instructions` への反映 |
 |---|---|
-| daemon-provisioned Agent（caller credential あり） | 自身が作成した直下 session / 自 session scope 境界と、session 管理・委譲/報告/再開・同一 session 内協調・user decision・Artifact 公開・scratchpad・terminal 観測の使い分けを案内する |
-| 手動 `usagi mcp`（caller credential なし） | workspace 全体の session 管理を案内し、caller credential を要する Agent 固有操作は daemon 起動 Agent 内専用で拒否されることを明示する |
+| daemon-provisioned Agent（caller credential あり） | 自身が作成した直下 session / 自 scope 境界（および managed session 専用操作の境界）と、session 管理・委譲/報告/再開・同一 session 内協調・user decision・Artifact 公開・scratchpad・terminal 観測の使い分けを案内する |
+| 手動 `usagi mcp`（caller credential なし） | workspace 全体の session 管理・明示再開を案内し、caller credential を要する Agent 固有操作は daemon 起動 Agent 内専用で拒否されることを明示する |
 | `memory_enabled = true` / `false` | 有効時のみ `memory_*` の使い分けを含める。無効時は存在しないことも含めて言及しない |
-| 実行可能な runtime/model の有無 | 認証済み Agent かつ 1 組以上ある場合だけ `session_delegate_brief` を案内し、0 件なら言及しない |
+| 実行可能な runtime/model の有無 | 認証済み Agent かつ 1 組以上ある場合だけ `session_delegate_brief` を案内し、0 件なら言及しない（`session_dispatch` は既存 `id` 再利用として案内する） |
 
 `instructions` は簡潔な地図と横断ルールにとどめ、末尾で詳細リファレンス `usagi://guides/orchestration` の
 `resources/read` へ誘導する。引数スキーマの正本は `tools/list`、checkout 安全境界と role policy の正本は daemon が
