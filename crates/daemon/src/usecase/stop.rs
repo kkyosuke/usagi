@@ -805,19 +805,69 @@ mod tests {
     }
 
     #[test]
+    fn owner_replaced_between_record_and_gone_observation_completes_without_reclaiming() {
+        struct ReplaceWhileBecomingGoneProbe<'a> {
+            store: &'a DaemonRecordStore<InMemoryRecordFile>,
+            replacement: DaemonRecord,
+            calls: Cell<u8>,
+        }
+        impl LivenessProbe for ReplaceWhileBecomingGoneProbe<'_> {
+            fn observe(&self, _record: &DaemonRecord) -> DaemonProcessObservation {
+                let calls = self.calls.get();
+                self.calls.set(calls + 1);
+                if calls == 0 {
+                    DaemonProcessObservation::Exact
+                } else {
+                    self.store.save(&self.replacement).unwrap();
+                    DaemonProcessObservation::Gone
+                }
+            }
+        }
+        let store = DaemonRecordStore::new(InMemoryRecordFile::default());
+        let old = DaemonRecord::new(4321);
+        let replacement = replacement_of(&old);
+        store.save(&old).unwrap();
+        let probe = ReplaceWhileBecomingGoneProbe {
+            store: &store,
+            replacement: replacement.clone(),
+            calls: Cell::new(0),
+        };
+        assert_eq!(
+            stop(
+                &store,
+                &probe,
+                &RecordingTerminator::default(),
+                &NoopSleeper,
+                &info(),
+            )
+            .unwrap(),
+            "usagi v0.1.0: daemon stopped (pid 4321)"
+        );
+        assert_eq!(store.load().unwrap(), Some(replacement));
+    }
+
+    #[test]
     fn times_out_while_a_signalled_owner_keeps_its_record() {
+        struct CountingSleeper(Cell<usize>);
+        impl Sleeper for CountingSleeper {
+            fn sleep(&self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
         let store = DaemonRecordStore::new(InMemoryRecordFile::default());
         let record = DaemonRecord::new(4321);
         store.save(&record).unwrap();
+        let sleeper = CountingSleeper(Cell::new(0));
         let error = stop(
             &store,
             &FixedProbe(true),
             &RecordingTerminator::default(),
-            &NoopSleeper,
+            &sleeper,
             &info(),
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(sleeper.0.get(), super::MAX_CLEANUP_POLLS);
         assert_eq!(store.load().unwrap(), Some(record));
     }
 }

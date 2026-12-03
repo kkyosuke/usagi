@@ -430,6 +430,14 @@ impl AdmissionGate {
         }
     }
 
+    /// Whether this generation is durably `draining`, as opposed to merely
+    /// inside a pre-commit rollover barrier that can still return to `active`.
+    #[must_use]
+    pub fn is_durably_draining(&self) -> bool {
+        let state = self.state();
+        state.role == GenerationRole::Draining && !state.barred
+    }
+
     /// Move to `retired` once owner-terminal work is closed and drained. The
     /// caller reclaims the endpoint and the process only after this returns.
     ///
@@ -445,6 +453,7 @@ impl AdmissionGate {
             return Err(AdmissionRefusal::Closed);
         }
         state.role = GenerationRole::Retired;
+        state.barred = false;
         state.revision += 1;
         Ok(state.revision)
     }

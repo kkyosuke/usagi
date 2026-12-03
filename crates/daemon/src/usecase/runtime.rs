@@ -470,6 +470,10 @@ pub struct RuntimeCoordinator {
     terminals: TerminalRegistry,
     generation: GenerationCoordinator,
     retention: SharedTerminalRetention,
+    /// Exited/reclaimed terminals this owner has registered in `retention`, so
+    /// GC still sweeps them even if their eviction marker aged out of the
+    /// bounded marker window.
+    retention_finals: BTreeSet<TerminalRef>,
     /// Where this coordinator publishes the concurrency level it admits from, so
     /// an observer never has to take the owner's lock to read it. Unbound by
     /// default: a coordinator nobody observes publishes into its own gauge.
@@ -502,6 +506,7 @@ impl RuntimeCoordinator {
             terminals: TerminalRegistry::new(journal_limit, input_cache_limit),
             generation: GenerationCoordinator::new(DEFAULT_GENERATION_LIMIT),
             retention,
+            retention_finals: BTreeSet::new(),
             concurrency: AgentConcurrencyGauge::default(),
         }
     }
@@ -538,6 +543,7 @@ impl RuntimeCoordinator {
                 .map_err(|_| RuntimeSnapshotError::Generation)?;
         let records = hydrated_records(snapshot)?;
         let restored_at = retention.now();
+        let mut retention_finals = BTreeSet::new();
         for record in records.values() {
             if matches!(record.state, RuntimeState::Exited | RuntimeState::Reclaimed) {
                 let mut final_record = RetainedFinal::new(
@@ -548,6 +554,7 @@ impl RuntimeCoordinator {
                 );
                 final_record.superseded = record.superseded_by.is_some();
                 retention.import_existing(final_record);
+                retention_finals.insert(record.runtime.terminal.clone());
             }
         }
         Ok(Self {
@@ -556,6 +563,7 @@ impl RuntimeCoordinator {
             terminals: TerminalRegistry::new(journal_limit, input_cache_limit),
             generation,
             retention,
+            retention_finals,
             concurrency: AgentConcurrencyGauge::default(),
         })
     }
@@ -684,6 +692,7 @@ impl RuntimeCoordinator {
         user_decision_owner_aliases: Vec<UserDecisionOwner>,
     ) -> Result<(), RuntimeError> {
         let terminal = runtime.terminal.clone();
+        let mut reserved_fresh = false;
         let outcome = self.admit_with_semantic_superseding(
             request,
             runtime,
@@ -698,14 +707,16 @@ impl RuntimeCoordinator {
             launch_provenance,
             user_decision_owner,
             user_decision_owner_aliases,
+            &mut reserved_fresh,
         );
-        if outcome.is_err() {
+        if outcome.is_err() && reserved_fresh {
             self.retention.release(&terminal);
         }
         outcome
     }
 
     #[allow(clippy::too_many_lines)] // Keep the reservation, source transition, and spawn compensation in one transactional flow.
+    #[allow(clippy::too_many_arguments)] // Mirrors `launch_with_provenance` plus the fresh-reservation guard for caller-scoped release.
     fn admit_with_semantic_superseding(
         &mut self,
         request: &LaunchRequest,
@@ -721,6 +732,7 @@ impl RuntimeCoordinator {
         launch_provenance: Option<AgentLaunchProvenance>,
         user_decision_owner: Option<UserDecisionOwner>,
         user_decision_owner_aliases: Vec<UserDecisionOwner>,
+        reserved_fresh: &mut bool,
     ) -> Result<(), RuntimeError> {
         self.validate_scope(&runtime, &operation)?;
         if user_decision_owner.as_ref().is_some_and(|owner| {
@@ -736,20 +748,17 @@ impl RuntimeCoordinator {
         {
             return Err(RuntimeError::ScopeMismatch);
         }
-        let generation_before = self.generation.clone();
-        if self.generation.current().is_none() {
-            self.generation
+        let mut next_generation = self.generation.clone();
+        if next_generation.current().is_none() {
+            next_generation
                 .register_standby(
                     operation.owner_daemon_generation,
                     "in-process-agent-runtime".to_owned(),
                 )
-                .and_then(|()| {
-                    self.generation
-                        .activate_initial(operation.owner_daemon_generation)
-                })
+                .and_then(|()| next_generation.activate_initial(operation.owner_daemon_generation))
                 .map_err(RuntimeError::Generation)?;
         }
-        self.generation
+        next_generation
             .require_active(operation.owner_daemon_generation)
             .map_err(RuntimeError::Generation)?;
         let key = runtime.agent_runtime_id.as_str();
@@ -807,8 +816,9 @@ impl RuntimeCoordinator {
         // Reserve the worst-case final this runtime will leave behind before
         // anything is spawned. An exhausted aggregate budget refuses admission
         // here instead of dropping somebody else's protected final later.
-        self.retention
-            .reserve(&runtime.terminal)
+        *reserved_fresh = self
+            .retention
+            .reserve_fresh(&runtime.terminal)
             .map_err(RuntimeError::RetentionExhausted)?;
         let resolved = adapter.resolve(request).map_err(RuntimeError::Adapter)?;
         let credential_provenance = mcp_credential
@@ -827,6 +837,37 @@ impl RuntimeCoordinator {
         {
             return Err(RuntimeError::ScopeMismatch);
         }
+        // Stage generation transitions on `next_generation` before mutating
+        // `self.records` so any generation refusal leaves coordinator state
+        // completely unchanged.
+        for source in &superseded_keys {
+            let record = self
+                .records
+                .get(source)
+                .expect("validated resume source remains present");
+            let reclaimed = matches!(
+                record.state,
+                RuntimeState::Interrupted
+                    | RuntimeState::Sleeping
+                    | RuntimeState::ReconcileRequired(ReconcileState::IdentityUnknown)
+            );
+            if reclaimed {
+                next_generation
+                    .resolve_orphan(&record.runtime.terminal, ProcessObservation::Unknown, true)
+                    .map_err(RuntimeError::Generation)?;
+                if record.process.is_none() {
+                    next_generation
+                        .forget_resolved_process(&record.runtime.terminal)
+                        .map_err(RuntimeError::Generation)?;
+                }
+            }
+        }
+        next_generation
+            .reserve_terminal(runtime.terminal.clone())
+            .map_err(|error| {
+                debug_assert_eq!(error, GenerationError::TerminalOwnedElsewhere);
+                RuntimeError::Terminal(RegistryError::StaleTarget)
+            })?;
         let mut source_records = Vec::with_capacity(superseded_keys.len());
         for source in superseded_keys {
             let record = self
@@ -835,9 +876,6 @@ impl RuntimeCoordinator {
                 .expect("validated resume source remains present");
             source_records.push((source.clone(), record.clone()));
             record.superseded_by = Some(runtime.agent_runtime_id);
-            // A replaced source is the least valuable history in its lineage:
-            // it keeps its minimum TTL but is collected before anything else.
-            let source_terminal = record.runtime.terminal.clone();
             let reclaimed = matches!(
                 record.state,
                 RuntimeState::Interrupted
@@ -849,20 +887,6 @@ impl RuntimeCoordinator {
                 if let Some(provider) = &mut record.provider_resume {
                     provider.last_known_status = ProviderResumeStatus::Exited;
                     provider.last_known_phase = Some(ProviderResumePhase::Ended);
-                }
-            }
-            if reclaimed {
-                // Exact resume is the explicit acknowledgement that closes this
-                // already non-live incarnation. Keep generation ownership in
-                // lock-step with the Reclaimed runtime record so later bounded
-                // GC can forget both halves atomically.
-                self.generation
-                    .resolve_orphan(&source_terminal, ProcessObservation::Unknown, true)
-                    .map_err(RuntimeError::Generation)?;
-                if record.process.is_none() {
-                    self.generation
-                        .forget_resolved_process(&source_terminal)
-                        .map_err(RuntimeError::Generation)?;
                 }
             }
         }
@@ -887,17 +911,12 @@ impl RuntimeCoordinator {
                 user_decision_owner_aliases,
             },
         );
-        self.generation
-            .reserve_terminal(runtime.terminal.clone())
-            .map_err(|error| {
-                debug_assert_eq!(error, GenerationError::TerminalOwnedElsewhere);
-                RuntimeError::Terminal(RegistryError::StaleTarget)
-            })?;
+        std::mem::swap(&mut self.generation, &mut next_generation);
         let persistence = self.persist(store);
         if persistence == Err(RuntimeError::RetentionBackpressure) {
             self.records.remove(&key);
             self.records.extend(source_records);
-            self.generation = generation_before;
+            self.generation = next_generation;
             self.publish_concurrency();
             return persistence;
         }
@@ -925,6 +944,7 @@ impl RuntimeCoordinator {
                 );
                 final_record.superseded = true;
                 self.retention.import_existing(final_record);
+                self.retention_finals.insert(source_terminal.clone());
             }
             self.retention.set_pinned(&source_terminal, false);
         }
@@ -955,6 +975,7 @@ impl RuntimeCoordinator {
                 Ok(())
             }
             Err(SpawnFailure::Definite) => {
+                self.terminals.forget(&runtime.terminal);
                 self.generation
                     .resolve_orphan(&runtime.terminal, ProcessObservation::Gone, false)
                     .map_err(RuntimeError::Generation)?;
@@ -997,6 +1018,8 @@ impl RuntimeCoordinator {
     ) -> RuntimeError {
         let terminated = spawner.terminate_reap(&runtime.terminal).is_ok();
         if terminated {
+            self.terminals.forget(&runtime.terminal);
+            self.retention.release(&runtime.terminal);
             let _ = self.generation.resolve_orphan(
                 &runtime.terminal,
                 ProcessObservation::Unknown,
@@ -1113,23 +1136,29 @@ impl RuntimeCoordinator {
         }
         // The exit result is stored into the capacity reserved before spawn, so
         // no cap can drop it. A client still draining this final pins it.
-        let bytes = self.terminals.retained_bytes(&runtime.terminal);
-        self.retention
-            .commit_final(&runtime.terminal, TerminalKind::Agent, bytes);
-        let attached = self.terminals.is_attached(&runtime.terminal);
-        self.retention.set_pinned(&runtime.terminal, attached);
+        self.commit_final_for(&runtime.terminal);
         // A runtime can only be superseded once it has already exited, so the
         // launch path — not this one — lowers a replaced source's priority.
         self.collect_garbage(store);
         Ok(())
     }
 
+    fn commit_final_for(&mut self, terminal: &TerminalRef) {
+        let bytes = self.terminals.retained_bytes(terminal);
+        self.retention
+            .commit_final(terminal, TerminalKind::Agent, bytes);
+        self.retention_finals.insert(terminal.clone());
+        let attached = self.terminals.is_attached(terminal);
+        self.retention.set_pinned(terminal, attached);
+    }
+
     /// Applies the aggregate retention authority's decisions to this owner:
     /// every terminal runtime whose final the authority collected loses its
     /// durable record and its output journal, and the store is rewritten once.
     ///
-    /// Only a final the authority evicted with a typed marker is removed, so a
-    /// record the ledger never accounted for is never deleted by accident. A
+    /// A final is swept when the authority holds a typed eviction marker or
+    /// when it was registered by this owner and has already aged out of the
+    /// bounded marker window, so marker overflow never leaks exited records. A
     /// runtime that is still a live resume source keeps its record because a
     /// pinned or in-TTL final is never collected in the first place. The work is
     /// bounded by the collection batch, and a failed store write leaves the
@@ -1141,12 +1170,15 @@ impl RuntimeCoordinator {
             .filter(|(_, record)| {
                 matches!(record.state, RuntimeState::Exited | RuntimeState::Reclaimed)
             })
-            .filter(|(_, record)| {
-                matches!(
-                    self.retention.lookup(&record.runtime.terminal),
-                    FinalLookup::Evicted(_)
-                )
-            })
+            .filter(
+                |(_, record)| match self.retention.lookup(&record.runtime.terminal) {
+                    FinalLookup::Evicted(_) => true,
+                    FinalLookup::Unknown => {
+                        self.retention_finals.contains(&record.runtime.terminal)
+                    }
+                    FinalLookup::Retained(_) => false,
+                },
+            )
             .map(|(key, record)| (key.clone(), record.runtime.terminal.clone()))
             .collect();
         let mut collected = 0;
@@ -1158,6 +1190,7 @@ impl RuntimeCoordinator {
                 continue;
             }
             self.records.remove(key);
+            self.retention_finals.remove(terminal);
             self.terminals.forget(terminal);
             collected += 1;
         }
@@ -1278,6 +1311,7 @@ impl RuntimeCoordinator {
                 .forget_terminal(&record.runtime.terminal)
                 .map_err(RuntimeError::Generation)?;
             self.records.remove(&key);
+            self.retention_finals.remove(&record.runtime.terminal);
             self.terminals.forget(&record.runtime.terminal);
             self.retention.forget(&record.runtime.terminal);
             closed.push(record.runtime);
@@ -1306,7 +1340,8 @@ impl RuntimeCoordinator {
             .map(|(key, record)| (key.clone(), record.clone()))
             .collect::<Vec<_>>();
 
-        let mut interrupted = 0;
+        let mut interrupted_terminals = Vec::new();
+        let mut orphan_error = false;
         for (key, record) in targets {
             if record.state != RuntimeState::Reserved && !record.state.requires_termination() {
                 continue;
@@ -1317,10 +1352,8 @@ impl RuntimeCoordinator {
                     .get_mut(&key)
                     .expect("selected runtime exists")
                     .state = RuntimeState::ReconcileRequired(ReconcileState::OrphanRunning);
-                self.persist(store)?;
-                return Err(RuntimeError::ReconcileRequired(
-                    ReconcileState::OrphanRunning,
-                ));
+                orphan_error = true;
+                break;
             }
             self.generation
                 .resolve_orphan(&record.runtime.terminal, ProcessObservation::Unknown, true)
@@ -1335,9 +1368,18 @@ impl RuntimeCoordinator {
                 provider.last_known_status = ProviderResumeStatus::Interrupted;
                 provider.last_known_phase = Some(ProviderResumePhase::Interrupted);
             }
-            interrupted += 1;
+            interrupted_terminals.push(record.runtime.terminal);
         }
         self.persist(store)?;
+        let interrupted = interrupted_terminals.len();
+        for terminal in interrupted_terminals {
+            self.commit_final_for(&terminal);
+        }
+        if orphan_error {
+            return Err(RuntimeError::ReconcileRequired(
+                ReconcileState::OrphanRunning,
+            ));
+        }
         Ok(interrupted)
     }
 
@@ -1357,7 +1399,8 @@ impl RuntimeCoordinator {
             .map(|(key, record)| (key.clone(), record.clone()))
             .collect::<Vec<_>>();
 
-        let mut slept = 0;
+        let mut slept_terminals = Vec::new();
+        let mut orphan_error = false;
         for (key, record) in targets {
             if record.state != RuntimeState::Running {
                 continue;
@@ -1367,10 +1410,8 @@ impl RuntimeCoordinator {
                     .get_mut(&key)
                     .expect("selected runtime exists")
                     .state = RuntimeState::ReconcileRequired(ReconcileState::OrphanRunning);
-                self.persist(store)?;
-                return Err(RuntimeError::ReconcileRequired(
-                    ReconcileState::OrphanRunning,
-                ));
+                orphan_error = true;
+                break;
             }
             self.generation
                 .resolve_orphan(&record.runtime.terminal, ProcessObservation::Unknown, true)
@@ -1389,9 +1430,18 @@ impl RuntimeCoordinator {
                 provider.last_known_status = ProviderResumeStatus::Interrupted;
                 provider.last_known_phase = Some(ProviderResumePhase::Interrupted);
             }
-            slept += 1;
+            slept_terminals.push(record.runtime.terminal);
         }
         self.persist(store)?;
+        let slept = slept_terminals.len();
+        for terminal in slept_terminals {
+            self.retention.release(&terminal);
+        }
+        if orphan_error {
+            return Err(RuntimeError::ReconcileRequired(
+                ReconcileState::OrphanRunning,
+            ));
+        }
         Ok(slept)
     }
 
@@ -1449,7 +1499,11 @@ impl RuntimeCoordinator {
                 ProviderResumePhase::Interrupted
             });
         }
-        self.persist(store)
+        self.persist(store)?;
+        if next_state == RuntimeState::Reclaimed {
+            self.commit_final_for(&runtime.terminal);
+        }
+        Ok(())
     }
 
     /// Converts a launch reservation which is known not to have spawned a
@@ -1476,6 +1530,8 @@ impl RuntimeCoordinator {
         record.outcome = DurableOperationOutcome::SpawnUnavailable;
         record.process = None;
         self.persist(store)?;
+        self.terminals.forget(&runtime.terminal);
+        self.retention.release(&runtime.terminal);
         Ok(true)
     }
 
@@ -1510,6 +1566,8 @@ impl RuntimeCoordinator {
         record.outcome = DurableOperationOutcome::SpawnUnavailable;
         record.process = None;
         self.persist(store)?;
+        self.terminals.forget(&runtime.terminal);
+        self.retention.release(&runtime.terminal);
         Ok(true)
     }
 

@@ -2805,4 +2805,133 @@ fn claims_are_assessed_from_the_allocator_the_shards_and_the_registry() {
     );
 }
 
+#[test]
+fn standby_hydrate_skips_legacy_migration_and_gone_claim_releases() {
+    let legacy_agents = serde_json::to_string(&RuntimeStoreSnapshot::default()).unwrap();
+    let world = World::with_legacy(Some(&legacy_agents), None);
+    let old = DaemonGeneration::new();
+    let resource = terminal(old);
+    let op = OperationId::new();
+    let mut old_store =
+        ShardedTerminalStore::new(world.state(old, ObservedChildren::new().with(91, "start-91")));
+    old_store
+        .save(terminal_snapshot(vec![terminal_record(
+            &resource,
+            op,
+            TerminalRuntimeState::Running,
+            Some(process(91, "start-91")),
+        )]))
+        .unwrap();
+
+    let standby = world.role(
+        DaemonGeneration::new(),
+        GenerationRole::Standby,
+        ObservedChildren::new(),
+    );
+    let hydrated = standby.hydrate().unwrap();
+    assert!(hydrated.migration.is_none());
+    assert!(
+        world.archive.marker().is_none(),
+        "standby hydrate must never seal or migrate legacy stores"
+    );
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Live,
+        "standby hydrate must never mutate the global allocator"
+    );
+}
+
+#[test]
+fn draining_generation_skips_foreign_release_and_preserves_unconsumed_exit_outbox_on_gc() {
+    let world = World::new();
+    let foreign = DaemonGeneration::new();
+    let foreign_res = terminal(foreign);
+    let foreign_op = OperationId::new();
+    let mut foreign_store = ShardedTerminalStore::new(
+        world.state(foreign, ObservedChildren::new().with(92, "start-92")),
+    );
+    foreign_store
+        .save(terminal_snapshot(vec![terminal_record(
+            &foreign_res,
+            foreign_op,
+            TerminalRuntimeState::Running,
+            Some(process(92, "start-92")),
+        )]))
+        .unwrap();
+
+    let draining_gen = DaemonGeneration::new();
+    let own_res = terminal(draining_gen);
+    let own_op = OperationId::new();
+    let mut draining_store = ShardedTerminalStore::new(world.role(
+        draining_gen,
+        GenerationRole::Draining,
+        ObservedChildren::new().with(93, "start-93"),
+    ));
+    // First register own running record (creates claim + Running shard entry),
+    // and include a foreign terminated record in the same snapshot: Draining
+    // must NOT release the foreign claim directly in the allocator.
+    draining_store
+        .save(terminal_snapshot(vec![
+            terminal_record(
+                &own_res,
+                own_op,
+                TerminalRuntimeState::Running,
+                Some(process(93, "start-93")),
+            ),
+            terminal_record(
+                &foreign_res,
+                foreign_op,
+                TerminalRuntimeState::Reclaimed,
+                None,
+            ),
+        ]))
+        .unwrap();
+    assert_eq!(
+        world.allocator().claim(&foreign_res).unwrap().state,
+        ClaimState::Live,
+        "draining generation must not write foreign releases to the allocator"
+    );
+
+    // Transition own record to Exited -> publishes Exit event in draining outbox.
+    draining_store
+        .save(terminal_snapshot(vec![terminal_record(
+            &own_res,
+            own_op,
+            TerminalRuntimeState::Exited,
+            Some(process(93, "start-93")),
+        )]))
+        .unwrap();
+    assert_eq!(world.shard(draining_gen).unacked_outbox(), 1);
+    assert_eq!(
+        world.allocator().claim(&own_res).unwrap().state,
+        ClaimState::Live
+    );
+
+    // Now GC removes own_res from the snapshot BEFORE Active consumes the outbox.
+    draining_store.save(terminal_snapshot(vec![])).unwrap();
+    assert_eq!(
+        world.shard(draining_gen).unacked_outbox(),
+        1,
+        "forget_absent must preserve the unconsumed Exit event in outbox"
+    );
+    assert!(
+        world
+            .shard(draining_gen)
+            .resources
+            .iter()
+            .find(|r| r.resource == own_res)
+            .unwrap()
+            .payload
+            .is_none()
+    );
+
+    // Once the Active generation consumes retained shards, the capacity claim is released.
+    let active = world.state(DaemonGeneration::new(), ObservedChildren::new());
+    active.hydrate().unwrap();
+    assert_eq!(
+        world.allocator().claim(&own_res).unwrap().state,
+        ClaimState::Released
+    );
+}
+
 mod retention;

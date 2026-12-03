@@ -185,17 +185,22 @@ pub fn plan_gc(document: &AllocatorDocument, limits: &RetentionLimits, now: u64)
                 .is_none_or(|floor| operation.as_str().as_str() < floor)
         })
         .max_by_key(|operation| operation.as_str());
-    if let Some(candidate) = candidate
-        && document
+    let will_advance = candidate.is_some_and(|candidate| {
+        document
             .watermark
             .as_ref()
             .is_none_or(|current| current != candidate && precedes_or_equals(current, candidate))
-    {
+    });
+    if will_advance && let Some(candidate) = candidate {
         phases.push(GcPhase::AdvanceWatermark(*candidate));
     }
     // Compaction is measured against the watermark that will be in effect after
     // this pass, so a plan is applied in the order it was planned.
-    let effective = candidate.or(document.watermark.as_ref());
+    let effective = if will_advance {
+        candidate
+    } else {
+        document.watermark.as_ref()
+    };
     let compactable: Vec<OperationId> = document
         .tombstones
         .iter()
@@ -229,8 +234,17 @@ pub fn apply_phase(
 ) -> Result<(), ResourceError> {
     match phase {
         GcPhase::Evict(operations) => {
+            // Validate the entire batch before mutating so a mid-list race
+            // never leaves half-evicted state for `collect_garbage` to commit.
             for operation in operations {
-                evict(document, operation, limits, now)?;
+                if document.tombstone(operation).is_none()
+                    && !is_evictable(document, operation, limits, now)
+                {
+                    return Err(ResourceError::WrongState);
+                }
+            }
+            for operation in operations {
+                evict(document, operation, now);
             }
             Ok(())
         }
@@ -241,6 +255,16 @@ pub fn apply_phase(
                 .is_some_and(|current| precedes_or_equals(candidate, current))
             {
                 return Ok(());
+            }
+            // A concurrent admission may have recorded a live operation at or
+            // below `candidate` between G1 and G2; refuse instead of tripping
+            // document validation with `Corrupt`.
+            if document
+                .operations
+                .iter()
+                .any(|record| precedes_or_equals(&record.operation, candidate))
+            {
+                return Err(ResourceError::WrongState);
             }
             document.watermark = Some(*candidate);
             Ok(())
@@ -328,22 +352,10 @@ fn is_evictable(
             .is_none_or(|claim| claim.state == ClaimState::Released)
 }
 
-fn evict(
-    document: &mut AllocatorDocument,
-    operation: &OperationId,
-    limits: &RetentionLimits,
-    now: u64,
-) -> Result<(), ResourceError> {
-    if document.tombstone(operation).is_some() {
-        return Ok(());
-    }
-    if !is_evictable(document, operation, limits, now) {
-        return Err(ResourceError::WrongState);
-    }
-    let record = document
-        .operation(operation)
-        .ok_or(ResourceError::UnknownOperation)?
-        .clone();
+fn evict(document: &mut AllocatorDocument, operation: &OperationId, now: u64) {
+    let Some(record) = document.operation(operation).cloned() else {
+        return;
+    };
     let class = match record.outcome {
         OperationOutcome::Spawned => ExpiryClass::Spawned,
         _ => ExpiryClass::Failed,
@@ -364,7 +376,6 @@ fn evict(
     document
         .consumed
         .retain(|event| event.resource.terminal_id.as_str() != resource);
-    Ok(())
 }
 
 #[cfg(test)]

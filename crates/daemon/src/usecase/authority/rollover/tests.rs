@@ -522,7 +522,7 @@ fn a_guarded_committed_replay_is_effect_free_before_locator_recovery() {
 }
 
 #[test]
-fn a_guarded_replay_completed_during_the_guard_reopens_its_barrier() {
+fn a_guarded_replay_completed_during_the_guard_confirms_draining_without_split_brain() {
     let world = world();
     let operation = operation("guarded-concurrent-replay");
     let successor = hello(world.next, &build("next"));
@@ -561,8 +561,11 @@ fn a_guarded_replay_completed_during_the_guard_reopens_its_barrier() {
         RolloverOutcome::AlreadyCompleted
     );
     assert_eq!(guard_calls, 1);
-    assert_eq!(world.gate.role(), GenerationRole::Active);
-    assert!(world.gate.is_open(LeaseClass::ActiveControl));
+    // `world.next` already took durable Active authority during `guard`, so
+    // `world.old`'s barrier must stay durably Draining rather than reopening Active.
+    assert_eq!(world.gate.role(), GenerationRole::Draining);
+    assert!(world.gate.is_durably_draining());
+    assert!(!world.gate.is_open(LeaseClass::ActiveControl));
     assert_eq!(world.document().document().current, Some(world.next));
 }
 
@@ -953,4 +956,248 @@ fn failures_are_reported_by_their_source_rather_than_flattened() {
         RolloverRefusal::SuccessorRoutingUnsupported.to_string()
     );
     assert_eq!(format!("{:?}", HandoffStep::BeforeIntent), "BeforeIntent");
+}
+
+#[test]
+fn gated_rollover_confirms_barrier_and_handles_in_progress_and_w1_w2_races() {
+    // 1. After a gated rollover succeeds, the gate must be durably confirmed
+    //    (not left barred so abort_draining cannot reopen it).
+    let world1 = world();
+    let ledger = RoutingLedger::new();
+    let successor = hello(world1.next, &build("next"));
+    let plan = RolloverPlan {
+        ledger: &ledger,
+        successor: &successor,
+        planned_revision: world1.document().document().revision,
+        from: Some(world1.old),
+        to: world1.next,
+    };
+    let op = operation("confirm-test");
+    execute_gated_rollover_with_guard(
+        &world1.store,
+        &world1.locator,
+        &world1.gate,
+        &plan,
+        &op,
+        &mut || Ok(()),
+    )
+    .unwrap();
+    assert!(world1.gate.is_durably_draining());
+    assert!(world1.gate.abort_draining().is_err());
+
+    // 2. A Preparing handoff for the SAME operation is NOT AlreadyCompleted
+    //    (kills `&&` -> `||` on `handoff.operation == *operation && handoff.phase == Committed`).
+    let world2 = world();
+    let ledger2 = RoutingLedger::new();
+    let successor2 = hello(world2.next, &build("next"));
+    let op2 = operation("in-progress-op");
+    world2
+        .store
+        .update(|doc| begin_handoff(doc, &op2, Some(world2.old), world2.next))
+        .unwrap();
+    let plan2 = RolloverPlan {
+        ledger: &ledger2,
+        successor: &successor2,
+        planned_revision: world2.document().document().revision,
+        from: Some(world2.old),
+        to: world2.next,
+    };
+    let mut guard_ran = false;
+    let outcome = execute_gated_rollover_with_guard(
+        &world2.store,
+        &world2.locator,
+        &world2.gate,
+        &plan2,
+        &op2,
+        &mut || {
+            guard_ran = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(guard_ran);
+    assert_eq!(outcome, RolloverOutcome::Advanced);
+    assert_eq!(world2.document().document().current, Some(world2.next));
+
+    // 3. A Committed handoff for a DIFFERENT operation is NOT AlreadyCompleted.
+    let world3 = world();
+    let ledger3 = RoutingLedger::new();
+    let successor3 = hello(world3.next, &build("next"));
+    let first_op = operation("first-committed");
+    world3
+        .store
+        .update(|doc| {
+            begin_handoff(doc, &first_op, Some(world3.old), world3.next)?;
+            commit_registry(doc, &first_op)
+        })
+        .unwrap();
+    let plan3 = RolloverPlan {
+        ledger: &ledger3,
+        successor: &successor3,
+        planned_revision: world3.document().document().revision,
+        from: Some(world3.old),
+        to: world3.next,
+    };
+    let err = execute_gated_rollover_with_guard(
+        &world3.store,
+        &world3.locator,
+        &world3.gate,
+        &plan3,
+        &operation("other-op"),
+        &mut || Ok(()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, HandoffFailure::Registry(_)));
+    assert_eq!(world3.gate.role(), GenerationRole::Active);
+}
+
+#[test]
+fn rollover_recovery_between_w1_and_w2_settles_barrier_without_publishing() {
+    // 4. If recovery aborts W1 (leaving `old` Active) before W2 runs, neither
+    //    `execute_rollover_with` nor `execute_gated_rollover_with_guard`
+    //    publishes the standby locator or strands `old` in Draining.
+    let world4 = world();
+    let op4 = operation("aborted-between-w1-w2");
+    let outcome = execute_rollover_with(
+        &world4.store,
+        &world4.locator,
+        Some(&world4.gate),
+        &op4,
+        Some(world4.old),
+        world4.next,
+        &mut |step| {
+            if step == HandoffStep::BeforeRegistryCommit {
+                recover(&world4.store, &world4.locator, &mut both_alive).unwrap();
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome, RolloverOutcome::AlreadyCompleted);
+    assert_eq!(world4.gate.role(), GenerationRole::Active);
+    assert_eq!(world4.locator.publishes(), vec![]);
+
+    // 5. If recovery fails closed (retiring `old`) between W1 and W2, the gate
+    //    stays durably Draining (never reopens Active) and does not publish `next`.
+    let world5 = world();
+    let op5 = operation("failed-closed-between-w1-w2");
+    let outcome = execute_rollover_with(
+        &world5.store,
+        &world5.locator,
+        Some(&world5.gate),
+        &op5,
+        Some(world5.old),
+        world5.next,
+        &mut |step| {
+            if step == HandoffStep::BeforeRegistryCommit {
+                recover(&world5.store, &world5.locator, &mut none_alive).unwrap();
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome, RolloverOutcome::AlreadyCompleted);
+    assert!(world5.gate.is_durably_draining());
+    assert_eq!(world5.locator.publishes(), vec![]);
+}
+
+#[test]
+fn gated_rollover_settles_barrier_on_concurrent_completion_and_w1_abort() {
+    struct AbortBeforeW2 {
+        inner: Arc<MemoryRegistryFile>,
+        writes: std::sync::atomic::AtomicUsize,
+        op: OperationId,
+    }
+    impl crate::usecase::authority::registry::RegistryFile for AbortBeforeW2 {
+        fn read(&self) -> io::Result<Option<String>> {
+            self.inner.read()
+        }
+        fn compare_and_write(&self, expected: Option<&str>, contents: &str) -> io::Result<bool> {
+            let ok = self.inner.compare_and_write(expected, contents)?;
+            if ok
+                && self
+                    .writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+            {
+                let raw = self.inner.read()?.unwrap();
+                let mut doc: super::super::registry::RegistryDocument =
+                    serde_json::from_str(&raw).unwrap();
+                crate::usecase::authority::handoff::abort_handoff(&mut doc, &self.op).unwrap();
+                doc.revision += 1;
+                let updated = serde_json::to_string(&doc).unwrap();
+                assert!(self.inner.compare_and_write(Some(&raw), &updated)?);
+            }
+            Ok(ok)
+        }
+    }
+
+    // 6. Gated rollover where another caller completes the op while `guard` runs:
+    //    `begin_handoff` returns AlreadyCompleted and `barrier` is confirmed.
+    let world6 = world();
+    let ledger6 = RoutingLedger::new();
+    let successor6 = hello(world6.next, &build("next"));
+    let op6 = operation("raced-in-guard");
+    let plan6 = RolloverPlan {
+        ledger: &ledger6,
+        successor: &successor6,
+        planned_revision: world6.document().document().revision,
+        from: Some(world6.old),
+        to: world6.next,
+    };
+    let outcome = execute_gated_rollover_with_guard(
+        &world6.store,
+        &world6.locator,
+        &world6.gate,
+        &plan6,
+        &op6,
+        &mut || {
+            world6
+                .store
+                .update(|doc| {
+                    begin_handoff(doc, &op6, Some(world6.old), world6.next)?;
+                    commit_registry(doc, &op6)?;
+                    complete_handoff(doc, &op6)
+                })
+                .unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome, RolloverOutcome::AlreadyCompleted);
+    assert!(world6.gate.is_durably_draining());
+
+    // 7. Gated rollover where `commit_registry` returns AlreadyCompleted after
+    //    W1 was concurrently aborted (restoring `old` Active).
+    let world8 = world();
+    let op8 = operation("abort-after-w1-gated");
+    let wrapped = GenerationRegistry::new(
+        AbortBeforeW2 {
+            inner: Arc::clone(&world8.file),
+            writes: std::sync::atomic::AtomicUsize::new(0),
+            op: op8.clone(),
+        },
+        2,
+    );
+    let ledger8 = RoutingLedger::new();
+    let successor8 = hello(world8.next, &build("next"));
+    let plan8 = RolloverPlan {
+        ledger: &ledger8,
+        successor: &successor8,
+        planned_revision: wrapped.load().unwrap().document().revision,
+        from: Some(world8.old),
+        to: world8.next,
+    };
+    let outcome = execute_gated_rollover_with_guard(
+        &wrapped,
+        &world8.locator,
+        &world8.gate,
+        &plan8,
+        &op8,
+        &mut || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(outcome, RolloverOutcome::AlreadyCompleted);
+    assert_eq!(world8.gate.role(), GenerationRole::Active);
+    assert_eq!(world8.locator.publishes(), vec![]);
 }

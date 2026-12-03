@@ -176,14 +176,16 @@ impl ShardArchiveFiles {
 impl ShardArchive for ShardArchiveFiles {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
     fn documents(&self) -> io::Result<Vec<String>> {
-        let mut names: Vec<PathBuf> = std::fs::read_dir(&self.shards)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .collect();
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&self.shards)? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                names.push(path);
+            }
+        }
         names.sort();
         let mut documents = Vec::new();
         for path in names {
@@ -204,8 +206,11 @@ impl ShardArchive for ShardArchiveFiles {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
     fn collect(&self, owner: DaemonGeneration) -> io::Result<()> {
         let name = owner.as_str();
-        let _lock = lock_private_node(&self.shards, &format!("{name}.lock"))?;
-        remove_if_present(&self.shards.join(format!("{name}.json")))
+        let lock_name = format!("{name}.lock");
+        let lock = lock_private_node(&self.shards, &lock_name)?;
+        remove_if_present(&self.shards.join(format!("{name}.json")))?;
+        drop(lock);
+        remove_if_present(&self.shards.join(&lock_name))
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
@@ -231,12 +236,25 @@ impl ShardArchive for ShardArchiveFiles {
         )?;
         for name in LEGACY_STORES {
             let legacy = self.daemon.join(name);
-            if legacy.exists() {
-                std::fs::rename(
-                    &legacy,
-                    self.daemon.join(format!("{name}{MIGRATED_SUFFIX}")),
-                )?;
+            match std::fs::symlink_metadata(&legacy) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to migrate symlink {}", legacy.display()),
+                    ));
+                }
+                Ok(_) => {
+                    std::fs::rename(
+                        &legacy,
+                        self.daemon.join(format!("{name}{MIGRATED_SUFFIX}")),
+                    )?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
+        }
+        if let Ok(dir) = std::fs::File::open(&self.daemon) {
+            let _ = dir.sync_all();
         }
         Ok(())
     }
@@ -291,6 +309,8 @@ const READER_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Returns an error only when the shard directory itself cannot be listed.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
 pub fn read_shard_documents(data_dir: &Path) -> io::Result<Vec<ShardDocument>> {
+    use crate::usecase::resources::CasDocument as _;
+
     let shards = data_dir.join("daemon").join(SHARD_DIR);
     let entries = match std::fs::read_dir(&shards) {
         Ok(entries) => entries,
@@ -306,6 +326,7 @@ pub fn read_shard_documents(data_dir: &Path) -> io::Result<Vec<ShardDocument>> {
         }
         if let Ok(Some(document)) =
             json_file::read_bounded::<ShardDocument>(&path, READER_MAX_BYTES)
+            && document.validate().is_ok()
         {
             documents.push(document);
         }
@@ -325,9 +346,24 @@ pub fn read_shard_documents(data_dir: &Path) -> io::Result<Vec<ShardDocument>> {
 /// Returns an error when the bytes cannot be read or do not parse.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_resources
 pub fn read_allocator_document(data_dir: &Path) -> io::Result<Option<AllocatorDocument>> {
+    use crate::usecase::resources::CasDocument as _;
+
     let path = data_dir.join("daemon").join(ALLOCATOR_FILE);
-    json_file::read_bounded::<AllocatorDocument>(&path, READER_MAX_BYTES)
-        .map_err(|error| io::Error::other(format!("{error:#}")))
+    let Some(document) =
+        (match json_file::read_bounded::<AllocatorDocument>(&path, READER_MAX_BYTES) {
+            Ok(document) => document,
+            Err(error) => return Err(io::Error::other(format!("{error:#}"))),
+        })
+    else {
+        return Ok(None);
+    };
+    if let Err(error) = document.validate() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            error.to_string(),
+        ));
+    }
+    Ok(Some(document))
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_resources

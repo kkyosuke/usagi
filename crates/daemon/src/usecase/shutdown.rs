@@ -278,8 +278,22 @@ mod tests {
     fn a_request_wakes_a_parked_tick_wait_rather_than_letting_it_time_out() {
         let shutdown = Arc::new(ShutdownRequest::new());
         let waiter = Arc::clone(&shutdown);
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
         let start = Instant::now();
-        let handle = std::thread::spawn(move || waiter.wait_for_tick(Duration::from_secs(30)));
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = waiter.wait_for_tick(Duration::from_secs(30));
+            done.store(true, Ordering::Release);
+            result
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "wait_for_tick must remain parked while unrequested"
+        );
         // Park first, then request: the wakeup must come from the notification.
         while !handle.is_finished() {
             shutdown.request();
@@ -292,7 +306,20 @@ mod tests {
     fn a_request_wakes_an_unbounded_wait() {
         let shutdown = Arc::new(ShutdownRequest::new());
         let waiter = Arc::clone(&shutdown);
-        let handle = std::thread::spawn(move || waiter.wait_until_requested());
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            waiter.wait_until_requested();
+            done.store(true, Ordering::Release);
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "wait_until_requested must block until requested"
+        );
         while !handle.is_finished() {
             shutdown.request();
         }
@@ -307,9 +334,20 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(ShutdownRequest::with_flag(Arc::clone(&flag)));
         let waiter = Arc::clone(&shutdown);
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
             waiter.wait_until_requested_rechecking(Duration::from_millis(5));
+            done.store(true, Ordering::Release);
         });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "wait_until_requested_rechecking must block until flag is set"
+        );
         flag.store(true, Ordering::Release);
         handle.join().unwrap();
         assert!(shutdown.is_requested());
@@ -329,8 +367,10 @@ mod tests {
         // cannot notify, so a bounded wait observes it on its next tick.
         let flag = Arc::new(AtomicBool::new(false));
         let shutdown = ShutdownRequest::with_flag(Arc::clone(&flag));
-        assert!(!shutdown.flag().load(Ordering::Acquire));
+        let exposed = shutdown.flag();
+        assert!(!exposed.load(Ordering::Acquire));
         flag.store(true, Ordering::Release);
+        assert!(exposed.load(Ordering::Acquire));
         assert!(shutdown.is_requested());
         assert!(shutdown.wait_for_tick(Duration::from_secs(30)));
     }

@@ -124,8 +124,22 @@ impl SharedTerminalRetention {
     /// Returns the exhausted scope and dimension. The caller must refuse the
     /// launch before spawning rather than deleting a protected final.
     pub fn reserve(&self, terminal: &TerminalRef) -> Result<(), AdmissionRejection> {
+        self.reserve_fresh(terminal).map(|_| ())
+    }
+
+    /// Reserves `terminal` and reports whether this call acquired a fresh
+    /// reservation (`true`) or observed an already-held reservation (`false`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the exhausted scope and dimension.
+    pub fn reserve_fresh(&self, terminal: &TerminalRef) -> Result<bool, AdmissionRejection> {
         let now = self.clock.now();
-        self.with(|ledger| ledger.reserve(now, terminal))
+        self.with(|ledger| {
+            let already_reserved = ledger.is_reserved(terminal);
+            ledger.reserve(now, terminal)?;
+            Ok(!already_reserved)
+        })
     }
 
     /// Releases the reservation of a runtime that never produced a final.
@@ -355,5 +369,30 @@ pub(crate) mod tests {
         // A default authority still answers; the system clock is only read here.
         assert_eq!(retention.metrics().retained_finals, 0);
         assert!(SystemWallClock.now() > DateTime::from_timestamp(0, 0).unwrap());
+    }
+
+    #[test]
+    fn shared_authority_tracks_fresh_reservations_clock_ms_and_unknown_mutations() {
+        let (retention, clock) = manual_retention();
+        assert_eq!(retention.now_ms(), 1_700_000_000_000);
+        clock.advance(5);
+        assert_eq!(retention.now_ms(), 1_700_000_005_000);
+
+        let missing = terminal();
+        assert!(!retention.note_visibility(&missing, TerminalVisibilityState::Dismissed));
+        assert!(!retention.mark_superseded(&missing));
+        assert!(!retention.set_pinned(&missing, true));
+        assert!(!retention.forget(&missing));
+
+        let active = terminal();
+        assert!(retention.reserve_fresh(&active).unwrap());
+        assert!(!retention.reserve_fresh(&active).unwrap());
+        assert!(retention.release(&active));
+        assert!(!retention.release(&active));
+
+        assert!(retention.reserve_fresh(&active).unwrap());
+        assert!(retention.forget(&active));
+        assert!(!retention.forget(&active));
+        assert_eq!(retention.metrics().reserved_finals, 0);
     }
 }

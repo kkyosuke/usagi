@@ -170,12 +170,13 @@ pub fn execute_gated_rollover_with_guard(
     {
         return Ok(RolloverOutcome::AlreadyCompleted);
     }
+    let routing_freeze;
     gate.close(LeaseClass::ActiveControl);
     gate.await_drain(LeaseClass::ActiveControl)?;
     gate.enter_draining()?;
     let mut barrier = PrecommitBarrier::new(gate);
     let snapshot = registry.load()?;
-    let _routing_freeze = admit_rollover(
+    routing_freeze = admit_rollover(
         plan.ledger,
         snapshot.document(),
         plan.planned_revision,
@@ -183,14 +184,23 @@ pub fn execute_gated_rollover_with_guard(
     )?;
     guard()?;
 
-    execute_prebarred_rollover(
+    let outcome = execute_prebarred_rollover(
         registry,
         locator,
         &mut barrier,
         operation,
         plan.from,
         plan.to,
-    )
+    );
+    drop(barrier);
+    drop(routing_freeze);
+    outcome
+}
+
+fn authority_retained(document: &super::registry::RegistryDocument, gate: &AdmissionGate) -> bool {
+    document
+        .entry(gate.generation())
+        .is_some_and(|entry| entry.role == GenerationRole::Active)
 }
 
 struct PrecommitBarrier<'a> {
@@ -210,6 +220,16 @@ impl<'a> PrecommitBarrier<'a> {
         self.gate.confirm_draining();
         self.confirmed = true;
     }
+
+    /// When a concurrent rollover or recovery already completed this operation,
+    /// confirm draining whenever this gate's generation no longer holds active
+    /// authority in the committed registry snapshot; otherwise let `Drop`
+    /// reopen the barrier.
+    fn settle_completed(&mut self, document: &super::registry::RegistryDocument) {
+        if !authority_retained(document, self.gate) {
+            self.confirm();
+        }
+    }
 }
 
 impl Drop for PrecommitBarrier<'_> {
@@ -228,11 +248,17 @@ fn execute_prebarred_rollover(
     from: Option<DaemonGeneration>,
     to: DaemonGeneration,
 ) -> Result<RolloverOutcome, HandoffFailure> {
-    let (intent, _) = registry.update(|document| begin_handoff(document, operation, from, to))?;
+    let (intent, snapshot) =
+        registry.update(|document| begin_handoff(document, operation, from, to))?;
     if intent == RolloverOutcome::AlreadyCompleted {
+        barrier.settle_completed(snapshot.document());
         return Ok(intent);
     }
-    let (_, committed) = registry.update(|document| commit_registry(document, operation))?;
+    let (commit, committed) = registry.update(|document| commit_registry(document, operation))?;
+    if commit == RolloverOutcome::AlreadyCompleted {
+        barrier.settle_completed(committed.document());
+        return Ok(commit);
+    }
     barrier.confirm();
 
     let target = committed
@@ -297,12 +323,12 @@ pub fn execute_rollover_with(
     // longer start control work, and none is still running. An effect that has
     // already happened could not be undone by a later re-check.
     step(HandoffStep::BeforeBarrier)?;
-    let barred = match gate.filter(|gate| gate.role() == GenerationRole::Active) {
+    let mut barrier = match gate.filter(|gate| gate.role() == GenerationRole::Active) {
         Some(gate) => {
             gate.close(LeaseClass::ActiveControl);
             gate.await_drain(LeaseClass::ActiveControl)?;
             gate.enter_draining()?;
-            Some(gate)
+            Some(PrecommitBarrier::new(gate))
         }
         None => None,
     };
@@ -310,18 +336,15 @@ pub fn execute_rollover_with(
     // Until the registry commit, the barrier is invisible outside this process,
     // so a failure here restores the old authority rather than leaving a
     // generation that is active in the registry but admits nothing.
-    let committed = match commit_phase(registry, operation, step) {
-        Ok(committed) => committed,
-        Err(failure) => {
-            // Only the gate that closed this barrier can reopen it, and it is
-            // still the closer here, so reopening cannot refuse. The caller
-            // must see the failure that stopped the handoff either way.
-            let _ = barred.map(AdmissionGate::abort_draining);
-            return Err(failure);
+    let (commit, committed) = commit_phase(registry, operation, step)?;
+    if commit == RolloverOutcome::AlreadyCompleted {
+        if let Some(barrier) = barrier.as_mut() {
+            barrier.settle_completed(committed.document());
         }
-    };
-    if let Some(gate) = barred {
-        gate.confirm_draining();
+        return Ok(commit);
+    }
+    if let Some(barrier) = barrier.as_mut() {
+        barrier.confirm();
     }
     // Past this point the commit is durable, so a fault is a crash after W2 and
     // never a reason to reopen the barrier.
@@ -353,11 +376,16 @@ fn commit_phase(
     registry: &GenerationRegistry,
     operation: &OperationId,
     step: &mut dyn FnMut(HandoffStep) -> io::Result<()>,
-) -> Result<crate::usecase::authority::registry::RegistrySnapshot, HandoffFailure> {
+) -> Result<
+    (
+        RolloverOutcome,
+        crate::usecase::authority::registry::RegistrySnapshot,
+    ),
+    HandoffFailure,
+> {
     step(HandoffStep::AfterBarrier)?;
     step(HandoffStep::BeforeRegistryCommit)?;
-    let (_, committed) = registry.update(|document| commit_registry(document, operation))?;
-    Ok(committed)
+    Ok(registry.update(|document| commit_registry(document, operation))?)
 }
 
 /// Reconcile the registry and the locator after a restart.

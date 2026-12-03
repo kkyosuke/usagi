@@ -28,7 +28,12 @@ impl ChildProcessProbe for UnixChildProbe {
         // SAFETY: `getpgid` only reads the process table for `pid`.
         let group = unsafe { libc::getpgid(pid) };
         if group < 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return Err(if error.raw_os_error() == Some(libc::ESRCH) {
+                io::Error::from(io::ErrorKind::NotFound)
+            } else {
+                error
+            });
         }
         u32::try_from(group).map_err(|_| io::Error::other("process group out of range"))
     }

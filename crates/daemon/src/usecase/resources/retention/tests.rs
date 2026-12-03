@@ -565,3 +565,126 @@ fn a_failed_final_compacts_into_the_failed_class_and_the_horizon_has_a_floor() {
         ExpiryClass::Failed
     );
 }
+
+#[test]
+fn evict_phase_is_atomic_and_advance_watermark_refuses_to_cross_a_live_operation() {
+    let mut ledger = Ledger::new();
+    let first = ordered(0x70);
+    let second = ordered(0x71);
+    ledger.completed(&first, 0);
+    let second_res = ledger.completed(&second, 0);
+    let limits = limits();
+
+    // If a mid-list operation stops being evictable, the entire Evict phase
+    // must fail without partially mutating earlier operations.
+    let mut raced = ledger.document.clone();
+    raced.claims.iter_mut().for_each(|claim| {
+        if claim.resource == second_res {
+            claim.state = ClaimState::Live;
+        }
+    });
+    let before = raced.clone();
+    assert_eq!(
+        apply_phase(
+            &mut raced,
+            &GcPhase::Evict(vec![first, second]),
+            &limits,
+            100
+        ),
+        Err(ResourceError::WrongState)
+    );
+    assert_eq!(raced, before);
+
+    // If a concurrent admission introduces a live operation at or below the
+    // candidate watermark before G2 commits, AdvanceWatermark must refuse with
+    // WrongState rather than corrupting the document.
+    apply_phase(
+        &mut ledger.document,
+        &GcPhase::Evict(vec![first]),
+        &limits,
+        100,
+    )
+    .unwrap();
+    let skewed_live = ordered(0x60);
+    ledger.reserve(&skewed_live);
+    assert_eq!(
+        apply_phase(
+            &mut ledger.document,
+            &GcPhase::AdvanceWatermark(first),
+            &limits,
+            100
+        ),
+        Err(ResourceError::WrongState)
+    );
+    assert_eq!(ledger.document.watermark, None);
+    ledger.document.validate().unwrap();
+}
+
+#[test]
+fn plan_gc_does_not_re_advance_at_equal_or_higher_watermark_and_collect_reports_backpressure() {
+    let mut ledger = Ledger::new();
+    let op_old = ordered(0x80);
+    let op_mid = ordered(0x82);
+    ledger.completed(&op_old, 0);
+    ledger.completed(&op_mid, 0);
+    let limits = limits();
+    apply_phase(
+        &mut ledger.document,
+        &GcPhase::Evict(vec![op_old, op_mid]),
+        &limits,
+        100,
+    )
+    .unwrap();
+    apply_phase(
+        &mut ledger.document,
+        &GcPhase::AdvanceWatermark(op_mid),
+        &limits,
+        100,
+    )
+    .unwrap();
+
+    // Watermark already equals candidate `op_mid`: no AdvanceWatermark phase.
+    let at_equal = plan_gc(&ledger.document, &limits, 110);
+    assert!(
+        at_equal
+            .phases
+            .iter()
+            .all(|phase| !matches!(phase, GcPhase::AdvanceWatermark(_)))
+    );
+
+    // Watermark is already strictly ahead of the only remaining tombstone:
+    // no AdvanceWatermark phase, and compaction still uses the existing higher watermark.
+    apply_phase(
+        &mut ledger.document,
+        &GcPhase::Compact(vec![op_mid]),
+        &limits,
+        200,
+    )
+    .unwrap();
+    let ahead = plan_gc(&ledger.document, &limits, 200);
+    assert_eq!(ahead.phases, vec![GcPhase::Compact(vec![op_old])]);
+
+    // `collect_garbage` propagates `plan.backpressure`.
+    let bytes = SharedBytes::default();
+    let alloc = allocator(&bytes, policy(8, 8));
+    let clock = FakeLogicalClock::at(500);
+    let owner = DaemonGeneration::new();
+    let tight = RetentionLimits::new(1, 1 << 20, 10, 10, 20);
+    let live_op = ordered(0x90);
+    let res = terminal(owner);
+    alloc
+        .update(|doc| {
+            doc.reserve(
+                &live_op,
+                "digest",
+                ResourceKind::Terminal,
+                owner,
+                &res,
+                policy(8, 8),
+            )
+        })
+        .unwrap();
+    let report = collect_garbage(&alloc, &tight, &clock).unwrap();
+    assert!(report.backpressure);
+    assert_eq!(report.evicted, 0);
+}

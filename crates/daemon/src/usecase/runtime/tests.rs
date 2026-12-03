@@ -2831,3 +2831,233 @@ fn garbage_collection_keeps_a_record_while_generation_ownership_is_live() {
     assert_eq!(coordinator.collect_garbage(&mut store), 0);
     assert_eq!(coordinator.snapshot().records.len(), 1);
 }
+
+#[test]
+fn sleep_interrupt_reconcile_and_failed_launch_release_or_commit_retention() {
+    // Tight budget (1 final total): sleeping an Agent must release its reservation
+    // so a replacement or resume can immediately be admitted.
+    let mut budget = crate::usecase::terminal_retention_ipc::tests::small_budget();
+    budget.max_finals_per_workspace = 1;
+    budget.max_finals = 1;
+    let clock =
+        std::sync::Arc::new(crate::usecase::terminal_retention_ipc::tests::ManualClock::default());
+    let retention = SharedTerminalRetention::with_budget_and_clock(budget, clock.clone());
+    let mut coordinator = RuntimeCoordinator::with_retention(8, 64, 1, retention.clone());
+    let mut store = Store::default();
+    let req = request();
+    let (sleeping, op1) = refs(&req);
+    let mut spawner = CompensatingSpawner { terminated: false };
+    coordinator
+        .launch(
+            &req,
+            sleeping.clone(),
+            op1,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver::default(),
+            &mut store,
+            &mut spawner,
+            None,
+        )
+        .unwrap();
+    assert_eq!(retention.metrics().reserved_finals, 1);
+    let ids = BTreeSet::from([sleeping.agent_runtime_id.as_str()]);
+    assert_eq!(
+        coordinator
+            .sleep_agents(&ids, &mut store, &mut spawner)
+            .unwrap(),
+        1
+    );
+    assert_eq!(retention.metrics().reserved_finals, 0);
+
+    // Resuming works under the 1-final budget because sleep released its reservation.
+    let (resumed, op2) = refs(&req);
+    coordinator
+        .launch(
+            &req,
+            resumed.clone(),
+            op2,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver::default(),
+            &mut store,
+            &mut spawner,
+            None,
+        )
+        .unwrap();
+    // Interrupting transitions to Exited and commits a final so GC eventually sweeps it.
+    let resumed_ids = BTreeSet::from([resumed.agent_runtime_id.as_str()]);
+    assert_eq!(
+        coordinator
+            .interrupt_agents(&resumed_ids, &mut store, &mut spawner)
+            .unwrap(),
+        1
+    );
+    assert_eq!(retention.metrics().reserved_finals, 0);
+    assert_eq!(retention.metrics().retained_finals, 1);
+    clock.advance(1000);
+    retention.collect();
+    assert_eq!(coordinator.collect_garbage(&mut store), 1);
+
+    // Reconcile(Gone) transitions to Reclaimed and commits a final so GC sweeps it.
+    let (reconciled, op3) = refs(&req);
+    coordinator
+        .launch(
+            &req,
+            reconciled.clone(),
+            op3,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver::default(),
+            &mut store,
+            &mut spawner,
+            None,
+        )
+        .unwrap();
+    coordinator
+        .reconcile(&reconciled, ProcessObservation::Gone, &mut store)
+        .unwrap();
+    assert_eq!(retention.metrics().reserved_finals, 0);
+    assert_eq!(retention.metrics().retained_finals, 1);
+    clock.advance(1000);
+    retention.collect();
+    assert_eq!(coordinator.collect_garbage(&mut store), 1);
+}
+
+#[test]
+fn failed_and_compensated_launches_release_retention_and_duplicate_launch_keeps_existing() {
+    let (retention, _clock) = crate::usecase::terminal_retention_ipc::tests::manual_retention();
+    let mut coordinator = RuntimeCoordinator::with_retention(8, 64, 1, retention.clone());
+    let mut store = Store::default();
+    let req = request();
+    let mut spawner = CompensatingSpawner { terminated: false };
+
+    // compensate_after_spawn releases both the screen cells and the retention reservation.
+    let (comp, op4) = refs(&req);
+    coordinator
+        .launch(
+            &req,
+            comp.clone(),
+            op4,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver::default(),
+            &mut store,
+            &mut spawner,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        coordinator.compensate_after_spawn(&comp, &mut store, &mut spawner),
+        RuntimeError::SpawnFailed
+    );
+    assert_eq!(retention.metrics().reserved_finals, 0);
+
+    // Definite spawn failure forgets screen cells and releases the reservation;
+    // duplicate launch on a live terminal never steals its reservation.
+    let (failed, op5) = refs(&req);
+    let cells_before = coordinator.retained_screen_cells();
+    assert_eq!(
+        coordinator.launch(
+            &req,
+            failed,
+            op5,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver::default(),
+            &mut store,
+            &mut Spawner(Err(SpawnFailure::Definite)),
+            None,
+        ),
+        Err(RuntimeError::SpawnFailed)
+    );
+    assert_eq!(coordinator.retained_screen_cells(), cells_before);
+    assert_eq!(retention.metrics().reserved_finals, 0);
+
+    let (live, op6) = refs(&req);
+    coordinator
+        .launch(
+            &req,
+            live.clone(),
+            op6.clone(),
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver::default(),
+            &mut store,
+            &mut spawner,
+            None,
+        )
+        .unwrap();
+    assert_eq!(retention.metrics().reserved_finals, 1);
+    assert_eq!(
+        coordinator.launch(
+            &req,
+            live,
+            op6,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver::default(),
+            &mut store,
+            &mut spawner,
+            None,
+        ),
+        Err(RuntimeError::RuntimeAlreadyExists)
+    );
+    assert_eq!(
+        retention.metrics().reserved_finals,
+        1,
+        "duplicate launch must not release the existing terminal's reservation"
+    );
+}
+
+#[test]
+fn marker_overflow_gc_sweeps_exited_agents_and_backpressure_rolls_back_generation() {
+    let mut budget = crate::usecase::terminal_retention_ipc::tests::small_budget();
+    budget.max_eviction_markers = 1;
+    budget.max_gc_batch = 8;
+    let clock =
+        std::sync::Arc::new(crate::usecase::terminal_retention_ipc::tests::ManualClock::default());
+    let retention = SharedTerminalRetention::with_budget_and_clock(budget, clock.clone());
+    let mut coordinator = RuntimeCoordinator::with_retention(8, 64, 1, retention.clone());
+    let mut store = Store::default();
+
+    let first = run_agent(&mut coordinator, &mut store, b"a");
+    clock.advance(1);
+    let second = run_agent(&mut coordinator, &mut store, b"b");
+    clock.advance(1);
+    let third = run_agent(&mut coordinator, &mut store, b"c");
+    clock.advance(1000);
+    retention.collect();
+    // With max_eviction_markers = 1, the earliest evicted final aged out of the
+    // marker ring and reports Unknown; GC must still sweep it via retention_finals.
+    assert!(matches!(
+        retention.lookup(&first.terminal),
+        FinalLookup::Unknown
+    ));
+    assert!(matches!(
+        retention.lookup(&second.terminal),
+        FinalLookup::Unknown
+    ));
+    assert!(matches!(
+        retention.lookup(&third.terminal),
+        FinalLookup::Evicted(_)
+    ));
+    assert_eq!(coordinator.collect_garbage(&mut store), 3);
+    assert_eq!(
+        coordinator.snapshot().records,
+        [] as [DurableRuntimeRecord; 0]
+    );
+
+    // RetentionBackpressure during launch rolls back generation state cleanly.
+    let req = request();
+    let (bp, bp_op) = refs(&req);
+    let before = coordinator.snapshot();
+    assert_eq!(
+        coordinator.launch(
+            &req,
+            bp,
+            bp_op,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver::default(),
+            &mut BackpressureStore,
+            &mut NoSpawn,
+            None,
+        ),
+        Err(RuntimeError::RetentionBackpressure)
+    );
+    assert_eq!(coordinator.snapshot(), before);
+    assert_eq!(retention.metrics().reserved_finals, 0);
+}

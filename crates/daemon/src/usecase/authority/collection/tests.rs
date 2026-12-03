@@ -7,6 +7,7 @@ use super::*;
 use crate::usecase::authority::fixture::{build, process, registry};
 use crate::usecase::authority::registry::GenerationEntry;
 use crate::usecase::authority::workers::ConnectionShutdown;
+use crate::usecase::generation::GenerationRole;
 
 struct Observation {
     answers: Mutex<VecDeque<Result<Option<CollectionBlocker>, ResourceFailure>>>,
@@ -183,4 +184,95 @@ fn an_unreadable_runtime_and_a_registry_failure_both_fail_closed() {
     // The process-local gate retired, but the durable registry did not guess an
     // entry into existence. The process must keep failing closed.
     assert_eq!(gate.role(), GenerationRole::Retired);
+}
+
+#[test]
+fn a_precommit_rollover_barrier_is_never_collected_or_retired() {
+    let (registry, gate, owner) = generation(GenerationRole::Active);
+    gate.close(LeaseClass::ActiveControl);
+    gate.enter_draining().unwrap();
+    assert_eq!(gate.role(), GenerationRole::Draining);
+    assert!(!gate.is_durably_draining());
+
+    // Background collection must leave a pre-commit barrier untouched so an
+    // aborted rollover can still reopen Active authority.
+    let observation = Observation::new([]);
+    assert!(matches!(
+        collect_if_drained(&registry, &gate, &ClientWorkers::new(), owner, &observation).unwrap(),
+        Collection::NotDraining
+    ));
+    assert_eq!(observation.remaining(), 0);
+    gate.abort_draining().unwrap();
+    assert_eq!(gate.role(), GenerationRole::Active);
+}
+
+#[test]
+fn sharded_runtime_state_implements_drain_observation_against_its_owner_shard() {
+    use crate::usecase::resources::CasFile;
+    use crate::usecase::resources::allocator::{ResourceAllocator, ResourceKind};
+    use crate::usecase::resources::durable::{LegacySnapshots, ShardArchive};
+    use crate::usecase::resources::fixture::{
+        FakeLogicalClock, MemoryFile, SharedBytes, policy, terminal,
+    };
+
+    struct EmptyArchive {
+        shard: SharedBytes,
+    }
+    impl ShardArchive for EmptyArchive {
+        fn documents(&self) -> io::Result<Vec<String>> {
+            Ok(self.shard.get().into_iter().collect())
+        }
+        fn shard(&self, _owner: DaemonGeneration) -> io::Result<Box<dyn CasFile + Send>> {
+            Ok(Box::new(MemoryFile::new(&self.shard)))
+        }
+        fn collect(&self, _owner: DaemonGeneration) -> io::Result<()> {
+            Ok(())
+        }
+        fn legacy(&self) -> io::Result<LegacySnapshots> {
+            Ok(LegacySnapshots::default())
+        }
+        fn seal_legacy(&self, _marker: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let owner = DaemonGeneration::new();
+    let alloc_bytes = SharedBytes::default();
+    let shard_bytes = SharedBytes::default();
+    let archive = EmptyArchive {
+        shard: shard_bytes.clone(),
+    };
+    assert_eq!(archive.documents().unwrap(), [] as [String; 0]);
+    archive.collect(owner).unwrap();
+    assert!(archive.legacy().unwrap().is_empty());
+    archive.seal_legacy("").unwrap();
+
+    let allocator = ResourceAllocator::new(MemoryFile::new(&alloc_bytes), policy(8, 8));
+    let resource = terminal(owner);
+    let op = usagi_core::domain::id::OperationId::new();
+    allocator
+        .update(|doc| {
+            doc.reserve(
+                &op,
+                "d",
+                ResourceKind::Terminal,
+                owner,
+                &resource,
+                policy(8, 8),
+            )
+        })
+        .unwrap();
+    let state = ShardedRuntimeState::new(
+        owner,
+        GenerationRole::Draining,
+        allocator,
+        Box::new(archive),
+        Box::new(crate::usecase::resources::fixture::ObservedChildren::new()),
+        Box::new(FakeLogicalClock::at(0)),
+    )
+    .unwrap();
+    assert_eq!(
+        DrainObservation::blocker(&state).unwrap(),
+        Some(CollectionBlocker::CapacityClaim)
+    );
 }

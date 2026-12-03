@@ -446,7 +446,11 @@ impl ShardedRuntimeState {
     /// durable state this build must not act on, or a store failure. Startup then
     /// fails closed rather than launching against half-understood state.
     pub fn hydrate(&self) -> Result<HydratedState, ResourceFailure> {
-        let migration = self.migrate_legacy()?;
+        let migration = if self.role == GenerationRole::Active {
+            self.migrate_legacy()?
+        } else {
+            None
+        };
         let shards = self.retained()?;
         let gone = shards
             .iter()
@@ -462,7 +466,7 @@ impl ShardedRuntimeState {
             .filter(|entry| child_is_gone(entry, self.identity()))
             .map(|entry| entry.resource.clone())
             .collect::<BTreeSet<_>>();
-        if !gone.is_empty() {
+        if self.role == GenerationRole::Active && !gone.is_empty() {
             self.allocator.update(|document| {
                 release_each(document, self.owner, &gone.iter().collect::<Vec<_>>());
                 Ok(())
@@ -736,6 +740,9 @@ impl ShardedRuntimeState {
         &self,
         projections: &[&RuntimeProjection],
     ) -> Result<usize, ResourceFailure> {
+        if self.role != GenerationRole::Active {
+            return Ok(0);
+        }
         let terminated: Vec<&TerminalRef> = projections
             .iter()
             .filter(|projection| !projection.state.holds_capacity())
@@ -1202,6 +1209,21 @@ fn forget_absent(
         .cloned()
         .collect();
     for entry in absent {
+        let has_pending_exit = matches!(
+            entry.state,
+            crate::usecase::resources::shard::ResourceState::Exited { .. }
+        ) && document
+            .outbox
+            .iter()
+            .any(|event| event.resource == entry.resource);
+        if has_pending_exit {
+            for retained in &mut document.resources {
+                if retained.resource == entry.resource {
+                    retained.payload = None;
+                }
+            }
+            continue;
+        }
         if document.forget(&entry.resource).is_ok() {
             continue;
         }

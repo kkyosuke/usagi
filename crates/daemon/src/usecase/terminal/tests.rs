@@ -2157,3 +2157,86 @@ fn resize_and_exit_follow_final_output() {
         Err(RegistryError::Exited)
     );
 }
+
+#[test]
+fn disconnect_and_live_sweep_enforce_aggregate_screen_budget_across_reconciled_terminals() {
+    let run_case = |use_sweep: bool| {
+        let r1 = reference();
+        let r2 = reference();
+        let mut registry = TerminalRegistry::new(4096, 8).with_screen_cell_budgets(100, 120);
+        let small = Geometry { cols: 5, rows: 4 }; // 20 cells
+        let large = Geometry { cols: 10, rows: 10 }; // 100 cells
+        registry.register(r1.clone(), small).unwrap();
+        registry.register(r2.clone(), small).unwrap();
+
+        let (small_conn, small_client, _) = window(5, 4);
+        let (large_conn, large_client, _) = window(10, 10);
+        let mut pty = Writer::default();
+        for r in [&r1, &r2] {
+            registry
+                .attach_for_client(r, large_conn, large_client, Some(large), &mut pty)
+                .unwrap();
+            registry
+                .attach_for_client(r, small_conn, small_client, Some(small), &mut pty)
+                .unwrap();
+        }
+        assert_eq!(registry.retained_screen_cells(), 40);
+
+        if use_sweep {
+            let live = BTreeSet::from([large_conn]);
+            registry.retain_live_connections(&live, &mut pty);
+        } else {
+            registry.disconnect(small_conn, &mut pty);
+        }
+
+        // Only one terminal can grow to 100 cells while the other stays at 20
+        // (total 120 <= aggregate budget 120).
+        assert_eq!(registry.retained_screen_cells(), 120);
+        let geometries = [
+            registry.snapshot(&r1).unwrap().geometry,
+            registry.snapshot(&r2).unwrap().geometry,
+        ];
+        assert!(geometries.contains(&large));
+        assert!(geometries.contains(&small));
+    };
+
+    run_case(false);
+    run_case(true);
+}
+
+#[test]
+fn alternate_screen_resize_accounts_for_both_visible_grids() {
+    let r = reference();
+    let other = reference();
+    let mut registry = TerminalRegistry::new(4096, 8).with_screen_cell_budgets(150, 200);
+    registry
+        .register(r.clone(), Geometry { cols: 10, rows: 5 })
+        .unwrap();
+    // Enter alternate screen: primary (50) + alternate (50) = 100 cells.
+    registry.append_output(&r, b"\x1b[?1049h".to_vec()).unwrap();
+    assert_eq!(registry.retained_screen_cells(), 100);
+
+    let mut pty = Writer::default();
+    // 10x10 requires 200 cells across primary + alternate grids, exceeding per-terminal 150.
+    assert_eq!(
+        registry.resize(&r, Geometry { cols: 10, rows: 10 }, None, &mut pty),
+        Err(RegistryError::ScreenBudgetExceeded)
+    );
+    assert_eq!(pty.resized, [] as [Geometry; 0]);
+
+    // Add a second terminal with scrollback filling the aggregate budget (200),
+    // then grow the alternate-screen terminal to 7x10 (140 cells across 2 grids).
+    registry
+        .register(other.clone(), Geometry { cols: 10, rows: 5 })
+        .unwrap();
+    registry
+        .append_output(&other, b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n".to_vec())
+        .unwrap();
+    assert!(registry.retained_screen_cells() > 150);
+
+    registry
+        .resize(&r, Geometry { cols: 10, rows: 7 }, None, &mut pty)
+        .unwrap();
+    assert_eq!(pty.resized, vec![Geometry { cols: 10, rows: 7 }]);
+    assert!(registry.retained_screen_cells() <= 200);
+}

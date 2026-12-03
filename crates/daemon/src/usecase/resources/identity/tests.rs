@@ -153,6 +153,9 @@ fn observation_separates_exact_gone_reuse_and_unknown() {
     probe.set(21, ProbeAnswer::Denied);
     assert_eq!(observe_child(&probe, &recorded), ChildObservation::Unknown);
     assert!(!ChildObservation::Unknown.is_definitely_gone());
+
+    probe.set(21, ProbeAnswer::Malformed);
+    assert_eq!(observe_child(&probe, &recorded), ChildObservation::Unknown);
 }
 
 #[test]

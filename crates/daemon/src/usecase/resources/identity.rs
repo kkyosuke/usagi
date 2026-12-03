@@ -170,6 +170,9 @@ pub fn observe_child(probe: &dyn ChildProcessProbe, recorded: &ChildIdentity) ->
         Err(error) if error.kind() == io::ErrorKind::NotFound => return ChildObservation::Gone,
         Err(_) => return ChildObservation::Unknown,
     };
+    if actual.is_empty() {
+        return ChildObservation::Unknown;
+    }
     if actual != recorded.start_identity {
         return ChildObservation::Reused;
     }

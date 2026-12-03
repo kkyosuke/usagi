@@ -155,20 +155,17 @@ pub fn measure(io: &impl CacheTreeIo, root: &Path) -> io::Result<CacheUsage> {
     if !initial.directory || initial.symlink {
         return Err(io::Error::other("cache must be a real directory"));
     }
-    let mut usage = CacheUsage {
-        bytes: 0,
-        ..initial.usage
-    };
-    let mut pending = vec![root.to_path_buf()];
-    let mut seen = std::collections::BTreeSet::new();
+    let mut usage = initial.usage;
+    let mut seen = std::collections::BTreeSet::from([initial.usage.identity]);
+    let mut pending = io.children(root)?;
     while let Some(path) = pending.pop() {
         let node = io.node(&path)?;
+        usage.modified = usage.modified.max(node.usage.modified);
         if seen.insert(node.usage.identity) {
             usage.bytes = usage.bytes.saturating_add(node.usage.bytes);
-        }
-        usage.modified = usage.modified.max(node.usage.modified);
-        if node.directory && !node.symlink {
-            pending.extend(io.children(&path)?);
+            if node.directory && !node.symlink {
+                pending.extend(io.children(&path)?);
+            }
         }
     }
     Ok(usage)
@@ -402,5 +399,44 @@ mod tests {
         ] {
             assert!(runtime_blocks_cleanup(state));
         }
+    }
+
+    #[test]
+    fn measure_terminates_without_double_counting_on_directory_identity_cycles() {
+        struct CycleTree;
+        impl CacheTreeIo for CycleTree {
+            fn node(&self, path: &Path) -> io::Result<CacheNode> {
+                match path.to_str() {
+                    Some("root" | "root/loop") => Ok(CacheNode {
+                        directory: true,
+                        symlink: false,
+                        usage: CacheUsage {
+                            bytes: 16,
+                            modified: 100,
+                            identity: (1, 1),
+                        },
+                    }),
+                    Some("root/file") => Ok(CacheNode {
+                        directory: false,
+                        symlink: false,
+                        usage: CacheUsage {
+                            bytes: 40,
+                            modified: 200,
+                            identity: (1, 2),
+                        },
+                    }),
+                    _ => Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+                }
+            }
+            fn children(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+                assert_eq!(path, Path::new("root"), "cyclic directory must not recurse");
+                Ok(vec![PathBuf::from("root/loop"), PathBuf::from("root/file")])
+            }
+        }
+
+        let usage = measure(&CycleTree, Path::new("root")).unwrap();
+        assert_eq!(usage.bytes, 56);
+        assert_eq!(usage.modified, 200);
+        assert!(measure(&CycleTree, Path::new("missing")).is_err());
     }
 }

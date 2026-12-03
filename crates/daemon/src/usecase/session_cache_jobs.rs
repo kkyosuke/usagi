@@ -167,6 +167,23 @@ impl CacheJobs {
         }
         Ok(true)
     }
+
+    /// Drops completed or failed jobs belonging to workspaces that are no
+    /// longer adopted, while keeping queued/running jobs intact until they finish.
+    ///
+    /// # Errors
+    /// Rejects an unavailable job owner.
+    pub fn retain_workspaces(
+        &self,
+        active: &std::collections::BTreeSet<WorkspaceId>,
+    ) -> Result<(), &'static str> {
+        let mut jobs = self.0.lock().map_err(|_| "cache job owner unavailable")?;
+        jobs.retain(|workspace, job| {
+            active.contains(workspace)
+                || matches!(job.state, CacheJobState::Queued | CacheJobState::Running)
+        });
+        Ok(())
+    }
 }
 
 pub trait CacheJobExecutor {
@@ -174,6 +191,25 @@ pub trait CacheJobExecutor {
     /// Returns a failed scan or cleanup, preserved for later observation.
     fn execute(&mut self, workspace: WorkspaceId, apply: bool)
     -> Result<serde_json::Value, String>;
+}
+
+struct RunningJobGuard<'a> {
+    jobs: &'a CacheJobs,
+    workspace: WorkspaceId,
+    operation_id: String,
+    finished: bool,
+}
+
+impl Drop for RunningJobGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.jobs.finish(
+                self.workspace,
+                &self.operation_id,
+                Err("cache job executor panicked".to_owned()),
+            );
+        }
+    }
 }
 
 /// Runs jobs serially outside the queue lock. Admission and status remain fast
@@ -186,7 +222,14 @@ pub fn drain(
 ) -> Result<usize, &'static str> {
     let mut completed = 0;
     while let Some((workspace, job)) = jobs.take()? {
+        let mut guard = RunningJobGuard {
+            jobs,
+            workspace,
+            operation_id: job.operation_id.clone(),
+            finished: false,
+        };
         let result = executor.execute(workspace, job.apply);
+        guard.finished = true;
         jobs.finish(workspace, &job.operation_id, result)?;
         completed += 1;
     }
@@ -431,5 +474,64 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_panicking_executor_transitions_the_job_to_failed_and_retains_only_active_workspaces() {
+        struct PanickingExecutor;
+        impl CacheJobExecutor for PanickingExecutor {
+            fn execute(
+                &mut self,
+                _workspace: WorkspaceId,
+                _apply: bool,
+            ) -> Result<serde_json::Value, String> {
+                panic!("simulated cache scan panic");
+            }
+        }
+
+        let jobs = CacheJobs::default();
+        let active = WorkspaceId::new();
+        let retired = WorkspaceId::new();
+        let queued = WorkspaceId::new();
+        jobs.request(active, "op-panic", false).unwrap();
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = drain(&jobs, &mut PanickingExecutor);
+        }));
+        assert!(outcome.is_err());
+
+        let failed = jobs.observe(active).unwrap().unwrap();
+        assert_eq!(failed.state, CacheJobState::Failed);
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("panicked"))
+        );
+
+        // Completed/failed jobs for retired workspaces are pruned while active
+        // and queued jobs remain.
+        jobs.request(retired, "op-retired", false).unwrap();
+        let _ = jobs.take().unwrap();
+        assert!(
+            jobs.finish(retired, "op-retired", Ok(serde_json::json!({})))
+                .unwrap()
+        );
+        jobs.request(queued, "op-queued", false).unwrap();
+
+        let keep: std::collections::BTreeSet<_> = [active].into_iter().collect();
+        jobs.retain_workspaces(&keep).unwrap();
+        assert!(jobs.observe(active).unwrap().is_some());
+        assert!(jobs.observe(queued).unwrap().is_some());
+        assert!(jobs.observe(retired).unwrap().is_none());
+
+        // Poisoned owner returns Err from retain_workspaces.
+        let owner = Arc::clone(&jobs.0);
+        let _ = std::thread::spawn(move || {
+            let _locked = owner.lock().unwrap();
+            panic!("poison for retain");
+        })
+        .join();
+        assert!(jobs.retain_workspaces(&keep).is_err());
     }
 }

@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use usagi_core::domain::id::{ClientId, ConnectionId, OperationId, RequestId, TerminalRef};
 use usagi_core::infrastructure::ipc::{TERMINAL_CHECKPOINT_REVISION, terminal_input_digest};
 use usagi_core::usecase::vt_screen::{
-    CHECKPOINT_BYTES_MAX, COLS_MAX, ROWS_MAX, ScreenCheckpoint, VtScreen,
+    ActiveBuffer, CHECKPOINT_BYTES_MAX, COLS_MAX, ROWS_MAX, ScreenCheckpoint, VtScreen,
 };
 
 /// Maximum terminal bytes retained for attach/resync and incremental replay.
@@ -820,7 +820,7 @@ impl TerminalRegistry {
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
         let (rows, cols) = screen_dimensions(geometry);
         self.make_room_for_grid(geometry, None);
-        ensure_screen_geometry_fits(geometry, self.screen_budgets(), 0)?;
+        ensure_screen_geometry_fits(geometry, self.screen_budgets(), 0, 1)?;
         let screen = VtScreen::new(rows, cols);
         let screen_cells = screen.retained_cells();
         recount(&RETAINED_SCREEN_CELLS, 0, screen_cells);
@@ -984,7 +984,7 @@ impl TerminalRegistry {
     /// the PTY, output journal and process ownership alive.
     pub fn disconnect(&mut self, connection: ConnectionId, writer: &mut dyn PtyWriter) {
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
-        let budgets = self.screen_budgets();
+        let mut budgets = self.screen_budgets();
         for entry in self.entries.values_mut() {
             let before = entry.attachments.len();
             entry
@@ -992,7 +992,15 @@ impl TerminalRegistry {
                 .retain(|_, attachment| attachment.connection != connection);
             // A window that went away stops constraining the terminals it shared.
             if entry.attachments.len() != before {
+                let prev_cells = entry.screen_cells;
+                let prev_history = entry.history_cells;
                 reconcile_geometry(entry, None, writer, budgets);
+                budgets.update(
+                    prev_cells,
+                    entry.screen_cells,
+                    prev_history,
+                    entry.history_cells,
+                );
             }
             // The epoch-local sequence ledger dies with its connection, exactly
             // as the client's `input_seq` restarts on a fresh transport. Durable
@@ -1014,14 +1022,22 @@ impl TerminalRegistry {
         writer: &mut dyn PtyWriter,
     ) {
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
-        let budgets = self.screen_budgets();
+        let mut budgets = self.screen_budgets();
         for entry in self.entries.values_mut() {
             let before = entry.attachments.len();
             entry
                 .attachments
                 .retain(|_, attachment| live.contains(&attachment.connection));
             if entry.attachments.len() != before {
+                let prev_cells = entry.screen_cells;
+                let prev_history = entry.history_cells;
                 reconcile_geometry(entry, None, writer, budgets);
+                budgets.update(
+                    prev_cells,
+                    entry.screen_cells,
+                    prev_history,
+                    entry.history_cells,
+                );
             }
             entry.inputs.retain(|(owner, _), _| live.contains(owner));
         }
@@ -1218,7 +1234,8 @@ impl TerminalRegistry {
         // internal caller on a terminal nobody is watching — the request stands.
         let target = requested_geometry(entry).unwrap_or(geometry);
         if target != entry.geometry {
-            ensure_screen_geometry_fits(target, budgets, entry.screen_cells)?;
+            let buffers = screen_grid_buffers(&entry.screen);
+            ensure_screen_geometry_fits(target, budgets, entry.screen_cells, buffers)?;
             writer
                 .resize(reference, target)
                 .map_err(|_| RegistryError::PtyResizeFailed)?;
@@ -1347,6 +1364,7 @@ impl TerminalRegistry {
         &mut self,
         reference: &TerminalRef,
     ) -> Result<bool, RegistryError> {
+        let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
         let entry = self.entry_mut(reference)?;
         let cleared = entry.screen.clear_primary_for_user();
         if cleared {
@@ -1467,10 +1485,14 @@ impl TerminalRegistry {
     /// terminal is a no-op, so a retried collection cannot remove another
     /// incarnation.
     pub fn forget(&mut self, reference: &TerminalRef) -> bool {
+        let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
         if self.entry(reference).is_err() {
             return false;
         }
-        self.entries.remove(&key(reference)).is_some()
+        let removed = self.entries.remove(&key(reference));
+        let existed = removed.is_some();
+        drop(removed);
+        existed
     }
 
     /// Drops a terminal's scrollback while keeping its visible grids, and
@@ -1534,9 +1556,10 @@ impl TerminalRegistry {
         };
         let own_cells = resized.map_or(0, |entry| entry.screen_cells);
         let own_key = resized.map(|entry| key(&entry.reference));
+        let buffers = resized.map_or(1, |entry| screen_grid_buffers(&entry.screen));
         let budgets = self.screen_budgets();
         let (rows, cols) = screen_dimensions(geometry);
-        let visible = counted(rows.saturating_mul(cols));
+        let visible = counted(rows.saturating_mul(cols).saturating_mul(buffers));
         let elsewhere = budgets.retained_cells.saturating_sub(counted(own_cells));
         let available = counted(budgets.process_aggregate).saturating_sub(elsewhere);
         if visible <= available || visible > counted(budgets.per_terminal) {
@@ -1648,7 +1671,8 @@ fn reconcile_geometry(
     if geometry == entry.geometry {
         return;
     }
-    if ensure_screen_geometry_fits(geometry, budgets, entry.screen_cells).is_err() {
+    let buffers = screen_grid_buffers(&entry.screen);
+    if ensure_screen_geometry_fits(geometry, budgets, entry.screen_cells, buffers).is_err() {
         return;
     }
     let reference = entry.reference.clone();
@@ -1713,6 +1737,16 @@ fn screen_dimensions(geometry: Geometry) -> (usize, usize) {
     )
 }
 
+/// Number of visible grids `screen.resize` will maintain simultaneously.
+/// When an alternate screen is active, both the alternate grid and the saved
+/// primary grid are resized to the new dimensions.
+fn screen_grid_buffers(screen: &VtScreen) -> usize {
+    match screen.active_buffer() {
+        ActiveBuffer::Primary => 1,
+        ActiveBuffer::Alternate => 2,
+    }
+}
+
 fn counted(cells: usize) -> u64 {
     u64::try_from(cells).unwrap_or(u64::MAX)
 }
@@ -1750,6 +1784,25 @@ struct ScreenBudgets {
     retained_history: u64,
 }
 
+impl ScreenBudgets {
+    fn update(
+        &mut self,
+        prev_cells: usize,
+        curr_cells: usize,
+        prev_history: usize,
+        curr_history: usize,
+    ) {
+        self.retained_cells = self
+            .retained_cells
+            .saturating_sub(counted(prev_cells))
+            .saturating_add(counted(curr_cells));
+        self.retained_history = self
+            .retained_history
+            .saturating_sub(counted(prev_history))
+            .saturating_add(counted(curr_history));
+    }
+}
+
 /// Refuses a visible grid that cannot fit before `VtScreen` allocates or a PTY
 /// observes the new dimensions. `current_cells` is excluded from the process
 /// total for resize because that screen is replaced rather than added.
@@ -1757,9 +1810,12 @@ fn ensure_screen_geometry_fits(
     geometry: Geometry,
     budgets: ScreenBudgets,
     current_cells: usize,
+    grid_buffers: usize,
 ) -> Result<(), RegistryError> {
     let (rows, cols) = screen_dimensions(geometry);
-    let visible = rows.saturating_mul(cols);
+    let visible = rows
+        .saturating_mul(cols)
+        .saturating_mul(grid_buffers.max(1));
     let retained_elsewhere = budgets
         .retained_cells
         .saturating_sub(counted(current_cells));
