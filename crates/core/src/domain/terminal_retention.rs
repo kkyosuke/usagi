@@ -1899,6 +1899,42 @@ mod tests {
                 dimension: RetentionDimension::Bytes,
             })
         );
+
+        // When `collect(now)` itself spends the entire `max_gc_batch` budget
+        // on an aged final in another workspace, `relieve_headroom` receives
+        // zero remaining budget and must not evict a TTL-eligible final.
+        let mut shared_budget = batch_budget;
+        shared_budget.max_final_age_secs = 15;
+        shared_budget.max_gc_batch = 1;
+        let mut shared_ledger = RetentionLedger::new(shared_budget);
+        let ws_other = workspace();
+        let ws_target = workspace();
+        let aged = terminal_in(ws_other);
+        shared_ledger.import_existing(RetainedFinal::new(
+            aged.clone(),
+            TerminalKind::Terminal,
+            100,
+            at(0),
+        ));
+        let target_final = terminal_in(ws_target);
+        shared_ledger.import_existing(RetainedFinal::new(
+            target_final.clone(),
+            TerminalKind::Terminal,
+            600,
+            at(8),
+        ));
+        assert_eq!(
+            shared_ledger.reserve(at(20), &terminal_in(ws_target)),
+            Err(AdmissionRejection {
+                scope: RetentionScope::Workspace,
+                dimension: RetentionDimension::Bytes,
+            })
+        );
+        assert!(matches!(
+            shared_ledger.lookup(&aged),
+            FinalLookup::Evicted(_)
+        ));
+        assert!(shared_ledger.lookup(&target_final).retained().is_some());
     }
 
     #[test]

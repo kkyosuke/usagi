@@ -2973,4 +2973,49 @@ fn draining_generation_preserves_unconsumed_exit_outbox_on_gc() {
     );
 }
 
+#[test]
+fn standby_hydrate_does_not_release_gone_claims_and_active_hydrate_skips_empty_release() {
+    let world = World::new();
+    let old = DaemonGeneration::new();
+    let standby = DaemonGeneration::new();
+    let active = DaemonGeneration::new();
+    let resource = terminal(old);
+    ShardedAgentStore::new(world.state(old, ObservedChildren::new().with(95, "start-95")))
+        .save(agent_snapshot(vec![agent_record(
+            &resource,
+            OperationId::new(),
+            RuntimeState::Running,
+            Some(process(95, "start-95")),
+        )]))
+        .unwrap();
+
+    // Even when the foreign child is provably gone, a Standby hydrate must
+    // remain strictly read-only and leave the allocator untouched.
+    let rev_before_standby = world.allocator().revision;
+    world
+        .role(
+            standby,
+            GenerationRole::Standby,
+            ObservedChildren::new().with_gone(95),
+        )
+        .hydrate()
+        .unwrap();
+    assert_eq!(world.allocator().revision, rev_before_standby);
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Live
+    );
+
+    // An Active hydrate with no gone children also avoids writing the allocator.
+    world
+        .state(active, ObservedChildren::new().with(95, "start-95"))
+        .hydrate()
+        .unwrap();
+    assert_eq!(world.allocator().revision, rev_before_standby);
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Live
+    );
+}
+
 mod retention;

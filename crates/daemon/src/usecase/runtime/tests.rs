@@ -2983,24 +2983,119 @@ fn failed_and_compensated_launches_release_retention_and_duplicate_launch_keeps_
         )
         .unwrap();
     assert_eq!(retention.metrics().reserved_finals, 1);
+    let duplicate_terminal_runtime = AgentRuntimeRef {
+        agent_runtime_id: AgentRuntimeId::new(),
+        terminal: live.terminal.clone(),
+        session_id: live.session_id,
+    };
+    assert!(
+        coordinator
+            .launch(
+                &req,
+                duplicate_terminal_runtime,
+                op6,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver::default(),
+                &mut store,
+                &mut spawner,
+                None,
+            )
+            .is_err()
+    );
     assert_eq!(
-        coordinator.launch(
+        retention.metrics().reserved_finals,
+        1,
+        "a failed launch that reuses an already-reserved terminal must not release its reservation"
+    );
+}
+
+#[test]
+fn reconcile_rolls_back_on_persist_failure_and_reaped_agents_release_retention_even_on_persist_error()
+ {
+    let retention = SharedTerminalRetention::with_budget(
+        crate::usecase::terminal_retention_ipc::tests::small_budget(),
+    );
+    let mut coordinator = RuntimeCoordinator::with_retention(8, 64, 1, retention.clone());
+    let mut store = Store::default();
+    let mut spawner = CompensatingSpawner { terminated: false };
+    let req = request();
+    let (live, op) = refs(&req);
+    coordinator
+        .launch(
             &req,
-            live,
-            op6,
+            live.clone(),
+            op,
             Geometry { cols: 80, rows: 24 },
             &mut Resolver::default(),
             &mut store,
             &mut spawner,
             None,
-        ),
-        Err(RuntimeError::RuntimeAlreadyExists)
+        )
+        .unwrap();
+    assert_eq!(retention.metrics().reserved_finals, 1);
+
+    // Reconcile rollback on store failure restores state, provider_resume, and generation.
+    let mut failing_store = ConditionalStore {
+        saves: 0,
+        fail_after: Some(0),
+    };
+    assert_eq!(
+        coordinator.reconcile(&live, ProcessObservation::Gone, &mut failing_store),
+        Err(RuntimeError::Store)
     );
     assert_eq!(
-        retention.metrics().reserved_finals,
-        1,
-        "duplicate launch must not release the existing terminal's reservation"
+        coordinator.record(&live).unwrap().state,
+        RuntimeState::Running
     );
+    assert_eq!(retention.metrics().reserved_finals, 1);
+
+    // interrupt_agents and sleep_agents finalize/release retention for already-reaped
+    // targets even if persisting the snapshot fails.
+    let mut interrupt_ids = BTreeSet::new();
+    interrupt_ids.insert(live.agent_runtime_id.as_str());
+    assert_eq!(
+        coordinator.interrupt_agents(&interrupt_ids, &mut failing_store, &mut spawner),
+        Err(RuntimeError::Store)
+    );
+    assert_eq!(
+        coordinator.record(&live).unwrap().state,
+        RuntimeState::Exited
+    );
+    assert_eq!(retention.metrics().reserved_finals, 0);
+    // Reconcile on an already-exited record is a no-op.
+    coordinator
+        .reconcile(&live, ProcessObservation::Unknown, &mut store)
+        .unwrap();
+    assert_eq!(
+        coordinator.record(&live).unwrap().state,
+        RuntimeState::Exited
+    );
+
+    let (live2, op2) = refs(&req);
+    coordinator
+        .launch(
+            &req,
+            live2.clone(),
+            op2,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver::default(),
+            &mut store,
+            &mut spawner,
+            None,
+        )
+        .unwrap();
+    assert_eq!(retention.metrics().reserved_finals, 1);
+    let mut sleep_ids = BTreeSet::new();
+    sleep_ids.insert(live2.agent_runtime_id.as_str());
+    assert_eq!(
+        coordinator.sleep_agents(&sleep_ids, &mut failing_store, &mut spawner),
+        Err(RuntimeError::Store)
+    );
+    assert_eq!(
+        coordinator.record(&live2).unwrap().state,
+        RuntimeState::Sleeping
+    );
+    assert_eq!(retention.metrics().reserved_finals, 0);
 }
 
 #[test]

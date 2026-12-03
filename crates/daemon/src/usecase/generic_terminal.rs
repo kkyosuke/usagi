@@ -2731,19 +2731,25 @@ mod tests {
                 &mut Spawner(Ok(process())),
             )
             .unwrap();
-        // Duplicate launch on live terminal must not steal its reservation.
+        // A failed launch for a terminal that already holds a reservation in the
+        // shared retention ledger (`reserved_fresh == false`) must not release it.
+        let (pre_reserved, pre_op) = refs(&req);
+        retention.reserve(&pre_reserved).unwrap();
+        assert_eq!(retention.metrics().reserved_finals, 2);
         assert_eq!(
             coordinator.launch(
                 &req,
-                live.clone(),
-                op,
+                pre_reserved.clone(),
+                pre_op,
                 Geometry { cols: 80, rows: 24 },
                 &mut Resolver,
-                &mut store,
+                &mut FailingStore,
                 &mut Spawner(Ok(process())),
             ),
-            Err(GenericTerminalError::TerminalAlreadyExists)
+            Err(GenericTerminalError::Store)
         );
+        assert_eq!(retention.metrics().reserved_finals, 2);
+        retention.release(&pre_reserved);
         assert_eq!(retention.metrics().reserved_finals, 1);
 
         assert_eq!(

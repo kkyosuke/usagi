@@ -928,6 +928,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = MemoryStore::new(tmp.path());
         store.write(&memory("one", "One")).unwrap();
+        // The index stamped by `rebuild_derived` via `hash_entry_bytes` must
+        // immediately validate as fresh against `source_fingerprint`.
+        assert!(store.inner.load_fresh_index().unwrap().is_some());
         let mut cached = memory("one", "One").summary("one.md");
         cached.title = "Cached title".to_string();
         store.inner.write_index(&[cached]).unwrap();
@@ -1275,10 +1278,20 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["keep"]);
 
-        // Removing a non-regular entry fails before scheduling a dirty rebuild.
+        // Removing a non-regular entry fails before scheduling a dirty rebuild,
+        // while unlocked lenient reads skip the directory and keep healthy entries.
         fs::create_dir(store.dir().join("dir-entry.md")).unwrap();
         assert!(store.remove("dir-entry").is_err());
         assert!(!store.inner.derived_is_dirty());
+        let lenient_names: Vec<String> = store
+            .inner
+            .source_summaries()
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.name)
+            .collect();
+        assert_eq!(lenient_names, vec!["keep"]);
+        assert_eq!(store.scan_sources_lenient().unwrap().len(), 1);
     }
 
     #[test]

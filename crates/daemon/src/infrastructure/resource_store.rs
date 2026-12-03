@@ -4,7 +4,7 @@
 //! <data-dir>/daemon/allocations.json          the global allocator document
 //! <data-dir>/daemon/allocations.lock          serializes its read-modify-write
 //! <data-dir>/daemon/shards/<generation>.json  one owner generation's shard
-//! <data-dir>/daemon/shards/<generation>.lock  serializes that shard's swap
+//! <data-dir>/daemon/shards/shards.lock        serializes shard swap and collection
 //! ```
 //!
 //! Every compare-and-swap is byte exact and holds one cross-process lock across
@@ -24,7 +24,9 @@
 //! A legacy store is renamed rather than deleted, so the bytes stay inspectable
 //! while no build reads them again.
 
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use usagi_core::domain::id::DaemonGeneration;
@@ -42,6 +44,7 @@ const ALLOCATOR_FILE: &str = "allocations.json";
 const ALLOCATOR_LOCK: &str = "allocations.lock";
 const ALLOCATOR_TEMP_PREFIX: &str = ".allocations.json.tmp.";
 const SHARD_DIR: &str = "shards";
+const SHARDS_LOCK: &str = "shards.lock";
 const MIGRATION_FILE: &str = "runtime-migration.json";
 const MIGRATION_TEMP_PREFIX: &str = ".runtime-migration.json.tmp.";
 const MIGRATION_LOCK: &str = "runtime-migration.lock";
@@ -94,7 +97,6 @@ impl CasFile for AllocatorFile {
 pub struct OwnerShardFile {
     shards: PathBuf,
     file: String,
-    lock: String,
     temp_prefix: String,
 }
 
@@ -114,7 +116,6 @@ impl OwnerShardFile {
         Ok(Self {
             shards,
             file: format!("{name}.json"),
-            lock: format!("{name}.lock"),
             temp_prefix: format!(".{name}.json.tmp."),
         })
     }
@@ -123,13 +124,13 @@ impl OwnerShardFile {
 impl CasFile for OwnerShardFile {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_resources
     fn read(&self) -> io::Result<Option<String>> {
-        let _lock = lock_private_node(&self.shards, &self.lock)?;
+        let _lock = lock_private_node(&self.shards, SHARDS_LOCK)?;
         read_document(&self.shards.join(&self.file))
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_resources
     fn compare_and_write(&self, expected: Option<&str>, contents: &str) -> io::Result<bool> {
-        let _lock = lock_private_node(&self.shards, &self.lock)?;
+        let _lock = lock_private_node(&self.shards, SHARDS_LOCK)?;
         if read_document(&self.shards.join(&self.file))?.as_deref() != expected {
             return Ok(false);
         }
@@ -206,12 +207,8 @@ impl ShardArchive for ShardArchiveFiles {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
     fn collect(&self, owner: DaemonGeneration) -> io::Result<()> {
         let name = owner.as_str();
-        let lock_name = format!("{name}.lock");
-        let lock = lock_private_node(&self.shards, &lock_name)?;
-        remove_if_present(&self.shards.join(format!("{name}.json")))?;
-        let removed_lock = remove_if_present(&self.shards.join(&lock_name));
-        drop(lock);
-        removed_lock
+        let _lock = lock_private_node(&self.shards, SHARDS_LOCK)?;
+        remove_if_present(&self.shards.join(format!("{name}.json")))
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
@@ -227,7 +224,8 @@ impl ShardArchive for ShardArchiveFiles {
     fn seal_legacy(&self, marker: &str) -> io::Result<()> {
         let _lock = lock_private_node(&self.daemon, MIGRATION_LOCK)?;
         // Validate every legacy store entry before writing the migration marker
-        // or renaming any file so a symlink never leaves partial migration state.
+        // or renaming any file so a symlink or non-regular entry never leaves
+        // partial migration state.
         let mut present = Vec::new();
         for name in LEGACY_STORES {
             let legacy = self.daemon.join(name);
@@ -236,6 +234,15 @@ impl ShardArchive for ShardArchiveFiles {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!("refusing to migrate symlink {}", legacy.display()),
+                    ));
+                }
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to migrate non-regular legacy store {}",
+                            legacy.display()
+                        ),
                     ));
                 }
                 Ok(_) => present.push((name, legacy)),
@@ -281,22 +288,33 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 /// start, so migration reads the bytes plainly and hardens what it writes instead.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
 fn read_legacy(path: &Path) -> io::Result<Option<String>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("refusing to read symlink {}", path.display()),
             ));
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to read non-regular legacy store {}",
+                path.display()
+            ),
+        ));
     }
-    match std::fs::read_to_string(path) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(Some(contents))
 }
 
 /// Largest runtime document this lock-free reader will accept.

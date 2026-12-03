@@ -509,19 +509,24 @@ mod tests {
                 .is_some_and(|message| message.contains("panicked"))
         );
 
-        // Completed/failed jobs for retired workspaces are pruned while active
-        // and queued jobs remain.
+        // Completed/failed jobs for retired workspaces are pruned while active,
+        // queued, and running jobs remain.
+        let running = WorkspaceId::new();
         jobs.request(retired, "op-retired", false).unwrap();
         let _ = jobs.take().unwrap();
         assert!(
             jobs.finish(retired, "op-retired", Ok(serde_json::json!({})))
                 .unwrap()
         );
+        jobs.request(running, "op-running", false).unwrap();
+        let taken = jobs.take().unwrap().unwrap();
+        assert_eq!(taken.0, running);
         jobs.request(queued, "op-queued", false).unwrap();
 
         let keep: std::collections::BTreeSet<_> = [active].into_iter().collect();
         jobs.retain_workspaces(&keep).unwrap();
         assert!(jobs.observe(active).unwrap().is_some());
+        assert!(jobs.observe(running).unwrap().is_some());
         assert!(jobs.observe(queued).unwrap().is_some());
         assert!(jobs.observe(retired).unwrap().is_none());
 

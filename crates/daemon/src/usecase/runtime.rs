@@ -1370,11 +1370,12 @@ impl RuntimeCoordinator {
             }
             interrupted_terminals.push(record.runtime.terminal);
         }
-        self.persist(store)?;
+        let persisted = self.persist(store);
         let interrupted = interrupted_terminals.len();
         for terminal in interrupted_terminals {
             self.commit_final_for(&terminal);
         }
+        persisted?;
         if orphan_error {
             return Err(RuntimeError::ReconcileRequired(
                 ReconcileState::OrphanRunning,
@@ -1432,11 +1433,12 @@ impl RuntimeCoordinator {
             }
             slept_terminals.push(record.runtime.terminal);
         }
-        self.persist(store)?;
+        let persisted = self.persist(store);
         let slept = slept_terminals.len();
         for terminal in slept_terminals {
             self.retention.release(&terminal);
         }
+        persisted?;
         if orphan_error {
             return Err(RuntimeError::ReconcileRequired(
                 ReconcileState::OrphanRunning,
@@ -1467,6 +1469,12 @@ impl RuntimeCoordinator {
         observation: ProcessObservation,
         store: &mut dyn RuntimeStore,
     ) -> Result<(), RuntimeError> {
+        if self
+            .record(runtime)
+            .is_ok_and(|record| record.state == RuntimeState::Exited)
+        {
+            return Ok(());
+        }
         let identity_unknown = matches!(observation, ProcessObservation::Unknown);
         let next_state = match &observation {
             ProcessObservation::Gone => RuntimeState::Reclaimed,
@@ -1477,6 +1485,7 @@ impl RuntimeCoordinator {
             }
             _ => RuntimeState::ReconcileRequired(ReconcileState::IdentityUnknown),
         };
+        let previous_generation = self.generation.clone();
         if let Err(error) = self
             .generation
             .resolve_orphan(&runtime.terminal, observation, false)
@@ -1485,9 +1494,11 @@ impl RuntimeCoordinator {
             return Err(RuntimeError::Generation(error));
         }
         let record = self.record_mut(runtime)?;
+        let previous_state = record.state;
+        let previous_provider_resume = record.provider_resume.clone();
         record.state = next_state;
         if let Some(provider) = &mut record.provider_resume {
-            let exited = matches!(record.state, RuntimeState::Exited | RuntimeState::Reclaimed);
+            let exited = record.state == RuntimeState::Reclaimed;
             provider.last_known_status = if exited {
                 ProviderResumeStatus::Exited
             } else {
@@ -1499,7 +1510,15 @@ impl RuntimeCoordinator {
                 ProviderResumePhase::Interrupted
             });
         }
-        self.persist(store)?;
+        if let Err(error) = self.persist(store) {
+            self.generation = previous_generation;
+            let record = self
+                .record_mut(runtime)
+                .expect("validated runtime remains present");
+            record.state = previous_state;
+            record.provider_resume = previous_provider_resume;
+            return Err(error);
+        }
         if next_state == RuntimeState::Reclaimed {
             self.commit_final_for(&runtime.terminal);
         }

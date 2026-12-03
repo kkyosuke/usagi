@@ -1223,3 +1223,57 @@ fn gated_rollover_settles_barrier_on_concurrent_completion_and_w1_abort() {
     assert_eq!(world8.gate.role(), GenerationRole::Active);
     assert_eq!(world8.locator.publishes(), vec![]);
 }
+
+#[test]
+fn guard_refusal_reopens_gate_before_releasing_routing_freeze() {
+    let world = world();
+    let ledger = RoutingLedger::new();
+    let successor = hello(world.next, &build("next"));
+    let plan = RolloverPlan {
+        ledger: &ledger,
+        successor: &successor,
+        planned_revision: world.document().document().revision,
+        from: Some(world.old),
+        to: world.next,
+    };
+    let op = operation("guard-refusal-drop-order");
+
+    let observed_role = std::thread::scope(|scope| {
+        let (entered_tx, entered_rx) = channel();
+        let mut waiter = None;
+        let failure = execute_gated_rollover_with_guard(
+            &world.store,
+            &world.locator,
+            &world.gate,
+            &plan,
+            &op,
+            &mut || {
+                // `routing_freeze` is held while `guard` runs and `gate` is in
+                // pre-commit Draining. Spawn a thread that blocks in
+                // `ledger.admit` and reads `gate.role()` the instant it unblocks.
+                assert_eq!(world.gate.role(), GenerationRole::Draining);
+                let gate = &world.gate;
+                let ledger_ref = &ledger;
+                let entered_tx = entered_tx.clone();
+                waiter = Some(scope.spawn(move || {
+                    entered_tx.send(()).unwrap();
+                    ledger_ref.admit(
+                        usagi_core::domain::id::ConnectionId::new(),
+                        &legacy_client_hello(),
+                    );
+                    gate.role()
+                }));
+                entered_rx.recv().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                Err(RolloverRefusal::McpAuthorityUnavailable)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            failure,
+            HandoffFailure::Routing(RolloverRefusal::McpAuthorityUnavailable)
+        ));
+        waiter.unwrap().join().unwrap()
+    });
+    assert_eq!(observed_role, GenerationRole::Active);
+}

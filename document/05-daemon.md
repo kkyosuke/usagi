@@ -903,7 +903,7 @@ daemon の process lifecycle と Unix transport は `<data-dir>/daemon/` を使�
 | `allocations.json` | durable atomic JSON | global resource allocator。resource claim（owner generation・kind・capacity pool・producer operation・semantic digest・state・revision）、producer launch operation の full outcome、compact tombstone、consume ledger、expiry watermark を持つ（[owner-generation runtime shard と global resource allocator](#owner-generation-runtime-shard-と-global-resource-allocator)） |
 | `allocations.lock` | lock file | `allocations.json` の read・compare-and-swap を cross-process で直列化する |
 | `shards/<generation>.json` | durable atomic JSON | owner generation ごとの runtime shard。自 generation の resource reservation / child identity / runtime state、その resource の durable record 本体（Agent runtime record と generic terminal record を opaque payload として持つ）、in-flight terminal command、active consumer 向け outbox を持つ。writer はその generation の process だけである |
-| `shards/<generation>.lock` | lock file | 対応する shard の read・compare-and-swap を直列化する |
+| `shards/shards.lock` | lock file | shard の read・compare-and-swap と回収を cross-process で直列化する |
 | `generations/<generation>/sock` | Unix domain socket | generation ごとの IPC endpoint。socket と locator は所有者・permission・symlink を検証して利用する |
 | `w/<digest>/root.json` | JSON | その subtree が属する canonical workspace root。subtree 名は短縮 digest なので、名前だけでは所属を証明できない。読み手は必ずこのファイルと突き合わせ、不一致は miss として次の候補（`<digest>-1`, `-2` …）を見る（[workspace state subtree](#workspace-state-subtree)） |
 | `w/<digest>/sessions.json` | JSON | その workspace の managed session の lifecycle、operation journal、stable identity、Agent 作成時の exact creator、trusted repository root。daemon restart をまたいで共有する |
@@ -3224,7 +3224,7 @@ entry の state で決まり、この節がその正本である。
 
 | shard entry の state | 保存に含まれなくなったとき |
 |---|---|
-| `Exited` | entry と、その resource の outbox event を消す |
+| `Exited` | 未消費の outbox event が残っている間は entry（`payload` は消去）と outbox event を保持し、active consumer が allocator へ適用した後に owner の `reclaim` で entry ごと消す。未消費の outbox event が無ければ entry を消す |
 | `Reserved` / `Running` | 消さない。`OwnershipUnknown` にして capacity を保持する（fence） |
 | `OwnershipUnknown` | 消さない。記録された child の不在を OS が証明した場合だけ exit を commit する |
 
@@ -3236,8 +3236,10 @@ child を一度も観測しないまま解放されるためである。
 
 owner は保存のたびに fence された entry の child を観測する。不在を証明できた entry は `Exited` にして exit event を
 publish し、claim は通常の exit と同じく outbox 経由で 1 度だけ解放される
-（[exit event の handoff](#exit-event-の-handoff)）。その entry は次の保存で消える。record が消えた保存の時点で
-既に不在を証明できる場合は、同じ保存で exit を commit する。
+（[exit event の handoff](#exit-event-の-handoff)）。未消費の outbox event が残っている間に record が保存から落ちても
+outbox event と `Exited` entry 自体は失われず（`payload` だけ消去）、active consumer が allocator へ適用して owner が
+`reclaim` した時点で entry ごと消える。record が消えた保存の時点で既に不在を証明できる場合は、同じ保存で exit を
+commit する。
 
 owner 自身の record が終了状態へ変わっても、`OwnershipUnknown` の entry は `Exited` にならない。identity を証明できない
 record は、child を誰も観測しないまま operator が supersede できるため、record の state は child の不在の証明に

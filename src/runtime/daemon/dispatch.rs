@@ -1588,12 +1588,13 @@ pub(super) fn dispatch_rollover(
             root.display()
         ));
     }
-    if result.is_err()
+    if (result.is_err() || !fence.gate.handed_off())
         && let Some(pending) = &pending_restart
     {
-        // A failed call may have written W1. Resolve that durable boundary
-        // before minting old-owner credentials: if recovery rolls forward, the
-        // successor owns the transaction; if it aborts, this owner may resume.
+        // A failed or W1-aborted call may have written W1. Resolve that durable
+        // boundary before minting old-owner credentials: if recovery rolls
+        // forward, the successor owns the transaction; if it aborts, this owner
+        // may resume.
         if registry.load().is_ok_and(|snapshot| {
             snapshot
                 .document()
@@ -1666,7 +1667,21 @@ pub(super) fn dispatch_rollover(
             // successor owns recovery after a committed handoff.
         }
     }
-    let result = result.map_err(|error| error.to_string());
+    let result = match result {
+        Ok(outcome) if !fence.gate.handed_off() => {
+            let still_active = match registry.load() {
+                Ok(snapshot) => snapshot.document().current == Some(fence.gate.generation()),
+                Err(_) => true,
+            };
+            if still_active {
+                Err("rollover did not commit authority; current daemon remains active".to_owned())
+            } else {
+                Ok(outcome)
+            }
+        }
+        Ok(outcome) => Ok(outcome),
+        Err(error) => Err(error.to_string()),
+    };
     match result {
         Ok(outcome) => envelope(
             hello,

@@ -422,13 +422,6 @@ enum LockAttempt {
     Contended,
 }
 
-fn is_lock_contention(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-    )
-}
-
 fn try_lock_with_retry(
     wait: PrivateLockWait,
     try_lock: &mut dyn FnMut() -> std::io::Result<()>,
@@ -437,7 +430,8 @@ fn try_lock_with_retry(
     loop {
         match try_lock() {
             Ok(()) => return Ok(LockAttempt::Acquired),
-            Err(error) if !is_lock_contention(&error) => return Err(error),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => return Err(error),
             Err(_) if Instant::now() < deadline => std::thread::sleep(wait.poll),
             Err(_) => return Ok(LockAttempt::Contended),
         }
@@ -919,6 +913,21 @@ mod tests {
             .unwrap(),
             LockAttempt::Contended
         ));
+
+        let mut eintr_attempts = 0;
+        assert!(matches!(
+            try_lock_with_retry(zero_wait, &mut || {
+                eintr_attempts += 1;
+                if eintr_attempts == 1 {
+                    Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap(),
+            LockAttempt::Acquired
+        ));
+        assert_eq!(eintr_attempts, 2);
 
         let mut error_attempts = 0;
         assert_eq!(

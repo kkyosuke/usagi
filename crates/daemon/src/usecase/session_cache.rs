@@ -354,13 +354,22 @@ mod tests {
                 ..usage
             },
         };
+        let untouched = CacheNode {
+            directory: false,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 100,
+                modified: 99,
+                identity: (1, 5),
+            },
+        };
         let mut tree = Tree(
             [
                 (PathBuf::from("target"), dir),
                 ("target/file".into(), file),
                 ("target/hardlink".into(), file),
                 ("target/link".into(), link),
-                ("target/link/untouched".into(), file),
+                ("target/link/untouched".into(), untouched),
             ]
             .into(),
             false,

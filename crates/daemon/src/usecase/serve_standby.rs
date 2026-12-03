@@ -75,6 +75,10 @@ pub trait StandbyEndpoint {
     /// Returns the join or unlink failure.
     fn retire(&self) -> io::Result<()>;
 
+    /// Stop accepting promotion and join background supervision before shutdown
+    /// inspects [`is_promoted`](Self::is_promoted). Idempotent.
+    fn prepare_shutdown(&self) {}
+
     /// Whether this standby generation was promoted to active authority during
     /// its lifetime. A promoted generation owns `current.json` and `daemon.json`,
     /// so its shutdown retires the endpoint before releasing registry authority.
@@ -173,19 +177,16 @@ pub fn serve_standby(
         return Err(error);
     }
 
+    // Freeze promotion before checking whether this process was promoted.
     // An unpromoted standby releases its registry entry before retiring its
     // private socket. Once promoted to active authority, it owns `current.json`
-    // and `daemon.json`, so it retires the endpoint first, then releases its
-    // registry entry, and finally clears its active lifecycle record.
+    // and `daemon.json`, so it retires the endpoint first, and only on success
+    // releases its registry entry and clears its active lifecycle record.
+    endpoint.prepare_shutdown();
     if endpoint.is_promoted() {
-        let retired = endpoint.retire();
-        let released = authority.release();
-        let finished = if retired.is_ok() && released.is_ok() {
-            endpoint.finish_promoted()
-        } else {
-            Ok(())
-        };
-        retired.and(released).and(finished)?;
+        endpoint.retire()?;
+        authority.release()?;
+        endpoint.finish_promoted()?;
     } else {
         let released = authority.release();
         let retired = endpoint.retire();
@@ -196,10 +197,9 @@ pub fn serve_standby(
 
 /// Best-effort stand-down that preserves a primary error.
 fn stand_down(endpoint: &dyn StandbyEndpoint, authority: &dyn StandbyAuthority) {
+    endpoint.prepare_shutdown();
     if endpoint.is_promoted() {
-        let retired = endpoint.retire();
-        let released = authority.release();
-        if retired.is_ok() && released.is_ok() {
+        if endpoint.retire().is_ok() && authority.release().is_ok() {
             let _ = endpoint.finish_promoted();
         }
     } else {

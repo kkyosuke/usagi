@@ -83,7 +83,7 @@ pub(crate) trait MarkdownEntry: Sync {
     fn write_extra_derived(dir: &Path, summaries: &[Self::Summary]) -> Result<()>;
 }
 
-struct MarkdownIndex<E: MarkdownEntry> {
+pub(crate) struct MarkdownIndex<E: MarkdownEntry> {
     version: u32,
     source_fingerprint: String,
     summaries: Vec<E::Summary>,
@@ -132,9 +132,36 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     }
 
     /// Read parseable entries with their exact source filenames, logging and
-    /// skipping corrupt siblings so healthy entries remain available.
+    /// skipping unreadable or corrupt siblings so healthy entries remain
+    /// available on unlocked read paths.
     pub(crate) fn scan_sources_lenient(&self) -> Result<Vec<MarkdownSource<E::Entry>>> {
-        Ok(self.scan_sources_with_fingerprint()?.0)
+        use rayon::prelude::*;
+
+        let parsed: Vec<(PathBuf, Result<E::Entry>)> = self
+            .entry_files()?
+            .into_par_iter()
+            .map(|path| {
+                let entry = self.read_existing_path(&path);
+                (path, entry)
+            })
+            .collect();
+
+        let mut sources = Vec::with_capacity(parsed.len());
+        for (path, entry) in parsed {
+            match entry {
+                Ok(entry) => sources.push(MarkdownSource {
+                    entry,
+                    file: source_file_name(&path)?,
+                }),
+                Err(e) => ErrorLog::record(&format!(
+                    "skipping unparseable {} file {}: {e:#}",
+                    E::NAME,
+                    path.display()
+                )),
+            }
+        }
+        E::sort_sources(&mut sources);
+        Ok(sources)
     }
 
     /// Paths of every source markdown file in the directory. Empty when the
@@ -420,7 +447,7 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     /// Load `index.json` only when it is fresh relative to the markdown files.
     /// A missing, unreadable, corrupt, legacy, unknown-version, or identity-
     /// mismatched cache returns `None` so callers rebuild from markdown.
-    fn load_fresh_index(&self) -> Result<Option<MarkdownIndex<E>>> {
+    pub(crate) fn load_fresh_index(&self) -> Result<Option<MarkdownIndex<E>>> {
         let Some(index) = self.load_index()? else {
             return Ok(None);
         };

@@ -295,6 +295,8 @@ impl Drop for StandbyAcceptLifetime {
 /// state with `worker == None` or stale `daemon.json`.
 pub(super) struct StandbyWorkerState {
     pub(super) worker: Option<std::thread::JoinHandle<SecureUnixListener>>,
+    pub(super) listener: Option<SecureUnixListener>,
+    pub(super) instance_lock: Option<super::instance_lock::LockedPrivateFile>,
     pub(super) promoted: Option<DaemonRecord>,
 }
 
@@ -314,7 +316,7 @@ pub(super) struct StandbyIpc<'a> {
     pub(super) pid: u32,
     pub(super) shutdown: StandbyShutdownDomains,
     pub(super) worker_state: Arc<Mutex<StandbyWorkerState>>,
-    pub(super) listener: Arc<Mutex<Option<SecureUnixListener>>>,
+    pub(super) custody_worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     pub(super) cleanup: RefCell<Option<EndpointCleanup>>,
     /// The admission fence this process answers requests through. It is created
     /// at bind time in the `standby` role and never activated here: promoting it
@@ -339,9 +341,11 @@ impl<'a> StandbyIpc<'a> {
             shutdown: StandbyShutdownDomains::new(shutdown),
             worker_state: Arc::new(Mutex::new(StandbyWorkerState {
                 worker: None,
+                listener: None,
+                instance_lock: None,
                 promoted: None,
             })),
-            listener: Arc::new(Mutex::new(None)),
+            custody_worker: Arc::new(Mutex::new(None)),
             cleanup: RefCell::new(None),
             gate: RefCell::new(None),
         }
@@ -355,6 +359,51 @@ impl<'a> StandbyIpc<'a> {
             .borrow()
             .as_ref()
             .map(|cleanup| cleanup.locator().clone())
+    }
+
+    pub(super) fn join_custody_worker(&self) {
+        let handle = match self.custody_worker.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        if let Some(handle) = handle
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    /// Whether this generation owns the active endpoint or current locator,
+    /// either because promotion completed locally or because W2 already named
+    /// this generation active in durable state before local promotion finished.
+    pub(super) fn owns_active_endpoint(&self) -> bool {
+        if let Ok(state) = self.worker_state.lock()
+            && state.promoted.is_some()
+        {
+            return true;
+        }
+        if !self.data_dir.exists() {
+            return false;
+        }
+        let Some(bound) = self.bound_endpoint() else {
+            return false;
+        };
+        let Ok(generation) = usagi_core::domain::id::DaemonGeneration::parse(&bound.generation.0)
+        else {
+            return false;
+        };
+        if let Ok(Some(document)) = read_registry_document(self.data_dir)
+            && (document.current == Some(generation)
+                || document.role(generation) == Some(GenerationRole::Active))
+        {
+            return true;
+        }
+        if let Ok(locator) = super::read_locator(&self.data_dir.join("daemon"))
+            && locator.generation.0 == generation.as_str()
+        {
+            return true;
+        }
+        false
     }
 
     /// Read the durable runtime state without touching it.
@@ -433,9 +482,14 @@ impl StandbyEndpoint for StandbyIpc<'_> {
         }
     }
 
-    fn retire(&self) -> std::io::Result<()> {
+    fn prepare_shutdown(&self) {
         self.shutdown.request_process();
         self.shutdown.request_replacement();
+        self.join_custody_worker();
+    }
+
+    fn retire(&self) -> std::io::Result<()> {
+        self.prepare_shutdown();
         // Closing the two lease classes is what makes "stopped admitting"
         // observable to a request already in flight, rather than only to the next
         // connection.
@@ -452,8 +506,8 @@ impl StandbyEndpoint for StandbyIpc<'_> {
         let joined = match handle {
             Some(worker) => match worker.join() {
                 Ok(listener) => {
-                    if let Ok(mut retained) = self.listener.lock() {
-                        *retained = Some(listener);
+                    if let Ok(mut state) = self.worker_state.lock() {
+                        state.listener = Some(listener);
                     }
                     Ok(())
                 }
@@ -473,8 +527,8 @@ impl StandbyEndpoint for StandbyIpc<'_> {
             Ok(())
         };
         if cleanup.is_ok() {
-            if let Ok(mut listener) = self.listener.lock() {
-                listener.take();
+            if let Ok(mut state) = self.worker_state.lock() {
+                state.listener.take();
             }
             self.cleanup.borrow_mut().take();
         }
@@ -482,10 +536,7 @@ impl StandbyEndpoint for StandbyIpc<'_> {
     }
 
     fn is_promoted(&self) -> bool {
-        match self.worker_state.lock() {
-            Ok(state) => state.promoted.is_some(),
-            Err(_) => false,
-        }
+        self.owns_active_endpoint()
     }
 
     fn finish_promoted(&self) -> std::io::Result<()> {
@@ -933,7 +984,7 @@ impl StandbyAuthority for StandbyRegistryAuthority<'_> {
         ));
         // Supervision starts once there is an entry to supervise, so a refused
         // admission never leaves a thread watching for one.
-        start_standby_custody_worker(
+        let custody = start_standby_custody_worker(
             self.data_dir.to_path_buf(),
             generation,
             process,
@@ -941,7 +992,16 @@ impl StandbyAuthority for StandbyRegistryAuthority<'_> {
             self.build.clone(),
             Arc::clone(&self.endpoint.worker_state),
             self.endpoint.shutdown.clone(),
-        )
+        )?;
+        match self.endpoint.custody_worker.lock() {
+            Ok(mut slot) => *slot = Some(custody),
+            Err(_) => {
+                return Err(std::io::Error::other(
+                    "standby custody worker lock is poisoned",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn release(&self) -> std::io::Result<()> {
@@ -949,9 +1009,12 @@ impl StandbyAuthority for StandbyRegistryAuthority<'_> {
             return Ok(());
         };
         if !self.data_dir.exists() {
+            *self.registered.borrow_mut() = None;
             return Ok(());
         }
-        release_authority(&self.registry()?, generation).map_err(std::io::Error::other)
+        release_authority(&self.registry()?, generation).map_err(std::io::Error::other)?;
+        *self.registered.borrow_mut() = None;
+        Ok(())
     }
 }
 
@@ -959,9 +1022,11 @@ impl StandbyAuthority for StandbyRegistryAuthority<'_> {
 impl Drop for StandbyRegistryAuthority<'_> {
     fn drop(&mut self) {
         // Dropped before the endpoint it registered (declaration order in the
-        // composition root is what fixes that), so an unwind gives up the entry
-        // that names the socket before the socket goes.
-        if self.registered.borrow().is_some() {
+        // composition root is what fixes that), so an unpromoted standby unwind
+        // gives up the entry that names the socket before the socket goes.
+        // Once promoted (or if endpoint retirement failed while active), never
+        // release registry authority while the active endpoint may still be live.
+        if self.registered.borrow().is_some() && !self.endpoint.owns_active_endpoint() {
             let _ = StandbyAuthority::release(self);
         }
     }
@@ -1051,6 +1116,14 @@ const ZERO_LOCK_WAIT: super::instance_lock::PrivateLockWait =
         poll: Duration::from_millis(1),
     };
 
+struct StandbyPromotionTarget<'a> {
+    data_dir: &'a Path,
+    workspace_root: &'a Path,
+    generation: usagi_core::domain::id::DaemonGeneration,
+    process: &'a ProcessIdentity,
+    build: &'a BuildIdentity,
+}
+
 /// Start the only standby custody supervisor.
 ///
 /// A standby holds neither the instance lock nor a lifecycle record, so the
@@ -1058,6 +1131,8 @@ const ZERO_LOCK_WAIT: super::instance_lock::PrivateLockWait =
 /// is the whole of its authority: recovery that fails an abandoned handoff closed
 /// retires every generation, and the standby it retired must exit rather than
 /// keep a socket a future rollover might trust.
+// standby 昇格・opportunistic lock 取得・custody 監視を 1 つのループに保つため分割しない。
+#[allow(clippy::too_many_lines)]
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_standby_stands_down_with_its_incumbent_so_the_next_start_succeeds
 pub(super) fn start_standby_custody_worker(
     data_dir: PathBuf,
@@ -1067,7 +1142,7 @@ pub(super) fn start_standby_custody_worker(
     build: BuildIdentity,
     worker_state: Arc<Mutex<StandbyWorkerState>>,
     shutdown: StandbyShutdownDomains,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("usagi-daemon-standby-custody".to_string())
         .spawn(move || {
@@ -1075,18 +1150,39 @@ pub(super) fn start_standby_custody_worker(
             let lock_path = data_dir.join("daemon").join("daemon.lock");
             let fence_path = paths::workspace_fence_path(&workspace_root);
             let aliased = super::instance_lock::lock_paths_alias(&lock_path, &fence_path);
-            let (mut instance_lock, mut workspace_fence, mut promoted) = (None, None, false);
+            // Share one fence handle with the promoted IPC server's tenant
+            // retirement worker so the workspace lock is never dropped early on
+            // a subsequent handoff while this generation still owns live work.
+            let shared_fence = if aliased {
+                None
+            } else {
+                Some(Arc::new(super::FileWorkspaceFence {
+                    path: fence_path,
+                    workspace: workspace_root.clone(),
+                    pid: process.pid,
+                    patience: Duration::ZERO,
+                    held: Mutex::new(None),
+                }))
+            };
+            let mut instance_lock_acquired = false;
+            let mut fence_acquired = false;
+            let mut handed_off = false;
+            let mut promoted = false;
             while !shutdown.process.is_requested() {
                 match read_registry_document(&data_dir) {
                     Ok(Some(document)) => {
                         if !promoted && document.role(generation) == Some(GenerationRole::Active) {
-                            match promote_standby_generation(
-                                &data_dir,
-                                &workspace_root,
+                            let target = StandbyPromotionTarget {
+                                data_dir: &data_dir,
+                                workspace_root: &workspace_root,
                                 generation,
-                                &process,
-                                &build,
+                                process: &process,
+                                build: &build,
+                            };
+                            match promote_standby_generation(
+                                &target,
                                 &worker_state,
+                                shared_fence.clone(),
                                 &shutdown,
                             ) {
                                 Ok(()) => promoted = true,
@@ -1101,31 +1197,50 @@ pub(super) fn start_standby_custody_worker(
                         }
                         if promoted {
                             let active = document.role(generation) == Some(GenerationRole::Active);
-                            if active && instance_lock.is_none() {
-                                instance_lock = super::instance_lock::lock_private_exclusive(
-                                    &lock_path,
-                                    "daemon instance lock",
-                                    super::instance_lock::PrivateLockModePolicy::OwnerLegacy0644,
-                                    ZERO_LOCK_WAIT,
-                                )
-                                .ok();
+                            if !active {
+                                handed_off = true;
                             }
-                            if !aliased && active && workspace_fence.is_none() {
-                                let fence = super::FileWorkspaceFence {
-                                    path: fence_path.clone(),
-                                    workspace: workspace_root.clone(),
-                                    pid: process.pid,
-                                    patience: Duration::ZERO,
-                                    held: Mutex::new(None),
-                                };
-                                if matches!(
-                                    super::WorkspaceFence::acquire(&fence),
-                                    Ok(super::WorkspaceFenceOutcome::Acquired)
-                                ) {
-                                    workspace_fence = Some(fence);
+                            if active
+                                && !handed_off
+                                && !shutdown.process.is_requested()
+                                && data_dir.exists()
+                            {
+                                if !instance_lock_acquired
+                                    && let Ok(locked) = super::instance_lock::lock_private_exclusive(
+                                        &lock_path,
+                                        "daemon instance lock",
+                                        super::instance_lock::PrivateLockModePolicy::OwnerLegacy0644,
+                                        ZERO_LOCK_WAIT,
+                                    )
+                                    && !shutdown.process.is_requested()
+                                    && data_dir.exists()
+                                    && let Ok(mut state) = worker_state.lock()
+                                {
+                                    state.instance_lock = Some(locked);
+                                    instance_lock_acquired = true;
                                 }
-                            } else if !active {
-                                workspace_fence = None;
+                                if !fence_acquired
+                                    && let Some(fence) = shared_fence.as_ref()
+                                    && matches!(
+                                        super::WorkspaceFence::acquire(fence.as_ref()),
+                                        Ok(super::WorkspaceFenceOutcome::Acquired)
+                                    )
+                                {
+                                    let still_active = !shutdown.process.is_requested()
+                                        && data_dir.exists()
+                                        && matches!(
+                                            read_registry_document(&data_dir),
+                                            Ok(Some(ref current_doc))
+                                                if current_doc.role(generation)
+                                                    == Some(GenerationRole::Active)
+                                        );
+                                    if still_active {
+                                        fence_acquired = true;
+                                    } else {
+                                        let _ = fence.release();
+                                        handed_off = true;
+                                    }
+                                }
                             }
                         }
                         if let StandbyCustody::Lost(loss) = evaluate_custody(
@@ -1155,21 +1270,17 @@ pub(super) fn start_standby_custody_worker(
                     break;
                 }
             }
-            drop((workspace_fence, instance_lock));
+            drop(shared_fence);
         })
-        .map(|_| ())
 }
 
 /// Replace the readiness-only standby accept loop with the full active runtime
 /// on the same bound socket and generation after the durable handoff commits.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_standby_stands_down_with_its_incumbent_so_the_next_start_succeeds
-pub(super) fn promote_standby_generation(
-    data_dir: &Path,
-    workspace_root: &Path,
-    generation: usagi_core::domain::id::DaemonGeneration,
-    process: &ProcessIdentity,
-    build: &BuildIdentity,
+fn promote_standby_generation(
+    target: &StandbyPromotionTarget<'_>,
     worker_state: &Mutex<StandbyWorkerState>,
+    initial_fence: Option<Arc<super::FileWorkspaceFence>>,
     shutdown: &StandbyShutdownDomains,
 ) -> std::io::Result<()> {
     // Hold `worker_state` across the entire standby-to-active handoff so
@@ -1180,7 +1291,7 @@ pub(super) fn promote_standby_generation(
     let Ok(mut state) = worker_state.lock() else {
         return Err(std::io::Error::other("standby worker lock is poisoned"));
     };
-    if shutdown.process.is_requested() {
+    if shutdown.process.is_requested() || !target.data_dir.exists() {
         return Err(std::io::Error::other(
             "daemon standby shutdown requested during promotion",
         ));
@@ -1192,25 +1303,35 @@ pub(super) fn promote_standby_generation(
     let Ok(listener) = standby.join() else {
         return Err(std::io::Error::other("daemon standby accept loop panicked"));
     };
+    if shutdown.process.is_requested() || !target.data_dir.exists() {
+        state.listener = Some(listener);
+        return Err(std::io::Error::other(
+            "daemon standby shutdown requested during promotion",
+        ));
+    }
 
-    let record = DaemonRecord::identified(process.pid, process.start_identity.clone());
+    let record =
+        DaemonRecord::identified(target.process.pid, target.process.start_identity.clone());
     let record_store = DaemonRecordStore::new(FsRecordFile {
-        path: data_dir.join("daemon/daemon.json"),
+        path: target.data_dir.join("daemon/daemon.json"),
     });
-    record_store.save(&record)?;
-    let wire = usagi_core::infrastructure::ipc::DaemonGeneration(generation.as_str());
+    if let Err(error) = record_store.save(&record) {
+        state.listener = Some(listener);
+        return Err(error);
+    }
+    let wire = usagi_core::infrastructure::ipc::DaemonGeneration(target.generation.as_str());
     let active = match spawn_ipc_server(
         listener,
         &wire,
-        data_dir,
-        workspace_root,
-        build,
+        target.data_dir,
+        target.workspace_root,
+        target.build,
         record.clone(),
         None,
         RuntimeHydration::AgentResumeHistory,
-        // A standby starts without the workspace fence or instance lock; the
-        // custody worker takes them opportunistically once the predecessor exits.
-        None,
+        // Share the opportunistic fence handle with the tenant retirement
+        // worker so a subsequent handoff releases it only after live work drains.
+        initial_fence,
         Arc::clone(&shutdown.process),
     ) {
         Ok(active) => active,

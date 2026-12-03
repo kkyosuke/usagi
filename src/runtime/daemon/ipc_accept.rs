@@ -161,9 +161,9 @@ pub(super) fn spawn_ipc_server(
     daemon_process: DaemonRecord,
     custody: Option<FsCustodyProbe>,
     hydration: RuntimeHydration,
-    // The fence `serve` took for `workspace_root`, when this process holds one it
-    // may give back. A promoted standby holds no workspace fence at all, and an
-    // aliased singleton guard shares the descriptor, so both pass `None`.
+    // The fence for `workspace_root`, when this process may acquire and release
+    // it once handed off and idle (including a promoted standby sharing a
+    // fence with its custody worker). An aliased singleton guard passes `None`.
     initial_fence: Option<Arc<FileWorkspaceFence>>,
     shutdown: Arc<ShutdownRequest>,
 ) -> std::io::Result<std::thread::JoinHandle<SecureUnixListener>> {
