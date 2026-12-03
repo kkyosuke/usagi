@@ -226,6 +226,7 @@ fn daemon_restart_identifies_the_agent_whose_exact_resume_metadata_is_missing() 
                     workspace: WorkspaceId::new(),
                     session,
                     profile: None,
+                    model: None,
                 },
                 &FakeScope(Ok(scope())),
             )
@@ -278,6 +279,7 @@ fn doctor_restarts_only_outdated_idle_integration_and_migrates_exact_resume() {
                 workspace,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(resolved.clone())),
         )
@@ -330,6 +332,7 @@ fn doctor_restarts_only_outdated_idle_integration_and_migrates_exact_resume() {
                 workspace,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(resolved.clone())),
         )
@@ -500,6 +503,7 @@ fn daemon_restart_plan_revalidates_every_live_agent_before_interrupting() {
                 workspace,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -576,6 +580,7 @@ fn daemon_restart_plan_revalidates_every_live_agent_before_interrupting() {
                 workspace,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -600,6 +605,7 @@ fn daemon_restart_plan_refuses_every_unprovable_agent_authority() {
                 workspace,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -630,6 +636,7 @@ fn daemon_restart_plan_refuses_every_unprovable_agent_authority() {
                 workspace,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -657,6 +664,7 @@ fn daemon_restart_plan_refuses_every_unprovable_agent_authority() {
                 workspace,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -684,6 +692,7 @@ fn daemon_restart_plan_includes_every_workspace_before_stopping_any() {
                     workspace,
                     session: None,
                     profile: Some(AgentProfileId::new("claude").unwrap()),
+                    model: None,
                 },
                 &FakeScope(Ok(scope())),
             )
@@ -739,6 +748,7 @@ fn daemon_restart_interruption_reports_only_the_partial_stop_for_rollback() {
                     workspace,
                     session: None,
                     profile: Some(AgentProfileId::new("claude").unwrap()),
+                    model: None,
                 },
                 &FakeScope(Ok(scope())),
             )
@@ -813,6 +823,7 @@ fn restart_resume_supersedes_the_interrupted_runtime_without_leaking_capacity() 
                 workspace,
                 session: Some(session),
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(resolved.clone())),
         )

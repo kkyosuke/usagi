@@ -29,6 +29,7 @@ impl PaneLaunchCommandPort for UnavailablePaneLaunchPort {
         _workspace: WorkspaceId,
         _session: Option<SessionId>,
         _profile: Option<AgentProfileId>,
+        _model: Option<usagi_core::domain::agent::ModelSelector>,
     ) -> Result<AgentPaneAdmission, String> {
         Err("Agent launch is unavailable".to_owned())
     }
@@ -248,6 +249,7 @@ pub(super) enum PaneLaunch {
         /// Absent for a workspace-root Agent.
         session: Option<SessionId>,
         profile: Option<AgentProfileId>,
+        model: Option<usagi_core::domain::agent::ModelSelector>,
         resume: bool,
     },
     Terminal {
@@ -426,6 +428,7 @@ pub(super) fn run_pane_launch(
             workspace,
             session,
             profile,
+            model,
             resume,
         } => {
             let result = if resume {
@@ -436,7 +439,7 @@ pub(super) fn run_pane_launch(
             } else {
                 // The pending pane's own operation is what the daemon admits and
                 // finalizes, so no second identity can complete this pane (#522).
-                port.launch(operation, workspace, session, profile)
+                port.launch(operation, workspace, session, profile, model)
             };
             PaneLaunchOutcome::Agent { operation, result }
         }
@@ -511,6 +514,7 @@ pub(super) fn live_action_to_app_key(action: LiveTerminalAction) -> Option<AppKe
         | LiveTerminalAction::OpenWorkspaceSwitcher
         | LiveTerminalAction::OpenUnifiedSearch
         | LiveTerminalAction::OpenKnowledgeSearch
+        | LiveTerminalAction::OpenSnippets
         | LiveTerminalAction::OpenOutputSearch
         | LiveTerminalAction::OpenCommandPalette
         | LiveTerminalAction::OpenAttention

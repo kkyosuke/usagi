@@ -473,6 +473,7 @@ fn backend_host_and_explicit_error_adapters_cover_the_full_route_matrix() {
             session: Some(session),
             operation_id: OperationId::new(),
             profile: None,
+            model: None,
         },
         Effect::ResumeAgent {
             workspace,
@@ -826,6 +827,7 @@ fn launch_admission_is_bounded_and_refuses_beyond_the_queue_with_one_busy_comple
             session: Some(session),
             operation_id: operation,
             profile: None,
+            model: None,
         });
         pending.insert(operation, target);
         crate::presentation::enqueue_pane_launch(&mut ui, launch);
@@ -930,7 +932,7 @@ fn compatibility_ports_fail_explicitly_and_never_silently_succeed() {
     );
     assert!(
         UnavailableAgentCommandPort
-            .launch(OperationId::new(), workspace_id, None, None)
+            .launch(OperationId::new(), workspace_id, None, None, None)
             .is_err()
     );
     // An embedder without a launch client refuses every pane launch inline
@@ -938,7 +940,7 @@ fn compatibility_ports_fail_explicitly_and_never_silently_succeed() {
     let history = interrupted_history(workspace_id, Some(session_id), true);
     assert!(
         UnavailablePaneLaunchPort
-            .launch(OperationId::new(), workspace_id, None, None)
+            .launch(OperationId::new(), workspace_id, None, None, None)
             .is_err()
     );
     assert!(
@@ -1014,7 +1016,7 @@ fn serialized_launch_port_forwards_agent_admission() {
     let terminal = scoped_terminal_ref(workspace, None);
     let port = launch_port(Box::new(SuccessfulAgentPort(terminal.clone())));
     let admitted = port
-        .launch(OperationId::new(), workspace, None, None)
+        .launch(OperationId::new(), workspace, None, None, None)
         .unwrap();
     assert!(admitted.terminal.fences(&terminal));
 }
@@ -2436,6 +2438,7 @@ fn idle_agent_port_is_safe_when_an_unexpected_launch_is_requested() {
             WorkspaceId::new(),
             Some(SessionId::new()),
             None,
+            None,
         )
         .unwrap_err();
 
@@ -2887,6 +2890,7 @@ fn managed_host_tab_cycle_selects_pending_and_activates_interrupted_history() {
         session: Some(session),
         operation_id: operation,
         profile: None,
+        model: None,
     });
     let mut pending_targets = std::collections::HashMap::new();
 
@@ -3541,6 +3545,7 @@ fn generic_interrupted_terminal_resume_history_snapshot_and_restore_plan_sync_fl
             _: WorkspaceId,
             _: Option<SessionId>,
             _: Option<usagi_core::domain::agent::AgentProfileId>,
+            _: Option<usagi_core::domain::agent::ModelSelector>,
         ) -> Result<crate::usecase::application::agent_runtime_ports::AgentPaneAdmission, String>
         {
             Err("unused".to_owned())

@@ -505,6 +505,7 @@ impl McpHarness {
                     workspace,
                     session: Some(session),
                     profile: Some(AgentProfileId::new("codex").unwrap()),
+                    model: None,
                 },
             })
             .unwrap();

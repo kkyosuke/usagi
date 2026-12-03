@@ -31,6 +31,8 @@ pub struct CloseupModal {
     available_models: AvailableModels,
     /// The configured provider an `agent` without `-m` launches.
     default_model: DefaultModel,
+    /// Workspace-configured provider model slugs per installed CLI.
+    configured_models: agent_command::ConfiguredAgentModels,
     /// Where repeated Tab presses are in the candidate list, if a cycle is open.
     completion_cycle: Option<CompletionCycle>,
     /// The reducer's safe message for the last refused submission. A refusal
@@ -70,6 +72,7 @@ impl CloseupModal {
             selected_subcommand: 0,
             available_models: AvailableModels::all(),
             default_model: DefaultModel::default(),
+            configured_models: agent_command::ConfiguredAgentModels::default(),
             completion_cycle: None,
             error: None,
         }
@@ -81,6 +84,20 @@ impl CloseupModal {
     pub fn with_agent_models(mut self, available: AvailableModels, default: DefaultModel) -> Self {
         self.available_models = available;
         self.default_model = default;
+        self.selected_subcommand = self
+            .selected_subcommand
+            .min(self.subcommands().len().saturating_sub(1));
+        self
+    }
+
+    /// Attach workspace-configured `<cli>:<model>` candidates to the `agent`
+    /// subcommand picker and Tab completion.
+    #[must_use]
+    pub fn with_configured_agent_models(
+        mut self,
+        configured: agent_command::ConfiguredAgentModels,
+    ) -> Self {
+        self.configured_models = configured;
         self.selected_subcommand = self
             .selected_subcommand
             .min(self.subcommands().len().saturating_sub(1));
@@ -335,13 +352,17 @@ impl CloseupModal {
             return Vec::new();
         };
         match action.name {
-            "agent" => agent_command::model_choices(self.available_models, self.default_model)
-                .into_iter()
-                .map(|choice| ModalSubcommand {
-                    label: choice.label,
-                    value: choice.value,
-                })
-                .collect(),
+            "agent" => agent_command::model_choices_with_models(
+                self.available_models,
+                self.default_model,
+                &self.configured_models,
+            )
+            .into_iter()
+            .map(|choice| ModalSubcommand {
+                label: choice.label,
+                value: choice.value,
+            })
+            .collect(),
             "close" => vec![ModalSubcommand::plain("--force")],
             "terminal" => vec![
                 ModalSubcommand::plain("open"),
@@ -369,13 +390,17 @@ impl CloseupModal {
             return Vec::new();
         };
         let (command, arguments) = input.split_at(separator);
-        // `agent` owns a multi-token grammar (`-m <cli>`), so it completes from
-        // its own vocabulary rather than this single-token rule.
+        // `agent` owns a multi-token grammar (`-m <cli>[:<model>]`), so it completes
+        // from its own vocabulary rather than this single-token rule.
         if command == "agent" {
-            return agent_command::completions(arguments, self.available_models)
-                .into_iter()
-                .map(|candidate| format!("{command} {candidate}"))
-                .collect();
+            return agent_command::completions_with_models(
+                arguments,
+                self.available_models,
+                &self.configured_models,
+            )
+            .into_iter()
+            .map(|candidate| format!("{command} {candidate}"))
+            .collect();
         }
         if input.ends_with(char::is_whitespace) {
             return Vec::new();
@@ -1064,5 +1089,33 @@ mod tests {
         assert!(frame.iter().all(|line| display_width(line) == 9));
         assert!(frame.iter().any(|line| line.contains('┌')));
         assert!(frame.iter().any(|line| line.contains("\u{1b}[35m")));
+    }
+
+    #[test]
+    fn closeup_modal_exposes_configured_models_in_picker_and_tab_completion() {
+        let configured = super::agent_command::ConfiguredAgentModels::new([(
+            DefaultModel::Claude,
+            vec![usagi_core::domain::agent::ModelSelector::new("claude-opus-4-6").unwrap()],
+        )]);
+        let mut modal = CloseupModal::new("daemon")
+            .with_agent_models(
+                AvailableModels::new([DefaultModel::Claude]),
+                DefaultModel::Claude,
+            )
+            .with_configured_agent_models(configured.clone());
+        modal.expand_selected();
+        assert_eq!(modal.submission(), "agent -m claude");
+        modal.select_next();
+        assert_eq!(modal.submission(), "agent -m claude:claude-opus-4-6");
+
+        let mut prompt = CloseupModal::with_selection_mode("daemon", ModalSelectionMode::Prompt)
+            .with_agent_models(
+                AvailableModels::new([DefaultModel::Claude]),
+                DefaultModel::Claude,
+            )
+            .with_configured_agent_models(configured);
+        prompt.paste("agent -m claude:");
+        prompt.complete_selected();
+        assert_eq!(prompt.input(), "agent -m claude:claude-opus-4-6");
     }
 }

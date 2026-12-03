@@ -13744,6 +13744,7 @@ fn restore_plan_dispatch_and_screen_checkpoint_runtime_cover_live_and_error_path
                 workspace: workspace_id,
                 session: None,
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &scope_resolver,
         )

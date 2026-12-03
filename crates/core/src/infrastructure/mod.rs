@@ -36,5 +36,6 @@ pub mod role_catalog;
 pub mod runtime_model;
 pub mod session_notes;
 pub mod session_snapshot;
+pub mod snippet_catalog;
 pub mod store;
 pub mod workspace_state;

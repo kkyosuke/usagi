@@ -608,6 +608,7 @@ pub(super) fn drain_controller_host_actions(
                     session: request.session,
                     operation_id: request.operation_id,
                     profile: request.profile.clone(),
+                    model: request.model.clone(),
                 });
 
                 enqueue_pane_launch(
@@ -617,6 +618,7 @@ pub(super) fn drain_controller_host_actions(
                         workspace: request.workspace,
                         session: request.session,
                         profile: request.profile,
+                        model: request.model,
                         resume: false,
                     },
                 );
@@ -629,6 +631,7 @@ pub(super) fn drain_controller_host_actions(
                     session: Some(request.session),
                     operation_id: request.operation_id,
                     profile: None,
+                    model: None,
                 });
                 enqueue_pane_launch(
                     ui,
@@ -637,6 +640,7 @@ pub(super) fn drain_controller_host_actions(
                         workspace: request.workspace,
                         session: Some(request.session),
                         profile: None,
+                        model: None,
                         resume: true,
                     },
                 );
@@ -817,6 +821,7 @@ pub(super) fn drive_workspace_controller(
     let agent_resumes = snapshot.agent_resumes.clone();
     let session_lifecycles = snapshot.session_lifecycles.clone();
     let session_keep_alives = snapshot.session_keep_alives.clone();
+    let configured_agent_models = snapshot.configured_agent_models.clone();
     let garden_reduced_motion = backend_factory.garden_reduced_motion();
     let (host, host_rx) = ControllerHost::channel();
     let composition = backend_factory.create(&snapshot, host);
@@ -828,6 +833,9 @@ pub(super) fn drive_workspace_controller(
     let (knowledge_sender, knowledge_completions) =
         mpsc::channel::<super::knowledge_search::Completion>();
     let mut knowledge_job: Option<super::knowledge_search::Job> = None;
+    let mut snippets_port = Some(backend_factory.prompt_snippets(&root_cwd));
+    let (snippets_sender, snippets_completions) = mpsc::channel::<super::snippets::Completion>();
+    let mut snippets_job: Option<super::snippets::Job> = None;
     let session_catalogs = composition.session_catalogs;
     let mut backend = composition.backend;
     let mut browser = composition.browser;
@@ -871,6 +879,7 @@ pub(super) fn drive_workspace_controller(
         .with_external_terminal(composition.external_terminal);
     let mut runtime =
         WorkspaceRuntime::with_selection_mode(workspace_id, session_ids, modal_selection_mode);
+    runtime.set_configured_agent_models(configured_agent_models);
     adopt_session_command_lane(lane, &root_cwd, &mut ui);
     restore_workspace_controller_state(deck, &root_cwd, &mut runtime);
     let mut pending_garden_visit = deck.take_garden_visit(&root_cwd);
@@ -1244,6 +1253,16 @@ pub(super) fn drive_workspace_controller(
             }
             knowledge_port = Some(completion.port);
             knowledge_job = None;
+        }
+        if let Some(job) = &snippets_job {
+            job.cancel_unless_current(deck.snippets_token());
+        }
+        for completion in snippets_completions.try_iter().take(FRAME_EVENT_BUDGET) {
+            if deck.apply_snippets_response(completion.token, completion.response) {
+                garden_observations = garden_observations.wrapping_add(1);
+            }
+            snippets_port = Some(completion.port);
+            snippets_job = None;
         }
         for completion in output_completions.try_iter().take(FRAME_EVENT_BUDGET) {
             if deck.apply_output_search(completion.token, completion.responses) {
@@ -1632,6 +1651,19 @@ pub(super) fn drive_workspace_controller(
                 knowledge_sender.clone(),
             ));
         }
+        if snippets_job.is_none()
+            && snippets_port.is_some()
+            && let Some((token, request)) = deck.take_snippets_request()
+        {
+            snippets_job = Some(super::snippets::spawn(
+                snippets_port
+                    .take()
+                    .expect("snippet admission checked the port"),
+                token,
+                request,
+                snippets_sender.clone(),
+            ));
+        }
         // Attention is always observed; detailed Agent inventory is only read
         // while Garden is visible. Both use the same bounded background lane.
         if garden_inventory.is_some()
@@ -1768,6 +1800,10 @@ pub(super) fn drive_workspace_controller(
                         | LiveTerminalAction::OpenWorkspaceSwitcher
                 )
             )
+            || (matches!(key, Key::Live(LiveTerminalAction::OpenKnowledgeSearch))
+                && deck.knowledge_search_token().is_none())
+            || (matches!(key, Key::Live(LiveTerminalAction::OpenSnippets))
+                && deck.snippets_token().is_none())
             || matches!(bar_target, Some(ProjectBarTarget::Attention));
         if opens_other_overlay && deck.has_unsaved_overlay_draft() {
             deck.set_notice("Save or cancel the current draft before switching.");
@@ -1807,6 +1843,13 @@ pub(super) fn drive_workspace_controller(
         }
         if matches!(key, Key::Live(LiveTerminalAction::OpenKnowledgeSearch)) {
             deck.open_knowledge_search();
+            drawn_material = None;
+            frame_source_key = None;
+            frame_material_key = None;
+            continue;
+        }
+        if matches!(key, Key::Live(LiveTerminalAction::OpenSnippets)) {
+            deck.open_snippets();
             drawn_material = None;
             frame_source_key = None;
             frame_material_key = None;
@@ -1989,6 +2032,19 @@ pub(super) fn drive_workspace_controller(
                 }
                 OverlayIntent::Stay => {}
                 OverlayIntent::Cancel => deck.close_overlay(),
+                OverlayIntent::InsertSnippet(body) => {
+                    if super::forward_live_terminal_input(
+                        &mut ui,
+                        &runtime,
+                        &mut controls,
+                        term,
+                        &Key::Paste(body),
+                    ) {
+                        deck.close_overlay();
+                    } else {
+                        deck.set_notice("Focus a live Agent or terminal pane to insert a snippet.");
+                    }
+                }
                 OverlayIntent::Activate(path) => {
                     if path == deck.active_path() {
                         deck.close_overlay();

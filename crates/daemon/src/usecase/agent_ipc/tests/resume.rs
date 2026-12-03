@@ -302,6 +302,7 @@ fn saturated_capacity_selection_compares_every_completed_resume_candidate() {
                     workspace,
                     session: Some(session),
                     profile: None,
+                    model: None,
                 },
                 &FakeScope(Ok(scope())),
             )
@@ -372,6 +373,7 @@ fn saturated_launch_refuses_when_no_completed_resume_source_is_safe() {
                 workspace,
                 session: Some(session),
                 profile: None,
+                model: None,
             },
             &FakeScope(Ok(resolved.clone())),
         )
@@ -385,6 +387,7 @@ fn saturated_launch_refuses_when_no_completed_resume_source_is_safe() {
                     workspace,
                     session: Some(session),
                     profile: None,
+                    model: None,
                 },
                 &FakeScope(Ok(resolved)),
             )
@@ -431,6 +434,7 @@ fn manual_sleep_requires_an_idle_exact_resume_source_and_retains_the_session() {
                 workspace,
                 session: Some(session),
                 profile: None,
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -720,6 +724,7 @@ fn structured_codex_identity_enables_one_explicit_new_runtime_resume() {
         workspace,
         session: Some(session),
         profile: Some(AgentProfileId::new("codex").unwrap()),
+        model: None,
     };
     let initial_operation = OperationId::new();
     let first = runtime
@@ -1069,6 +1074,7 @@ fn codex_without_structured_identity_fails_closed_for_resume() {
                 workspace,
                 session: Some(session),
                 profile: Some(AgentProfileId::new("codex").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(resolved)),
         )
@@ -1111,6 +1117,7 @@ fn exact_resume_rejects_every_public_fence_before_spawn() {
                 workspace,
                 session: Some(session),
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(resolved.clone())),
         )
@@ -1211,6 +1218,7 @@ fn exact_resume_spawn_failure_removes_only_its_ephemeral_credential() {
                 workspace,
                 session: Some(session),
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(resolved.clone())),
         )
@@ -1248,6 +1256,7 @@ fn schema_v3_runtime_without_public_lineage_loads_as_resume_unavailable() {
                 workspace,
                 session: Some(session),
                 profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
             },
             &FakeScope(Ok(scope())),
         )
@@ -1361,6 +1370,7 @@ fn same_model_launches_and_exact_resume_preserve_each_peer_identity() {
         workspace,
         session: Some(session),
         profile: Some(AgentProfileId::new("claude").unwrap()),
+        model: None,
     };
     let first_operation = OperationId::new();
     let first = runtime

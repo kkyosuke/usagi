@@ -191,6 +191,8 @@ pub enum LiveTerminalAction {
     OpenCommandPalette,
     /// Search the active workspace Memory store.
     OpenKnowledgeSearch,
+    /// Open the prompt snippet picker and editor (`Ctrl-O e`).
+    OpenSnippets,
     /// Search all sources with switchable scope.
     OpenUnifiedSearch,
     /// Search retained terminal output across open projects.
@@ -612,6 +614,12 @@ const PREFIX_SHORTCUTS: &[PrefixShortcut] = &[
         PrefixHelpScope::Workspace,
         "Ctrl-O m",
         "search Memory",
+    ),
+    with_help(
+        prefix_shortcut!(KeyCode::Char('e'), legacy = 5 => LiveTerminalAction::OpenSnippets),
+        PrefixHelpScope::Workspace,
+        "Ctrl-O e",
+        "prompt snippets",
     ),
     with_help(
         prefix_shortcut!(KeyCode::Char('/') => LiveTerminalAction::OpenOutputSearch),
@@ -2380,5 +2388,31 @@ mod tests {
         assert_eq!(encode_wheel_arrows(true, false), b"\x1b[A".repeat(3));
         assert_eq!(encode_wheel_arrows(false, true), b"\x1bOB".repeat(3));
         assert_eq!(encode_wheel_arrows(false, false), b"\x1b[B".repeat(3));
+    }
+
+    #[test]
+    fn ctrl_o_e_opens_prompt_snippets() {
+        let mut classifier = LiveInputClassifier::default();
+        let ctrl_o = LiveInput::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            KeyEventKind::Press,
+        ));
+        assert_eq!(
+            classifier.classify(T0, ctrl_o.clone()),
+            LiveInputOutput::Swallowed
+        );
+        assert_eq!(
+            classifier.classify(T0, key(KeyCode::Char('e'))),
+            LiveInputOutput::Action(LiveTerminalAction::OpenSnippets)
+        );
+        assert_eq!(classifier.classify(T0, ctrl_o), LiveInputOutput::Swallowed);
+        assert_eq!(
+            classifier.classify(T0, LiveInput::Raw(vec![5])),
+            LiveInputOutput::Action(LiveTerminalAction::OpenSnippets)
+        );
     }
 }

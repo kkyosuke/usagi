@@ -1529,6 +1529,7 @@ fn launch_intent(
         workspace,
         session: Some(session),
         profile: profile.map(|value| AgentProfileId::new(value).unwrap()),
+        model: None,
     }
 }
 
@@ -2081,6 +2082,7 @@ fn root_ipc_missing_codex_is_refused_safely_and_redacted() {
             workspace,
             session: Some(session),
             profile: Some(AgentProfileId::new("codex").unwrap()),
+            model: None,
         },
     };
     safe_readiness_error(client.request(request()).unwrap_err(), "install it");
@@ -2803,6 +2805,7 @@ fn root_ipc_cold_restart_projects_interrupted_history_and_resumes_one_exact_tab(
         workspace,
         session: None,
         profile: None,
+        model: None,
     };
     let root_reply = first
         .request(DaemonRequest::Agent {
@@ -4820,4 +4823,79 @@ fn sigkill_restart_restores_screen_checkpoint_and_resumes_generic_terminal_via_r
         "resumed terminal should leave restore plan empty: {after_plan:?}"
     );
     assert_no_daemon_panic(&data_dir, "proposal 16 sigkill restore E2E");
+}
+
+#[test]
+fn manual_launch_forwards_allowed_model_and_rejects_unlisted_model() {
+    let _serial = serial();
+    let repo = fixture_repo();
+    fs::create_dir_all(repo.path().join(".usagi")).unwrap();
+    fs::write(
+        repo.path().join(".usagi/config.toml"),
+        "[agents.agy]\nmodels = [\"gemini-2.5-pro\"]\n",
+    )
+    .unwrap();
+
+    let home = short_dir("usagi-");
+    let bin = home.path().join("bin");
+    let count = home.path().join("spawn-count");
+    let argv_path = home.path().join("agy-argv");
+    write_restartable_agy(&bin, &count, &argv_path);
+
+    let _daemon = start_daemon(repo.path(), home.path(), &bin, None);
+    let data_dir = channel_data_dir(home.path());
+    let mut client = client(&data_dir);
+    let (workspace, session, _) = available_scope(&mut client);
+
+    // Unlisted model fails closed with InvalidArgument and never spawns the CLI.
+    let rejected = client
+        .request(DaemonRequest::Agent {
+            operation_id: OperationId::new().to_string(),
+            intent: AgentLaunchIntent {
+                workspace,
+                session: Some(session),
+                profile: Some(AgentProfileId::new("agy").unwrap()),
+                model: Some(
+                    usagi_core::domain::agent::ModelSelector::new("unlisted-model").unwrap(),
+                ),
+            },
+        })
+        .expect_err("unlisted model must fail closed");
+    assert!(
+        matches!(
+            rejected,
+            ClientError::Protocol(ref err) if err.code == ErrorCode::InvalidArgument
+        ),
+        "expected InvalidArgument error, got {rejected:?}"
+    );
+    assert!(!count.exists(), "rejected model must not spawn the CLI");
+
+    // Allowed workspace model is admitted and passed via `--model <slug>` to the real CLI process.
+    let allowed_intent = AgentLaunchIntent {
+        workspace,
+        session: Some(session),
+        profile: Some(AgentProfileId::new("agy").unwrap()),
+        model: Some(usagi_core::domain::agent::ModelSelector::new("gemini-2.5-pro").unwrap()),
+    };
+    let op = OperationId::new().to_string();
+    let reply = client
+        .request(DaemonRequest::Agent {
+            operation_id: op.clone(),
+            intent: allowed_intent.clone(),
+        })
+        .expect("allowed model launch succeeds");
+    let body = match reply {
+        DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+    };
+    assert_agent_identity(&body, &op, &allowed_intent);
+    wait_for_spawns(&count, 1);
+
+    let spawned_args = nul_arguments(&argv_path);
+    assert!(
+        spawned_args
+            .windows(2)
+            .any(|pair| pair == ["--model", "gemini-2.5-pro"]),
+        "expected --model gemini-2.5-pro in spawned argv: {spawned_args:?}"
+    );
+    assert_no_daemon_panic(&data_dir, "manual launch model selector E2E");
 }

@@ -21,6 +21,7 @@ pub(crate) mod platform_child_reaper;
 pub(crate) mod preview_authority;
 pub(crate) mod preview_pump;
 pub(crate) mod refresh_pump;
+mod snippets;
 pub(crate) mod systemd;
 pub(crate) mod terminal_pump;
 pub(crate) mod tui;
