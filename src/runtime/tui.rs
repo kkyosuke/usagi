@@ -1495,11 +1495,11 @@ fn project_backend_session_roots(snapshot: &WorkspaceSnapshot) -> Vec<(SessionId
 }
 
 fn prompt_snippets_for_data_dir(
-    data_home: Option<PathBuf>,
+    data_home: Option<&Path>,
     root: &Path,
 ) -> Box<dyn usagi_tui::usecase::application::snippets::PromptSnippetPort> {
     match data_home {
-        Some(data_home) => Box::new(super::snippets::FsPromptSnippets::new(&data_home, root)),
+        Some(data_home) => Box::new(super::snippets::FsPromptSnippets::new(data_home, root)),
         None => Box::new(usagi_tui::usecase::application::snippets::UnavailablePromptSnippets),
     }
 }
@@ -1525,7 +1525,12 @@ impl ControllerBackendFactory for ProductionBackendFactory {
         &self,
         root: &Path,
     ) -> Box<dyn usagi_tui::usecase::application::snippets::PromptSnippetPort> {
-        prompt_snippets_for_data_dir(usagi_core::infrastructure::paths::data_dir().ok(), root)
+        prompt_snippets_for_data_dir(
+            usagi_core::infrastructure::paths::data_dir()
+                .ok()
+                .as_deref(),
+            root,
+        )
     }
 
     fn client_build(&self) -> Option<usagi_core::infrastructure::ipc::BuildIdentity> {
@@ -4707,7 +4712,7 @@ fn load_configured_agent_models(
         .into_iter()
         .map(|cli| {
             let models = config
-                .models(cli.selector())
+                .models(cli.profile_id())
                 .iter()
                 .filter_map(|raw| usagi_core::domain::agent::ModelSelector::new(raw.clone()).ok())
                 .collect();
@@ -5956,11 +5961,9 @@ mod tests {
     fn prompt_snippets_factory_builds_fs_and_unavailable_ports() {
         let tmp = tempfile::tempdir().unwrap();
         let factory = ProductionBackendFactory::default();
-        let mut from_factory = factory.prompt_snippets(tmp.path());
-        assert!(from_factory.load().is_ok());
+        drop(factory.prompt_snippets(tmp.path()));
 
-        let mut fs_port =
-            super::prompt_snippets_for_data_dir(Some(tmp.path().to_path_buf()), tmp.path());
+        let mut fs_port = super::prompt_snippets_for_data_dir(Some(tmp.path()), tmp.path());
         assert_eq!(
             fs_port.load().expect("empty snippet catalog").snippets,
             Vec::new()

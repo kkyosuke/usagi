@@ -237,6 +237,9 @@ fn snippets_create_validates_switches_scope_and_saves() {
     deck.handle_overlay_key(&Key::Char('\u{13}'));
     let (retry_t, _) = deck.take_snippets_request().unwrap();
     assert!(deck.apply_snippets_response(retry_t, Response::Saved(Ok(id("ship-pr")))));
+    let reloading = render_overlay(&deck, 32, 110, &[]).join("\n");
+    assert!(reloading.contains("Loading snippets…"), "{reloading}");
+    assert!(!reloading.contains("No matching snippets"), "{reloading}");
     let (reload_t, reload_req) = deck.take_snippets_request().unwrap();
     assert_eq!(reload_req, Request::Load);
     assert!(deck.apply_snippets_response(reload_t, Response::Loaded(Ok(catalog()))));

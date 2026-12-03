@@ -175,6 +175,7 @@ impl Snippets {
     }
 
     fn finish_mutation(&mut self, feedback: String) {
+        self.loaded = false;
         self.catalog = EffectiveSnippetCatalog::default();
         self.cursor = 0;
         self.mode = Mode::List;
