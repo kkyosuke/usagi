@@ -279,3 +279,21 @@ fn an_active_generation_takes_the_control_lease_for_control_and_the_owner_lease_
         Err(AdmissionRefusal::NotActive)
     );
 }
+
+#[test]
+fn restore_plan_resume_terminal_and_history_snapshot_are_classified() {
+    use usagi_core::infrastructure::ipc::TerminalAction as Action;
+
+    assert_eq!(
+        classify_request(&json!({"kind": "restore_plan"}), OwnedRuntime::Own),
+        (RequestClass::Inventory, ResourceOwner::Unscoped)
+    );
+    assert_eq!(
+        classify_request(&terminal_body(Action::ResumeTerminal), OwnedRuntime::Own),
+        (RequestClass::Spawn, ResourceOwner::Unscoped)
+    );
+    assert_eq!(
+        classify_request(&terminal_body(Action::HistorySnapshot), OwnedRuntime::Own),
+        (RequestClass::Read, ResourceOwner::Unscoped)
+    );
+}

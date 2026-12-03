@@ -260,6 +260,8 @@ impl RoutingError {
 pub fn terminal_action_of(request: &TerminalRequest) -> TerminalAction {
     match request {
         TerminalRequest::Launch { .. } => TerminalAction::Launch,
+        TerminalRequest::ResumeTerminal { .. } => TerminalAction::ResumeTerminal,
+        TerminalRequest::HistorySnapshot { .. } => TerminalAction::HistorySnapshot,
         TerminalRequest::Inventory { .. } => TerminalAction::Inventory,
         TerminalRequest::Attach { .. } => TerminalAction::Attach,
         TerminalRequest::Resume { .. } => TerminalAction::Resume,
@@ -276,14 +278,18 @@ pub fn terminal_action_of(request: &TerminalRequest) -> TerminalAction {
 
 /// Where a typed terminal request belongs.
 ///
-/// A launch is control work — only the active generation spawns — while every
+/// A launch or resume is control work — only the active generation spawns —
+/// while history snapshot reads durable objects verified by the active
+/// generation after an older generation exited or crashed. Every live-stream
 /// request carrying a complete `TerminalRef` follows that reference's owner,
 /// including the tombstone visibility swaps, whose compare-and-swap is held by
 /// the generation that recorded the tombstone.
 #[must_use]
 pub fn route_terminal_request(request: &TerminalRequest) -> RouteTarget {
     match request {
-        TerminalRequest::Launch { .. } => RouteTarget::ActiveControl,
+        TerminalRequest::Launch { .. }
+        | TerminalRequest::ResumeTerminal { .. }
+        | TerminalRequest::HistorySnapshot { .. } => RouteTarget::ActiveControl,
         TerminalRequest::Inventory { .. } | TerminalRequest::CompletedInventory { .. } => {
             RouteTarget::EveryGeneration
         }

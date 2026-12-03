@@ -21,6 +21,7 @@ pub mod preview_modal;
 pub mod quit_modal;
 pub mod remove_modal;
 pub mod rename_session_modal;
+pub mod restore_plan_modal;
 pub mod root_terminal_drawer;
 pub mod scratchpad_modal;
 pub mod splash;

@@ -3153,7 +3153,10 @@ fn same_tui_reopen_waits_for_fresh_observation_and_preserves_new_generic_pane() 
         .iter()
         .filter_map(|tab| match tab {
             PaneTab::Live(pane) => Some(pane.terminal.clone()),
-            PaneTab::Pending(_) | PaneTab::Ready(_) | PaneTab::Interrupted(_) => None,
+            PaneTab::Pending(_)
+            | PaneTab::Ready(_)
+            | PaneTab::Interrupted(_)
+            | PaneTab::InterruptedTerminal(_) => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(restored, vec![agent_terminal, generic_terminal.clone()]);

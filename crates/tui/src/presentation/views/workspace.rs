@@ -43,6 +43,9 @@ use crate::presentation::views::overview_modal::{self, OverviewModal};
 use crate::presentation::views::pr_modal::{self, PrModal};
 use crate::presentation::views::preview_modal;
 use crate::presentation::views::remove_modal::{self, RemoveEntry, RemoveModal};
+use crate::presentation::views::restore_plan_modal::{
+    self, RestorePlanModal, RestorePlanRow, RestoreRowStatus,
+};
 use crate::presentation::views::root_terminal_drawer::{
     self, ROOT_TERMINAL_ICON, RootTerminalDrawerProjection,
 };
@@ -51,8 +54,9 @@ use crate::presentation::widgets;
 pub use crate::presentation::widgets::live_terminal::TerminalViewProjection;
 use crate::usecase::application::controller::{
     AppState, CreateSessionForm, Feedback, GardenClick, HomeMode, Notice, Overlay, PrOverlay,
-    PreviewOverlay, Selection, SessionRoleProjection, Target, TargetPhase,
+    PreviewOverlay, RestoreItemStatus, Selection, SessionRoleProjection, Target, TargetPhase,
 };
+use crate::usecase::application::interrupted_tab::InterruptedScreenHistory;
 use crate::usecase::application::metrics::{ArtifactCount, GitDiff};
 use crate::usecase::application::pane::{
     PaneKind, PaneRegistry, PaneSelection, PaneState, PaneTab,
@@ -388,6 +392,8 @@ pub struct HomeProjection {
     /// Non-sensitive detail of the selected interrupted Agent tab (#510). It
     /// replaces the phase line while a read-only history tab is selected.
     pane_detail: Option<String>,
+    /// Verified read-only last screen for the selected interrupted tab.
+    interrupted_history: Option<InterruptedScreenHistory>,
     /// Workspace transition progress replaces only the right-pane content.
     /// The project bar and cached session sidebar remain stable around it.
     content_loading: Option<ContentLoading>,
@@ -408,6 +414,8 @@ pub struct HomeProjection {
     cleanup_queue: Option<CleanupModal>,
     /// Explicit removal checklist projected with current session labels.
     remove_queue: Option<RemoveModal>,
+    /// Post-restart workspace restore checklist modal, when open.
+    restore_plan: Option<RestorePlanModal>,
     /// Persisted Overview command-palette input, when its overlay is open. The
     /// runtime owns this so the caret and filter survive across frames.
     overview_modal: Option<OverviewModal>,
@@ -537,6 +545,71 @@ fn project_remove_queue(state: &AppState, sessions: &[ProjectedSession]) -> Opti
         cursor: queue.cursor(),
         force: queue.force(),
         feedback: queue.feedback().map(clone_notice_message),
+    })
+}
+
+fn project_runtime_terminals(
+    state: &AppState,
+) -> BTreeMap<usagi_core::domain::id::AgentRuntimeId, TerminalRef> {
+    state
+        .runtimes()
+        .iter()
+        .map(|entry| {
+            (
+                entry.runtime.agent_runtime_id,
+                entry.runtime.terminal.clone(),
+            )
+        })
+        .collect()
+}
+
+fn project_restore_plan(
+    state: &AppState,
+    sessions: &[ProjectedSession],
+) -> Option<RestorePlanModal> {
+    if state.overlay() != Some(Overlay::RestorePlan) {
+        return None;
+    }
+    let plan = state.restore_plan()?;
+    let rows = plan
+        .entries
+        .iter()
+        .map(|entry| {
+            let scope_label = match entry.item.session_id {
+                None => "root".to_owned(),
+                Some(session_id) => sessions
+                    .iter()
+                    .find(|session| session.id == session_id)
+                    .map_or_else(|| "session".to_owned(), |session| session.label.clone()),
+            };
+            let kind_badge = match entry.item.kind {
+                usagi_core::domain::restore_plan::RestoreItemKind::Agent => "Agent",
+                usagi_core::domain::restore_plan::RestoreItemKind::Terminal => "Term",
+            };
+            let status = match &entry.status {
+                RestoreItemStatus::Pending => RestoreRowStatus::Pending,
+                RestoreItemStatus::InFlight(_) => RestoreRowStatus::InFlight,
+                RestoreItemStatus::Succeeded => RestoreRowStatus::Succeeded,
+                RestoreItemStatus::Failed(message) => RestoreRowStatus::Failed(message.clone()),
+            };
+            RestorePlanRow {
+                kind_badge,
+                scope_label,
+                label: entry.item.label.clone(),
+                has_checkpoint: entry.item.screen_checkpoint.is_some(),
+                resumable: entry.item.resumable,
+                selected: entry.selected,
+                reason: entry.item.reason.clone(),
+                status,
+            }
+        })
+        .collect();
+    Some(RestorePlanModal {
+        loading: plan.loading,
+        error: plan.error.clone(),
+        rows,
+        cursor: plan.cursor,
+        feedback: plan.feedback.clone(),
     })
 }
 
@@ -732,6 +805,7 @@ impl HomeProjection {
         let create_draft = create_form.map(CreateDraft::from);
         let cleanup_queue = project_cleanup_queue(state, &sessions);
         let remove_queue = project_remove_queue(state, &sessions);
+        let restore_plan = project_restore_plan(state, &sessions);
         let create_role = create_form
             .and_then(CreateSessionForm::selected_role)
             .map(|role| role.id.to_string());
@@ -773,6 +847,7 @@ impl HomeProjection {
             pane_tabs: Vec::new(),
             pane_error: None,
             pane_detail: None,
+            interrupted_history: None,
             content_loading: None,
             // Only an explicit/forced `Overlay::Closeup` shows the action modal.
             closeup_action_visible: matches!(
@@ -804,21 +879,13 @@ impl HomeProjection {
                 .cloned(),
             cleanup_queue,
             remove_queue,
+            restore_plan,
             overview_modal: None,
             daemon_overlay: (state.overlay()
                 == Some(crate::usecase::application::controller::Overlay::Daemon))
             .then(|| state.daemon_control().clone()),
             session_agents,
-            runtime_terminals: state
-                .runtimes()
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.runtime.agent_runtime_id,
-                        entry.runtime.terminal.clone(),
-                    )
-                })
-                .collect(),
+            runtime_terminals: project_runtime_terminals(state),
             garden_sessions,
             garden_scope: workspace_name.to_owned(),
             garden_sidebar_scroll: state.garden_sidebar_scroll(),
@@ -1008,8 +1075,19 @@ impl HomeProjection {
             .find(|tab| pane_tab_selected(tab, pane.selected()))
             .and_then(|tab| match tab {
                 PaneTab::Interrupted(interrupted) => Some(interrupted_detail(interrupted)),
+                PaneTab::InterruptedTerminal(interrupted) => {
+                    Some(interrupted_terminal_detail(interrupted))
+                }
                 PaneTab::Pending(_) | PaneTab::Live(_) | PaneTab::Ready(_) => None,
             });
+        self
+    }
+
+    /// Attach a verified read-only persisted screen snapshot for the focused
+    /// interrupted tab.
+    #[must_use]
+    pub fn with_interrupted_history(mut self, history: Option<InterruptedScreenHistory>) -> Self {
+        self.interrupted_history = history;
         self
     }
 
@@ -1422,6 +1500,10 @@ fn pane_tab_label(tab: &PaneTab) -> String {
                 "{} (resuming)",
                 crate::usecase::application::interrupted_tab::provider_label(pane.tab.provider)
             ),
+            None => pane.tab.safe_label(),
+        },
+        PaneTab::InterruptedTerminal(pane) => match pane.resuming {
+            Some(_) => "Terminal (resuming)".to_owned(),
             None => pane.tab.safe_label(),
         },
         PaneTab::Pending(pending) => match pending.kind {
@@ -2627,6 +2709,8 @@ fn render_home_modals(
         remove_modal::render_over(height, width, &frame, modal)
     } else if let Some(modal) = &home.cleanup_queue {
         cleanup_modal::render_over(height, width, &frame, modal)
+    } else if let Some(modal) = &home.restore_plan {
+        restore_plan_modal::render_over(height, width, &frame, modal)
     } else if let Some(control) = &home.daemon_overlay {
         daemon_modal::render_over(
             height,
@@ -3618,6 +3702,9 @@ fn home_right_pane_content(height: usize, width: usize, home: &HomeProjection) -
         ));
         return rows;
     }
+    if let Some(history) = &home.interrupted_history {
+        return render_interrupted_history_pane(height, width, home, history, &chrome, footer);
+    }
     with_footer_gap(
         vec![
             chrome[0].clone(),
@@ -3643,6 +3730,46 @@ fn home_right_pane_content(height: usize, width: usize, home: &HomeProjection) -
         height,
         footer,
     )
+}
+
+fn render_interrupted_history_pane(
+    height: usize,
+    width: usize,
+    home: &HomeProjection,
+    history: &crate::usecase::application::interrupted_tab::InterruptedScreenHistory,
+    chrome: &[String],
+    footer: String,
+) -> Vec<String> {
+    let mut rows = vec![
+        chrome[0].clone(),
+        chrome[1].clone(),
+        Role::Warning.style().bold().paint(&widgets::pad_to_width(
+            &format!("  {}", history.banner()),
+            width,
+        )),
+        Style::new().dim().paint(&widgets::pad_to_width(
+            &home.pane_detail.as_ref().map_or_else(
+                || format!("  agent: {}", phase_label(home.preview_phase)),
+                |detail| format!("  {detail}"),
+            ),
+            width,
+        )),
+    ];
+    if let Some(error) = home.pane_error.as_deref() {
+        rows.push(Role::Danger.style().bold().paint(&widgets::pad_to_width(
+            &widgets::clip_to_width(&format!("  error: {error}"), width),
+            width,
+        )));
+    }
+    let body_capacity = height.saturating_sub(rows.len() + 1);
+    let start = history.rows.len().saturating_sub(body_capacity);
+    for line in &history.rows[start..] {
+        rows.push(Style::new().dim().paint(&widgets::pad_to_width(
+            &widgets::clip_to_width(line, width),
+            width,
+        )));
+    }
+    with_footer_gap(rows, height, footer)
 }
 
 fn workspace_content_loading(
@@ -3682,6 +3809,18 @@ fn interrupted_detail(pane: &crate::usecase::application::pane::InterruptedPane)
         // leaves the longer explanation to the unresumable reasons.
         None if pane.tab.resumable() => "interrupted — Ctrl-O r resumes it".to_owned(),
         None => pane.tab.safe_detail().to_owned(),
+    }
+}
+
+fn interrupted_terminal_detail(
+    pane: &crate::usecase::application::pane::InterruptedTerminalPane,
+) -> String {
+    match pane.resuming {
+        Some(_) => "reopening replacement shell".to_owned(),
+        None if pane.tab.resumable() => {
+            "interrupted — Ctrl-O r opens a replacement shell".to_owned()
+        }
+        None => pane.tab.safe_detail(),
     }
 }
 
@@ -5639,6 +5778,7 @@ mod tests {
                 scroll: 0,
                 feedback: None,
             }),
+            interrupted_history: None,
             tabs: Vec::new(),
             pending: false,
             feedback: None,
@@ -9752,5 +9892,292 @@ mod tests {
         );
         assert_eq!(stale_lines.len(), 1);
         assert!(!strip(&stale_lines[0]).contains("main"));
+    }
+
+    // End-to-end Home rendering test covering restore modal states and interrupted terminal screen history on one workspace fixture.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn home_renders_restore_plan_modal_and_interrupted_terminal_screen_history() {
+        use crate::usecase::application::controller::{AppEvent, BackendEvent, update};
+        use crate::usecase::application::interrupted_tab::{
+            InterruptedScreenHistory, InterruptedTerminalTab,
+        };
+        use crate::usecase::application::pane::{PaneEvent, PaneSelection, PaneState, reduce};
+        use chrono::{TimeZone, Utc};
+        use usagi_core::domain::id::{
+            AgentContinuationRef, DaemonGeneration, OperationId, TerminalContinuationRef,
+            TerminalId, TerminalRef, TerminalResumeSourceId, WorktreeId,
+        };
+        use usagi_core::domain::restore_plan::{
+            RestoreContinuationRef, RestoreItemKind, RestorePlanItem, RestoreResumeTarget,
+            WorkspaceRestorePlan,
+        };
+        use usagi_core::domain::terminal_launch::{
+            ScreenCheckpointRef, TerminalProfileId, TerminalResumeTarget,
+        };
+
+        fn extract_restore_op(
+            effect: &crate::usecase::application::controller::Effect,
+        ) -> Option<(RestoreContinuationRef, OperationId)> {
+            match effect {
+                crate::usecase::application::controller::Effect::ExecuteRestoreItem {
+                    continuation,
+                    operation_id,
+                    ..
+                } => Some((*continuation, *operation_id)),
+                _ => None,
+            }
+        }
+
+        let workspace = WorkspaceId::new();
+        let sess_id = SessionId::new();
+        let wt = WorktreeId::new();
+        let mut state = AppState::home(workspace, vec![sess_id]);
+        let rec = session("feat-restore", None, SessionOrigin::Human);
+        let sessions = vec![ProjectedSession::from_record(sess_id, &rec)];
+
+        // Open RestorePlan via Overview command and populate with all row kinds + statuses.
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char(':')));
+        let _ = update(
+            &mut state,
+            AppEvent::Key(AppKey::SubmitOverview("restore".to_owned())),
+        );
+        let term_root = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: workspace,
+            session_id: None,
+            worktree_id: wt,
+        };
+        let term_sess = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: workspace,
+            session_id: Some(sess_id),
+            worktree_id: wt,
+        };
+        let cont_agent_0 = AgentContinuationRef::new();
+        let cont_term = TerminalContinuationRef::new();
+        let cont_term_fail = TerminalContinuationRef::new();
+        let resume_target = TerminalResumeTarget {
+            workspace_id: workspace,
+            session_id: Some(sess_id),
+            worktree_id: wt,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            profile_revision: 1,
+            continuation: cont_term,
+            source_id: TerminalResumeSourceId::new(),
+            source_terminal: term_sess.clone(),
+        };
+        let resume_target_fail = TerminalResumeTarget {
+            continuation: cont_term_fail,
+            source_id: TerminalResumeSourceId::new(),
+            ..resume_target.clone()
+        };
+        let agent_target = usagi_core::domain::agent::AgentResumeTarget {
+            workspace_id: workspace,
+            session_id: None,
+            worktree_id: wt,
+            continuation: cont_agent_0,
+            source: usagi_core::domain::id::AgentResumeSourceId::new(),
+            runtime_id: usagi_core::domain::id::AgentRuntimeId::new(),
+            adapter_revision: 1,
+        };
+        let plan = WorkspaceRestorePlan {
+            workspace_id: workspace,
+            items: vec![
+                RestorePlanItem {
+                    kind: RestoreItemKind::Agent,
+                    workspace_id: workspace,
+                    session_id: None,
+                    continuation: RestoreContinuationRef::Agent(cont_agent_0),
+                    source_terminal: term_root.clone(),
+                    label: "claude".to_owned(),
+                    resumable: true,
+                    reason: Some("ready".to_owned()),
+                    target: Some(RestoreResumeTarget::Agent(agent_target)),
+                    screen_checkpoint: Some(
+                        ScreenCheckpointRef::new("a".repeat(64), 1, Utc::now()).unwrap(),
+                    ),
+                },
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: workspace,
+                    session_id: Some(sess_id),
+                    continuation: RestoreContinuationRef::Terminal(cont_term),
+                    source_terminal: term_sess.clone(),
+                    label: "login-shell".to_owned(),
+                    resumable: true,
+                    reason: None,
+                    target: Some(RestoreResumeTarget::Terminal(resume_target.clone())),
+                    screen_checkpoint: None,
+                },
+                RestorePlanItem {
+                    kind: RestoreItemKind::Terminal,
+                    workspace_id: workspace,
+                    session_id: Some(SessionId::new()),
+                    continuation: RestoreContinuationRef::Terminal(cont_term_fail),
+                    source_terminal: term_sess.clone(),
+                    label: "login-shell".to_owned(),
+                    resumable: true,
+                    reason: Some("will fail".to_owned()),
+                    target: Some(RestoreResumeTarget::Terminal(resume_target_fail)),
+                    screen_checkpoint: None,
+                },
+                RestorePlanItem {
+                    kind: RestoreItemKind::Agent,
+                    workspace_id: workspace,
+                    session_id: Some(sess_id),
+                    continuation: RestoreContinuationRef::Agent(AgentContinuationRef::new()),
+                    source_terminal: term_root,
+                    label: "codex".to_owned(),
+                    resumable: false,
+                    reason: Some("gone".to_owned()),
+                    target: None,
+                    screen_checkpoint: None,
+                },
+            ],
+        };
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::RestorePlanLoaded { workspace, plan }),
+        );
+        // Dispatch all 3 resumable items -> item 0 stays InFlight, item 1 Succeeded, item 2 Failed.
+        let dispatched = update(&mut state, AppEvent::Key(AppKey::Enter));
+        assert_eq!(
+            extract_restore_op(
+                &crate::usecase::application::controller::Effect::RefreshSessions { workspace }
+            ),
+            None
+        );
+        let dispatched_ops: Vec<_> = dispatched.iter().filter_map(extract_restore_op).collect();
+        assert_eq!(dispatched_ops.len(), 3);
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::RestoreItemCompleted {
+                workspace,
+                continuation: dispatched_ops[1].0,
+                operation_id: dispatched_ops[1].1,
+                result: Ok(()),
+            }),
+        );
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::RestoreItemCompleted {
+                workspace,
+                continuation: dispatched_ops[2].0,
+                operation_id: dispatched_ops[2].1,
+                result: Err("denied".to_owned()),
+            }),
+        );
+        let home_modal = HomeProjection::from_state(&state, "repo", &sessions);
+        let rendered_modal = render_home_at(24, 100, &home_modal, now())
+            .into_iter()
+            .map(|l| strip(&l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered_modal.contains("Restore workspace"));
+        assert!(rendered_modal.contains("feat-restore"));
+
+        // Close overlay and render InterruptedTerminal tab (resumable, unresumable, resuming)
+        // with and without read-only InterruptedScreenHistory.
+        let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Enter)); // Closeup
+        let mut pane = PaneState::new(PaneSelection::Target(Target::Session(sess_id)));
+        let tab_ok = InterruptedTerminalTab {
+            session_id: Some(sess_id),
+            continuation: cont_term,
+            last_terminal: term_sess.clone(),
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            target: Some(resume_target),
+            reason: None,
+        };
+        let cont_no = TerminalContinuationRef::new();
+        let tab_no = InterruptedTerminalTab {
+            session_id: Some(sess_id),
+            continuation: cont_no,
+            last_terminal: term_sess,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            target: None,
+            reason: Some("unresumable shell".to_owned()),
+        };
+        let _ = reduce(
+            &mut pane,
+            PaneEvent::RestoreInterruptedTerminals {
+                tabs: vec![tab_ok, tab_no],
+            },
+        );
+        // 1) Resumable interrupted terminal WITHOUT history.
+        let proj_no_hist = HomeProjection::from_state(&state, "repo", &sessions).with_pane(&pane);
+        let out_no_hist = render_home_at(24, 100, &proj_no_hist, now())
+            .into_iter()
+            .map(|l| strip(&l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(out_no_hist.contains("Terminal (interrupted)"));
+        assert!(out_no_hist.contains("Ctrl-O r opens a replacement shell"));
+
+        // 2) Resumable interrupted terminal WITH read-only persisted screen history
+        // (both with pane_detail and with pane_detail = None fallback).
+        let history = InterruptedScreenHistory {
+            observed_at: Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap(),
+            rows: vec!["PRIOR-LINE-1".to_owned(), "PRIOR-LINE-2".to_owned()],
+        };
+        let proj_hist = HomeProjection::from_state(&state, "repo", &sessions)
+            .with_pane(&pane)
+            .with_interrupted_history(Some(history.clone()));
+        let out_hist = render_home_at(24, 100, &proj_hist, now())
+            .into_iter()
+            .map(|l| strip(&l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(out_hist.contains("[History · last observed 2026-12-02 12:00:00 UTC · not live]"));
+        assert!(out_hist.contains("PRIOR-LINE-1"));
+
+        let mut proj_hist_no_detail = HomeProjection::from_state(&state, "repo", &sessions)
+            .with_pane(&pane)
+            .with_interrupted_history(Some(history));
+        proj_hist_no_detail.pane_detail = None;
+        proj_hist_no_detail.pane_error = Some("resume refused by daemon".to_owned());
+        let out_hist_no_detail = render_home_at(24, 100, &proj_hist_no_detail, now())
+            .into_iter()
+            .map(|l| strip(&l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(out_hist_no_detail.contains("agent:"));
+        assert!(out_hist_no_detail.contains("error: resume refused by daemon"));
+
+        // 3) Resuming interrupted terminal tab.
+        let _ = reduce(
+            &mut pane,
+            PaneEvent::TerminalResumeStarted {
+                continuation: cont_term,
+                operation: OperationId::new(),
+            },
+        );
+        let proj_resuming = HomeProjection::from_state(&state, "repo", &sessions).with_pane(&pane);
+        let out_resuming = render_home_at(24, 100, &proj_resuming, now())
+            .into_iter()
+            .map(|l| strip(&l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(out_resuming.contains("Terminal (resuming)"));
+        assert!(out_resuming.contains("reopening replacement shell"));
+
+        // 4) Unresumable interrupted terminal tab.
+        let _ = reduce(
+            &mut pane,
+            PaneEvent::Select(PaneSelection::Tab(TabSelection::InterruptedTerminal(
+                cont_no,
+            ))),
+        );
+        let proj_unresumable =
+            HomeProjection::from_state(&state, "repo", &sessions).with_pane(&pane);
+        let out_unresumable = render_home_at(24, 100, &proj_unresumable, now())
+            .into_iter()
+            .map(|l| strip(&l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(out_unresumable.contains("unresumable shell"));
     }
 }

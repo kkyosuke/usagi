@@ -12,7 +12,11 @@ use usagi_core::domain::agent::{
 use usagi_core::domain::id::{
     AgentContinuationRef, OperationId, SessionId, TerminalRef, WorkspaceId,
 };
-use usagi_core::domain::terminal_launch::TerminalInventoryEntry;
+use usagi_core::domain::restore_plan::WorkspaceRestorePlan;
+use usagi_core::domain::terminal_launch::{
+    ScreenCheckpointRef, TerminalInventoryEntry, TerminalResumeTarget,
+};
+use usagi_core::infrastructure::ipc::HistorySnapshotReply;
 
 use super::terminal_session::Geometry;
 use super::terminal_session::{
@@ -205,6 +209,44 @@ pub trait AgentCommandPort: Send {
     fn list_terminals(&mut self) -> Result<Vec<TerminalInventoryEntry>, TerminalError> {
         Err(TerminalError::Unavailable)
     }
+
+    /// Reads the daemon-authoritative workspace restore plan without mutating
+    /// or spawning any runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns safe feedback when the restore plan cannot be fetched.
+    fn restore_plan(&mut self, _workspace: WorkspaceId) -> Result<WorkspaceRestorePlan, String> {
+        Err("Workspace restore plan is unavailable.".to_owned())
+    }
+
+    /// Resumes one interrupted generic terminal under a fresh durable operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns safe feedback when the daemon refuses the resume.
+    fn resume_terminal(
+        &mut self,
+        _target: TerminalResumeTarget,
+        _geometry: Geometry,
+        _operation: OperationId,
+    ) -> Result<TerminalRef, String> {
+        Err("Generic terminal resume is unavailable.".to_owned())
+    }
+
+    /// Fetches a verified, read-only persisted screen checkpoint for an
+    /// interrupted terminal without attaching or mutating any live PTY.
+    ///
+    /// # Errors
+    ///
+    /// Returns safe feedback when the checkpoint is unavailable or fails verification.
+    fn history_snapshot(
+        &mut self,
+        _terminal: &TerminalRef,
+        _checkpoint: &ScreenCheckpointRef,
+    ) -> Result<HistorySnapshotReply, String> {
+        Err("Terminal history snapshot is unavailable.".to_owned())
+    }
 }
 
 /// Narrow terminal-stream capability consumed by live pane sessions.
@@ -383,6 +425,42 @@ pub trait PaneLaunchCommandPort: Send + Sync {
         arguments: &str,
         operation: OperationId,
     ) -> Result<TerminalRef, String>;
+
+    /// Reads the daemon-authoritative workspace restore plan without mutating state.
+    ///
+    /// # Errors
+    ///
+    /// Returns safe feedback when the plan cannot be loaded.
+    fn restore_plan(&self, _workspace: WorkspaceId) -> Result<WorkspaceRestorePlan, String> {
+        Err("Workspace restore plan is unavailable.".to_owned())
+    }
+
+    /// Resumes one interrupted generic terminal under a fresh durable operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns safe feedback when the daemon refuses the resume.
+    fn resume_terminal(
+        &self,
+        _target: TerminalResumeTarget,
+        _geometry: Geometry,
+        _operation: OperationId,
+    ) -> Result<TerminalRef, String> {
+        Err("Generic terminal resume is unavailable.".to_owned())
+    }
+
+    /// Fetches a verified read-only persisted screen checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns safe feedback when the checkpoint cannot be loaded or verified.
+    fn history_snapshot(
+        &self,
+        _terminal: &TerminalRef,
+        _checkpoint: &ScreenCheckpointRef,
+    ) -> Result<HistorySnapshotReply, String> {
+        Err("Terminal history snapshot is unavailable.".to_owned())
+    }
 }
 
 /// Serializes one dedicated Agent client behind the shared launch contract.
@@ -439,10 +517,182 @@ impl PaneLaunchCommandPort for SerializedPaneLaunchPort {
         self.client()
             .launch_terminal(workspace, session, geometry, arguments, operation)
     }
+
+    fn restore_plan(&self, workspace: WorkspaceId) -> Result<WorkspaceRestorePlan, String> {
+        self.client().restore_plan(workspace)
+    }
+
+    fn resume_terminal(
+        &self,
+        target: TerminalResumeTarget,
+        geometry: Geometry,
+        operation: OperationId,
+    ) -> Result<TerminalRef, String> {
+        self.client().resume_terminal(target, geometry, operation)
+    }
+
+    fn history_snapshot(
+        &self,
+        terminal: &TerminalRef,
+        checkpoint: &ScreenCheckpointRef,
+    ) -> Result<HistorySnapshotReply, String> {
+        self.client().history_snapshot(terminal, checkpoint)
+    }
 }
 
 /// Creates a fresh daemon Agent client for every workspace entry.
 pub trait AgentCommandPortFactory {
     /// Builds one workspace-scoped client.
     fn create(&mut self) -> Box<dyn AgentCommandPort>;
+}
+
+#[cfg(test)]
+mod restore_port_tests {
+    use chrono::Utc;
+    use usagi_core::domain::agent::AgentProfileId;
+    use usagi_core::domain::id::{
+        DaemonGeneration, OperationId, SessionId, TerminalContinuationRef, TerminalId, TerminalRef,
+        TerminalResumeSourceId, WorkspaceId, WorktreeId,
+    };
+    use usagi_core::domain::terminal_launch::{
+        ScreenCheckpointRef, TerminalProfileId, TerminalResumeTarget,
+    };
+
+    use super::{
+        AgentCommandPort, AgentPaneAdmission, PaneLaunchCommandPort, SerializedPaneLaunchPort,
+    };
+    use crate::usecase::application::terminal_session::Geometry;
+
+    struct MinimalAgentPort;
+    impl AgentCommandPort for MinimalAgentPort {
+        fn launch(
+            &mut self,
+            _: OperationId,
+            _: WorkspaceId,
+            _: Option<SessionId>,
+            _: Option<AgentProfileId>,
+        ) -> Result<AgentPaneAdmission, String> {
+            Err("unused".to_owned())
+        }
+    }
+
+    struct MinimalPaneLaunchPort;
+    impl PaneLaunchCommandPort for MinimalPaneLaunchPort {
+        fn launch(
+            &self,
+            _: OperationId,
+            _: WorkspaceId,
+            _: Option<SessionId>,
+            _: Option<AgentProfileId>,
+        ) -> Result<AgentPaneAdmission, String> {
+            Err("unused".to_owned())
+        }
+        fn resume(
+            &self,
+            _: WorkspaceId,
+            _: SessionId,
+            _: OperationId,
+        ) -> Result<AgentPaneAdmission, String> {
+            Err("unused".to_owned())
+        }
+        fn resume_exact(
+            &self,
+            _: usagi_core::domain::agent::AgentResumeTarget,
+            _: OperationId,
+        ) -> Result<super::ExactAgentResume, String> {
+            Err("unused".to_owned())
+        }
+        fn launch_terminal(
+            &self,
+            _: WorkspaceId,
+            _: Option<SessionId>,
+            _: Geometry,
+            _: &str,
+            _: OperationId,
+        ) -> Result<TerminalRef, String> {
+            Err("unused".to_owned())
+        }
+    }
+
+    #[test]
+    fn default_and_serialized_restore_history_methods_propagate_unavailability() {
+        let ws = WorkspaceId::new();
+        let wt = WorktreeId::new();
+        let terminal = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: ws,
+            session_id: None,
+            worktree_id: wt,
+        };
+        let target = TerminalResumeTarget {
+            workspace_id: ws,
+            session_id: None,
+            worktree_id: wt,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            profile_revision: 1,
+            continuation: TerminalContinuationRef::new(),
+            source_id: TerminalResumeSourceId::new(),
+            source_terminal: terminal.clone(),
+        };
+        let cp = ScreenCheckpointRef::new("a".repeat(64), 1, Utc::now()).unwrap();
+        let geom = Geometry { cols: 80, rows: 24 };
+
+        let mut agent = MinimalAgentPort;
+        assert!(agent.launch(OperationId::new(), ws, None, None).is_err());
+        assert!(agent.restore_plan(ws).is_err());
+        assert!(
+            agent
+                .resume_terminal(target.clone(), geom, OperationId::new())
+                .is_err()
+        );
+        assert!(agent.history_snapshot(&terminal, &cp).is_err());
+
+        let launch_port = MinimalPaneLaunchPort;
+        assert!(
+            launch_port
+                .launch(OperationId::new(), ws, None, None)
+                .is_err()
+        );
+        assert!(
+            launch_port
+                .resume(ws, SessionId::new(), OperationId::new())
+                .is_err()
+        );
+        let agent_resume = usagi_core::domain::agent::AgentResumeTarget {
+            continuation: usagi_core::domain::id::AgentContinuationRef::new(),
+            source: usagi_core::domain::id::AgentResumeSourceId::new(),
+            workspace_id: ws,
+            session_id: None,
+            worktree_id: wt,
+            runtime_id: usagi_core::domain::id::AgentRuntimeId::new(),
+            adapter_revision: 1,
+        };
+        assert!(
+            launch_port
+                .resume_exact(agent_resume, OperationId::new())
+                .is_err()
+        );
+        assert!(
+            launch_port
+                .launch_terminal(ws, None, geom, "login-shell", OperationId::new())
+                .is_err()
+        );
+        assert!(launch_port.restore_plan(ws).is_err());
+        assert!(
+            launch_port
+                .resume_terminal(target.clone(), geom, OperationId::new())
+                .is_err()
+        );
+        assert!(launch_port.history_snapshot(&terminal, &cp).is_err());
+
+        let serialized = SerializedPaneLaunchPort::new(Box::new(MinimalAgentPort));
+        assert!(serialized.restore_plan(ws).is_err());
+        assert!(
+            serialized
+                .resume_terminal(target, geom, OperationId::new())
+                .is_err()
+        );
+        assert!(serialized.history_snapshot(&terminal, &cp).is_err());
+    }
 }

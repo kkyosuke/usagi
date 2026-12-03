@@ -337,6 +337,7 @@ fn restart_reconcile_marks_only_unfinished_runtimes_identity_unknown() {
                 launch_provenance: None,
                 user_decision_owner: None,
                 user_decision_owner_aliases: Vec::new(),
+                screen_checkpoint: None,
                 runtime: runtime.clone(),
                 operation: operation.clone(),
                 launch: launch.clone(),
@@ -355,6 +356,7 @@ fn restart_reconcile_marks_only_unfinished_runtimes_identity_unknown() {
                 launch_provenance: None,
                 user_decision_owner: None,
                 user_decision_owner_aliases: Vec::new(),
+                screen_checkpoint: None,
                 runtime,
                 operation,
                 launch,
@@ -575,6 +577,7 @@ fn hydrate_validates_schema_identity_and_legacy_outcomes() {
         launch_provenance: None,
         user_decision_owner: None,
         user_decision_owner_aliases: Vec::new(),
+        screen_checkpoint: None,
         runtime,
         operation,
         launch,
@@ -642,6 +645,7 @@ fn hydrate_validates_schema_identity_and_legacy_outcomes() {
         launch_provenance: None,
         user_decision_owner: None,
         user_decision_owner_aliases: Vec::new(),
+        screen_checkpoint: None,
         runtime: other_runtime,
         operation: same_operation,
         ..record.clone()
@@ -666,6 +670,7 @@ fn hydrate_validates_schema_identity_and_legacy_outcomes() {
         launch_provenance: None,
         user_decision_owner: None,
         user_decision_owner_aliases: Vec::new(),
+        screen_checkpoint: None,
         runtime: replacement_runtime,
         operation: replacement_operation,
         ..record.clone()
@@ -741,6 +746,7 @@ fn hydrate_validates_schema_identity_and_legacy_outcomes() {
         launch_provenance: None,
         user_decision_owner: None,
         user_decision_owner_aliases: Vec::new(),
+        screen_checkpoint: None,
         runtime: competing_runtime,
         operation: competing_operation,
         resume_source: Some(usagi_core::domain::id::AgentResumeSourceId::new()),
@@ -792,6 +798,7 @@ fn hydrate_validates_schema_identity_and_legacy_outcomes() {
         launch_provenance: None,
         user_decision_owner: None,
         user_decision_owner_aliases: Vec::new(),
+        screen_checkpoint: None,
         runtime: unfenced_runtime,
         operation: unfenced_operation,
         ..record.clone()
@@ -813,6 +820,7 @@ fn hydrate_validates_schema_identity_and_legacy_outcomes() {
         launch_provenance: None,
         user_decision_owner: None,
         user_decision_owner_aliases: Vec::new(),
+        screen_checkpoint: None,
         runtime: first_runtime,
         operation: first_operation,
         continuation: Some(continuation),
@@ -824,6 +832,7 @@ fn hydrate_validates_schema_identity_and_legacy_outcomes() {
         launch_provenance: None,
         user_decision_owner: None,
         user_decision_owner_aliases: Vec::new(),
+        screen_checkpoint: None,
         runtime: second_runtime,
         operation: second_operation,
         continuation: Some(continuation),
@@ -965,6 +974,7 @@ fn durable_snapshot_schema_round_trips_every_safe_outcome_and_rejects_unknown_fi
                 launch_provenance: None,
                 user_decision_owner: None,
                 user_decision_owner_aliases: Vec::new(),
+                screen_checkpoint: None,
                 runtime: runtime.clone(),
                 operation: operation.clone(),
                 launch: launch.clone(),
@@ -2830,4 +2840,95 @@ fn garbage_collection_keeps_a_record_while_generation_ownership_is_live() {
 
     assert_eq!(coordinator.collect_garbage(&mut store), 0);
     assert_eq!(coordinator.snapshot().records.len(), 1);
+}
+
+#[test]
+fn runtime_coordinator_screen_checkpoint_lifecycle_and_workspace_projection() {
+    use usagi_core::domain::terminal_launch::ScreenCheckpointRef;
+
+    let mut coordinator = RuntimeCoordinator::new(8, 64, 1);
+    let mut store = Store::default();
+    let request = request();
+    let (runtime, operation) = refs(&request);
+    coordinator
+        .launch(
+            &request,
+            runtime.clone(),
+            operation,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver { calls: 0 },
+            &mut store,
+            &mut Spawner(Ok(process())),
+            None,
+        )
+        .unwrap();
+    coordinator
+        .append_output(
+            &runtime,
+            b"agent output\r\n".to_vec(),
+            &mut Journal::default(),
+        )
+        .unwrap();
+
+    let revisions = coordinator.live_screen_revisions();
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(revisions[0].0, runtime.terminal);
+    let (offset, cp) = coordinator
+        .capture_screen_checkpoint(&runtime.terminal)
+        .expect("live agent captures screen checkpoint");
+    assert_eq!(offset, revisions[0].1);
+    assert_eq!(cp.geometry.cols, 80);
+
+    let cp_ref = ScreenCheckpointRef::new("b".repeat(64), offset, chrono::Utc::now()).unwrap();
+    // A store failure rolls back the in-memory pointer so a later retry persists it.
+    assert!(
+        coordinator
+            .record_screen_checkpoint(&runtime.terminal, cp_ref.clone(), &mut FailingStore(1))
+            .is_err()
+    );
+    assert_eq!(coordinator.screen_checkpoint_for(&runtime.terminal), None);
+    assert!(
+        coordinator
+            .record_screen_checkpoint(&runtime.terminal, cp_ref.clone(), &mut store)
+            .unwrap()
+    );
+    assert!(
+        !coordinator
+            .record_screen_checkpoint(&runtime.terminal, cp_ref.clone(), &mut store)
+            .unwrap()
+    );
+    assert_eq!(
+        coordinator.screen_checkpoint_for(&runtime.terminal),
+        Some(cp_ref.clone())
+    );
+    assert_eq!(
+        coordinator.referenced_screen_checkpoints(),
+        std::collections::BTreeSet::from([(runtime.terminal.terminal_id, "b".repeat(64))])
+    );
+    assert_eq!(
+        coordinator.screen_checkpoints_in_workspace(runtime.terminal.workspace_id),
+        std::collections::BTreeMap::from([(runtime.terminal.clone(), cp_ref.clone())])
+    );
+    assert_eq!(
+        coordinator.screen_checkpoints_in_workspace(WorkspaceId::new()),
+        std::collections::BTreeMap::new()
+    );
+
+    // Exited runtime stops capturing live checkpoints while keeping committed reference.
+    coordinator.exit(&runtime, 0, &mut store).unwrap();
+    assert!(
+        coordinator
+            .capture_screen_checkpoint(&runtime.terminal)
+            .is_none()
+    );
+
+    // Unknown terminal returns None on capture and error on record_screen_checkpoint.
+    let mut foreign = runtime.terminal;
+    foreign.terminal_id = TerminalId::new();
+    assert!(coordinator.capture_screen_checkpoint(&foreign).is_none());
+    assert!(
+        coordinator
+            .record_screen_checkpoint(&foreign, cp_ref, &mut store)
+            .is_err()
+    );
 }

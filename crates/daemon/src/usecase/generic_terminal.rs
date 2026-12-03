@@ -20,18 +20,23 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use usagi_core::domain::{
-    id::{ClientId, CompletionFence, ConnectionId, OperationId, SessionId, TerminalRef},
+    id::{
+        ClientId, CompletionFence, ConnectionId, OperationId, SessionId, TerminalContinuationRef,
+        TerminalId, TerminalRef, TerminalResumeSourceId, WorkspaceId,
+    },
     terminal_launch::{
-        DurableTerminalLaunchSnapshot, ResolvedTerminalLaunch, TerminalInventoryEntry,
-        TerminalKind, TerminalLaunchRequest, TerminalLaunchValidationError,
-        canonical_launch_digest,
+        DurableTerminalLaunchSnapshot, ResolvedTerminalLaunch, ScreenCheckpointRef,
+        TerminalInventoryEntry, TerminalKind, TerminalLaunchRequest, TerminalLaunchValidationError,
+        TerminalResumeTarget, canonical_launch_digest, canonical_resume_digest,
     },
     terminal_retention::{AdmissionRejection, EvictionReason, FinalLookup, RetainedFinal},
 };
+use usagi_core::usecase::vt_screen::ScreenCheckpoint;
 
 use super::{
     generation::{ProcessIdentity, ProcessObservation},
     resources::StoreError,
+    restore_plan::GenericTerminalRestoreEntry,
     terminal::{
         Attached, Geometry, InputAck, InputRequest, Output, PtyWriter, RegistryError, Snapshot,
         SpawnFailure, TerminalReconcileState, TerminalRegistry, TerminalRuntimeState,
@@ -53,6 +58,21 @@ pub struct DurableTerminalRecord {
     /// such a record can never prove a replay and therefore refuses one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_digest: Option<String>,
+    /// Public generic terminal lineage identity across daemon restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<TerminalContinuationRef>,
+    /// Opaque public identity of this runtime as a future resume source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_source: Option<TerminalResumeSourceId>,
+    /// Source incarnation resumed to produce this runtime, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from: Option<TerminalResumeSourceId>,
+    /// Replacement terminal that consumed this source, preventing duplicate resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<TerminalRef>,
+    /// Latest immutable durable screen checkpoint reference committed for this terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_checkpoint: Option<ScreenCheckpointRef>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalStoreSnapshot {
@@ -222,6 +242,9 @@ pub enum GenericTerminalError {
     /// retention. It is never answered as unknown or with another terminal's
     /// history.
     FinalEvicted(EvictionReason),
+    /// A resume target was already consumed, has a live runtime in its lineage,
+    /// or is not in an interrupted resumable state.
+    ResumeConflict(&'static str),
 }
 
 /// Owns generic shell PTYs. It has no `AgentRuntimeId` or adapter hook path.
@@ -397,12 +420,120 @@ impl GenericTerminalCoordinator {
             .find(|record| record.operation.operation_id == *operation)
     }
 
+    /// Resumes an interrupted generic terminal by spawning a fresh PTY inside
+    /// the same durable lineage (`continuation`), re-resolving the trusted
+    /// profile and scope rather than trusting client cwd/argv/env.
+    pub fn resume_terminal(
+        &mut self,
+        target: &TerminalResumeTarget,
+        replacement: TerminalRef,
+        operation: CompletionFence,
+        geometry: Geometry,
+        resolver: &mut dyn TerminalProfileResolver,
+        store: &mut dyn TerminalStore,
+        spawner: &mut dyn GenericPtySpawner,
+    ) -> Result<(), GenericTerminalError> {
+        if target.validate().is_err() {
+            return Err(GenericTerminalError::ScopeMismatch);
+        }
+        let source_key = target.source_terminal.terminal_id.as_str();
+        let source = self
+            .records
+            .get(&source_key)
+            .cloned()
+            .ok_or(GenericTerminalError::UnknownTerminal)?;
+        if source.terminal != target.source_terminal
+            || source.continuation != Some(target.continuation)
+            || source.resume_source != Some(target.source_id)
+            || source.launch.request.profile_id != target.profile_id
+            || source.launch.profile_revision != target.profile_revision
+            || source.launch.request.scope != target.scope()
+        {
+            return Err(GenericTerminalError::ScopeMismatch);
+        }
+        if source.superseded_by.is_some() {
+            return Err(GenericTerminalError::ResumeConflict(
+                "generic terminal was already resumed",
+            ));
+        }
+        if self.records.values().any(|record| {
+            record.continuation == Some(target.continuation)
+                && holds_live_or_unknown_terminal(record.state)
+        }) {
+            return Err(GenericTerminalError::ResumeConflict(
+                "generic terminal lineage already has an active runtime",
+            ));
+        }
+        if !is_generic_resume_source_state(source.state) {
+            return Err(GenericTerminalError::ResumeConflict(
+                "generic terminal is not in a resumable interrupted state",
+            ));
+        }
+        let request = source.launch.request.clone();
+        self.validate_scope(&request, &replacement, &operation)?;
+        let key = replacement.terminal_id.as_str();
+        if self.records.contains_key(&key) {
+            return Err(GenericTerminalError::TerminalAlreadyExists);
+        }
+        self.ensure_resume_capacity(target)?;
+        self.retention
+            .reserve(&replacement)
+            .map_err(GenericTerminalError::RetentionExhausted)?;
+        self.collect_garbage(store);
+        let outcome = self.launch_admitted_with_lineage(
+            &request,
+            replacement.clone(),
+            operation,
+            geometry,
+            canonical_resume_digest(target, geometry.cols, geometry.rows),
+            target.continuation,
+            Some(target.source_id),
+            Some(source_key),
+            resolver,
+            store,
+            spawner,
+        );
+        if outcome.is_err() {
+            self.retention.release(&replacement);
+        }
+        outcome
+    }
+
     fn launch_admitted(
         &mut self,
         request: &TerminalLaunchRequest,
         terminal: TerminalRef,
         operation: CompletionFence,
         geometry: Geometry,
+        resolver: &mut dyn TerminalProfileResolver,
+        store: &mut dyn TerminalStore,
+        spawner: &mut dyn GenericPtySpawner,
+    ) -> Result<(), GenericTerminalError> {
+        self.launch_admitted_with_lineage(
+            request,
+            terminal,
+            operation,
+            geometry,
+            canonical_launch_digest(request, geometry.cols, geometry.rows),
+            TerminalContinuationRef::new(),
+            None,
+            None,
+            resolver,
+            store,
+            spawner,
+        )
+    }
+
+    fn launch_admitted_with_lineage(
+        &mut self,
+        request: &TerminalLaunchRequest,
+        terminal: TerminalRef,
+        operation: CompletionFence,
+        geometry: Geometry,
+        launch_digest: String,
+        continuation: TerminalContinuationRef,
+        resumed_from: Option<TerminalResumeSourceId>,
+        supersede_source_key: Option<String>,
         resolver: &mut dyn TerminalProfileResolver,
         store: &mut dyn TerminalStore,
         spawner: &mut dyn GenericPtySpawner,
@@ -416,6 +547,14 @@ impl GenericTerminalCoordinator {
         {
             return Err(GenericTerminalError::ScopeMismatch);
         }
+        let previous_source = supersede_source_key.as_ref().and_then(|source_key| {
+            let record = self.records.get_mut(source_key)?;
+            let previous = record.clone();
+            record.superseded_by = Some(terminal.clone());
+            record.state = TerminalRuntimeState::Reclaimed;
+            record.screen_checkpoint = None;
+            Some((source_key.clone(), previous))
+        });
         self.records.insert(
             key.to_owned(),
             DurableTerminalRecord {
@@ -424,16 +563,20 @@ impl GenericTerminalCoordinator {
                 launch: resolved.snapshot.clone(),
                 state: TerminalRuntimeState::Reserved,
                 process: None,
-                launch_digest: Some(canonical_launch_digest(
-                    request,
-                    geometry.cols,
-                    geometry.rows,
-                )),
+                launch_digest: Some(launch_digest),
+                continuation: Some(continuation),
+                resume_source: Some(TerminalResumeSourceId::new()),
+                resumed_from,
+                superseded_by: None,
+                screen_checkpoint: None,
             },
         );
         if let Err(error) = self.persist(store) {
             if error == GenericTerminalError::RetentionBackpressure {
                 self.records.remove(&key);
+                if let Some((source_key, previous)) = previous_source {
+                    self.records.insert(source_key, previous);
+                }
             }
             return Err(error);
         }
@@ -1149,6 +1292,30 @@ impl GenericTerminalCoordinator {
             Ok(())
         }
     }
+
+    /// Checks launch capacity for resuming `target`, crediting the slot
+    /// released when superseding a `ReconcileRequired(IdentityUnknown)` source.
+    pub fn ensure_resume_capacity(
+        &self,
+        target: &TerminalResumeTarget,
+    ) -> Result<(), GenericTerminalError> {
+        let released = usize::from(
+            self.records
+                .get(&target.source_terminal.terminal_id.as_str())
+                .is_some_and(|record| {
+                    record.terminal.fences(&target.source_terminal)
+                        && record.state
+                            == TerminalRuntimeState::ReconcileRequired(
+                                TerminalReconcileState::IdentityUnknown,
+                            )
+                }),
+        );
+        if self.occupied_slots().saturating_sub(released) >= self.limit {
+            Err(GenericTerminalError::ConcurrencyExhausted)
+        } else {
+            Ok(())
+        }
+    }
     fn persist(&self, store: &mut dyn TerminalStore) -> Result<(), GenericTerminalError> {
         store.save(self.snapshot()).map_err(|error| match error {
             StoreError::Unavailable => GenericTerminalError::Store,
@@ -1223,6 +1390,176 @@ impl GenericTerminalCoordinator {
             TerminalReconcileState::IdentityUnknown,
         ))
     }
+
+    /// Cheap scan of live generic terminals and their current output revision
+    /// (without capturing any screen grid).
+    #[must_use]
+    pub fn live_screen_revisions(&self) -> Vec<(TerminalRef, u64)> {
+        self.records
+            .values()
+            .filter(|record| record.state == TerminalRuntimeState::Running)
+            .filter_map(|record| {
+                let window = self.terminals.output_window(&record.terminal).ok()?;
+                Some((record.terminal.clone(), window.output_offset))
+            })
+            .collect()
+    }
+
+    /// Captures the current semantic screen checkpoint for one live generic
+    /// terminal together with its output revision.
+    #[must_use]
+    pub fn capture_screen_checkpoint(
+        &self,
+        terminal: &TerminalRef,
+    ) -> Option<(u64, ScreenCheckpoint)> {
+        let record = self.record(terminal).ok()?;
+        if record.state != TerminalRuntimeState::Running {
+            return None;
+        }
+        let snapshot = self.terminals.snapshot(terminal).ok()?;
+        Some((snapshot.output_offset, *snapshot.screen))
+    }
+
+    /// C2: commits the latest verified durable screen checkpoint pointer onto
+    /// the terminal's owner record and persists the snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `terminal` is confirmed present immediately before
+    /// updating or rolling back `screen_checkpoint`.
+    pub fn record_screen_checkpoint(
+        &mut self,
+        terminal: &TerminalRef,
+        reference: ScreenCheckpointRef,
+        store: &mut dyn TerminalStore,
+    ) -> Result<bool, GenericTerminalError> {
+        let previous = {
+            let record = self.record_mut(terminal)?;
+            if record.screen_checkpoint.as_ref() == Some(&reference) {
+                return Ok(false);
+            }
+            record.screen_checkpoint.replace(reference)
+        };
+        if let Err(error) = self.persist(store) {
+            self.record_mut(terminal)
+                .expect("located terminal record")
+                .screen_checkpoint = previous;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Returns the durable screen checkpoint pointer committed on `terminal`.
+    #[must_use]
+    pub fn screen_checkpoint_for(&self, terminal: &TerminalRef) -> Option<ScreenCheckpointRef> {
+        self.record(terminal)
+            .ok()
+            .and_then(|record| record.screen_checkpoint.clone())
+    }
+
+    /// All `(terminal_id, digest)` screen checkpoint objects still referenced
+    /// by retained generic terminal records.
+    #[must_use]
+    pub fn referenced_screen_checkpoints(&self) -> BTreeSet<(TerminalId, String)> {
+        self.records
+            .values()
+            .filter_map(|record| {
+                record
+                    .screen_checkpoint
+                    .as_ref()
+                    .map(|cp| (record.terminal.terminal_id, cp.digest.clone()))
+            })
+            .collect()
+    }
+
+    /// Projects interrupted generic terminal lineages in `workspace` for the
+    /// daemon's read-only workspace restore plan.
+    #[must_use]
+    pub fn interrupted_restore_entries(
+        &self,
+        workspace: WorkspaceId,
+    ) -> Vec<GenericTerminalRestoreEntry> {
+        let active_continuations: BTreeSet<TerminalContinuationRef> = self
+            .records
+            .values()
+            .filter(|record| {
+                record.terminal.workspace_id == workspace
+                    && holds_live_or_unknown_terminal(record.state)
+            })
+            .filter_map(|record| record.continuation)
+            .collect();
+        let mut latest_by_continuation: BTreeMap<TerminalContinuationRef, &DurableTerminalRecord> =
+            BTreeMap::new();
+        for record in self.records.values() {
+            if record.terminal.workspace_id != workspace
+                || !is_generic_resume_source_state(record.state)
+                || record.superseded_by.is_some()
+            {
+                continue;
+            }
+            let Some(continuation) = record.continuation else {
+                continue;
+            };
+            if active_continuations.contains(&continuation) {
+                continue;
+            }
+            latest_by_continuation.insert(continuation, record);
+        }
+        latest_by_continuation
+            .into_iter()
+            .map(|(continuation, record)| {
+                let target = record.resume_source.map(|source_id| TerminalResumeTarget {
+                    continuation,
+                    source_id,
+                    workspace_id: record.terminal.workspace_id,
+                    session_id: record.terminal.session_id,
+                    worktree_id: record.terminal.worktree_id,
+                    source_terminal: record.terminal.clone(),
+                    profile_id: record.launch.request.profile_id.clone(),
+                    profile_revision: record.launch.profile_revision,
+                });
+                let resumable = target.is_some();
+                let reason = if resumable {
+                    Some("interrupted; ready to open replacement shell".to_owned())
+                } else {
+                    Some("terminal resume source metadata is missing".to_owned())
+                };
+                GenericTerminalRestoreEntry {
+                    workspace_id: workspace,
+                    session_id: record.terminal.session_id,
+                    source_terminal: record.terminal.clone(),
+                    continuation,
+                    profile_id: record.launch.request.profile_id.clone(),
+                    target,
+                    resumable,
+                    reason,
+                    screen_checkpoint: record.screen_checkpoint.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+const fn holds_live_or_unknown_terminal(state: TerminalRuntimeState) -> bool {
+    matches!(
+        state,
+        TerminalRuntimeState::Reserved
+            | TerminalRuntimeState::Running
+            | TerminalRuntimeState::ReconcileRequired(
+                TerminalReconcileState::OrphanRunning
+                    | TerminalReconcileState::SpawnAmbiguous
+                    | TerminalReconcileState::PersistAfterSpawn
+                    | TerminalReconcileState::PersistAfterExit
+            )
+    )
+}
+
+const fn is_generic_resume_source_state(state: TerminalRuntimeState) -> bool {
+    matches!(
+        state,
+        TerminalRuntimeState::Interrupted
+            | TerminalRuntimeState::ReconcileRequired(TerminalReconcileState::IdentityUnknown)
+    )
 }
 
 #[cfg(test)]
@@ -2614,5 +2951,370 @@ mod tests {
             store.0.last().unwrap().records,
             [] as [crate::usecase::generic_terminal::DurableTerminalRecord; 0]
         );
+    }
+
+    #[test]
+    fn screen_checkpoints_and_generic_terminal_resume_enforces_lineage_and_rollback() {
+        use usagi_core::domain::terminal_launch::ScreenCheckpointRef;
+
+        struct BackpressureStore;
+        impl TerminalStore for BackpressureStore {
+            fn save(&mut self, _: TerminalStoreSnapshot) -> Result<(), StoreError> {
+                Err(StoreError::RetentionBackpressure)
+            }
+        }
+
+        let mut coordinator = GenericTerminalCoordinator::new(4, 64, 1);
+        let mut store = Store::default();
+        let request = request();
+        let (terminal, fence) = refs(&request);
+        coordinator
+            .launch(
+                &request,
+                terminal.clone(),
+                fence,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            )
+            .unwrap();
+        coordinator
+            .output(&terminal, b"hello screen\r\n".to_vec())
+            .unwrap();
+
+        // Live screen revisions and capture work while Running.
+        let revisions = coordinator.live_screen_revisions();
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(revisions[0].0, terminal);
+        assert!(revisions[0].1 > 0);
+        let (offset, cp) = coordinator
+            .capture_screen_checkpoint(&terminal)
+            .expect("live terminal captures screen checkpoint");
+        assert_eq!(offset, revisions[0].1);
+        assert_eq!(cp.geometry.cols, 80);
+
+        let cp_ref = ScreenCheckpointRef::new("a".repeat(64), offset, chrono::Utc::now()).unwrap();
+        assert!(
+            coordinator
+                .record_screen_checkpoint(&terminal, cp_ref.clone(), &mut store)
+                .unwrap()
+        );
+        // Recording the exact same pointer again is an idempotent no-op.
+        assert!(
+            !coordinator
+                .record_screen_checkpoint(&terminal, cp_ref.clone(), &mut store)
+                .unwrap()
+        );
+        assert_eq!(
+            coordinator.screen_checkpoint_for(&terminal),
+            Some(cp_ref.clone())
+        );
+        assert_eq!(
+            coordinator.referenced_screen_checkpoints(),
+            BTreeSet::from([(terminal.terminal_id, "a".repeat(64))])
+        );
+
+        // Hydrate as Interrupted after a cold crash.
+        let mut snapshot = coordinator.snapshot();
+        assert_eq!(snapshot.records.len(), 1);
+        snapshot.records[0].state = TerminalRuntimeState::Interrupted;
+        let mut interrupted =
+            GenericTerminalCoordinator::from_snapshot(4, 64, 1, snapshot).unwrap();
+        assert!(interrupted.capture_screen_checkpoint(&terminal).is_none());
+        assert_eq!(
+            interrupted.output(&terminal, b"x".to_vec()),
+            Err(GenericTerminalError::ReconcileRequired(
+                TerminalReconcileState::IdentityUnknown
+            ))
+        );
+
+        // Interrupted restore entries expose the exact target + checkpoint.
+        let entries = interrupted.interrupted_restore_entries(terminal.workspace_id);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].resumable);
+        assert_eq!(entries[0].screen_checkpoint, Some(cp_ref.clone()));
+        assert_eq!(
+            interrupted.interrupted_restore_entries(WorkspaceId::new()),
+            []
+        );
+        let target = entries[0].target.clone().expect("resumable target");
+
+        // Invalid target (wrong workspace) fails validation before touching records.
+        let mut invalid_target = target.clone();
+        invalid_target.workspace_id = WorkspaceId::new();
+        let (replacement_bad, fence_bad) = refs(&request);
+        assert_eq!(
+            interrupted.resume_terminal(
+                &invalid_target,
+                replacement_bad,
+                fence_bad,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            ),
+            Err(GenericTerminalError::ScopeMismatch)
+        );
+
+        // Unknown source terminal fails with UnknownTerminal.
+        let mut missing_target = target.clone();
+        missing_target.source_terminal.terminal_id = TerminalId::new();
+        let (replacement_missing, fence_missing) = refs(&request);
+        assert_eq!(
+            interrupted.resume_terminal(
+                &missing_target,
+                replacement_missing,
+                fence_missing,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            ),
+            Err(GenericTerminalError::UnknownTerminal)
+        );
+
+        // Mismatched continuation / profile_revision fails with ScopeMismatch.
+        let mut mismatched_target = target.clone();
+        mismatched_target.profile_revision = 99;
+        let (replacement_mismatch, fence_mismatch) = refs(&request);
+        assert_eq!(
+            interrupted.resume_terminal(
+                &mismatched_target,
+                replacement_mismatch,
+                fence_mismatch,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            ),
+            Err(GenericTerminalError::ScopeMismatch)
+        );
+
+        // Duplicate replacement terminal id fails with TerminalAlreadyExists.
+        let (_, mut fence_dup) = refs(&request);
+        fence_dup.owner_daemon_generation = terminal.daemon_generation;
+        assert_eq!(
+            interrupted.resume_terminal(
+                &target,
+                terminal.clone(),
+                fence_dup,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            ),
+            Err(GenericTerminalError::TerminalAlreadyExists)
+        );
+
+        // RetentionBackpressure rolls back source supersession cleanly.
+        let (replacement_bp, fence_bp) = refs(&request);
+        assert_eq!(
+            interrupted.resume_terminal(
+                &target,
+                replacement_bp,
+                fence_bp,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut BackpressureStore,
+                &mut Spawner(Ok(process())),
+            ),
+            Err(GenericTerminalError::RetentionBackpressure)
+        );
+        assert_eq!(
+            interrupted
+                .interrupted_restore_entries(terminal.workspace_id)
+                .len(),
+            1
+        );
+
+        // Happy-path resume supersedes the source and starts a fresh live terminal.
+        let (replacement, fence_ok) = refs(&request);
+        interrupted
+            .resume_terminal(
+                &target,
+                replacement.clone(),
+                fence_ok,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            )
+            .unwrap();
+        assert_eq!(
+            interrupted.interrupted_restore_entries(terminal.workspace_id),
+            []
+        );
+
+        // Resuming an already-superseded source returns ResumeConflict.
+        let (replacement_2, fence_2) = refs(&request);
+        assert!(matches!(
+            interrupted.resume_terminal(
+                &target,
+                replacement_2,
+                fence_2,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            ),
+            Err(GenericTerminalError::ResumeConflict(_))
+        ));
+
+        // Active lineage conflict & non-interrupted state conflict + missing resume_source entry.
+        let live_cont = target.continuation;
+        let base_record = interrupted
+            .records
+            .get(&terminal.terminal_id.as_str())
+            .unwrap()
+            .clone();
+        let mut extra = base_record.clone();
+        extra.terminal.terminal_id = TerminalId::new();
+        extra.operation.operation_id = OperationId::new();
+        extra.state = TerminalRuntimeState::Interrupted;
+        extra.superseded_by = None;
+        extra.continuation = Some(live_cont);
+        let extra_source = extra.resume_source.unwrap();
+        let extra_target = TerminalResumeTarget {
+            source_id: extra_source,
+            source_terminal: extra.terminal.clone(),
+            ..target
+        };
+        let mut no_source = extra.clone();
+        no_source.terminal.terminal_id = TerminalId::new();
+        no_source.operation.operation_id = OperationId::new();
+        no_source.continuation = Some(TerminalContinuationRef::new());
+        no_source.resume_source = None;
+        let mut no_cont = extra.clone();
+        no_cont.terminal.terminal_id = TerminalId::new();
+        no_cont.operation.operation_id = OperationId::new();
+        no_cont.continuation = None;
+        interrupted
+            .records
+            .insert(extra.terminal.terminal_id.as_str(), extra);
+        interrupted
+            .records
+            .insert(no_source.terminal.terminal_id.as_str(), no_source);
+        interrupted
+            .records
+            .insert(no_cont.terminal.terminal_id.as_str(), no_cont);
+        let entries2 = interrupted.interrupted_restore_entries(terminal.workspace_id);
+        assert_eq!(entries2.len(), 1);
+        assert!(!entries2[0].resumable);
+        let (rep_active, fence_active) = refs(&request);
+        assert!(matches!(
+            interrupted.resume_terminal(
+                &extra_target,
+                rep_active,
+                fence_active,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            ),
+            Err(GenericTerminalError::ResumeConflict(_))
+        ));
+
+        // Non-interrupted state (Exited) fails with ResumeConflict.
+        interrupted
+            .records
+            .get_mut(&replacement.terminal_id.as_str())
+            .unwrap()
+            .state = TerminalRuntimeState::Exited;
+        interrupted
+            .records
+            .get_mut(&extra_target.source_terminal.terminal_id.as_str())
+            .unwrap()
+            .state = TerminalRuntimeState::Exited;
+        let (rep_exited, fence_exited) = refs(&request);
+        assert!(matches!(
+            interrupted.resume_terminal(
+                &extra_target,
+                rep_exited,
+                fence_exited,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            ),
+            Err(GenericTerminalError::ResumeConflict(_))
+        ));
+    }
+
+    #[test]
+    fn resume_at_capacity_credits_identity_unknown_slot_and_checkpoint_rolls_back_on_store_error() {
+        let request = request();
+        let (source_terminal, source_fence) = refs(&request);
+        let mut store = Store::default();
+        let mut live = GenericTerminalCoordinator::new(1, 4096, 8);
+        live.launch(
+            &request,
+            source_terminal.clone(),
+            source_fence,
+            Geometry { cols: 80, rows: 24 },
+            &mut Resolver,
+            &mut store,
+            &mut Spawner(Ok(process())),
+        )
+        .unwrap();
+
+        // Persist failure rolls back screen_checkpoint so a retry commits cleanly.
+        let cp_ref = usagi_core::domain::terminal_launch::ScreenCheckpointRef::new(
+            "c".repeat(64),
+            12,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let mut failing_store = FailAfter(0);
+        assert_eq!(
+            live.record_screen_checkpoint(&source_terminal, cp_ref.clone(), &mut failing_store),
+            Err(GenericTerminalError::Store)
+        );
+        assert_eq!(live.screen_checkpoint_for(&source_terminal), None);
+        assert_eq!(
+            live.record_screen_checkpoint(&source_terminal, cp_ref.clone(), &mut store),
+            Ok(true)
+        );
+        assert_eq!(live.screen_checkpoint_for(&source_terminal), Some(cp_ref));
+
+        // After restart, the sole slot is occupied by IdentityUnknown.
+        let (snapshot, _) = live.snapshot().reconcile_after_daemon_restart().unwrap();
+        let mut restarted =
+            GenericTerminalCoordinator::from_snapshot(1, 4096, 8, snapshot).unwrap();
+        assert_eq!(restarted.occupied_slots(), 1);
+        assert_eq!(
+            restarted.ensure_launch_capacity(),
+            Err(GenericTerminalError::ConcurrencyExhausted)
+        );
+        let entry = restarted
+            .interrupted_restore_entries(source_terminal.workspace_id)
+            .pop()
+            .expect("reconciled entry");
+        let target = entry.target.expect("resume target");
+
+        // An unknown source does not get slot credit when at capacity.
+        let mut foreign_target = target.clone();
+        foreign_target.source_terminal.terminal_id = TerminalId::new();
+        assert_eq!(
+            restarted.ensure_resume_capacity(&foreign_target),
+            Err(GenericTerminalError::ConcurrencyExhausted)
+        );
+
+        // Resuming the IdentityUnknown source succeeds even at limit == 1,
+        // and supersession releases its old checkpoint pointer.
+        assert_eq!(restarted.ensure_resume_capacity(&target), Ok(()));
+        let (replacement, rep_fence) = refs(&request);
+        restarted
+            .resume_terminal(
+                &target,
+                replacement,
+                rep_fence,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            )
+            .unwrap();
+        assert_eq!(restarted.screen_checkpoint_for(&source_terminal), None);
     }
 }

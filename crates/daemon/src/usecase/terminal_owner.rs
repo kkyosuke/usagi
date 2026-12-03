@@ -8,10 +8,10 @@
 use usagi_core::{
     domain::{
         id::{ClientId, ConnectionId, OperationId, RequestId, TerminalRef},
-        terminal_launch::{TerminalInventoryEntry, TerminalLaunchScope},
+        terminal_launch::{ScreenCheckpointRef, TerminalInventoryEntry, TerminalLaunchScope},
         terminal_visibility::{CompletedTerminalEntry, TerminalVisibility},
     },
-    infrastructure::ipc::{ProtocolError, TerminalRequest},
+    infrastructure::ipc::{HistorySnapshotReply, ProtocolError, TerminalRequest},
 };
 
 use super::terminal::{Attached, InputAck, Output, Snapshot};
@@ -40,6 +40,7 @@ pub enum TerminalResponse {
         exited: bool,
     },
     Snapshot(Snapshot),
+    HistorySnapshot(Box<HistorySnapshotReply>),
     Detached,
     Input(InputAck),
     InputOutcome(Option<InputAck>),
@@ -72,6 +73,10 @@ pub trait TerminalOwner {
         Vec::new()
     }
 
+    fn screen_checkpoint_for(&self, _terminal: &TerminalRef) -> Option<ScreenCheckpointRef> {
+        None
+    }
+
     fn disconnect(&mut self, connection: ConnectionId);
 }
 
@@ -94,6 +99,7 @@ pub(crate) fn response_json(
         TerminalResponse::Attached(attached) => json!(attached.into_frame(wire)),
         TerminalResponse::Resumed { output, exited } => json!({"output": output, "exited": exited}),
         TerminalResponse::Snapshot(snapshot) => json!(snapshot.into_frame(wire)),
+        TerminalResponse::HistorySnapshot(reply) => json!(reply),
         TerminalResponse::Detached => json!({}),
         TerminalResponse::Input(ack) => json!({"ack": ack}),
         TerminalResponse::InputOutcome(Some(ack)) => json!({"outcome": "final", "ack": ack}),
@@ -164,6 +170,14 @@ impl<T: TerminalOwner> JsonTerminalOwner for T {
                 )
                 | (TerminalAction::Observe, TerminalRequest::Observe { .. })
                 | (TerminalAction::Dismiss, TerminalRequest::Dismiss { .. })
+                | (
+                    TerminalAction::ResumeTerminal,
+                    TerminalRequest::ResumeTerminal { .. }
+                )
+                | (
+                    TerminalAction::HistorySnapshot,
+                    TerminalRequest::HistorySnapshot { .. }
+                )
         );
         if !matching {
             return Err(ProtocolError::new(
@@ -193,5 +207,72 @@ impl<T: TerminalOwner> JsonTerminalOwner for T {
 
     fn disconnect(&mut self, connection: ConnectionId) {
         TerminalOwner::disconnect(self, connection);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use usagi_core::domain::id::{
+        DaemonGeneration, TerminalId, TerminalRef, WorkspaceId, WorktreeId,
+    };
+    use usagi_core::infrastructure::ipc::{HistorySnapshotReply, ProtocolError, TerminalRequest};
+    use usagi_core::usecase::vt_screen::VtScreen;
+
+    use super::{TerminalOwner, TerminalRequestContext, TerminalResponse, response_json};
+    use crate::usecase::terminal::SnapshotWire;
+
+    struct DummyOwner;
+
+    impl TerminalOwner for DummyOwner {
+        fn handle(
+            &mut self,
+            _context: TerminalRequestContext,
+            _request: TerminalRequest,
+        ) -> Result<TerminalResponse, ProtocolError> {
+            Ok(TerminalResponse::Detached)
+        }
+
+        fn disconnect(&mut self, _connection: usagi_core::domain::id::ConnectionId) {}
+    }
+
+    #[test]
+    fn default_screen_checkpoint_is_none_and_history_snapshot_encodes() {
+        let terminal = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: WorkspaceId::new(),
+            session_id: None,
+            worktree_id: WorktreeId::new(),
+        };
+        let mut dummy = DummyOwner;
+        assert_eq!(dummy.screen_checkpoint_for(&terminal), None);
+        let ctx = TerminalRequestContext {
+            connection: usagi_core::domain::id::ConnectionId::new(),
+            client: usagi_core::domain::id::ClientId::new(),
+            request: usagi_core::domain::id::RequestId::new(),
+        };
+        assert!(matches!(
+            dummy.handle(
+                ctx,
+                TerminalRequest::Detach {
+                    terminal: terminal.clone(),
+                    subscription: 0,
+                },
+            ),
+            Ok(TerminalResponse::Detached)
+        ));
+        dummy.disconnect(ctx.connection);
+        let screen = VtScreen::new(24, 80);
+        let reply = HistorySnapshotReply {
+            terminal: terminal.clone(),
+            observed_at: chrono::Utc::now(),
+            checkpoint: screen.checkpoint(),
+        };
+        let encoded = response_json(
+            TerminalResponse::HistorySnapshot(Box::new(reply.clone())),
+            SnapshotWire::ScreenCheckpoint,
+        );
+        let decoded: HistorySnapshotReply = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, reply);
     }
 }

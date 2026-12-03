@@ -222,6 +222,7 @@ pub(super) fn home_frame_material_shared(
         .with_shared_git_diffs(git_diffs)
         .with_artifact_counts(artifact_counts)
         .with_shared_terminal_view(managed_terminal_view)
+        .with_interrupted_history(runtime.preview_interrupted_history())
         .with_director_drawer(runtime.director_projection().clone())
         .with_root_terminal_drawer(root_terminal_projection)
         .with_create_pending(create_pending.map(str::to_owned))
@@ -682,7 +683,9 @@ pub(super) fn drain_controller_host_actions(
                 let continuation = match &selection {
                     TabSelection::Live(terminal) => ui.agent_continuation_for(terminal),
                     TabSelection::Interrupted(continuation) => Some(*continuation),
-                    TabSelection::Pending(_) | TabSelection::Ready(_) => None,
+                    TabSelection::Pending(_)
+                    | TabSelection::Ready(_)
+                    | TabSelection::InterruptedTerminal(_) => None,
                 };
                 match ui.mutate_agent_intent(AgentTabIntentMutation::Select {
                     session_id: active.session_id(),
@@ -972,6 +975,15 @@ pub(super) fn drive_workspace_controller(
         }
         let mut backend_effects = Vec::new();
         for event in backend.drain_events_bounded(FRAME_EVENT_BUDGET) {
+            if matches!(
+                event,
+                AppEvent::Backend(BackendEvent::RestoreItemCompleted { result: Ok(()), .. })
+            ) {
+                ui.request_agent_inventory_change_observation();
+            }
+            if let AppEvent::Backend(BackendEvent::RestorePlanLoaded { ref plan, .. }) = event {
+                runtime.sync_restore_plan(plan);
+            }
             backend_effects.extend(runtime.apply_event(event));
         }
         if let Some(step) = dispatch_reducer_effects(&mut backend, backend_effects) {
@@ -1093,6 +1105,19 @@ pub(super) fn drive_workspace_controller(
             let outcome = applied.outcome;
             let show_notice = restore_retry.complete(restore_clock.elapsed(), outcome);
             restore_commands = Some(applied.port);
+            if matches!(outcome, RestoreJobOutcome::Applied)
+                && !ui
+                    .pane_launches
+                    .iter()
+                    .any(|launch| matches!(launch, PaneLaunch::RestorePlanSync { .. }))
+            {
+                enqueue_pane_launch(
+                    &mut ui,
+                    PaneLaunch::RestorePlanSync {
+                        workspace: workspace_id,
+                    },
+                );
+            }
             if show_notice {
                 let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::Notice(Notice::new(
                     "daemon restore is unavailable after retries; no Agent was started",
@@ -1600,6 +1625,15 @@ pub(super) fn drive_workspace_controller(
                 interaction,
                 registry_revision,
                 restore_sender.clone(),
+            );
+        }
+        if let Some((terminal, checkpoint)) = runtime.take_pending_history_snapshot() {
+            enqueue_pane_launch(
+                &mut ui,
+                PaneLaunch::HistorySnapshot {
+                    terminal,
+                    checkpoint,
+                },
             );
         }
         drain_pane_launches(&mut ui, geometry);

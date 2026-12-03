@@ -84,13 +84,13 @@ impl OwnedRuntime {
 ///
 /// | `kind` | class | names a runtime |
 /// |---|---|---|
-/// | `terminal` with `action` `launch` | [`RequestClass::Spawn`] | no |
+/// | `terminal` with `action` `launch` / `resume_terminal` | [`RequestClass::Spawn`] | no |
 /// | `terminal` with `action` `inventory` / `completed_inventory` | [`RequestClass::Inventory`] | no |
-/// | `terminal` with `action` `input_outcome` | [`RequestClass::Read`] | yes |
+/// | `terminal` with `action` `input_outcome` / `history_snapshot` | [`RequestClass::Read`] | yes |
 /// | `terminal`, every other action | [`RequestClass::TerminalIo`] | yes |
 /// | `agent` / `resume_agent` / `resume_agent_headless` / `resume_agent_with_current_integration` | [`RequestClass::Spawn`] | no |
 /// | `agent_inventory` / `agent_workspace_observation` / `diagnose_agents` | [`RequestClass::Inventory`] | no |
-/// | `metrics` / `pr` | [`RequestClass::Read`] | no |
+/// | `metrics` / `pr` / `restore_plan` | [`RequestClass::Read`] | no |
 /// | anything else | [`RequestClass::Control`] | no |
 ///
 /// `input_outcome` is a [`RequestClass::Read`] that names a runtime because it
@@ -112,9 +112,9 @@ pub fn classify_request(body: &Value, owned: OwnedRuntime) -> (RequestClass, Res
             | "resume_agent_headless"
             | "resume_agent_with_current_integration",
         ) => (RequestClass::Spawn, ResourceOwner::Unscoped),
-        Some("agent_inventory" | "agent_workspace_observation" | "diagnose_agents") => {
-            (RequestClass::Inventory, ResourceOwner::Unscoped)
-        }
+        Some(
+            "agent_inventory" | "agent_workspace_observation" | "diagnose_agents" | "restore_plan",
+        ) => (RequestClass::Inventory, ResourceOwner::Unscoped),
         Some("tenant") if body.get("action").and_then(Value::as_str) == Some("inventory") => {
             (RequestClass::Inventory, ResourceOwner::Unscoped)
         }
@@ -132,10 +132,11 @@ pub fn classify_request(body: &Value, owned: OwnedRuntime) -> (RequestClass, Res
 /// lease it was supposed to take.
 fn terminal_class(body: &Value, owned: OwnedRuntime) -> (RequestClass, ResourceOwner) {
     match body.get("action").and_then(Value::as_str) {
-        Some("launch") => (RequestClass::Spawn, ResourceOwner::Unscoped),
+        Some("launch" | "resume_terminal") => (RequestClass::Spawn, ResourceOwner::Unscoped),
         Some("inventory" | "completed_inventory") => {
             (RequestClass::Inventory, ResourceOwner::Unscoped)
         }
+        Some("history_snapshot") => (RequestClass::Read, ResourceOwner::Unscoped),
         Some("input_outcome") => (RequestClass::Read, owned.named()),
         // Every remaining terminal action is addressed by an exact ref, and an
         // action this build cannot name is treated as IO on a named runtime

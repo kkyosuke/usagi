@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -42,12 +43,12 @@ use usagi_core::{
             ConnectionId, DaemonGeneration, OperationId, SessionId, TerminalId, TerminalRef,
             WorkspaceId, WorktreeId,
         },
-        terminal_launch::TerminalLaunchScope,
+        terminal_launch::{ScreenCheckpointRef, TerminalLaunchScope},
         user_decision::UserDecisionOwner,
     },
     infrastructure::ipc::{
-        AgentLaunchIntent, DispatchAgentIntent, DispatchIntent, ErrorCode, ProtocolError,
-        TerminalRequest, agent_operation_digest,
+        AgentLaunchIntent, DispatchAgentIntent, DispatchIntent, ErrorCode, HistorySnapshotReply,
+        ProtocolError, TerminalRequest, agent_operation_digest,
     },
     infrastructure::runtime_model::{
         ExecutableLocator, PathExecutableLocator, WorkspaceAgentConfig, supported_agent_runtimes,
@@ -57,6 +58,7 @@ use usagi_core::{
         DispatchStore,
     },
     usecase::agent_phase::agent_phase_aggregation_rank,
+    usecase::vt_screen::ScreenCheckpoint,
 };
 
 use crate::usecase::{
@@ -68,6 +70,7 @@ use usagi_core::domain::terminal_visibility::VisibilityOutcome;
 use super::{
     orchestration::{AdapterRegistry, OrchestrationError, RuntimeAuthorization},
     runtime::{OutputJournal, ProviderResumeWrite, PtySpawner, RuntimeCoordinator, RuntimeError},
+    screen_checkpoint::{HistoryCheckpointReader, ScreenCheckpointError},
     terminal::{Geometry, InputRequest, PtyWriter, RegistryError},
     terminal_owner::{
         TerminalOwner as TerminalOwnerPort, TerminalRequestContext, TerminalResponse,
@@ -383,6 +386,10 @@ pub trait AgentTerminalActor {
         &self,
         scope: &usagi_core::domain::terminal_launch::TerminalLaunchScope,
     ) -> Vec<usagi_core::domain::terminal_visibility::CompletedTerminalEntry>;
+    /// Durable screen checkpoint reference committed on `terminal`, if owned.
+    fn screen_checkpoint_for(&self, _terminal: &TerminalRef) -> Option<ScreenCheckpointRef> {
+        None
+    }
     fn disconnect(&mut self, connection: ConnectionId);
 }
 
@@ -2080,6 +2087,51 @@ impl AgentRuntime {
     pub fn concurrency(&self) -> usagi_core::infrastructure::ipc::AgentConcurrency {
         self.coordinator.concurrency()
     }
+
+    /// Cheap scan of live Agent terminals and their current output revision.
+    #[must_use]
+    pub fn live_screen_revisions(&self) -> Vec<(TerminalRef, u64)> {
+        self.coordinator.live_screen_revisions()
+    }
+
+    /// Captures the current semantic screen checkpoint for one live Agent
+    /// terminal together with its output revision.
+    #[must_use]
+    pub fn capture_screen_checkpoint(
+        &self,
+        terminal: &TerminalRef,
+    ) -> Option<(u64, ScreenCheckpoint)> {
+        self.coordinator.capture_screen_checkpoint(terminal)
+    }
+
+    /// Commits a durable screen checkpoint pointer onto the owning Agent
+    /// runtime shard record.
+    pub fn record_screen_checkpoint(
+        &mut self,
+        terminal: &TerminalRef,
+        reference: ScreenCheckpointRef,
+    ) -> Result<bool, ProtocolError> {
+        self.coordinator
+            .record_screen_checkpoint(terminal, reference, &mut *self.store)
+            .map_err(map_runtime_error)
+    }
+
+    /// All `(terminal_id, digest)` screen checkpoint objects still referenced
+    /// by retained Agent runtime records.
+    #[must_use]
+    pub fn referenced_screen_checkpoints(&self) -> BTreeSet<(TerminalId, String)> {
+        self.coordinator.referenced_screen_checkpoints()
+    }
+
+    /// Map of durable screen checkpoint pointers for all Agent records in
+    /// `workspace`.
+    #[must_use]
+    pub fn screen_checkpoints_in_workspace(
+        &self,
+        workspace: WorkspaceId,
+    ) -> BTreeMap<TerminalRef, ScreenCheckpointRef> {
+        self.coordinator.screen_checkpoints_in_workspace(workspace)
+    }
 }
 
 impl AgentTerminalActor for AgentRuntime {
@@ -2111,6 +2163,10 @@ impl AgentTerminalActor for AgentRuntime {
         self.coordinator.completed_inventory(scope)
     }
 
+    fn screen_checkpoint_for(&self, terminal: &TerminalRef) -> Option<ScreenCheckpointRef> {
+        self.coordinator.screen_checkpoint_for(terminal)
+    }
+
     fn disconnect(&mut self, connection: ConnectionId) {
         self.coordinator.disconnect(connection, &mut *self.pty);
     }
@@ -2124,6 +2180,7 @@ pub struct SharedTerminalOwner<G, A> {
     generic: G,
     visibility: SharedTerminalVisibility,
     retention: SharedTerminalRetention,
+    checkpoints: Option<Arc<dyn HistoryCheckpointReader>>,
 }
 
 impl<G, A> SharedTerminalOwner<G, A> {
@@ -2159,7 +2216,46 @@ impl<G, A> SharedTerminalOwner<G, A> {
             generic,
             visibility,
             retention,
+            checkpoints: None,
         }
+    }
+
+    /// Binds a read-only durable screen checkpoint reader used to answer
+    /// `TerminalRequest::HistorySnapshot` after verifying the shard pointer.
+    #[must_use]
+    pub fn with_history_checkpoints(
+        mut self,
+        checkpoints: Arc<dyn HistoryCheckpointReader>,
+    ) -> Self {
+        self.checkpoints = Some(checkpoints);
+        self
+    }
+}
+
+fn map_screen_checkpoint_error(error: ScreenCheckpointError) -> ProtocolError {
+    match error {
+        ScreenCheckpointError::Missing => ProtocolError::new(
+            ErrorCode::NotFound,
+            "persisted screen checkpoint is missing",
+        ),
+        ScreenCheckpointError::DigestMismatch
+        | ScreenCheckpointError::InvalidFormat
+        | ScreenCheckpointError::UnsupportedSchema(_)
+        | ScreenCheckpointError::RevisionMismatch
+        | ScreenCheckpointError::InvalidCheckpoint => ProtocolError::new(
+            ErrorCode::OwnershipUnknown,
+            "persisted screen checkpoint failed integrity verification",
+        ),
+        ScreenCheckpointError::TooLarge | ScreenCheckpointError::BudgetExhausted => {
+            ProtocolError::new(
+                ErrorCode::ResourceExhausted,
+                "persisted screen checkpoint exceeds budget",
+            )
+        }
+        ScreenCheckpointError::StoreUnavailable => ProtocolError::new(
+            ErrorCode::Unavailable,
+            "screen checkpoint store is unavailable",
+        ),
     }
 }
 
@@ -2222,6 +2318,44 @@ impl<G: TerminalOwnerPort, A: AgentTerminalActor> TerminalOwnerPort for SharedTe
                 .note_visibility(terminal, outcome.snapshot().state);
             return Ok(visibility_response(outcome));
         }
+        if let TerminalRequest::HistorySnapshot {
+            terminal,
+            checkpoint,
+        } = &request
+        {
+            let recorded = self
+                .agent
+                .screen_checkpoint_for(terminal)
+                .or_else(|| self.generic.screen_checkpoint_for(terminal))
+                .ok_or_else(|| {
+                    ProtocolError::new(
+                        ErrorCode::NotFound,
+                        "no screen checkpoint is recorded for this terminal",
+                    )
+                })?;
+            if recorded != *checkpoint {
+                return Err(ProtocolError::new(
+                    ErrorCode::StaleTarget,
+                    "screen checkpoint reference does not match the durable record",
+                ));
+            }
+            let reader = self.checkpoints.as_ref().ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    "screen checkpoint reader is unavailable",
+                )
+            })?;
+            let persisted = reader
+                .load_verified(terminal.terminal_id, checkpoint)
+                .map_err(map_screen_checkpoint_error)?;
+            return Ok(TerminalResponse::HistorySnapshot(Box::new(
+                HistorySnapshotReply {
+                    terminal: terminal.clone(),
+                    observed_at: persisted.observed_at,
+                    checkpoint: persisted.checkpoint,
+                },
+            )));
+        }
         let routed = self.agent.handle(context, request.clone());
         match routed {
             TerminalOutcome::Handled(result) => result,
@@ -2244,10 +2378,13 @@ fn terminal_of(request: &TerminalRequest) -> Option<&TerminalRef> {
         | TerminalRequest::InputOutcome { terminal, .. }
         | TerminalRequest::Resize { terminal, .. }
         | TerminalRequest::Detach { terminal, .. } => Some(terminal),
-        // Launch has no current terminal; Inventory / CompletedInventory /
-        // Observe / Dismiss are intercepted by the shared owner and never
-        // routed to a single-terminal handler.
+        // Launch and ResumeTerminal mint a fresh terminal; Inventory /
+        // CompletedInventory / Observe / Dismiss / HistorySnapshot are
+        // intercepted by the shared owner and never routed to a single-terminal
+        // live handler.
         TerminalRequest::Launch { .. }
+        | TerminalRequest::ResumeTerminal { .. }
+        | TerminalRequest::HistorySnapshot { .. }
         | TerminalRequest::Inventory { .. }
         | TerminalRequest::CompletedInventory { .. }
         | TerminalRequest::Observe { .. }

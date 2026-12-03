@@ -11100,6 +11100,11 @@ fn reserved_terminal_record(
         state: usagi_daemon::usecase::terminal::TerminalRuntimeState::Reserved,
         process: None,
         launch_digest: Some("digest".to_owned()),
+        continuation: None,
+        resume_source: None,
+        resumed_from: None,
+        superseded_by: None,
+        screen_checkpoint: None,
     }
 }
 
@@ -11533,6 +11538,8 @@ impl usagi_daemon::usecase::terminal_owner::TerminalOwner for FenceWitness {
             TerminalRequest::CompletedInventory { .. } => TerminalAction::CompletedInventory,
             TerminalRequest::Observe { .. } => TerminalAction::Observe,
             TerminalRequest::Dismiss { .. } => TerminalAction::Dismiss,
+            TerminalRequest::ResumeTerminal { .. } => TerminalAction::ResumeTerminal,
+            TerminalRequest::HistorySnapshot { .. } => TerminalAction::HistorySnapshot,
         };
         self.seen.push(action);
         Ok(usagi_daemon::usecase::terminal_owner::TerminalResponse::Detached)
@@ -13459,4 +13466,465 @@ fn doctor_repair_retires_an_intact_locator_that_no_record_owns() {
     assert!(!daemon.join("current.json").exists());
     // SAFETY: the listener was not moved or dropped; cleanup is idempotent.
     unsafe { ManuallyDrop::drop(&mut listener) };
+}
+
+// Exercises live Agent + generic terminal checkpoint persistence, GC, worker tick/flush, and restore_plan dispatch against one tenant fixture.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn restore_plan_dispatch_and_screen_checkpoint_runtime_cover_live_and_error_paths() {
+    use usagi_core::domain::id::{ConnectionId, OperationId};
+    use usagi_core::infrastructure::ipc::{
+        AgentLaunchIntent, GenerationRole, ProtocolLimits, ProtocolVersion, ServerHello,
+    };
+    use usagi_daemon::usecase::agent_ipc::{ResolvedAgentScope, ScopeResolveError};
+    use usagi_daemon::usecase::claude::{ClaudeAdapter, ClaudeProvision, ClaudeProvisioner};
+    use usagi_daemon::usecase::runtime::{ProvisionContext, SpawnProvision};
+    use usagi_daemon::usecase::screen_checkpoint::HistoryCheckpointReader as _;
+    use usagi_daemon::usecase::terminal_owner::TerminalResponse;
+
+    struct StubClaudeProvisioner(PathBuf);
+    impl ClaudeProvisioner for StubClaudeProvisioner {
+        fn provision(
+            &mut self,
+            _context: &ProvisionContext,
+        ) -> Result<ClaudeProvision, usagi_daemon::usecase::claude::ClaudeProvisionFailure>
+        {
+            Ok(ClaudeProvision {
+                working_directory: self.0.clone(),
+                environment_allowlist: std::collections::BTreeSet::new(),
+                spawn: SpawnProvision::new(BTreeMap::new(), vec!["/bin/true".to_owned()]),
+            })
+        }
+    }
+
+    struct FixedScopeResolver {
+        workspace: WorkspaceId,
+        worktree_id: WorktreeId,
+        working_directory: PathBuf,
+    }
+    impl SessionScopeResolver for FixedScopeResolver {
+        fn resolve_available_scope(
+            &self,
+            workspace: WorkspaceId,
+            session: Option<SessionId>,
+        ) -> Result<ResolvedAgentScope, ScopeResolveError> {
+            if workspace == self.workspace && session.is_none() {
+                Ok(ResolvedAgentScope {
+                    worktree_id: self.worktree_id,
+                    working_directory: self.working_directory.clone(),
+                })
+            } else {
+                Err(ScopeResolveError::Unavailable)
+            }
+        }
+    }
+
+    assert_eq!(
+        dispatch::daemon_request_surface(&serde_json::json!({ "kind": "restore_plan" })),
+        "restore_plan"
+    );
+    assert_eq!(restore_plan::unavailable(()).code, ErrorCode::Unavailable);
+
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let data = temporary.path().join("data");
+    let workspace_dir = temporary.path().join("workspace");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    let daemon_dir = data.join("daemon");
+    ensure_private_dir_all(&daemon_dir).unwrap();
+    let root = paths::canonical_workspace_root(&workspace_dir).unwrap();
+    let generation = DaemonGeneration::new();
+    let tenants = Arc::new(TenantRegistry::new(
+        daemon_dir,
+        FileWorkspaceFences {
+            pid: std::process::id(),
+        },
+        SystemTenantOpener {
+            data_home: data.clone(),
+            generation,
+        },
+        DEFAULT_TENANT_LIMIT,
+    ));
+    let tenant = tenants.adopt(&root).unwrap();
+    let snapshot = tenant.runtime().lock().unwrap().snapshot().unwrap();
+    let workspace_id = tenant.workspace_id();
+    let root_worktree_id: WorktreeId =
+        serde_json::from_value(snapshot["root_worktree_id"].clone()).unwrap();
+    let bound = ConnectionWorkspace {
+        tenant: tenant.clone(),
+        workspaces: Arc::clone(&tenants) as Workspaces,
+    };
+
+    // Build an Agent runtime with a stubbed Claude adapter + FixtureAgentPty so
+    // launching a live Agent needs no external CLI process.
+    let mut adapters = AdapterRegistry::new();
+    let adapter = ClaudeAdapter::new(StubClaudeProvisioner(root.clone()));
+    let profile = adapter.profile().clone();
+    adapters.register(profile, Box::new(adapter)).unwrap();
+    let agent: SharedAgentRuntime = Arc::new(SharedAgentState {
+        owner: Mutex::new(AgentRuntime::with_dispatch(
+            generation,
+            adapters,
+            FixtureAgentStore,
+            FixtureAgentJournal,
+            FixtureAgentPty,
+            AgentProfileId::new("claude").unwrap(),
+            Geometry { cols: 80, rows: 24 },
+            DispatchStore::new(data.join("dispatch")),
+        )),
+        readiness: Arc::new(SystemAgentReadiness::default()),
+        launch_environment: None,
+    });
+
+    // Build a real generic terminal runtime with DaemonPty.
+    let children = Arc::new(SpawnedChildren::default());
+    let shutdown = Arc::new(ShutdownRequest::new());
+    let (pty, observations) = DaemonPty::new(
+        Arc::new(TerminalPipelineMetrics::default()),
+        Arc::clone(&children),
+        Arc::clone(&shutdown),
+    );
+    let user_env = Arc::new(UserEnvironment::new(data.clone(), OpCli));
+    let terminal = new_terminal_runtime(
+        &data,
+        generation,
+        root.clone(),
+        pty,
+        Arc::clone(&tenants) as Workspaces,
+        Arc::clone(&user_env),
+        usagi_daemon::usecase::terminal_retention_ipc::SharedTerminalRetention::new(),
+        &children,
+        false,
+        GENERIC_TERMINAL_LIMIT,
+    )
+    .unwrap();
+    let _prepared_env = user_env.prepare(&root).unwrap();
+
+    // Launch one live Agent and one live generic terminal in the workspace root.
+    let scope_resolver = FixedScopeResolver {
+        workspace: workspace_id,
+        worktree_id: root_worktree_id,
+        working_directory: root.clone(),
+    };
+    let agent_admission = agent
+        .lock()
+        .unwrap()
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace: workspace_id,
+                session: None,
+                profile: Some(AgentProfileId::new("claude").unwrap()),
+            },
+            &scope_resolver,
+        )
+        .unwrap();
+    agent
+        .lock()
+        .unwrap()
+        .output(&agent_admission.terminal, b"AGENT-SCREEN-LINE\r\n".to_vec())
+        .unwrap();
+
+    let conn = ConnectionId::new();
+    let client = ClientId::new();
+    let launch_reply = TerminalOwner::handle(
+        &mut *terminal.lock().unwrap(),
+        TerminalRequestContext {
+            connection: conn,
+            client,
+            request: RequestId::new(),
+        },
+        TerminalRequest::Launch {
+            intent: TerminalLaunchIntent {
+                request: TerminalLaunchRequest {
+                    profile_id: TerminalProfileId::new("login-shell").unwrap(),
+                    scope: TerminalLaunchScope {
+                        workspace_id,
+                        session_id: None,
+                        worktree_id: root_worktree_id,
+                    },
+                },
+                geometry: TerminalGeometry { cols: 80, rows: 24 },
+                launch_operation: Some(OperationId::new()),
+            },
+        },
+    )
+    .unwrap();
+    let TerminalResponse::Launch {
+        terminal: generic_terminal,
+        ..
+    } = launch_reply
+    else {
+        panic!("expected Launch");
+    };
+    let _ = terminal
+        .lock()
+        .unwrap()
+        .output(&generic_terminal, b"GENERIC-SCREEN-LINE\r\n".to_vec())
+        .unwrap();
+
+    // Exercise persist_due, flush_all, gc_from_owners, and start_screen_checkpoint_worker.
+    let checkpoints = Arc::new(screen_checkpoint::SharedScreenCheckpointRuntime::open(
+        &data,
+    ));
+    assert_eq!(checkpoints.persist_due(&agent, &terminal), 2);
+    // Throttled immediately after persist_due.
+    assert_eq!(checkpoints.persist_due(&agent, &terminal), 0);
+    // flush_all forces capture & commit on both live runtimes.
+    assert_eq!(checkpoints.flush_all(&agent, &terminal), 2);
+    // Verify committed checkpoint pointer on Agent runtime is readable.
+    let agent_cp_ref = agent
+        .lock()
+        .unwrap()
+        .screen_checkpoint_for(&agent_admission.terminal)
+        .unwrap();
+    assert!(
+        checkpoints
+            .load_verified(agent_admission.terminal.terminal_id, &agent_cp_ref)
+            .is_ok()
+    );
+    // Unreferenced checkpoint object (plus any superseded earlier checkpoint
+    // from persist_due before flush_all) gets GC'd only when this generation is
+    // the sole active owner (never while draining, on corrupt registry, or
+    // while another non-retired generation is registered).
+    let orphan_id = TerminalId::new();
+    let mut screen = usagi_core::usecase::vt_screen::VtScreen::new(4, 24);
+    screen.advance(b"orphan");
+    let orphan_ref = checkpoints
+        .persist_one(orphan_id, 1, &screen.checkpoint())
+        .unwrap();
+    let registry_file = GenerationRegistryFile::new(&data).unwrap();
+    let registry = GenerationRegistry::new(registry_file, DEFAULT_GENERATION_LIMIT);
+    let draining_gate = AdmissionGate::new(
+        generation,
+        usagi_daemon::usecase::generation::GenerationRole::Draining,
+    );
+    assert_eq!(
+        checkpoints.gc_from_owners(&agent, &terminal, &draining_gate, &registry),
+        0
+    );
+    let active_gate = AdmissionGate::new(
+        generation,
+        usagi_daemon::usecase::generation::GenerationRole::Active,
+    );
+    // Corrupt registry fails closed without deleting checkpoints.
+    let generations_path = data.join("daemon/generations.json");
+    std::fs::write(&generations_path, "not-json").unwrap();
+    assert_eq!(
+        checkpoints.gc_from_owners(&agent, &terminal, &active_gate, &registry),
+        0
+    );
+    std::fs::remove_file(&generations_path).unwrap();
+    // A second draining generation blocks GC until it retires.
+    let peer_gen = usagi_core::domain::id::DaemonGeneration::new();
+    let process = usagi_daemon::usecase::generation::ProcessIdentity {
+        pid: std::process::id(),
+        start_identity: "test-proc".to_owned(),
+        process_group: std::process::id(),
+    };
+    let peer_doc = usagi_daemon::usecase::authority::registry::RegistryDocument {
+        schema: usagi_daemon::usecase::authority::registry::REGISTRY_SCHEMA.to_owned(),
+        revision: 1,
+        current: Some(generation),
+        generations: vec![
+            usagi_daemon::usecase::authority::registry::GenerationEntry {
+                generation,
+                role: usagi_daemon::usecase::generation::GenerationRole::Active,
+                endpoint: data.join("daemon/g1.sock").display().to_string(),
+                process: process.clone(),
+                expected_build: current_build(),
+                verified_build: Some(current_build()),
+                revision: 1,
+            },
+            usagi_daemon::usecase::authority::registry::GenerationEntry {
+                generation: peer_gen,
+                role: usagi_daemon::usecase::generation::GenerationRole::Draining,
+                endpoint: data.join("daemon/g2.sock").display().to_string(),
+                process,
+                expected_build: current_build(),
+                verified_build: Some(current_build()),
+                revision: 1,
+            },
+        ],
+        handoff: None,
+        completed_operation: None,
+    };
+    let initial_snap = registry.load().unwrap();
+    let peer_snap = registry.commit(&initial_snap, peer_doc.clone()).unwrap();
+    assert_eq!(
+        checkpoints.gc_from_owners(&agent, &terminal, &active_gate, &registry),
+        0
+    );
+    assert!(checkpoints.load_verified(orphan_id, &orphan_ref).is_ok());
+    // Once the peer is Retired, sole-active GC reclaims unreferenced objects.
+    let mut retired_doc = peer_doc;
+    retired_doc.revision = 2;
+    retired_doc.generations[1].role = usagi_daemon::usecase::generation::GenerationRole::Retired;
+    let _ = registry.commit(&peer_snap, retired_doc).unwrap();
+    assert!(checkpoints.gc_from_owners(&agent, &terminal, &active_gate, &registry) >= 1);
+    assert_eq!(
+        checkpoints.load_verified(orphan_id, &orphan_ref),
+        Err(usagi_daemon::usecase::screen_checkpoint::ScreenCheckpointError::Missing)
+    );
+    assert!(
+        checkpoints
+            .load_verified(agent_admission.terminal.terminal_id, &agent_cp_ref)
+            .is_ok()
+    );
+
+    // Start the real checkpoint worker with a fresh throttle and new Agent
+    // output, wait deterministically until its first persist_due tick commits
+    // the new revision, then shut it down cleanly (exercising both closures).
+    agent
+        .lock()
+        .unwrap()
+        .output(&agent_admission.terminal, b"WORKER-TICK-LINE\r\n".to_vec())
+        .unwrap();
+    let expected_revision = agent
+        .lock()
+        .unwrap()
+        .live_screen_revisions()
+        .into_iter()
+        .find(|(t, _)| *t == agent_admission.terminal)
+        .unwrap()
+        .1;
+    let worker_checkpoints = Arc::new(screen_checkpoint::SharedScreenCheckpointRuntime::open(
+        &data,
+    ));
+    let worker_shutdown = Arc::new(ShutdownRequest::new());
+    let worker = screen_checkpoint::start_screen_checkpoint_worker(
+        Arc::clone(&worker_checkpoints),
+        Arc::clone(&agent),
+        Arc::clone(&terminal),
+        Arc::clone(&worker_shutdown),
+    )
+    .unwrap();
+    let tick_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let committed_rev = agent
+            .lock()
+            .unwrap()
+            .screen_checkpoint_for(&agent_admission.terminal)
+            .map(|r| r.revision);
+        if committed_rev == Some(expected_revision) {
+            break;
+        }
+        assert!(
+            Instant::now() < tick_deadline,
+            "screen checkpoint worker did not commit first tick"
+        );
+        std::thread::yield_now();
+    }
+    worker_shutdown.request();
+    worker.join().unwrap();
+
+    // Exercise restore_plan::dispatch for PermissionDenied, OwnershipUnknown, and Ok.
+    let hello = ServerHello {
+        connection_nonce: "nonce".to_owned(),
+        connection_id: usagi_core::infrastructure::ipc::ConnectionId(conn.to_string()),
+        daemon_generation: usagi_core::infrastructure::ipc::DaemonGeneration(
+            generation.to_string(),
+        ),
+        generation_role: GenerationRole::Active,
+        protocol: ProtocolVersion {
+            generation: 1,
+            revision: 0,
+        },
+        capabilities: usagi_core::infrastructure::ipc::server_advertised_capabilities(
+            GenerationRole::Active,
+        ),
+        build: current_build(),
+        limits: ProtocolLimits::default(),
+        daemon_process: None,
+    };
+    let denied = restore_plan::dispatch(
+        &agent,
+        &terminal,
+        &bound,
+        workspace_id,
+        usagi_core::infrastructure::ipc::RequestId("r-denied".to_owned()),
+        &serde_json::json!({ "kind": "restore_plan", "caller_context": {} }),
+        &hello,
+    );
+    assert!(matches!(
+        denied.kind,
+        EnvelopeKind::Response {
+            outcome: ResponseOutcome::Error(ref err),
+            ..
+        } if err.code == ErrorCode::PermissionDenied
+    ));
+    let unknown = restore_plan::dispatch(
+        &agent,
+        &terminal,
+        &bound,
+        WorkspaceId::new(),
+        usagi_core::infrastructure::ipc::RequestId("r-unknown".to_owned()),
+        &serde_json::json!({ "kind": "restore_plan" }),
+        &hello,
+    );
+    assert!(matches!(
+        unknown.kind,
+        EnvelopeKind::Response {
+            outcome: ResponseOutcome::Error(ref err),
+            ..
+        } if err.code == ErrorCode::OwnershipUnknown
+    ));
+    let ok = restore_plan::dispatch(
+        &agent,
+        &terminal,
+        &bound,
+        workspace_id,
+        usagi_core::infrastructure::ipc::RequestId("r-ok".to_owned()),
+        &serde_json::json!({ "kind": "restore_plan" }),
+        &hello,
+    );
+    assert!(matches!(
+        ok.kind,
+        EnvelopeKind::Response {
+            outcome: ResponseOutcome::Ok,
+            ..
+        }
+    ));
+
+    // Attach and cleanly exit the spawned shell so no background PTY reader thread lingers.
+    let attached = TerminalOwner::handle(
+        &mut *terminal.lock().unwrap(),
+        TerminalRequestContext {
+            connection: conn,
+            client,
+            request: RequestId::new(),
+        },
+        TerminalRequest::Attach {
+            terminal: generic_terminal.clone(),
+            geometry: None,
+        },
+    )
+    .unwrap();
+    let TerminalResponse::Attached(attached) = attached else {
+        panic!("expected Attached");
+    };
+    TerminalOwner::handle(
+        &mut *terminal.lock().unwrap(),
+        TerminalRequestContext {
+            connection: conn,
+            client,
+            request: RequestId::new(),
+        },
+        TerminalRequest::Input {
+            terminal: generic_terminal.clone(),
+            subscription: attached.subscription,
+            input_seq: 0,
+            input_operation: Some(OperationId::new()),
+            bytes: b"exit\n".to_vec(),
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match observations.recv_timeout(remaining).unwrap() {
+            PtyObservation::Output(_, _) => {}
+            PtyObservation::Exited(exited, _, _) if exited == generic_terminal => break,
+            PtyObservation::Exited(_, _, _) | PtyObservation::Shutdown => break,
+        }
+    }
 }

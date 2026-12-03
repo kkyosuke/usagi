@@ -30,6 +30,7 @@ pub enum Command {
     Daemon { arguments: String },
     Env { arguments: String },
     Garden { arguments: String },
+    Restore { arguments: String },
     Roles { arguments: String },
     Session { arguments: String },
 }
@@ -136,6 +137,15 @@ const DEFINITIONS: &[CommandDefinition] = &[
             long_description: "Open the session garden screen saver. Any key returns to Home.",
         },
         factory: |arguments| Command::Garden { arguments },
+    },
+    CommandDefinition {
+        info: CommandInfo {
+            name: "restore",
+            description: "Inspect and restore interrupted Agents and Terminals",
+            usage: "restore",
+            long_description: "Review interrupted or sleeping Agents and Terminals after a daemon restart and resume selected items.",
+        },
+        factory: |arguments| Command::Restore { arguments },
     },
     CommandDefinition {
         info: CommandInfo {
@@ -342,6 +352,7 @@ impl Command {
             Self::Daemon { .. } => "daemon",
             Self::Env { .. } => "env",
             Self::Garden { .. } => "garden",
+            Self::Restore { .. } => "restore",
             Self::Roles { .. } => "roles",
             Self::Session { .. } => "session",
         }
@@ -417,7 +428,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "artifact", "clean", "config", "daemon", "env", "garden", "roles", "session"
+                "artifact", "clean", "config", "daemon", "env", "garden", "restore", "roles",
+                "session"
             ]
         );
         assert!(
@@ -451,6 +463,9 @@ mod tests {
                 Command::Garden {
                     arguments: String::new()
                 },
+                Command::Restore {
+                    arguments: String::new()
+                },
                 Command::Roles {
                     arguments: String::new()
                 },
@@ -460,8 +475,15 @@ mod tests {
             ]
             .map(|command| command.name()),
             [
-                "artifact", "clean", "config", "daemon", "env", "garden", "roles", "session"
+                "artifact", "clean", "config", "daemon", "env", "garden", "restore", "roles",
+                "session"
             ]
+        );
+        assert_eq!(
+            interpret("restore"),
+            Ok(Command::Restore {
+                arguments: String::new()
+            })
         );
     }
 

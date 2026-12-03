@@ -3021,6 +3021,7 @@ pub(super) fn daemon_request_surface(body: &serde_json::Value) -> &'static str {
         Some("pr" | "pr_batch" | "pr_dismiss") => "pr",
         Some("dispatch_tool") => "dispatch_tool",
         Some("user_decision") => "user_decision",
+        Some("restore_plan") => "restore_plan",
         Some("terminal") => "terminal",
         Some(_) => "generic",
         None => "unknown",

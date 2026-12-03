@@ -5,16 +5,17 @@ use super::TERMINAL_PROJECTION_BUILDS;
 use super::{
     AgentContinuationRef, AgentPaneAdmission, AgentProfileId, AgentResumeTarget,
     AgentTabIntentMutation, AppEvent, AppKey, BrowserOpener, ExactAgentResume,
-    ExternalTerminalPort, FRAME_EVENT_BUDGET, Geometry, Key, LiveTerminalAction,
-    LiveTerminalControls, Notice, OperationId, PANE_LAUNCH_BUSY, PANE_LAUNCH_FIRST,
-    PANE_LAUNCH_QUEUE_LIMIT, PANE_LAUNCH_UNADMITTED, PANE_LAUNCH_WORKER_FAILED, PaneKind,
-    PaneLaunchCommandPort, PasteMode, Path, PointerEvent, PointerKind, PointerRelease, SessionId,
-    TabSelection, Target, Terminal, TerminalRef, TerminalViewProjection, WHEEL_LINES,
-    WorkspaceDrawerFocus, WorkspaceId, WorkspaceIoRuntime, WorkspaceRuntime,
+    ExternalTerminalPort, FRAME_EVENT_BUDGET, Geometry, HistorySnapshotReply, Key,
+    LiveTerminalAction, LiveTerminalControls, Notice, OperationId, PANE_LAUNCH_BUSY,
+    PANE_LAUNCH_FIRST, PANE_LAUNCH_QUEUE_LIMIT, PANE_LAUNCH_UNADMITTED, PANE_LAUNCH_WORKER_FAILED,
+    PaneKind, PaneLaunchCommandPort, PasteMode, Path, PointerEvent, PointerKind, PointerRelease,
+    ScreenCheckpointRef, SessionId, TabSelection, Target, Terminal, TerminalContinuationRef,
+    TerminalRef, TerminalResumeTarget, TerminalViewProjection, WHEEL_LINES, WorkspaceDrawerFocus,
+    WorkspaceId, WorkspaceIoRuntime, WorkspaceRestorePlan, WorkspaceRuntime,
     activate_focused_interrupted_tab, apply_agent_launch_completion, apply_exact_resume,
     dismiss_interrupted_history, encode_mouse_wheel, encode_wheel_arrows, is_director_new_click,
-    is_director_new_pointer, select_director_tab_and_activate, surface_agent_tab_intent_error,
-    terminal_point_at,
+    is_director_new_pointer, resume_focused_interrupted_tab, select_director_tab_and_activate,
+    surface_agent_tab_intent_error, terminal_point_at,
 };
 
 /// Keeps an embedder without a daemon launch client safe: every pane launch
@@ -221,6 +222,22 @@ pub(super) enum PaneLaunchOutcome {
         continuation: AgentContinuationRef,
         result: Result<ExactAgentResume, String>,
     },
+    /// One explicit per-tab generic terminal resume.
+    ResumeTerminal {
+        operation: OperationId,
+        continuation: TerminalContinuationRef,
+        result: Result<TerminalRef, String>,
+    },
+    /// One read-only persisted screen history fetch for an interrupted tab.
+    HistorySnapshot {
+        terminal: TerminalRef,
+        result: Result<Box<HistorySnapshotReply>, String>,
+    },
+    /// One read-only restore-plan synchronization after inventory restore.
+    RestorePlanSync {
+        workspace: WorkspaceId,
+        result: Result<WorkspaceRestorePlan, String>,
+    },
 }
 
 /// A pane has already been rendered as pending before this work is run.
@@ -247,6 +264,19 @@ pub(super) enum PaneLaunch {
         continuation: AgentContinuationRef,
         target: AgentResumeTarget,
     },
+    /// The user explicitly resumed one interrupted generic terminal tab.
+    ResumeTerminal {
+        operation: OperationId,
+        continuation: TerminalContinuationRef,
+        target: TerminalResumeTarget,
+    },
+    /// Read-only fetch of an interrupted tab's last persisted screen checkpoint.
+    HistorySnapshot {
+        terminal: TerminalRef,
+        checkpoint: ScreenCheckpointRef,
+    },
+    /// Read-only fetch of the workspace's post-restart restore plan.
+    RestorePlanSync { workspace: WorkspaceId },
 }
 
 impl PaneLaunch {
@@ -262,24 +292,38 @@ impl PaneLaunch {
                 continuation,
                 ..
             } => PaneLaunchIdentity::ResumeExact(*operation, *continuation),
+            Self::ResumeTerminal {
+                operation,
+                continuation,
+                ..
+            } => PaneLaunchIdentity::ResumeTerminal(*operation, *continuation),
+            Self::HistorySnapshot { terminal, .. } => {
+                PaneLaunchIdentity::HistorySnapshot(terminal.clone())
+            }
+            Self::RestorePlanSync { workspace } => PaneLaunchIdentity::RestorePlanSync(*workspace),
         }
     }
 }
 
 /// The fenced identity of one admitted launch, independent of its request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PaneLaunchIdentity {
     Agent(OperationId),
     Terminal(OperationId),
     ResumeExact(OperationId, AgentContinuationRef),
+    ResumeTerminal(OperationId, TerminalContinuationRef),
+    HistorySnapshot(TerminalRef),
+    RestorePlanSync(WorkspaceId),
 }
 
 impl PaneLaunchIdentity {
-    pub(super) fn operation(self) -> OperationId {
+    pub(super) const fn operation(&self) -> Option<OperationId> {
         match self {
             Self::Agent(operation)
             | Self::Terminal(operation)
-            | Self::ResumeExact(operation, _) => operation,
+            | Self::ResumeExact(operation, _)
+            | Self::ResumeTerminal(operation, _) => Some(*operation),
+            Self::HistorySnapshot(_) | Self::RestorePlanSync(_) => None,
         }
     }
 
@@ -298,6 +342,19 @@ impl PaneLaunchIdentity {
             Self::ResumeExact(operation, continuation) => PaneLaunchOutcome::ResumeExact {
                 operation,
                 continuation,
+                result: Err(message.to_owned()),
+            },
+            Self::ResumeTerminal(operation, continuation) => PaneLaunchOutcome::ResumeTerminal {
+                operation,
+                continuation,
+                result: Err(message.to_owned()),
+            },
+            Self::HistorySnapshot(terminal) => PaneLaunchOutcome::HistorySnapshot {
+                terminal,
+                result: Err(message.to_owned()),
+            },
+            Self::RestorePlanSync(workspace) => PaneLaunchOutcome::RestorePlanSync {
+                workspace,
                 result: Err(message.to_owned()),
             },
         }
@@ -391,6 +448,26 @@ pub(super) fn run_pane_launch(
             operation,
             continuation,
             result: port.resume_exact(target, operation),
+        },
+        PaneLaunch::ResumeTerminal {
+            operation,
+            continuation,
+            target,
+        } => PaneLaunchOutcome::ResumeTerminal {
+            operation,
+            continuation,
+            result: port.resume_terminal(target, geometry, operation),
+        },
+        PaneLaunch::HistorySnapshot {
+            terminal,
+            checkpoint,
+        } => {
+            let result = port.history_snapshot(&terminal, &checkpoint).map(Box::new);
+            PaneLaunchOutcome::HistorySnapshot { terminal, result }
+        }
+        PaneLaunch::RestorePlanSync { workspace } => PaneLaunchOutcome::RestorePlanSync {
+            workspace,
+            result: port.restore_plan(workspace),
         },
         PaneLaunch::Terminal {
             operation,
@@ -741,7 +818,7 @@ pub(super) fn close_focused_terminal_pane(
         if let Some(index) = ui
             .pane_launches
             .iter()
-            .position(|launch| launch.identity().operation() == operation)
+            .position(|launch| launch.identity().operation() == Some(operation))
         {
             ui.pane_launches.remove(index);
         }
@@ -901,7 +978,9 @@ pub(super) fn select_right_pane_tab(
     let continuation = match &selection {
         TabSelection::Live(terminal) => ui.agent_continuation_for(terminal),
         TabSelection::Interrupted(continuation) => Some(*continuation),
-        TabSelection::Pending(_) | TabSelection::Ready(_) => None,
+        TabSelection::Pending(_)
+        | TabSelection::Ready(_)
+        | TabSelection::InterruptedTerminal(_) => None,
     };
     match ui.mutate_agent_intent(AgentTabIntentMutation::Select {
         session_id: active.session_id(),
@@ -940,7 +1019,9 @@ pub(super) fn visit_palette_target(
         let continuation = match selection {
             TabSelection::Live(terminal) => ui.agent_continuation_for(terminal),
             TabSelection::Interrupted(continuation) => Some(*continuation),
-            TabSelection::Pending(_) | TabSelection::Ready(_) => None,
+            TabSelection::Pending(_)
+            | TabSelection::Ready(_)
+            | TabSelection::InterruptedTerminal(_) => None,
         };
         ui.mutate_agent_intent(AgentTabIntentMutation::Select {
             session_id: target.session_id(),
@@ -1102,7 +1183,11 @@ pub(super) fn intercept_live_terminal_control(
                 close_focused_terminal_pane(ui, runtime, pending_targets);
             }
             Key::Live(LiveTerminalAction::ResumeTab) => {
-                activate_focused_interrupted_tab(ui, runtime, pending_targets);
+                if runtime.focused_interrupted_terminal().is_some() {
+                    resume_focused_interrupted_tab(ui, runtime, pending_targets);
+                } else {
+                    activate_focused_interrupted_tab(ui, runtime, pending_targets);
+                }
             }
             Key::Live(
                 action @ (LiveTerminalAction::MoveTabNext | LiveTerminalAction::MoveTabPrevious),
@@ -1125,7 +1210,9 @@ pub(super) fn intercept_live_terminal_control(
                             }
                         }
                         TabSelection::Interrupted(continuation) => current.push(continuation),
-                        TabSelection::Pending(_) | TabSelection::Ready(_) => {}
+                        TabSelection::Pending(_)
+                        | TabSelection::Ready(_)
+                        | TabSelection::InterruptedTerminal(_) => {}
                     }
                 }
                 let mut continuations = Vec::new();
@@ -1137,7 +1224,9 @@ pub(super) fn intercept_live_terminal_control(
                             }
                         }
                         TabSelection::Interrupted(continuation) => continuations.push(continuation),
-                        TabSelection::Pending(_) | TabSelection::Ready(_) => {}
+                        TabSelection::Pending(_)
+                        | TabSelection::Ready(_)
+                        | TabSelection::InterruptedTerminal(_) => {}
                     }
                 }
                 let persisted = if current == continuations {
@@ -1223,6 +1312,51 @@ pub(super) fn drain_pane_completions_into_runtime(
                     continue;
                 };
                 apply_exact_resume(ui, runtime, target, operation, continuation, result);
+            }
+            PaneLaunchOutcome::ResumeTerminal {
+                operation,
+                continuation,
+                result,
+            } => {
+                ui.request_agent_inventory_change_observation();
+                let Some(target) = pending_targets.remove(&operation) else {
+                    continue;
+                };
+                match result {
+                    Ok(terminal) => {
+                        if let Err(rejection) = runtime.complete_terminal_tab_resume_for(
+                            target,
+                            continuation,
+                            operation,
+                            &terminal,
+                        ) {
+                            runtime.fail_terminal_tab_resume_for(
+                                target,
+                                continuation,
+                                Some(operation),
+                                rejection.safe_message().to_owned(),
+                            );
+                        }
+                    }
+                    Err(message) => {
+                        runtime.fail_terminal_tab_resume_for(
+                            target,
+                            continuation,
+                            Some(operation),
+                            message,
+                        );
+                    }
+                }
+            }
+            PaneLaunchOutcome::HistorySnapshot { terminal, result } => {
+                runtime.record_interrupted_history(terminal, result.map(|boxed| *boxed));
+            }
+            PaneLaunchOutcome::RestorePlanSync { workspace, result } => {
+                if workspace == runtime.state().workspace()
+                    && let Ok(plan) = result
+                {
+                    runtime.sync_restore_plan(&plan);
+                }
             }
             PaneLaunchOutcome::Terminal { operation, result } => {
                 let Some(target) = pending_targets.remove(&operation) else {

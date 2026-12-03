@@ -18,6 +18,7 @@ impl WorkspaceRuntime {
                                 PaneTab::Pending(pane) | PaneTab::Ready(pane) => pane.kind,
                                 PaneTab::Live(pane) => pane.kind,
                                 PaneTab::Interrupted(_) => PaneKind::Agent,
+                                PaneTab::InterruptedTerminal(_) => PaneKind::Terminal,
                             };
                             let label = match kind {
                                 PaneKind::Agent => "Agent",
@@ -26,7 +27,9 @@ impl WorkspaceRuntime {
                             };
                             let state = match tab {
                                 PaneTab::Pending(_) => " · starting",
-                                PaneTab::Interrupted(_) => " · interrupted",
+                                PaneTab::Interrupted(_) | PaneTab::InterruptedTerminal(_) => {
+                                    " · interrupted"
+                                }
                                 PaneTab::Live(_) | PaneTab::Ready(_) => "",
                             };
                             Some(CachedTab {

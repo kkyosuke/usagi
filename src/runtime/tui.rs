@@ -61,11 +61,13 @@ use usagi_core::usecase::workspace as workspace_usecase;
 use usagi_daemon::infrastructure::session_worktree::SystemGit;
 use usagi_tui::infrastructure::daemon_reply::{
     PrObservations, agent_inventory_request, agent_launch_request, correlate_agent_launch,
-    daemon_error_reason, decode_attach_screen, decode_exact_agent_resume,
-    decode_terminal_input_ack, decode_terminal_input_ack_value, decode_terminal_inventory,
-    decode_terminal_poll, exact_agent_resume_request, map_terminal_error,
+    daemon_error_reason, decode_attach_screen, decode_exact_agent_resume, decode_history_snapshot,
+    decode_restore_plan, decode_resume_terminal, decode_terminal_input_ack,
+    decode_terminal_input_ack_value, decode_terminal_inventory, decode_terminal_poll,
+    exact_agent_resume_request, history_snapshot_request, map_terminal_error,
     owner_of_terminal_request, pr_snapshot_events, remove_session_payload, reply_geometry,
-    terminal_inventory_matches_scope, validate_unique_session_ids,
+    restore_plan_request, resume_terminal_request, terminal_inventory_matches_scope,
+    validate_unique_session_ids,
 };
 use usagi_tui::infrastructure::live_input::classify_terminal_input;
 use usagi_tui::presentation::frame::{Frame, FrameRenderer};
@@ -1103,6 +1105,148 @@ impl BackendWorkspaceCommandPort for ProductionWorkspaceCommands {
                     "Clean failed; inspect the daemon log for details.".to_owned()
                 }),
             ))));
+        });
+    }
+
+    fn load_restore_plan(&mut self, workspace: WorkspaceId, completions: Completions) {
+        if workspace != self.workspace {
+            completions.emit(AppEvent::Backend(BackendEvent::RestorePlanError {
+                workspace,
+                message: "restore target is no longer active".to_owned(),
+            }));
+            return;
+        }
+        let root = self.root.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let mut client = crate::runtime::daemon::policy_client_for_selected_workspace(
+                    ClientPolicy::tui(),
+                    &root,
+                )
+                .map_err(|error| {
+                    ErrorLog::record(&tui_error_entry("Restore plan connect", &error.to_string()));
+                    "daemon unavailable; reconnect to continue".to_owned()
+                })?;
+                let reply = client
+                    .request(restore_plan_request(workspace))
+                    .map_err(|error| {
+                        let reason = daemon_error_reason(error);
+                        ErrorLog::record(&tui_error_entry("Restore plan request", &reason));
+                        reason
+                    })?;
+                let body = match reply {
+                    DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+                };
+                decode_restore_plan(&body, workspace).inspect_err(|reason| {
+                    ErrorLog::record(&tui_error_entry("Restore plan response", reason));
+                })
+            })();
+            match result {
+                Ok(plan) => {
+                    completions.emit(AppEvent::Backend(BackendEvent::RestorePlanLoaded {
+                        workspace,
+                        plan,
+                    }));
+                }
+                Err(message) => {
+                    completions.emit(AppEvent::Backend(BackendEvent::RestorePlanError {
+                        workspace,
+                        message,
+                    }));
+                }
+            }
+        });
+    }
+
+    fn execute_restore_item(
+        &mut self,
+        workspace: WorkspaceId,
+        continuation: usagi_core::domain::restore_plan::RestoreContinuationRef,
+        target: usagi_core::domain::restore_plan::RestoreResumeTarget,
+        operation_id: usagi_core::domain::id::OperationId,
+        completions: Completions,
+    ) {
+        if workspace != self.workspace {
+            completions.emit(AppEvent::Backend(BackendEvent::RestoreItemCompleted {
+                workspace,
+                continuation,
+                operation_id,
+                result: Err("restore target is no longer active".to_owned()),
+            }));
+            return;
+        }
+        let root = self.root.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let mut client = crate::runtime::daemon::policy_client_for_selected_workspace(
+                    ClientPolicy::pane_launch(),
+                    &root,
+                )
+                .map_err(|error| {
+                    ErrorLog::record(&tui_error_entry("Restore item connect", &error.to_string()));
+                    "daemon unavailable; reconnect to continue".to_owned()
+                })?;
+                match target {
+                    usagi_core::domain::restore_plan::RestoreResumeTarget::Agent(agent_target) => {
+                        let reply = client
+                            .request(exact_agent_resume_request(operation_id, agent_target))
+                            .map_err(|error| {
+                                let reason = daemon_error_reason(error);
+                                ErrorLog::record(&tui_error_entry(
+                                    "Restore item Agent resume",
+                                    &reason,
+                                ));
+                                reason
+                            })?;
+                        let body = match reply {
+                            DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+                        };
+                        decode_exact_agent_resume(&body)
+                            .map(|_| ())
+                            .inspect_err(|reason| {
+                                ErrorLog::record(&tui_error_entry(
+                                    "Restore item Agent response",
+                                    reason,
+                                ));
+                            })
+                    }
+                    usagi_core::domain::restore_plan::RestoreResumeTarget::Terminal(
+                        terminal_target,
+                    ) => {
+                        let reply = client
+                            .request(resume_terminal_request(
+                                operation_id,
+                                terminal_target,
+                                Geometry { cols: 80, rows: 24 },
+                            ))
+                            .map_err(|error| {
+                                let reason = daemon_error_reason(error);
+                                ErrorLog::record(&tui_error_entry(
+                                    "Restore item terminal resume",
+                                    &reason,
+                                ));
+                                reason
+                            })?;
+                        let body = match reply {
+                            DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+                        };
+                        decode_resume_terminal(&body, operation_id)
+                            .map(|_| ())
+                            .inspect_err(|reason| {
+                                ErrorLog::record(&tui_error_entry(
+                                    "Restore item terminal response",
+                                    reason,
+                                ));
+                            })
+                    }
+                }
+            })();
+            completions.emit(AppEvent::Backend(BackendEvent::RestoreItemCompleted {
+                workspace,
+                continuation,
+                operation_id,
+                result,
+            }));
         });
     }
 }
@@ -2530,6 +2674,105 @@ impl AgentCommandPort for DaemonAgentCommandPort {
         };
         if let Err(reason) = &result {
             ErrorLog::record(&tui_error_entry("terminal launch response", reason));
+        }
+        result
+    }
+
+    fn restore_plan(
+        &mut self,
+        workspace: WorkspaceId,
+    ) -> Result<usagi_core::domain::restore_plan::WorkspaceRestorePlan, String> {
+        let mut client = match crate::runtime::daemon::policy_client(ClientPolicy::tui()) {
+            Ok(client) => client,
+            Err(error) => {
+                ErrorLog::record(&tui_error_entry("Restore plan connect", &error.to_string()));
+                return Err("daemon unavailable; reconnect to continue".to_owned());
+            }
+        };
+        let reply = match client.request(restore_plan_request(workspace)) {
+            Ok(reply) => reply,
+            Err(error) => {
+                let reason = daemon_error_reason(error);
+                ErrorLog::record(&tui_error_entry("Restore plan request", &reason));
+                return Err(reason);
+            }
+        };
+        let body = match reply {
+            DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+        };
+        let result = decode_restore_plan(&body, workspace);
+        if let Err(reason) = &result {
+            ErrorLog::record(&tui_error_entry("Restore plan response", reason));
+        }
+        result
+    }
+
+    fn resume_terminal(
+        &mut self,
+        target: usagi_core::domain::terminal_launch::TerminalResumeTarget,
+        geometry: Geometry,
+        operation: usagi_core::domain::id::OperationId,
+    ) -> Result<usagi_core::domain::id::TerminalRef, String> {
+        let mut client = match crate::runtime::daemon::policy_client(ClientPolicy::pane_launch()) {
+            Ok(client) => client,
+            Err(error) => {
+                ErrorLog::record(&tui_error_entry(
+                    "Terminal resume connect",
+                    &error.to_string(),
+                ));
+                return Err("daemon unavailable; reconnect to continue".to_owned());
+            }
+        };
+        let reply = match client.request(resume_terminal_request(operation, target, geometry)) {
+            Ok(reply) => reply,
+            Err(error) => {
+                let reason = daemon_error_reason(error);
+                ErrorLog::record(&tui_error_entry("Terminal resume request", &reason));
+                return Err(reason);
+            }
+        };
+        let body = match reply {
+            DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+        };
+        let result = decode_resume_terminal(&body, operation);
+        if let Err(reason) = &result {
+            ErrorLog::record(&tui_error_entry("Terminal resume response", reason));
+        }
+        result
+    }
+
+    fn history_snapshot(
+        &mut self,
+        terminal: &usagi_core::domain::id::TerminalRef,
+        checkpoint: &usagi_core::domain::terminal_launch::ScreenCheckpointRef,
+    ) -> Result<usagi_core::infrastructure::ipc::HistorySnapshotReply, String> {
+        let mut client = match crate::runtime::daemon::policy_client(ClientPolicy::tui()) {
+            Ok(client) => client,
+            Err(error) => {
+                ErrorLog::record(&tui_error_entry(
+                    "History snapshot connect",
+                    &error.to_string(),
+                ));
+                return Err("daemon unavailable; reconnect to continue".to_owned());
+            }
+        };
+        let reply = match client.request(history_snapshot_request(
+            terminal.clone(),
+            checkpoint.clone(),
+        )) {
+            Ok(reply) => reply,
+            Err(error) => {
+                let reason = daemon_error_reason(error);
+                ErrorLog::record(&tui_error_entry("History snapshot request", &reason));
+                return Err(reason);
+            }
+        };
+        let body = match reply {
+            DaemonReply::Ok(body) | DaemonReply::Accepted { body, .. } => body,
+        };
+        let result = decode_history_snapshot(&body, terminal);
+        if let Err(reason) = &result {
+            ErrorLog::record(&tui_error_entry("History snapshot response", reason));
         }
         result
     }

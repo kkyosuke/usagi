@@ -10,6 +10,7 @@
 
 use std::fmt;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -20,7 +21,10 @@ use crate::domain::agent::{
 use crate::domain::id::{AgentId, OperationId, SessionId, TerminalRef, WorkspaceId};
 use crate::domain::pr_inventory::{PrEntry, PrInventory};
 use crate::domain::session_lifecycle::AgentPhase;
-use crate::domain::terminal_launch::{TerminalLaunchRequest, TerminalLaunchScope};
+use crate::domain::terminal_launch::{
+    ScreenCheckpointRef, TerminalLaunchRequest, TerminalLaunchScope, TerminalResumeTarget,
+};
+use crate::usecase::vt_screen::ScreenCheckpoint;
 
 use super::{BuildIdentity, ErrorCode, ProtocolError, RetryMode, SideEffect};
 
@@ -184,6 +188,10 @@ pub enum DaemonRequest {
         target: AgentResumeTarget,
         expected_revision: u32,
     },
+    /// Read-only projection of interrupted Agent and generic terminal lineages
+    /// in one workspace, together with their exact resume targets and opaque
+    /// screen checkpoint references.
+    RestorePlan { workspace: WorkspaceId },
     /// Immediately dispatch a prompt to one durable Agent.  Session creation
     /// and Agent launch remain daemon-owned; this request only names the
     /// product-neutral dispatch intent.
@@ -688,6 +696,11 @@ pub enum TerminalAction {
     /// Raise an exact tombstone's workspace-global visibility to `Dismissed`
     /// under compare-and-swap. It does not touch the terminal or its process.
     Dismiss,
+    /// Resume one interrupted generic terminal lineage by re-resolving its
+    /// trusted profile and scope on the active daemon.
+    ResumeTerminal,
+    /// Read one verified durable screen checkpoint for an interrupted runtime.
+    HistorySnapshot,
 }
 
 /// Product-neutral generic terminal launch vocabulary.  It deliberately
@@ -815,6 +828,25 @@ pub enum TerminalRequest {
         terminal: TerminalRef,
         expected_revision: u64,
     },
+    /// Resume one interrupted generic terminal lineage by exact target.
+    ResumeTerminal {
+        operation_id: OperationId,
+        target: TerminalResumeTarget,
+        geometry: TerminalGeometry,
+    },
+    /// Read one verified durable screen checkpoint for an interrupted runtime.
+    HistorySnapshot {
+        terminal: TerminalRef,
+        checkpoint: ScreenCheckpointRef,
+    },
+}
+
+/// Verified read-only semantic screen returned by `TerminalRequest::HistorySnapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistorySnapshotReply {
+    pub terminal: TerminalRef,
+    pub observed_at: DateTime<Utc>,
+    pub checkpoint: ScreenCheckpoint,
 }
 
 /// The result exposed to CLI and MCP adapters.

@@ -119,6 +119,8 @@ capability、build diagnostics を含む。daemon は「意図した daemon か�
 protocol の互換性判定には使わないが、client bootstrap は `ServerHello` の identity で同一 runtime channel の
 daemon が現在 executable と **exact same artifact** かを確認する。client は `build.artifact.v1` capability を必須とし、
 capability を持たない旧 daemon は build tuple へ fallback せず handshake で拒否される。
+また server は基本 capability として `terminal.history-checkpoint.v1` と `workspace.restore-plan.v1` を広告し、
+client はこれらを通じて interrupted runtime の read-only screen history 取得と workspace restore plan 取得を判別する。
 
 hello の optional な `surface` は Agent 起動の診断記録に使う。意味と記録の追い方は
 [Agent の作成元と起動記録](05-daemon.md#agent-の作成元と起動記録)を正本とする。
@@ -789,12 +791,30 @@ availability で再検証する。allowlist 外は `invalid_argument`、executab
 ## generic terminal request
 
 generic terminal の request vocabulary は `terminal` kind の `launch`、`inventory`、`attach`、
-`resume`、`resync`、`input`、`resize`、`detach` である。launch は stable profile ID、
+`resume`、`resync`、`input`、`resize`、`detach`、`resume_terminal`、`history_snapshot` である。launch は stable profile ID、
 `WorkspaceId` / optional `SessionId` / `WorktreeId` の scope、geometry だけを送る。command、argv、
 working directory、environment、secret は wire field ではなく、daemon が trusted profile から解決する。
 generic terminal を閉じる request は無い。shell の終了は exit として観測され、daemon が自発的に行う
 [idle Terminal の自動 close](05-daemon.md#idle-terminal-の自動-close) は request を持たない。閉じられた terminal は
 inventory から消え、その `TerminalRef` への後続 request は `stale_target` になる。
+
+`resume_terminal` は cold restart や crash で中断された generic terminal を利用者が明示的に再開する request である。
+payload は caller 発行の `operation_id`（`OperationId`）、daemon が発行した opaque `TerminalResumeTarget`、および
+`geometry` を持つ。daemon は target の scope と trusted profile を再解決して新しい login-shell PTY を起動し、
+元の interrupted record を `Reclaimed` へ supersede する。同じ `operation_id` と同一 canonical digest の再送は
+既存の新規 `TerminalRef` を idempotent に replay し、同一 `operation_id` への異なる intent は `idempotency_conflict`、
+既に supersede 済みの source に対する別 operation は `revision_conflict` で拒否する。
+
+`history_snapshot` は interrupted runtime（Agent または generic terminal）の最後の永続化画面を read-only で読む
+request である。payload は `terminal`（`TerminalRef`）と `checkpoint`（`ScreenCheckpointRef`）を持ち、PTY の attach・
+spawn・状態変更を一切行わない。daemon は対象 shard record が保持する committed `ScreenCheckpointRef` と要求が
+完全一致することを検証したうえで、digest 検証と `VtScreen::from_checkpoint` 検証を通過した `HistorySnapshotReply`
+（`terminal`、`observed_at`、`checkpoint`）を返す。改ざん・欠損・不一致は fail closed で拒否する。
+
+`restore_plan`（`DaemonRequest::RestorePlan { workspace }`）は human surface 専用の read-only request であり、
+MCP caller からは拒否される。daemon は対象 workspace の available session、Agent inventory、interrupted generic terminal、
+および各 runtime の committed `ScreenCheckpointRef` を結合した `WorkspaceRestorePlan` を返す。`restore_plan` の
+呼び出し自体はプロセス起動や状態遷移を行わない。
 
 attach は additive optional field として自分の viewport を載せる。terminal を共有する window の要求は
 attachment と同じ寿命を持つため、attach 自体が要求を宣言し、daemon は最小値を再計算してから同じ排他区間で

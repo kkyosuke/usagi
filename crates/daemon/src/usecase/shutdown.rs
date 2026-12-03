@@ -183,10 +183,11 @@ pub enum BackgroundWorker {
     OrphanCleanup,
     DesktopNotifications,
     AgentRestartRecovery,
+    ScreenCheckpoint,
 }
 
 impl BackgroundWorker {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::PrRefresh,
         Self::SessionTeardown,
         Self::Custody,
@@ -200,6 +201,7 @@ impl BackgroundWorker {
         Self::OrphanCleanup,
         Self::DesktopNotifications,
         Self::AgentRestartRecovery,
+        Self::ScreenCheckpoint,
     ];
 
     pub const COUNT: usize = Self::ALL.len();

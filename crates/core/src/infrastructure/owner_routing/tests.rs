@@ -1119,3 +1119,50 @@ impl GenerationDirectory for CountingDirectory {
         self.inner.snapshot()
     }
 }
+
+#[test]
+fn resume_terminal_and_history_snapshot_route_to_active_control() {
+    use crate::domain::id::{
+        OperationId, TerminalContinuationRef, TerminalId, TerminalRef, TerminalResumeSourceId,
+        WorkspaceId, WorktreeId,
+    };
+    use crate::domain::terminal_launch::{
+        ScreenCheckpointRef, TerminalProfileId, TerminalResumeTarget,
+    };
+    use crate::infrastructure::ipc::{TerminalAction, TerminalGeometry, TerminalRequest};
+
+    let worktree_id = WorktreeId::new();
+    let terminal = TerminalRef {
+        daemon_generation: generation(1),
+        terminal_id: TerminalId::new(),
+        workspace_id: WorkspaceId::new(),
+        session_id: None,
+        worktree_id,
+    };
+    let resume = TerminalRequest::ResumeTerminal {
+        operation_id: OperationId::new(),
+        target: TerminalResumeTarget {
+            workspace_id: terminal.workspace_id,
+            session_id: None,
+            worktree_id,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            profile_revision: 1,
+            continuation: TerminalContinuationRef::new(),
+            source_id: TerminalResumeSourceId::new(),
+            source_terminal: terminal.clone(),
+        },
+        geometry: TerminalGeometry { cols: 80, rows: 24 },
+    };
+    assert_eq!(terminal_action_of(&resume), TerminalAction::ResumeTerminal);
+    assert_eq!(route_terminal_request(&resume), RouteTarget::ActiveControl);
+
+    let history = TerminalRequest::HistorySnapshot {
+        terminal,
+        checkpoint: ScreenCheckpointRef::new("a".repeat(64), 1, chrono::Utc::now()).unwrap(),
+    };
+    assert_eq!(
+        terminal_action_of(&history),
+        TerminalAction::HistorySnapshot
+    );
+    assert_eq!(route_terminal_request(&history), RouteTarget::ActiveControl);
+}

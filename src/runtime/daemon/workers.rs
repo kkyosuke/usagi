@@ -959,12 +959,17 @@ pub(super) fn start_lock_watchdog(
 /// Starts the only production retention collector. Launch and exit already
 /// collect on the spot; this worker covers an idle daemon, where the age budget
 /// and the minimum visibility TTL are the only things still moving.
+// 起動時に composition 境界から独立した各ランタイム所有権を直接束ねるため引数が多い。
+#[allow(clippy::too_many_arguments)]
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=the_retention_collector_ticks_until_shutdown_and_stops_when_already_down
 pub(super) fn start_retention_gc_worker(
     terminal: SharedTerminalRuntime,
     agent: SharedAgentRuntime,
     visibility: usagi_daemon::usecase::terminal_visibility_ipc::SharedTerminalVisibility,
+    checkpoints: Arc<super::screen_checkpoint::SharedScreenCheckpointRuntime>,
     durable: ShardedRuntimeState,
+    gate: AdmissionGate,
+    registry: GenerationRegistry,
     shutdown: Arc<ShutdownRequest>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let limits = shipping_retention_limits();
@@ -985,6 +990,7 @@ pub(super) fn start_retention_gc_worker(
             if let Err(error) = durable.collect(&retained, &limits) {
                 ErrorLog::record(&format!("durable runtime collection deferred: {error}"));
             }
+            let _ = checkpoints.gc_from_owners(&agent, &terminal, &gate, &registry);
         },
         shutdown,
         RETENTION_GC_TICK,
