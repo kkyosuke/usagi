@@ -440,7 +440,7 @@ pub(super) fn drain_session_completions(
 /// successful one leaves nothing on screen to explain. Everything it needs comes
 /// from the completion itself, so no state that died with a composition can make
 /// the report wrong.
-fn carried_outcome(completion: &SessionCommandCompletion) -> Option<CarriedOutcome> {
+pub(super) fn carried_outcome(completion: &SessionCommandCompletion) -> Option<CarriedOutcome> {
     let safe_error = completion
         .result
         .as_ref()
@@ -455,8 +455,18 @@ fn carried_outcome(completion: &SessionCommandCompletion) -> Option<CarriedOutco
         .is_ok_and(|result| created_session_id(result, name, before).is_some());
     let error = safe_error
         .or_else(|| (!created).then(|| "daemon did not return the created session".to_owned()));
+    let resolved_name = if name.is_empty() {
+        completion
+            .result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.created_session.clone())
+            .unwrap_or_default()
+    } else {
+        name.clone()
+    };
     Some(CarriedOutcome::Create {
-        name: name.clone(),
+        name: resolved_name,
         error,
     })
 }

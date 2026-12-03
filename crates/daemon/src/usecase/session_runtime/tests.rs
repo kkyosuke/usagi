@@ -6526,3 +6526,74 @@ fn create_on_existing_failed_or_inflight_session_returns_error_instead_of_ok() {
         );
     }
 }
+
+#[test]
+fn replay_prepared_create_validates_prefix_suffix_and_surviving_session_name() {
+    let (_tmp, mut runtime) = runtime(FakeSessionGit::ok());
+    runtime
+        .handle(
+            SessionAction::Create,
+            &operation(),
+            &json!({"name": "alpha"}),
+        )
+        .unwrap();
+
+    let live_op = OperationId::new();
+    let removed_op = OperationId::new();
+    let non_create_op = OperationId::new();
+    let mut state = runtime.state().unwrap();
+    let revision = state.state_revision;
+    state.operations.push(OperationJournal {
+        operation_id: live_op,
+        owner_daemon_generation: DaemonGeneration::new(),
+        status: OperationStatus::Succeeded,
+        execution_attempt: 1,
+        progress_revision: revision,
+        semantic_key: "create:alpha:github=pr:42".to_owned(),
+    });
+    state.operations.push(OperationJournal {
+        operation_id: removed_op,
+        owner_daemon_generation: DaemonGeneration::new(),
+        status: OperationStatus::Succeeded,
+        execution_attempt: 1,
+        progress_revision: revision,
+        semantic_key: "create:gone:github=pr:99".to_owned(),
+    });
+    state.operations.push(OperationJournal {
+        operation_id: non_create_op,
+        owner_daemon_generation: DaemonGeneration::new(),
+        status: OperationStatus::Succeeded,
+        execution_attempt: 1,
+        progress_revision: revision,
+        semantic_key: "remove:alpha:github=pr:42".to_owned(),
+    });
+    runtime.store.replace_if_revision(revision, &state).unwrap();
+
+    // Live create replays and resolves the surviving session name.
+    let (_, live_name) = runtime
+        .replay_prepared_create(live_op, "pr:42")
+        .unwrap()
+        .expect("live replay");
+    assert_eq!(live_name.as_deref(), Some("alpha"));
+
+    // Removed session replays cleanly with None so callers do not leak siblings.
+    let (_, removed_name) = runtime
+        .replay_prepared_create(removed_op, "pr:99")
+        .unwrap()
+        .expect("removed replay");
+    assert_eq!(removed_name, None);
+
+    // Mismatched suffix and non-create prefix both fail with IdempotencyConflict.
+    assert_eq!(
+        runtime
+            .replay_prepared_create(live_op, "pr:99")
+            .unwrap_err(),
+        SessionRuntimeError::IdempotencyConflict
+    );
+    assert_eq!(
+        runtime
+            .replay_prepared_create(non_create_op, "pr:42")
+            .unwrap_err(),
+        SessionRuntimeError::IdempotencyConflict
+    );
+}

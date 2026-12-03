@@ -221,18 +221,48 @@ pub(super) fn build_create_payload(
     caller: CreateCallerContext,
     github_source_key: Option<&str>,
 ) -> Value {
-    let mut create_payload = original.clone();
-    create_payload["name"] = serde_json::json!(effective_name);
+    let mut map = original.as_object().cloned().unwrap_or_default();
+    map.insert("name".to_owned(), serde_json::json!(effective_name));
     if let Some(base_ref) = fetched_base_ref {
-        create_payload["base_ref"] = serde_json::json!(base_ref);
+        map.insert("base_ref".to_owned(), serde_json::json!(base_ref));
     }
     if let Some(source_key) = github_source_key {
-        create_payload["github_source_key"] = serde_json::json!(source_key);
+        map.insert(
+            "github_source_key".to_owned(),
+            serde_json::json!(source_key),
+        );
+    } else {
+        map.remove("github_source_key");
     }
-    create_payload["parent_session_id"] = serde_json::json!(caller.parent_session_id);
-    create_payload["creator_agent_id"] = serde_json::json!(caller.creator_agent_id);
-    create_payload["creator_continuation"] = serde_json::json!(caller.creator_continuation);
-    create_payload
+    map.insert(
+        "parent_session_id".to_owned(),
+        serde_json::json!(caller.parent_session_id),
+    );
+    map.insert(
+        "creator_agent_id".to_owned(),
+        serde_json::json!(caller.creator_agent_id),
+    );
+    map.insert(
+        "creator_continuation".to_owned(),
+        serde_json::json!(caller.creator_continuation),
+    );
+    Value::Object(map)
+}
+
+/// Restrict the `sessions` array in a `SessionAction::Create` reply so an
+/// authenticated MCP caller can observe only the session it created (or no
+/// sessions at all if a replayed create's session was later removed).
+pub(super) fn scope_create_reply_for_caller(body: &mut Value, target_id: Option<SessionId>) {
+    let Some(sessions) = body.get_mut("sessions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    match target_id {
+        Some(id) => {
+            let target = serde_json::json!(id);
+            sessions.retain(|session| session.get("session_id") == Some(&target));
+        }
+        None => sessions.clear(),
+    }
 }
 
 /// Execute a GitHub-seeded `SessionAction::Create` serialized under the
@@ -1293,5 +1323,62 @@ mod tests {
             lookup_github_metadata(plain_dir.path(), &pr_ref),
             Err(SessionRuntimeError::DurableFailure(msg)) if msg.contains("single Git repository")
         ));
+    }
+
+    #[test]
+    fn build_create_payload_strips_untrusted_source_key_and_scopes_caller_replies() {
+        let caller = CreateCallerContext {
+            parent_session_id: None,
+            creator_agent_id: None,
+            creator_continuation: None,
+        };
+        let stripped = build_create_payload(
+            &json!({"name": "spoof", "github_source_key": "forged"}),
+            "real-name",
+            None,
+            caller,
+            None,
+        );
+        assert_eq!(stripped["name"], "real-name");
+        assert!(stripped.get("github_source_key").is_none());
+
+        let kept = build_create_payload(
+            &json!({"name": "spoof"}),
+            "real-name",
+            None,
+            caller,
+            Some("pr:42"),
+        );
+        assert_eq!(kept["github_source_key"], "pr:42");
+
+        let keep_id = SessionId::new();
+        let other_id = SessionId::new();
+        let mut body = json!({
+            "sessions": [
+                {"session_id": keep_id, "name": "mine"},
+                {"session_id": other_id, "name": "theirs"},
+            ]
+        });
+        scope_create_reply_for_caller(&mut body, Some(keep_id));
+        let sessions = body["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["session_id"], json!(keep_id));
+
+        // Removed-session replay (target_id == None) hides every sibling session.
+        let mut replayed_removed = json!({
+            "sessions": [
+                {"session_id": other_id, "name": "theirs"},
+            ]
+        });
+        scope_create_reply_for_caller(&mut replayed_removed, None);
+        assert_eq!(
+            replayed_removed["sessions"].as_array().unwrap().as_slice(),
+            &[] as &[serde_json::Value]
+        );
+
+        // Missing sessions array is a clean no-op.
+        let mut no_sessions = json!({"revision": 1});
+        scope_create_reply_for_caller(&mut no_sessions, None);
+        assert_eq!(no_sessions, json!({"revision": 1}));
     }
 }

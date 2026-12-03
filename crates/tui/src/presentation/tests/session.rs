@@ -2530,3 +2530,62 @@ fn auto_named_github_source_create_resolves_unique_new_session_and_short_label()
         ""
     );
 }
+
+#[test]
+fn carried_outcome_resolves_auto_named_github_create_and_errors() {
+    let snap = snapshot_with_sessions("demo", &["alpha", "pr-42-fix-bug"]);
+    let existing = snap.session_ids[0];
+    let created_id = snap.session_ids[1];
+    let token = PendingToken::from_raw(7);
+
+    // Carried create outcomes resolve the daemon-assigned name when the user
+    // left the name blank for a GitHub-seeded create, and preserve errors cleanly.
+    let (completions4, _rx4) = crate::usecase::application::daemon_backend::Completions::channel();
+    let carried_auto = super::super::session_commands::carried_outcome(
+        &super::super::session_commands::SessionCommandCompletion {
+            workspace: PathBuf::from("/repo"),
+            command_id: 1,
+            result: Ok(SessionCommandResult {
+                sessions: Some(snap.state.sessions.clone()),
+                session_ids: Some(vec![existing, created_id]),
+                created_session: Some("pr-42-fix-bug".to_owned()),
+                ..SessionCommandResult::message("created")
+            }),
+            completion: crate::presentation::SessionBackendCompletion::Create {
+                token,
+                name: String::new(),
+                before: vec![existing],
+                completions: completions4,
+            },
+        },
+    );
+    assert_eq!(
+        carried_auto,
+        Some(super::super::session_commands::CarriedOutcome::Create {
+            name: "pr-42-fix-bug".to_owned(),
+            error: None,
+        })
+    );
+
+    let (completions5, _rx5) = crate::usecase::application::daemon_backend::Completions::channel();
+    let carried_auto_err = super::super::session_commands::carried_outcome(
+        &super::super::session_commands::SessionCommandCompletion {
+            workspace: PathBuf::from("/repo"),
+            command_id: 2,
+            result: Err("gh lookup failed".to_owned()),
+            completion: crate::presentation::SessionBackendCompletion::Create {
+                token,
+                name: String::new(),
+                before: vec![existing],
+                completions: completions5,
+            },
+        },
+    );
+    assert_eq!(
+        carried_auto_err,
+        Some(super::super::session_commands::CarriedOutcome::Create {
+            name: String::new(),
+            error: Some("gh lookup failed".to_owned()),
+        })
+    );
+}

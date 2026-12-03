@@ -2548,7 +2548,9 @@ impl SessionRuntime {
             return Ok(None);
         };
         let suffix = format!(":github={expected_source_key}");
-        if !existing.semantic_key.ends_with(&suffix) {
+        if !existing.semantic_key.starts_with("create:")
+            || !existing.semantic_key.ends_with(&suffix)
+        {
             return Err(SessionRuntimeError::IdempotencyConflict);
         }
         let reply = self.replay(&before, existing)?;

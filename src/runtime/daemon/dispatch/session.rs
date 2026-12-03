@@ -472,6 +472,7 @@ pub(super) fn dispatch_session_action(
                         (outcome.reply, outcome.effective_name, outcome.resolved)
                     }
                 };
+            let mut target_id = None;
             if let Some(effective_name) = effective_name {
                 let id = record_session_lineage(
                     agent,
@@ -479,6 +480,7 @@ pub(super) fn dispatch_session_action(
                     &created.body,
                     &effective_name,
                 )?;
+                target_id = Some(id);
                 created.body["created_session"] = serde_json::json!(&effective_name);
                 if let Some(resolved) = resolved_source.as_ref() {
                     super::github_source::seed_session_memo(
@@ -489,15 +491,9 @@ pub(super) fn dispatch_session_action(
                     created.body["source"] =
                         super::github_source::source_summary_json(&resolved.metadata);
                 }
-                if caller.is_some()
-                    && let Some(sessions) = created
-                        .body
-                        .get_mut("sessions")
-                        .and_then(serde_json::Value::as_array_mut)
-                {
-                    let target_id = serde_json::json!(id);
-                    sessions.retain(|session| session.get("session_id") == Some(&target_id));
-                }
+            }
+            if caller.is_some() {
+                super::github_source::scope_create_reply_for_caller(&mut created.body, target_id);
             }
             Ok(created)
         }

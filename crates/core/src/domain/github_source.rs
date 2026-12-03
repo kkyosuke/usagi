@@ -137,7 +137,7 @@ impl GitHubSourceRef {
                 repository: None,
             }));
         }
-        if trimmed.starts_with("https://github.com/") || trimmed.starts_with("http://github.com/") {
+        if strip_github_https_prefix(trimmed).is_some() {
             return Some(
                 parse_github_url(trimmed)
                     .and_then(|opt| opt.ok_or(GitHubSourceParseError::InvalidReference)),
@@ -649,7 +649,7 @@ mod tests {
             );
         }
 
-        // Case-insensitive host accepted on PR/Issue URLs too.
+        // Case-insensitive host accepted on PR/Issue URLs too (both explicit and inline).
         assert_eq!(
             GitHubSourceRef::parse(
                 GitHubSourceKind::PullRequest,
@@ -660,6 +660,13 @@ mod tests {
             .as_deref(),
             Some("kkyosuke/usagi")
         );
+        let inline_mixed =
+            GitHubSourceRef::parse_inline("https://GitHub.com/kkyosuke/usagi/pull/42")
+                .unwrap()
+                .unwrap();
+        assert_eq!(inline_mixed.kind, GitHubSourceKind::PullRequest);
+        assert_eq!(inline_mixed.number, 42);
+        assert_eq!(inline_mixed.repository.as_deref(), Some("kkyosuke/usagi"));
 
         // Enforce GitHub owner (39) and repo (100) segment length bounds.
         let max_owner = "a".repeat(MAX_GITHUB_OWNER_LEN);
