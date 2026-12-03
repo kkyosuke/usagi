@@ -518,7 +518,9 @@ impl WorkspaceDeck {
         let Some(overlay) = self.overlay.as_mut() else {
             return OverlayIntent::Stay;
         };
-        self.notice = None;
+        if !matches!(key, Key::Other) {
+            self.notice = None;
+        }
         match overlay {
             DeckOverlay::Add(add) => add.handle(key),
             DeckOverlay::Switcher(switcher) => switcher.handle(key, &self.slots),

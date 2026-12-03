@@ -586,3 +586,79 @@ fn knowledge_search_preread_rejects_nonregular_oversized_dir_symlinks_and_allows
         "Failed to load memory"
     );
 }
+
+#[test]
+fn knowledge_search_mutations_and_fallback_refuse_symlinked_usagi_directories() {
+    use usagi_core::domain::memory::MemoryType;
+
+    // 1. Symlinked `.usagi` -> outside: save_memory and delete_memory refuse without touching outside.
+    let outside = tempfile::tempdir().unwrap();
+    memory(outside.path(), "keep.md", "keep", "precious");
+    // Place `keep.md` directly inside `outside/memory/keep.md` so `<root>/.usagi/memory/keep.md` resolves to it.
+    let outside_usagi = outside.path().join(".usagi");
+    let sym_root = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(&outside_usagi, sym_root.path().join(".usagi")).unwrap();
+    let mut sym_port = KnowledgeSearch::new(sym_root.path());
+    let draft = EditableMemory {
+        name: "escape-write".into(),
+        title: "Escape".into(),
+        kind: MemoryType::Project,
+        body: "nope".into(),
+    };
+    assert_eq!(
+        sym_port.save_memory(&draft, false).unwrap_err(),
+        "Failed to save memory"
+    );
+    assert!(!outside_usagi.join("memory/escape-write.md").exists());
+    assert_eq!(
+        sym_port.delete_memory(".usagi/memory/keep.md").unwrap_err(),
+        "Failed to delete memory"
+    );
+    assert!(outside_usagi.join("memory/keep.md").exists());
+
+    // 2. Symlinked `.usagi/memory` -> outside/.usagi/memory: save_memory and delete_memory also refuse.
+    let sym_mem_root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(sym_mem_root.path().join(".usagi")).unwrap();
+    std::os::unix::fs::symlink(
+        outside_usagi.join("memory"),
+        sym_mem_root.path().join(".usagi/memory"),
+    )
+    .unwrap();
+    let mut sym_mem_port = KnowledgeSearch::new(sym_mem_root.path());
+    assert_eq!(
+        sym_mem_port.save_memory(&draft, false).unwrap_err(),
+        "Failed to save memory"
+    );
+    assert!(!outside_usagi.join("memory/escape-write.md").exists());
+    assert_eq!(
+        sym_mem_port
+            .delete_memory(".usagi/memory/keep.md")
+            .unwrap_err(),
+        "Failed to delete memory"
+    );
+    assert!(outside_usagi.join("memory/keep.md").exists());
+
+    // 3. Fallback store with symlinked `.usagi` or `.usagi/memory` is ignored; operations stay on primary.
+    let primary = tempfile::tempdir().unwrap();
+    let mut with_sym_fallback = KnowledgeSearch::with_fallback(primary.path(), sym_root.path());
+    assert_eq!(
+        with_sym_fallback.search("precious", Arc::default()),
+        Results::default()
+    );
+    with_sym_fallback.save_memory(&draft, false).unwrap();
+    assert!(
+        primary
+            .path()
+            .join(".usagi/memory/escape-write.md")
+            .exists()
+    );
+    assert!(!outside_usagi.join("memory/escape-write.md").exists());
+
+    let primary2 = tempfile::tempdir().unwrap();
+    let mut with_sym_mem_fallback =
+        KnowledgeSearch::with_fallback(primary2.path(), sym_mem_root.path());
+    assert_eq!(
+        with_sym_mem_fallback.search("precious", Arc::default()),
+        Results::default()
+    );
+}

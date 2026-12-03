@@ -752,12 +752,18 @@ fn knowledge_search_modes_derives_notice_stale_clear_and_confirm_delete_refresh_
     assert_eq!(search(&deck).mode.clone(), search(&deck).mode);
     assert!(format!("{:?}", search(&deck).mode).contains("Edit"));
     deck.set_notice("Save or cancel the current draft before switching.");
+    assert_eq!(deck.handle_overlay_key(&Key::Other), OverlayIntent::Stay);
+    assert_eq!(
+        deck.notice(),
+        Some("Save or cancel the current draft before switching.")
+    );
     assert!(
         render_overlay(&deck, 30, 110, &[])
             .join("\n")
             .contains("Save or cancel the current draft before switching.")
     );
     deck.handle_overlay_key(&Key::Paste("note".into()));
+    assert_eq!(deck.notice(), None);
     deck.handle_overlay_key(&Key::Tab);
     deck.handle_overlay_key(&Key::Paste("title".into()));
     deck.handle_overlay_key(&Key::Char('\u{13}'));

@@ -32,13 +32,32 @@ impl KnowledgeSearch {
     }
 
     fn active_root(&self) -> &Path {
-        if self.root.join(".usagi/memory").exists() || !self.fallback.join(".usagi/memory").exists()
-        {
+        if self.root.join(".usagi/memory").exists() || !has_usable_memory_dir(&self.fallback) {
             &self.root
         } else {
             &self.fallback
         }
     }
+}
+
+fn dir_is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+fn has_usable_memory_dir(root: &Path) -> bool {
+    let usagi_dir = root.join(".usagi");
+    let memory_dir = usagi_dir.join("memory");
+    !dir_is_symlink(&usagi_dir)
+        && std::fs::symlink_metadata(&memory_dir).is_ok_and(|meta| meta.is_dir())
+}
+
+fn ensure_memory_dirs_not_symlink(root: &Path, message: &str) -> Result<(), String> {
+    let usagi_dir = root.join(".usagi");
+    let memory_dir = usagi_dir.join("memory");
+    if dir_is_symlink(&usagi_dir) || dir_is_symlink(&memory_dir) {
+        return Err(message.to_owned());
+    }
+    Ok(())
 }
 
 pub(crate) fn memory_source_stem(path: &str) -> Result<&str, String> {
@@ -57,19 +76,9 @@ pub(crate) fn memory_source_stem(path: &str) -> Result<&str, String> {
 /// before loading bytes into memory for editing.
 const MAX_MEMORY_FILE_BYTES: u64 = 327_680;
 
-fn ensure_dir_not_symlink(path: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err("Failed to load memory".to_owned()),
-        Ok(_) | Err(_) => Ok(()),
-    }
-}
-
 fn validate_memory_file_for_load(root: &Path, stem: &str) -> Result<(), String> {
-    let usagi_dir = root.join(".usagi");
-    let memory_dir = usagi_dir.join("memory");
-    ensure_dir_not_symlink(&usagi_dir)?;
-    ensure_dir_not_symlink(&memory_dir)?;
-    let target = memory_dir.join(format!("{stem}.md"));
+    ensure_memory_dirs_not_symlink(root, "Failed to load memory")?;
+    let target = root.join(".usagi/memory").join(format!("{stem}.md"));
     if let Ok(meta) = std::fs::symlink_metadata(&target) {
         if !meta.is_file() {
             return Err("Failed to load memory".to_owned());
@@ -180,6 +189,7 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         if name.eq_ignore_ascii_case("memory") {
             return Err("Memory name 'memory' is reserved".to_owned());
         }
+        ensure_memory_dirs_not_symlink(self.active_root(), "Failed to save memory")?;
         let now = Utc::now();
         let store = MemoryStore::new(self.active_root());
         let outcome = store.transact(|transaction| {
@@ -216,6 +226,7 @@ impl KnowledgeSearchPort for KnowledgeSearch {
 
     fn delete_memory(&mut self, path: &str) -> Result<bool, String> {
         let stem = memory_source_stem(path)?;
+        ensure_memory_dirs_not_symlink(self.active_root(), "Failed to delete memory")?;
         memory::delete(&MemoryStore::new(self.active_root()), stem)
             .map_err(|_| "Failed to delete memory".to_owned())
     }

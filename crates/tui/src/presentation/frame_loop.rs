@@ -1729,6 +1729,9 @@ pub(super) fn drive_workspace_controller(
             frame_material_key = None;
             continue;
         }
+        if deck.overlay_mutation_in_flight() {
+            continue;
+        }
         if dismiss_pr_modal_on_project_bar_click(&mut runtime, &raw_key) {
             continue;
         }
@@ -1740,10 +1743,6 @@ pub(super) fn drive_workspace_controller(
             _ => None,
         };
         let key = adjust_project_bar_pointer(raw_key);
-
-        if deck.overlay_mutation_in_flight() {
-            continue;
-        }
         // Process shortcuts and the remaining project-bar clicks win over the
         // unobscured workspace surface, including a focused live PTY. Foreground
         // overlays/drawers retain ownership through the target resolver below.
