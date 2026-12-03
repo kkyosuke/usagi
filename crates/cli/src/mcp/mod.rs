@@ -8,6 +8,7 @@
 //! usecase 経由で操作し、session / agent / terminal route は core IPC client を
 //! 介して daemon-owned usecase へ委譲する。presentation 自身は business logic を所有しない。
 
+pub mod instructions;
 pub mod protocol;
 pub mod resources;
 pub mod runtime_model;

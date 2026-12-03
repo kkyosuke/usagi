@@ -21,6 +21,7 @@ use usagi_core::infrastructure::paths::WORKSPACE_ROOT_ENV;
 use usagi_core::infrastructure::store::settings::WorkspaceSettingsStore;
 use usagi_core::infrastructure::store::workspace::Storage;
 
+use super::instructions::{self, CallerMode, InstructionsContext};
 use super::protocol::{self, error_code};
 use super::runtime_model::{
     ExecutableLocator, PathExecutableLocator, RuntimeModelSnapshot, WorkspaceAgentConfig,
@@ -74,6 +75,7 @@ struct ServerCapabilities<'a> {
 /// tools/list and tools/call. Runtime availability is fixed for that lifetime.
 struct ServerTools<'a> {
     runtime_models: &'a RuntimeModelSnapshot,
+    families: McpToolFamilies,
     entries: Vec<RegisteredTool>,
 }
 
@@ -90,6 +92,7 @@ impl<'a> ServerTools<'a> {
         }
         Self {
             runtime_models,
+            families,
             entries,
         }
     }
@@ -496,7 +499,7 @@ fn respond(
                 "initialize is only allowed once at connection start",
             );
         }
-        return match initialize_result(params, version) {
+        return match initialize_result(params, version, capabilities) {
             Ok(result) => {
                 *state = ServerState::AwaitingInitialized;
                 protocol::success(id, result)
@@ -528,8 +531,12 @@ fn respond(
     }
 }
 
-/// `initialize` の結果（プロトコル版・capabilities・serverInfo）。
-fn initialize_result(params: Option<&Value>, version: &str) -> Result<Value, &'static str> {
+/// `initialize` の結果（プロトコル版・capabilities・serverInfo・instructions）。
+fn initialize_result(
+    params: Option<&Value>,
+    version: &str,
+    capabilities: ServerCapabilities<'_>,
+) -> Result<Value, &'static str> {
     let Some(protocol_version) = params
         .and_then(|params| params.get("protocolVersion"))
         .and_then(Value::as_str)
@@ -544,10 +551,21 @@ fn initialize_result(params: Option<&Value>, version: &str) -> Result<Value, &'s
         .find(|supported| **supported == protocol_version)
         .copied()
         .unwrap_or(PREFERRED_PROTOCOL_VERSION);
+    let caller_mode = if capabilities.caller_credential.is_some() {
+        CallerMode::AuthenticatedAgent
+    } else {
+        CallerMode::Manual
+    };
+    let instructions = instructions::build(InstructionsContext {
+        families: capabilities.tools.families,
+        can_create_agent: capabilities.tools.runtime_models.can_create_agent(),
+        caller_mode,
+    });
     Ok(json!({
         "protocolVersion": negotiated,
         "capabilities": { "tools": {}, "resources": {} },
         "serverInfo": { "name": "usagi", "version": version },
+        "instructions": instructions,
     }))
 }
 
@@ -1108,7 +1126,12 @@ mod tests {
         generated
     }
 
-    fn initialize(line: &str) -> Value {
+    fn initialize_with(
+        line: &str,
+        snapshot: &RuntimeModelSnapshot,
+        families: McpToolFamilies,
+        caller_credential: Option<&str>,
+    ) -> Value {
         let mut client = RecordingClient {
             reply: Ok(DaemonReply::Ok(serde_json::json!({}))),
             requests: vec![],
@@ -1120,11 +1143,8 @@ mod tests {
                 "9.9.9",
                 &mut client,
                 ServerCapabilities {
-                    tools: &ServerTools::new(
-                        &RuntimeModelSnapshot::default(),
-                        McpToolFamilies::all(),
-                    ),
-                    caller_credential: None,
+                    tools: &ServerTools::new(snapshot, families),
+                    caller_credential,
                     memory_root: Path::new("."),
                 },
                 &mut state,
@@ -1132,6 +1152,15 @@ mod tests {
             .unwrap(),
         )
         .unwrap()
+    }
+
+    fn initialize(line: &str) -> Value {
+        initialize_with(
+            line,
+            &RuntimeModelSnapshot::default(),
+            McpToolFamilies::all(),
+            None,
+        )
     }
 
     fn initialized_input(request: &str) -> String {
@@ -1154,6 +1183,67 @@ mod tests {
         assert_eq!(v["result"]["serverInfo"]["version"], "9.9.9");
         assert!(v["result"]["capabilities"]["tools"].is_object());
         assert!(v["result"]["capabilities"]["resources"].is_object());
+        let instructions = v["result"]["instructions"]
+            .as_str()
+            .expect("initialize returns instructions");
+        assert!(instructions.contains("usagi://guides/orchestration"));
+    }
+
+    #[test]
+    fn initialize_instructions_reflect_effective_families_runtime_and_caller_mode() {
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+        let workspace = tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join(".usagi")).unwrap();
+        std::fs::write(
+            workspace.path().join(".usagi/config.toml"),
+            "[agents.codex]\nmodels = [\"gpt-5\"]\n",
+        )
+        .unwrap();
+        let with_runtime = runtime_model_snapshot(workspace.path(), &FakeServeLocator(&["codex"]));
+        let without_runtime = RuntimeModelSnapshot::default();
+        let secret = "secret-caller-bearer-do-not-leak";
+
+        let manual_with_memory =
+            initialize_with(request, &with_runtime, McpToolFamilies::all(), None);
+        let manual_text = manual_with_memory["result"]["instructions"]
+            .as_str()
+            .unwrap();
+        assert!(manual_text.contains("`session_create`"));
+        assert!(manual_text.contains("`memory_search`"));
+        assert!(!manual_text.contains("session_delegate_brief"));
+        assert!(!manual_text.contains("user_decision_request"));
+
+        let manual_without_memory = initialize_with(
+            request,
+            &with_runtime,
+            McpToolFamilies { memory: false },
+            None,
+        );
+        let manual_no_mem_text = manual_without_memory["result"]["instructions"]
+            .as_str()
+            .unwrap();
+        assert!(!manual_no_mem_text.contains("memory"));
+
+        let auth_full =
+            initialize_with(request, &with_runtime, McpToolFamilies::all(), Some(secret));
+        let auth_full_text = auth_full["result"]["instructions"].as_str().unwrap();
+        assert!(auth_full_text.contains("`session_delegate_brief`"));
+        assert!(auth_full_text.contains("`user_decision_request`"));
+        assert!(auth_full_text.contains("`artifact_publish`"));
+        assert!(auth_full_text.contains("`memory_search`"));
+        assert!(!auth_full_text.contains(secret));
+
+        let auth_minimal = initialize_with(
+            request,
+            &without_runtime,
+            McpToolFamilies { memory: false },
+            Some(secret),
+        );
+        let auth_minimal_text = auth_minimal["result"]["instructions"].as_str().unwrap();
+        assert!(auth_minimal_text.contains("`session_dispatch`"));
+        assert!(!auth_minimal_text.contains("session_delegate_brief"));
+        assert!(!auth_minimal_text.contains("memory"));
+        assert!(!auth_minimal_text.contains(secret));
     }
 
     #[test]
@@ -1210,6 +1300,12 @@ mod tests {
             assert!(accepted.get("error").is_none(), "{version}: {accepted}");
             assert_eq!(accepted["result"]["protocolVersion"], *version);
             assert!(accepted["result"]["capabilities"]["tools"].is_object());
+            assert!(
+                accepted["result"]["instructions"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty()),
+                "{version}: missing instructions"
+            );
         }
     }
 
@@ -1224,6 +1320,11 @@ mod tests {
         assert_eq!(
             unknown["result"]["protocolVersion"],
             PREFERRED_PROTOCOL_VERSION
+        );
+        assert!(
+            unknown["result"]["instructions"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
         );
     }
 

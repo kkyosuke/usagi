@@ -192,6 +192,7 @@ Agent は起動前に CLI の認証状態を確認し、確認失敗の理由を
 | [Team](document/10-session-roles.md#catalog) | `none`（なし）/ `hierarchical`（階層型）/ `flat`（フラット）/ `pipeline`（パイプライン）から Agent の委譲構造を選ぶ設定 |
 
 Agent は組み込みの MCP server を通じて session の作成・観測・委譲、memory などを扱えます。
+`initialize` 応答の [`instructions`](document/07-mcp.md#server-instructions) で接続状態に合わせた使い方・権限境界・詳細ガイドへの導線を返すため、外部の MCP クライアントからもそのまま利用できます。
 詳しい操作と authority の境界は [MCP サーバ](document/07-mcp.md) を参照してください。
 
 ## ドキュメント

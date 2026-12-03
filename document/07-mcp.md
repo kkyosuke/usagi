@@ -12,6 +12,7 @@
 - [起動と経路](#起動と経路)
 - [プロトコルとライフサイクル](#プロトコルとライフサイクル)
 - [JSON-RPC メソッド](#json-rpc-メソッド)
+- [server instructions](#server-instructions)
 - [tool 面](#tool-面)
   - [Agent が作成した session の authority](#agent-が作成した-session-の-authority)
   - [User decision](#user-decision)
@@ -23,7 +24,7 @@
 
 ## この文書の読み方
 
-接続や互換性を変更するときは起動経路、protocol lifecycle、JSON-RPC method の順に読む。公開 API を変更するときは
+接続や互換性を変更するときは起動経路、protocol lifecycle、JSON-RPC method、server instructions の順に読む。公開 API を変更するときは
 tool / resource 面と descriptor の追加手順を確認し、Agent の作業フローは最後の orchestration ガイドを参照する。
 tool が呼ぶ daemon request の wire と lifecycle は [4. daemon IPC](04-ipc.md) と [5. daemon](05-daemon.md) が正本である。
 
@@ -128,12 +129,33 @@ serve ループが応答するメソッドは次のとおり。1 行 = 1 メッ�
 
 | メソッド | 役割 |
 |---|---|
-| `initialize` | 対応プロトコル版、capabilities（`tools` / `resources`）、`serverInfo` を返す |
+| `initialize` | 対応プロトコル版、capabilities（`tools` / `resources`）、`serverInfo`、接続状態に応じた `instructions` を返す |
 | `ping` | 空の結果を返す（疎通確認） |
 | `tools/list` | 実効設定で有効な tool の `name` / `description` / `inputSchema` を返す |
 | `tools/call` | tool 名で実行を dispatch する |
 | `resources/list` | 公開 resource の `uri` / `name` / `description` / `mimeType` を返す |
 | `resources/read` | `uri` を指定して resource 本文（`contents`）を返す |
+
+## server instructions
+
+`initialize` は対応する 3 版（`2025-06-18` / `2025-03-26` / `2024-11-05`）すべてで `instructions` 文字列を返す。
+クライアントがモデルのコンテキストへ初期ガイドを組み込む入口であり、daemon が launch system prompt を注入しない
+手動の `usagi mcp` 接続でも、基本モデル・使い分け・権限境界・詳細ガイドへの導線が接続直後から伝わる。
+
+本文の組み立ては純関数（`crates/cli/src/mcp/instructions.rs`）に閉じ、接続開始時に固定した実効 capability から
+決定する。`tools/list` と同じ snapshot を使うため、未公開の tool や無効な系統を誤って案内しない。
+
+| 条件 | `instructions` への反映 |
+|---|---|
+| daemon-provisioned Agent（caller credential あり） | 自身が作成した直下 session / 自 session scope 境界と、session 管理・委譲/報告/再開・同一 session 内協調・user decision・Artifact 公開・scratchpad・terminal 観測の使い分けを案内する |
+| 手動 `usagi mcp`（caller credential なし） | workspace 全体の session 管理を案内し、caller credential を要する Agent 固有操作は daemon 起動 Agent 内専用で拒否されることを明示する |
+| `memory_enabled = true` / `false` | 有効時のみ `memory_*` の使い分けを含める。無効時は存在しないことも含めて言及しない |
+| 実行可能な runtime/model の有無 | 認証済み Agent かつ 1 組以上ある場合だけ `session_delegate_brief` を案内し、0 件なら言及しない |
+
+`instructions` は簡潔な地図と横断ルールにとどめ、末尾で詳細リファレンス `usagi://guides/orchestration` の
+`resources/read` へ誘導する。引数スキーマの正本は `tools/list`、checkout 安全境界と role policy の正本は daemon が
+Agent 起動時に合成する [prompt 合成](10-session-roles.md#prompt-合成) であり、`instructions` には caller credential や
+role instruction を含めない。
 
 ## tool 面
 
