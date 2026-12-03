@@ -1342,7 +1342,7 @@ live Agent の枠は対象 tab で `Ctrl-D` により Agent を終了して解�
 `session sleep <name>`（および Switch の `s`）は、対象 session の idle Agent process と PTY を止めて concurrency slot を解放する。
 実行できるのは daemon が `ready` または `ended` と観測し、exact provider resume metadata を保持する Agent だけである。
 running / waiting の Agent や再開情報を持たない Agent が 1 件でもあれば、process を止めず request 全体を拒否する。
-`session sleep --all` は workspace 内の available session のうち keep-alive 保護中を除く全対象から、eligible な idle Agent をまとめて sleep する。
+`session sleep --all` は workspace 内の available session のうち keep-alive 保護中を除く全対象を session 単位の atomicity で評価し、eligible な idle Agent をまとめて sleep する（busy または unresumable な live Agent を含む session はスキップする）。
 `session keep-alive <name> [--off]`（および Switch の `k`）は、対象 session の keep-alive 保護を切り替える。保護中の session は
 sidebar 行に `∞` マーカーで表示され、[idle Agent の自動 sleep](05-daemon.md#idle-agent-の自動-sleep)、
 [idle Terminal の自動 close](05-daemon.md#idle-terminal-の自動-close)、および `session sleep --all` の対象外になる。
