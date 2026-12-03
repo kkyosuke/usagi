@@ -57,13 +57,14 @@ pub fn workspace_lifecycle(state: &workspace_state::WorkspaceState) -> DaemonWor
 ///
 /// # Errors
 ///
-/// Returns an error when the adopted workspaces cannot be enumerated.
+/// Returns an error when the repository anchor cannot be resolved via Git or
+/// the adopted workspaces cannot be enumerated.
 pub fn related_workspace_lifecycles(
     git: &dyn GitRunner,
     state_dir: &Path,
     workspace: &Path,
 ) -> Result<Vec<DaemonWorkspaceData>> {
-    let anchor = repository_anchor(git, workspace);
+    let anchor = repository_anchor(git, workspace)?;
     Ok(workspace_state::siblings(state_dir)?
         .into_iter()
         .filter(|state| {

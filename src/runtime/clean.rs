@@ -340,7 +340,8 @@ fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -
             let session = candidate
                 .session_name()
                 .ok_or_else(|| io::Error::other("branch is outside the usagi namespace"))?;
-            let anchor = usagi_core::infrastructure::git::repository_anchor(&SystemGit, root);
+            let anchor = usagi_core::infrastructure::git::repository_anchor(&SystemGit, root)
+                .map_err(io::Error::other)?;
             ensure_unlinked(workspace, session, Some(&anchor))?;
             delete_branch(&SystemGit, root, name, force).map_err(io::Error::other)
         }
@@ -1002,7 +1003,7 @@ fn discover_processes(daemon_dir: &Path) -> Vec<ObservedProcess> {
                         0,
                     )
                 };
-                if probed == 0 && size > 0 && size <= 4 * 1024 * 1024 {
+                if probed == 0 && (1..=4 * 1024 * 1024).contains(&size) {
                     let mut buf = vec![0u8; size];
                     // SAFETY: `buf` has length `size` and is uniquely owned.
                     let read = unsafe {

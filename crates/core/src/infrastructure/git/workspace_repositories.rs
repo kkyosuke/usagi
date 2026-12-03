@@ -195,17 +195,21 @@ pub fn is_repo_root(path: &Path) -> bool {
 }
 
 /// The top-level Git repository root that Git resolves for `path`, or `path`
-/// itself when `path` is outside any Git work tree or Git cannot be invoked.
+/// itself when `path` is outside any Git work tree.
 ///
 /// Using [`probe_repository`] instead of checking for a `.git` path on disk
 /// guarantees that sibling discovery, inventory observation, and pre-delete
 /// cross-workspace checks agree even when a subdirectory or ancestor carries a
 /// stray or damaged `.git` entry that Git ignores while walking upwards.
-#[must_use]
-pub fn repository_anchor(git: &dyn GitRunner, path: &Path) -> PathBuf {
-    match probe_repository(git, path) {
-        Ok((RepositoryResolution::TopLevel | RepositoryResolution::Enclosed, toplevel)) => toplevel,
-        Ok((RepositoryResolution::Unresolved, _)) | Err(_) => path.to_path_buf(),
+///
+/// # Errors
+///
+/// Returns an error when the `git` process cannot be run so callers fail
+/// closed rather than narrowing cross-workspace branch protection.
+pub fn repository_anchor(git: &dyn GitRunner, path: &Path) -> anyhow::Result<PathBuf> {
+    match probe_repository(git, path)? {
+        (RepositoryResolution::TopLevel | RepositoryResolution::Enclosed, toplevel) => Ok(toplevel),
+        (RepositoryResolution::Unresolved, _) => Ok(path.to_path_buf()),
     }
 }
 
@@ -545,21 +549,18 @@ mod tests {
             fail("not a git repository"),
         ]);
         assert_eq!(
-            repository_anchor(&git, Path::new("/monorepo")),
+            repository_anchor(&git, Path::new("/monorepo")).unwrap(),
             PathBuf::from("/monorepo")
         );
         assert_eq!(
-            repository_anchor(&git, Path::new("/monorepo/packages/frontend")),
+            repository_anchor(&git, Path::new("/monorepo/packages/frontend")).unwrap(),
             PathBuf::from("/monorepo")
         );
         assert_eq!(
-            repository_anchor(&git, Path::new("/outside")),
+            repository_anchor(&git, Path::new("/outside")).unwrap(),
             PathBuf::from("/outside")
         );
-        assert_eq!(
-            repository_anchor(&ErrorGit, Path::new("/nonexistent/ws")),
-            PathBuf::from("/nonexistent/ws")
-        );
+        assert!(repository_anchor(&ErrorGit, Path::new("/nonexistent/ws")).is_err());
         assert_eq!(
             apply_cdup(Path::new("/repo/packages/frontend"), "./../"),
             PathBuf::from("/repo/packages")

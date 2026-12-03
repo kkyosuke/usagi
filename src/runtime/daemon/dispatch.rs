@@ -2311,8 +2311,16 @@ pub(super) fn clean_orphan_session_resources(
                 name: branch,
                 ..
             } => {
-                let anchor =
-                    usagi_core::infrastructure::git::repository_anchor(&SystemGit, repository);
+                let anchor = match usagi_core::infrastructure::git::repository_anchor(
+                    &SystemGit, repository,
+                ) {
+                    Ok(anchor) => anchor,
+                    Err(error) => {
+                        return Err(SessionRuntimeError::DurableFailure(format!(
+                            "could not inspect orphan session resources: {error}"
+                        )));
+                    }
+                };
                 if claimed_elsewhere(&related()?, &root, &anchor, name) {
                     return Err(SessionRuntimeError::DurableFailure(format!(
                         "orphan cleanup stopped because another workspace now registers \
