@@ -2311,7 +2311,8 @@ pub(super) fn clean_orphan_session_resources(
                 name: branch,
                 ..
             } => {
-                if claimed_elsewhere(&related()?, &root, repository, name) {
+                let anchor = usagi_core::infrastructure::git::repository_anchor(repository);
+                if claimed_elsewhere(&related()?, &root, &anchor, name) {
                     return Err(SessionRuntimeError::DurableFailure(format!(
                         "orphan cleanup stopped because another workspace now registers \
                          branch \"{branch}\" or its lifecycle document can no longer be read"

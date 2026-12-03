@@ -279,7 +279,7 @@ fn discover() -> io::Result<Discovery> {
 fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -> io::Result<()> {
     match candidate {
         CleanCandidate::Workspace { path } => {
-            if path.exists() {
+            if path_node_may_exist(path) {
                 return Err(io::Error::other("workspace path exists again"));
             }
             usagi_core::usecase::workspace::remove(storage, std::slice::from_ref(path))
@@ -340,7 +340,8 @@ fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -
             let session = candidate
                 .session_name()
                 .ok_or_else(|| io::Error::other("branch is outside the usagi namespace"))?;
-            ensure_unlinked(workspace, session, Some(root))?;
+            let anchor = usagi_core::infrastructure::git::repository_anchor(root);
+            ensure_unlinked(workspace, session, Some(&anchor))?;
             delete_branch(&SystemGit, root, name, force).map_err(io::Error::other)
         }
         CleanCandidate::Capacity {
@@ -978,21 +979,31 @@ fn discover_processes(daemon_dir: &Path) -> Vec<ObservedProcess> {
         std::process::id(),
     )
     .into_iter()
-    .map(|(pid, role, executable)| {
+    .filter_map(|(pid, role, executable)| {
+        #[cfg(target_os = "linux")]
+        {
+            let verified = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+                Ok(bytes) => parse_proc_cmdline(&bytes),
+                Err(_) => None,
+            };
+            if verified.as_ref() != Some(&(role, executable.clone())) {
+                return None;
+            }
+        }
         let start_identity =
             crate::runtime::daemon::process_start_identity(pid).unwrap_or_default();
         let identity = AccountedProcess {
             pid,
             start_identity: start_identity.clone(),
         };
-        ObservedProcess {
+        Some(ObservedProcess {
             executable_exists: path_node_may_exist(&executable),
             accounted: accounted.contains(&identity),
             start_identity,
             pid,
             role,
             executable,
-        }
+        })
     })
     .collect()
 }
@@ -1129,8 +1140,7 @@ fn parse_helper_processes(
             let (owner, args) = rest.trim_start().split_once(char::is_whitespace)?;
             let owner = owner.parse::<u32>().ok()?;
             let (executable, role) = helper_command(args.trim_start())?;
-            (owner == uid && pid != own_pid && Path::new(executable).is_absolute())
-                .then(|| (pid, role, PathBuf::from(executable)))
+            (owner == uid && pid != own_pid).then(|| (pid, role, PathBuf::from(executable)))
         })
         .collect()
 }
@@ -1143,10 +1153,46 @@ fn helper_command(args: &str) -> Option<(&str, HelperRole)> {
         (" daemon bootstrap-broker", HelperRole::Broker),
     ] {
         if let Some(executable) = args.strip_suffix(suffix) {
-            return Some((executable.trim_end(), role));
+            let executable = executable.trim_end();
+            if is_direct_usagi_executable(executable) {
+                return Some((executable, role));
+            }
         }
     }
     None
+}
+
+fn is_direct_usagi_executable(executable: &str) -> bool {
+    let path = Path::new(executable);
+    path.is_absolute()
+        && path.file_name() == Some(std::ffi::OsStr::new("usagi"))
+        && !executable.contains(" /")
+        && !executable.contains(" -")
+        && !executable.contains('\t')
+}
+
+/// Verify an exact NUL-separated `/proc/<pid>/cmdline` payload so wrapper
+/// processes that happen to end with `daemon serve` or `daemon bootstrap-broker`
+/// are never mistaken for a direct `usagi` helper.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_proc_cmdline(bytes: &[u8]) -> Option<(HelperRole, PathBuf)> {
+    let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    let mut parts = trimmed.split(|&byte| byte == 0);
+    let argv0 = parts.next().and_then(|raw| std::str::from_utf8(raw).ok())?;
+    let path = Path::new(argv0);
+    if !path.is_absolute() || path.file_name() != Some(std::ffi::OsStr::new("usagi")) {
+        return None;
+    }
+    let rest = parts
+        .map(std::str::from_utf8)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let role = match rest.as_slice() {
+        ["daemon", "serve"] | ["daemon", "serve", "--standby"] => HelperRole::Daemon,
+        ["daemon", "bootstrap-broker"] => HelperRole::Broker,
+        _ => return None,
+    };
+    Some((role, path.to_path_buf()))
 }
 
 struct SystemGit;
@@ -1168,7 +1214,7 @@ mod tests {
     use super::{
         AccountedProcess, GitOutput, GitRunner, acquire_exclusive_fence, clean_exit_code,
         collect_accounted_processes, describe, ensure_data_unlinked, ensure_managed_worktree,
-        parse_helper_processes, remove_daemon_data,
+        parse_helper_processes, parse_proc_cmdline, remove_daemon_data,
     };
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -1183,8 +1229,9 @@ mod tests {
 
     /// A `ps` listing is the only thing standing between this plan and a signal,
     /// so it is read conservatively: another user's process, this process, a
-    /// non-absolute executable, and any verb that is not one usagi spawns are all
-    /// outside what the plan can identify well enough to end.
+    /// non-absolute executable, wrapper processes, and any verb that is not one
+    /// usagi spawns are all outside what the plan can identify well enough to
+    /// end.
     #[test]
     fn helper_process_listing_is_read_conservatively() {
         let listing = "\
@@ -1197,6 +1244,11 @@ mod tests {
   107 501 /opt/usagi/bin/usagi mcp
   108 501 /opt/usagi/bin/usagi
   109 501 /Users/alice/Application Support/usagi/bin/usagi daemon serve
+  110 501 /usr/bin/env /opt/usagi/bin/usagi daemon bootstrap-broker
+  111 501 /bin/sh -c /opt/usagi/bin/usagi daemon serve
+  112 501 /usr/bin/rg foo daemon bootstrap-broker
+  113 501 /usr/bin/env\t/opt/usagi/bin/usagi daemon serve
+  114 501 /opt/usagi/bin/other daemon serve
   999 501 /opt/usagi/bin/usagi daemon serve
 not a process line
 ";
@@ -1225,8 +1277,39 @@ not a process line
                     PathBuf::from("/Users/alice/Application Support/usagi/bin/usagi")
                 ),
             ],
-            "only this user's daemon and broker, spawned from an absolute path, \
-             and never this process itself"
+            "only this user's daemon and broker, spawned directly from an absolute usagi path, \
+             and never wrapper commands or this process itself"
+        );
+    }
+
+    #[test]
+    fn proc_cmdline_requires_exact_direct_usagi_argv() {
+        assert_eq!(
+            parse_proc_cmdline(b"/opt/usagi/bin/usagi\0daemon\0serve\0"),
+            Some((HelperRole::Daemon, PathBuf::from("/opt/usagi/bin/usagi")))
+        );
+        assert_eq!(
+            parse_proc_cmdline(b"/opt/usagi/bin/usagi\0daemon\0serve\0--standby"),
+            Some((HelperRole::Daemon, PathBuf::from("/opt/usagi/bin/usagi")))
+        );
+        assert_eq!(
+            parse_proc_cmdline(b"/opt/usagi/bin/usagi\0daemon\0bootstrap-broker\0"),
+            Some((HelperRole::Broker, PathBuf::from("/opt/usagi/bin/usagi")))
+        );
+        assert_eq!(parse_proc_cmdline(b""), None);
+        assert_eq!(parse_proc_cmdline(b"\xff\0daemon\0serve\0"), None);
+        assert_eq!(
+            parse_proc_cmdline(b"/opt/usagi/bin/usagi\0\xff\0serve\0"),
+            None
+        );
+        assert_eq!(parse_proc_cmdline(b"usagi\0daemon\0serve\0"), None);
+        assert_eq!(
+            parse_proc_cmdline(b"/usr/bin/env\0/opt/usagi/bin/usagi\0daemon\0serve\0"),
+            None
+        );
+        assert_eq!(
+            parse_proc_cmdline(b"/opt/usagi/bin/usagi\0daemon\0stop\0"),
+            None
         );
     }
 

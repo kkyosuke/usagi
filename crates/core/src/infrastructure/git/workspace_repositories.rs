@@ -42,18 +42,35 @@ pub fn resolve_repository(
     git: &dyn GitRunner,
     directory: &Path,
 ) -> anyhow::Result<RepositoryResolution> {
+    Ok(probe_repository(git, directory)?.0)
+}
+
+pub(crate) fn probe_repository(
+    git: &dyn GitRunner,
+    directory: &Path,
+) -> anyhow::Result<(RepositoryResolution, PathBuf)> {
     let probe = git.run(
         directory,
         &["rev-parse", "--is-inside-work-tree", "--show-cdup"],
     )?;
     let mut answers = probe.stdout.lines().map(str::trim);
     if !probe.success || answers.next() != Some("true") {
-        return Ok(RepositoryResolution::Unresolved);
+        return Ok((RepositoryResolution::Unresolved, directory.to_path_buf()));
     }
-    if answers.next().is_some_and(|cdup| !cdup.is_empty()) {
-        return Ok(RepositoryResolution::Enclosed);
+    if let Some(cdup) = answers.next().filter(|cdup| !cdup.is_empty()) {
+        return Ok((RepositoryResolution::Enclosed, apply_cdup(directory, cdup)));
     }
-    Ok(RepositoryResolution::TopLevel)
+    Ok((RepositoryResolution::TopLevel, directory.to_path_buf()))
+}
+
+fn apply_cdup(directory: &Path, cdup: &str) -> PathBuf {
+    let mut root = directory.to_path_buf();
+    for component in Path::new(cdup).components() {
+        if component == std::path::Component::ParentDir {
+            root.pop();
+        }
+    }
+    root
 }
 
 /// The arguments of the probe behind [`nested_repository_refusal`].
@@ -175,6 +192,19 @@ pub fn join_repository(base: &Path, relative: &Path) -> PathBuf {
 #[must_use]
 pub fn is_repo_root(path: &Path) -> bool {
     path.join(".git").exists()
+}
+
+/// The nearest enclosing Git repository root of `path`, or `path` itself when
+/// no ancestor carries a `.git` entry.
+///
+/// Sibling subdirectories opened as separate workspaces inside one enclosing
+/// repository share that repository's `usagi/*` branches even though neither
+/// workspace path is an ancestor of the other.
+#[must_use]
+pub fn repository_anchor(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find(|ancestor| is_repo_root(ancestor))
+        .map_or_else(|| path.to_path_buf(), Path::to_path_buf)
 }
 
 /// Whether a directory entry is never mirrored into a session tree.
@@ -310,6 +340,22 @@ mod tests {
 
         std::fs::write(git_dir.join("gitdir"), format!("{}\n", marker.display())).unwrap();
         assert!(is_linked_worktree(&worktree));
+
+        // After a valid worktree is established, verify size boundary and
+        // non-symlink enforcement independently of missing admin files.
+        let mut padded = format!("gitdir: {}\n", git_dir.display()).into_bytes();
+        padded.resize(16 * 1024, b' ');
+        std::fs::write(&marker, &padded).unwrap();
+        assert!(is_linked_worktree(&worktree));
+        padded.push(b' ');
+        std::fs::write(&marker, &padded).unwrap();
+        assert!(!is_linked_worktree(&worktree));
+
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::write(&target, format!("gitdir: {}\n", git_dir.display())).unwrap();
+        std::fs::write(git_dir.join("gitdir"), format!("{}\n", target.display())).unwrap();
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        assert!(!is_linked_worktree(&worktree));
     }
 
     #[test]
@@ -446,6 +492,8 @@ mod tests {
         assert!(is_stray_git_marker(directory));
         std::fs::write(&marker, "gitdir: ../elsewhere\n").unwrap();
         assert!(!is_stray_git_marker(directory));
+        std::fs::write(&marker, vec![b' '; 16 * 1024]).unwrap();
+        assert!(is_stray_git_marker(directory));
         std::fs::write(&marker, vec![b' '; 16 * 1024 + 1]).unwrap();
         assert!(!is_stray_git_marker(directory));
         std::fs::write(&marker, [0xff, 0xfe]).unwrap();
@@ -458,7 +506,12 @@ mod tests {
         assert!(!is_stray_git_marker(directory));
         std::fs::remove_dir_all(&marker).unwrap();
 
-        // A symlink is neither: whatever it points at was put there on purpose.
+        // A symlink is neither, even when it points at an empty directory.
+        let empty_target = directory.join("empty-target");
+        std::fs::create_dir(&empty_target).unwrap();
+        std::os::unix::fs::symlink(&empty_target, &marker).unwrap();
+        assert!(!is_stray_git_marker(directory));
+        std::fs::remove_file(&marker).unwrap();
         std::os::unix::fs::symlink(directory.join("missing"), &marker).unwrap();
         assert!(!is_stray_git_marker(directory));
     }
@@ -470,6 +523,21 @@ mod tests {
         assert_eq!(
             join_repository(base, Path::new("group/repo")),
             Path::new("/workspace/group/repo")
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("monorepo");
+        let sub = repo.join("packages/frontend");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(repository_anchor(&repo), repo);
+        assert_eq!(repository_anchor(&sub), repo);
+        assert_eq!(
+            repository_anchor(Path::new("/nonexistent/ws")),
+            PathBuf::from("/nonexistent/ws")
+        );
+        assert_eq!(
+            apply_cdup(Path::new("/repo/packages/frontend"), "./../"),
+            PathBuf::from("/repo/packages")
         );
     }
 }

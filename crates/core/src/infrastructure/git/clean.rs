@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use super::{
-    GitRunner, RepositoryResolution, join_repository, list_worktrees, resolve_repository,
+    GitRunner, RepositoryResolution, join_repository, list_worktrees, repository_anchor,
     workspace_repositories,
 };
 use crate::infrastructure::store::lifecycle::DaemonLifecycleStore;
@@ -46,11 +46,13 @@ pub fn workspace_lifecycle(state: &workspace_state::WorkspaceState) -> DaemonWor
 /// `state_dir`.
 ///
 /// A repository can be reached by more than one workspace: a mirror workspace
-/// and a workspace opened on one of the repositories it contains, or a
-/// workspace root nested inside a repository. Such workspaces always lie on one
-/// ancestor chain with `workspace`, so every other adopted workspace is left
-/// unread. The daemon feeds the result to the planner beside its own lifecycle,
-/// which is what keeps it from reclaiming a branch that a session of another
+/// and a workspace opened on one of the repositories it contains, a workspace
+/// root nested inside a repository, or sibling subdirectories opened as
+/// separate workspaces inside the same enclosing repository. Anchoring on the
+/// nearest enclosing repository root ([`repository_anchor`]) includes every
+/// workspace sharing that repository while leaving unrelated workspaces unread.
+/// The daemon feeds the result to the planner beside its own lifecycle, which
+/// is what keeps it from reclaiming a branch that a session of another
 /// workspace still owns — whether or not this daemon holds that workspace.
 ///
 /// # Errors
@@ -60,11 +62,12 @@ pub fn related_workspace_lifecycles(
     state_dir: &Path,
     workspace: &Path,
 ) -> Result<Vec<DaemonWorkspaceData>> {
+    let anchor = repository_anchor(workspace);
     Ok(workspace_state::siblings(state_dir)?
         .into_iter()
         .filter(|state| {
             state.root() != workspace
-                && (state.root().starts_with(workspace) || workspace.starts_with(state.root()))
+                && (state.root().starts_with(&anchor) || anchor.starts_with(state.root()))
         })
         .map(|state| workspace_lifecycle(&state))
         .collect())
@@ -108,7 +111,7 @@ fn observe_repository(
     // repository is not part of this workspace, so its branches are never
     // judged against this workspace's sessions. The workspace root itself is
     // addressed as the user opened it.
-    let resolution = resolve_repository(git, root)?;
+    let (resolution, toplevel) = super::workspace_repositories::probe_repository(git, root)?;
     if resolution == RepositoryResolution::Unresolved
         || (resolution == RepositoryResolution::Enclosed && root != workspace)
     {
@@ -159,6 +162,7 @@ fn observe_repository(
     Ok(Some(RepositoryInventory {
         root: root.to_path_buf(),
         workspace: workspace.to_path_buf(),
+        enclosing_root: (resolution == RepositoryResolution::Enclosed).then_some(toplevel),
         worktrees,
         branches,
     }))
@@ -342,5 +346,51 @@ mod tests {
         let error =
             related_workspace_lifecycles(&container.join("own"), Path::new("/ws")).unwrap_err();
         assert!(format!("{error:#}").contains("could not read"), "{error:#}");
+    }
+
+    #[test]
+    fn sibling_subdirectories_in_a_monorepo_discover_each_other_and_record_enclosing_root() {
+        use crate::infrastructure::git::GitRunner as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let monorepo = temp.path().canonicalize().unwrap().join("monorepo");
+        let frontend = monorepo.join("frontend");
+        let backend = monorepo.join("backend");
+        let unrelated = temp.path().canonicalize().unwrap().join("unrelated");
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::create_dir_all(&backend).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Clean"],
+            &["config", "user.email", "clean@example.com"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "-q", "--allow-empty", "-m", "root"],
+            &["branch", "usagi/backend-live"],
+        ] {
+            let output = RealGit.run(&monorepo, args).unwrap();
+            assert!(output.success, "git {args:?}: {}", output.stderr);
+        }
+
+        let daemon = tempfile::tempdir_in("/tmp").unwrap();
+        let front_state = adopt(daemon.path(), frontend.to_str().unwrap(), &["front-live"]);
+        adopt(daemon.path(), backend.to_str().unwrap(), &["backend-live"]);
+        adopt(daemon.path(), unrelated.to_str().unwrap(), &["elsewhere"]);
+
+        let related = related_workspace_lifecycles(front_state.dir(), &frontend).unwrap();
+        assert_eq!(related.len(), 1);
+        assert_eq!(related[0].root, backend);
+        assert_eq!(
+            related[0].sessions,
+            Some(BTreeSet::from(["backend-live".to_owned()]))
+        );
+
+        let observed = super::observe_workspace(&RealGit, &frontend).unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].root, frontend);
+        assert_eq!(observed[0].workspace, frontend);
+        assert_eq!(observed[0].enclosing_root, Some(monorepo));
+        assert_eq!(observed[0].branches.len(), 1);
     }
 }
