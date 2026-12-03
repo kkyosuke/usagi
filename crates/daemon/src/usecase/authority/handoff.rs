@@ -313,7 +313,11 @@ fn plan_roll_forward(
         .clone()
         .expect("the caller matched a committed handoff");
     let successor = document.entry(handoff.to);
-    let alive = successor.is_some_and(|entry| verified_alive(&entry.process, observe));
+    let alive = successor.is_some_and(|entry| {
+        entry.role == GenerationRole::Active
+            && document.current == Some(entry.generation)
+            && verified_alive(&entry.process, observe)
+    });
     let Some(successor) = successor.filter(|_| alive) else {
         return fail_closed(document, RecoveryRefusal::SuccessorGone);
     };

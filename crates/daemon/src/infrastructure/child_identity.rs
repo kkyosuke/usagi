@@ -28,7 +28,12 @@ impl ChildProcessProbe for UnixChildProbe {
         // SAFETY: `getpgid` only reads the process table for `pid`.
         let group = unsafe { libc::getpgid(pid) };
         if group < 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return Err(if error.raw_os_error() == Some(libc::ESRCH) {
+                io::Error::from(io::ErrorKind::NotFound)
+            } else {
+                error
+            });
         }
         u32::try_from(group).map_err(|_| io::Error::other("process group out of range"))
     }
@@ -101,4 +106,24 @@ fn process_start_identity(_pid: u32) -> io::Result<String> {
     Err(io::Error::other(
         "process start identity is unavailable on this platform",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_child_probe_reports_current_process_group_and_not_found_for_absent_pid() {
+        let probe = UnixChildProbe;
+        // SAFETY: `getpgid(0)` reads the current process's own process group.
+        let expected = u32::try_from(unsafe { libc::getpgid(0) }).unwrap();
+        let observed = probe.process_group(std::process::id()).unwrap();
+        assert_eq!(observed, expected);
+
+        let missing = probe.process_group(i32::MAX as u32).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        let overflow = probe.process_group(u32::MAX).unwrap_err();
+        assert_eq!(overflow.kind(), io::ErrorKind::Other);
+    }
 }

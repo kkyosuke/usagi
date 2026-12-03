@@ -155,20 +155,17 @@ pub fn measure(io: &impl CacheTreeIo, root: &Path) -> io::Result<CacheUsage> {
     if !initial.directory || initial.symlink {
         return Err(io::Error::other("cache must be a real directory"));
     }
-    let mut usage = CacheUsage {
-        bytes: 0,
-        ..initial.usage
-    };
-    let mut pending = vec![root.to_path_buf()];
-    let mut seen = std::collections::BTreeSet::new();
+    let mut usage = initial.usage;
+    let mut seen = std::collections::BTreeSet::from([initial.usage.identity]);
+    let mut pending = io.children(root)?;
     while let Some(path) = pending.pop() {
         let node = io.node(&path)?;
+        usage.modified = usage.modified.max(node.usage.modified);
         if seen.insert(node.usage.identity) {
             usage.bytes = usage.bytes.saturating_add(node.usage.bytes);
-        }
-        usage.modified = usage.modified.max(node.usage.modified);
-        if node.directory && !node.symlink {
-            pending.extend(io.children(&path)?);
+            if node.directory && !node.symlink {
+                pending.extend(io.children(&path)?);
+            }
         }
     }
     Ok(usage)
@@ -357,13 +354,22 @@ mod tests {
                 ..usage
             },
         };
+        let untouched = CacheNode {
+            directory: false,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 100,
+                modified: 99,
+                identity: (1, 5),
+            },
+        };
         let mut tree = Tree(
             [
                 (PathBuf::from("target"), dir),
                 ("target/file".into(), file),
                 ("target/hardlink".into(), file),
                 ("target/link".into(), link),
-                ("target/link/untouched".into(), file),
+                ("target/link/untouched".into(), untouched),
             ]
             .into(),
             false,
@@ -402,5 +408,72 @@ mod tests {
         ] {
             assert!(runtime_blocks_cleanup(state));
         }
+    }
+
+    #[test]
+    fn measure_terminates_without_double_counting_on_directory_identity_cycles() {
+        let root = CacheNode {
+            directory: true,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 16,
+                modified: 100,
+                identity: (1, 1),
+            },
+        };
+        let file = CacheNode {
+            directory: false,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 40,
+                modified: 200,
+                identity: (1, 2),
+            },
+        };
+        let sub = CacheNode {
+            directory: true,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 8,
+                modified: 150,
+                identity: (1, 3),
+            },
+        };
+        let nested = CacheNode {
+            directory: false,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 12,
+                modified: 250,
+                identity: (1, 4),
+            },
+        };
+        let sentinel = CacheNode {
+            directory: false,
+            symlink: false,
+            usage: CacheUsage {
+                bytes: 9_999,
+                modified: 9_999,
+                identity: (1, 99),
+            },
+        };
+        let tree = Tree(
+            [
+                (PathBuf::from("root"), root),
+                ("root/loop".into(), root),
+                ("root/loop/must-not-visit".into(), sentinel),
+                ("root/file".into(), file),
+                ("root/sub".into(), sub),
+                ("root/sub/nested".into(), nested),
+                ("root/sub/loop".into(), root),
+                ("root/sub/loop/must-not-visit".into(), sentinel),
+            ]
+            .into(),
+            false,
+        );
+
+        let usage = measure(&tree, Path::new("root")).unwrap();
+        assert_eq!(usage.bytes, 76);
+        assert_eq!(usage.modified, 250);
     }
 }

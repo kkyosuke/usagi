@@ -303,6 +303,10 @@ struct Held<R> {
     /// the registry lock. Resolution excludes the entry during this interval,
     /// so no new request can acquire it between the busy check and removal.
     retiring: bool,
+    /// Incremented whenever a caller resolves this tenant so an idle sweep that
+    /// ran `has_work` outside the lock cannot retire a workspace that received
+    /// new work during that unlocked window.
+    use_epoch: u64,
 }
 
 #[cfg(test)]
@@ -351,11 +355,24 @@ where
     /// [`AdoptError::Storage`] when the workspace's own state cannot be opened.
     pub fn adopt(&self, workspace_root: &Path) -> Result<Tenant<O::Runtime>, AdoptError> {
         let _adoption = self.adoption_permit(workspace_root);
-        if let Some(tenant) = self.tenant(workspace_root) {
-            return Ok(tenant);
+        {
+            let mut held = self.lock();
+            if let Some(entry) = held.get_mut(workspace_root) {
+                if entry.retiring {
+                    return Err(AdoptError::Storage(format!(
+                        "workspace {} is currently retiring; retry shortly",
+                        workspace_root.display()
+                    )));
+                }
+                entry.use_epoch = entry.use_epoch.wrapping_add(1);
+                return Ok(entry.tenant.clone());
+            }
+            if held.len() >= self.limit {
+                return Err(AdoptError::LimitReached { limit: self.limit });
+            }
         }
-        // The fence is taken before the limit is charged and before any state is
-        // written, so a refused workspace leaves this daemon exactly as it was.
+        // The fence is taken before any workspace state is opened or written,
+        // so a refused workspace leaves this daemon exactly as it was.
         let fence = self.fences.fence_for(workspace_root);
         match fence
             .acquire()
@@ -376,35 +393,38 @@ where
     /// resolves to its workspace rather than to an ancestor of it.
     #[must_use]
     pub fn owner_of(&self, path: &Path) -> Option<Tenant<O::Runtime>> {
-        self.with_held(|held| {
-            held.values()
-                .filter(|entry| !entry.retiring)
-                .filter(|entry| path.starts_with(entry.tenant.root()))
-                .max_by_key(|entry| entry.tenant.root().components().count())
-                .map(|entry| entry.tenant.clone())
-        })
+        let mut held = self.lock();
+        let entry = held
+            .values_mut()
+            .filter(|entry| !entry.retiring)
+            .filter(|entry| path.starts_with(entry.tenant.root()))
+            .max_by_key(|entry| entry.tenant.root().components().count())?;
+        entry.use_epoch = entry.use_epoch.wrapping_add(1);
+        Some(entry.tenant.clone())
     }
 
     /// The tenant holding `workspace_id`, which is how a fenced request names
     /// its workspace once a connection is established.
     #[must_use]
     pub fn by_workspace_id(&self, workspace_id: WorkspaceId) -> Option<Tenant<O::Runtime>> {
-        self.with_held(|held| {
-            held.values()
-                .filter(|entry| !entry.retiring)
-                .find(|entry| entry.tenant.workspace_id() == workspace_id)
-                .map(|entry| entry.tenant.clone())
-        })
+        let mut held = self.lock();
+        let entry = held
+            .values_mut()
+            .filter(|entry| !entry.retiring)
+            .find(|entry| entry.tenant.workspace_id() == workspace_id)?;
+        entry.use_epoch = entry.use_epoch.wrapping_add(1);
+        Some(entry.tenant.clone())
     }
 
     /// The tenant adopted for exactly `workspace_root`.
     #[must_use]
     pub fn tenant(&self, workspace_root: &Path) -> Option<Tenant<O::Runtime>> {
-        self.with_held(|held| {
-            held.get(workspace_root)
-                .filter(|entry| !entry.retiring)
-                .map(|entry| entry.tenant.clone())
-        })
+        let mut held = self.lock();
+        let entry = held
+            .get_mut(workspace_root)
+            .filter(|entry| !entry.retiring)?;
+        entry.use_epoch = entry.use_epoch.wrapping_add(1);
+        Some(entry.tenant.clone())
     }
 
     /// Every adopted workspace, ordered by root so an inventory is stable.
@@ -608,6 +628,7 @@ where
                         root.clone(),
                         entry.tenant.workspace_id(),
                         entry.tenant.runtime().clone(),
+                        entry.use_epoch,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -619,9 +640,9 @@ where
         // two threads would wait on each other for the life of the process.
         let idle = candidates
             .into_iter()
-            .filter(|(_, workspace, runtime)| !activity.has_work(*workspace, runtime))
-            .map(|(root, _, _)| root)
-            .collect::<std::collections::BTreeSet<_>>();
+            .filter(|(_, workspace, runtime, _)| !activity.has_work(*workspace, runtime))
+            .map(|(root, _, _, epoch)| (root, epoch))
+            .collect::<BTreeMap<_, _>>();
         // Committed under the lock, re-reading everything that could have
         // changed while it was released: a workspace adopted, referenced, or
         // given work again in that window must not be retired on a stale
@@ -629,7 +650,9 @@ where
         let mut held = self.lock();
         let mut retired = Vec::new();
         for (root, entry) in held.iter_mut() {
-            let still_idle = idle.contains(root)
+            let still_idle = idle
+                .get(root)
+                .is_some_and(|observed| *observed == entry.use_epoch)
                 && entry.fence.is_some()
                 && !entry.retiring
                 && !entry.tenant.referenced_elsewhere();
@@ -681,6 +704,7 @@ where
                 fence,
                 idle_since: None,
                 retiring: false,
+                use_epoch: 0,
             },
         );
         Ok(tenant)
@@ -811,6 +835,7 @@ mod tests {
     /// registry may assume about it.
     struct FakeOpener {
         fail: AtomicBool,
+        barrier: Option<std::sync::Arc<std::sync::Barrier>>,
     }
 
     impl TenantRuntimeOpener for FakeOpener {
@@ -821,6 +846,9 @@ mod tests {
             workspace_root: &Path,
             state_dir: &Path,
         ) -> io::Result<OpenedTenant<String>> {
+            if let Some(barrier) = &self.barrier {
+                barrier.wait();
+            }
             if self.fail.load(Ordering::SeqCst) {
                 return Err(io::Error::other("lifecycle document is unreadable"));
             }
@@ -850,6 +878,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             limit,
         );
@@ -952,6 +981,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         );
@@ -1002,6 +1032,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         );
@@ -1159,6 +1190,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         );
@@ -1242,6 +1274,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         );
@@ -1389,6 +1422,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         ));
@@ -1445,6 +1479,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         ));
@@ -1507,6 +1542,7 @@ mod tests {
             },
             FakeOpener {
                 fail: AtomicBool::new(false),
+                barrier: None,
             },
             8,
         ));
@@ -1543,5 +1579,99 @@ mod tests {
         // The fences are held by live objects either way, so refusing every
         // workspace for the rest of the process would lose more than it saves.
         assert_eq!(registry.adopted(), vec![tenant]);
+    }
+
+    #[test]
+    fn retire_idle_does_not_retire_a_workspace_resolved_during_unlocked_observation() {
+        struct ResolveDuringObservation {
+            registry:
+                std::cell::RefCell<Option<std::rc::Weak<TenantRegistry<FakeFences, FakeOpener>>>>,
+        }
+        impl WorkspaceActivity<String> for ResolveDuringObservation {
+            fn has_work(&self, _workspace: WorkspaceId, _runtime: &String) -> bool {
+                let registry = self
+                    .registry
+                    .borrow()
+                    .as_ref()
+                    .and_then(std::rc::Weak::upgrade)
+                    .expect("registry outlives observation");
+                // A request resolves and drops the tenant handle inside the
+                // unlocked `has_work` window (e.g., launching work after the
+                // idle check read `false`).
+                let resolved = registry.owner_of(Path::new("/workspace/one/sub")).unwrap();
+                drop(resolved);
+                false
+            }
+        }
+
+        let daemon = tempfile::tempdir_in("/tmp").unwrap();
+        let live = std::sync::Arc::new(AtomicUsize::new(0));
+        let registry = std::rc::Rc::new(TenantRegistry::new(
+            daemon.path().to_path_buf(),
+            FakeFences {
+                outcome: WorkspaceFenceOutcome::Acquired,
+                live: std::sync::Arc::clone(&live),
+                failure: None,
+            },
+            FakeOpener {
+                fail: AtomicBool::new(false),
+                barrier: None,
+            },
+            8,
+        ));
+        let observer = ResolveDuringObservation {
+            registry: std::cell::RefCell::new(Some(std::rc::Rc::downgrade(&registry))),
+        };
+        drop(registry.adopt(Path::new("/workspace/one")).unwrap());
+
+        let retired = registry.retire_idle(&observer, Utc::now(), chrono::Duration::zero());
+        assert_eq!(retired, [] as [PathBuf; 0]);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        assert!(registry.tenant(Path::new("/workspace/one")).is_some());
+    }
+
+    #[test]
+    fn adopt_refuses_a_retiring_workspace_and_enforces_limit_across_concurrent_opens() {
+        let daemon = tempfile::tempdir_in("/tmp").unwrap();
+        let (registry, live) = fixture(daemon.path(), WorkspaceFenceOutcome::Acquired, 8);
+        drop(registry.adopt(Path::new("/workspace/one")).unwrap());
+        let cleanup = registry.begin_retire(Path::new("/workspace/one")).unwrap();
+        let err = registry.adopt(Path::new("/workspace/one")).unwrap_err();
+        assert!(matches!(err, AdoptError::Storage(ref msg) if msg.contains("retiring")));
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        registry.cancel_retire(Path::new("/workspace/one"));
+        drop(cleanup);
+
+        // Two threads concurrently adopting two distinct workspaces when limit == 1:
+        // both pass `adopt`'s pre-check and race inside `register()`, where the
+        // second must observe `LimitReached`.
+        let race_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let race_registry = std::sync::Arc::new(TenantRegistry::new(
+            race_dir.path().to_path_buf(),
+            FakeFences {
+                outcome: WorkspaceFenceOutcome::Acquired,
+                live: std::sync::Arc::new(AtomicUsize::new(0)),
+                failure: None,
+            },
+            FakeOpener {
+                fail: AtomicBool::new(false),
+                barrier: Some(barrier),
+            },
+            1,
+        ));
+        let r1 = std::sync::Arc::clone(&race_registry);
+        let r2 = std::sync::Arc::clone(&race_registry);
+        let t1 = std::thread::spawn(move || r1.adopt(Path::new("/workspace/a")));
+        let t2 = std::thread::spawn(move || r2.adopt(Path::new("/workspace/b")));
+        let outcomes = [t1.join().unwrap(), t2.join().unwrap()];
+        assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|r| matches!(r, Err(AdoptError::LimitReached { limit: 1 })))
+                .count(),
+            1
+        );
     }
 }

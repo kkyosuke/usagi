@@ -273,6 +273,9 @@ pub struct GenericTerminalCoordinator {
     /// A close forgot its records in memory, but the save that removes them
     /// from the store failed.
     unsaved_forget: bool,
+    /// Exited terminals this owner registered in `retention`, so GC still
+    /// sweeps them even if their eviction marker aged out of the bounded window.
+    retention_finals: BTreeSet<TerminalRef>,
 }
 impl GenericTerminalCoordinator {
     #[must_use]
@@ -302,6 +305,7 @@ impl GenericTerminalCoordinator {
             idle_ms: BTreeMap::new(),
             unsaved_closes: BTreeSet::new(),
             unsaved_forget: false,
+            retention_finals: BTreeSet::new(),
         }
     }
     pub fn from_snapshot(
@@ -348,6 +352,7 @@ impl GenericTerminalCoordinator {
             .map(|record| (record.terminal.terminal_id.as_str(), record))
             .collect::<BTreeMap<_, _>>();
         let restored_at = retention.now();
+        let mut retention_finals = BTreeSet::new();
         for record in records.values() {
             if record.state == TerminalRuntimeState::Exited {
                 retention.import_existing(RetainedFinal::new(
@@ -356,6 +361,7 @@ impl GenericTerminalCoordinator {
                     RESTORED_FINAL_BYTES,
                     restored_at,
                 ));
+                retention_finals.insert(record.terminal.clone());
             }
         }
         Ok(Self {
@@ -367,6 +373,7 @@ impl GenericTerminalCoordinator {
             idle_ms: BTreeMap::new(),
             unsaved_closes: BTreeSet::new(),
             unsaved_forget: false,
+            retention_finals,
         })
     }
     pub fn launch(
@@ -388,8 +395,9 @@ impl GenericTerminalCoordinator {
         // Reserve the worst-case final this runtime will leave behind before
         // anything is spawned. An exhausted aggregate budget refuses the launch
         // here instead of dropping somebody else's protected final later.
-        self.retention
-            .reserve(&terminal)
+        let reserved_fresh = self
+            .retention
+            .reserve_fresh(&terminal)
             .map_err(GenericTerminalError::RetentionExhausted)?;
         // Applying the collection the reservation may have triggered keeps the
         // records, the journals, and the accounting converged.
@@ -403,7 +411,7 @@ impl GenericTerminalCoordinator {
             store,
             spawner,
         );
-        if outcome.is_err() {
+        if outcome.is_err() && reserved_fresh {
             // No final will ever be committed for a refused or failed launch.
             self.retention.release(&terminal);
         }
@@ -583,9 +591,7 @@ impl GenericTerminalCoordinator {
         if let Err(error) = self.terminals.register(terminal.clone(), geometry) {
             // No PTY effect occurred, so this reservation has a definite final
             // state rather than becoming an ambiguous live owner.
-            self.records.get_mut(&key).expect("reserved record").state =
-                TerminalRuntimeState::SpawnFailed;
-            self.persist(store)?;
+            self.persist_spawn_failed(&key, store)?;
             return Err(GenericTerminalError::Terminal(error));
         }
         match spawner.spawn(&resolved, &terminal, geometry) {
@@ -605,9 +611,8 @@ impl GenericTerminalCoordinator {
                 Ok(())
             }
             Err(SpawnFailure::Definite) => {
-                self.records.get_mut(&key).expect("reserved record").state =
-                    TerminalRuntimeState::SpawnFailed;
-                self.persist(store)?;
+                self.terminals.forget(&terminal);
+                self.persist_spawn_failed(&key, store)?;
                 Err(GenericTerminalError::SpawnFailed)
             }
             Err(SpawnFailure::Ambiguous) => {
@@ -619,6 +624,21 @@ impl GenericTerminalCoordinator {
                 ))
             }
         }
+    }
+
+    fn persist_spawn_failed(
+        &mut self,
+        key: &str,
+        store: &mut dyn TerminalStore,
+    ) -> Result<(), GenericTerminalError> {
+        self.records.get_mut(key).expect("reserved record").state =
+            TerminalRuntimeState::SpawnFailed;
+        if let Err(persist_err) = self.persist(store) {
+            self.records.get_mut(key).expect("reserved record").state =
+                TerminalRuntimeState::Reserved;
+            return Err(persist_err);
+        }
+        Ok(())
     }
     /// Detach only removes this connection's subscriptions; the PTY stays alive.
     pub fn disconnect(&mut self, connection: ConnectionId, writer: &mut dyn PtyWriter) {
@@ -832,6 +852,7 @@ impl GenericTerminalCoordinator {
         let bytes = self.terminals.retained_bytes(terminal);
         self.retention
             .commit_final(terminal, TerminalKind::Terminal, bytes);
+        self.retention_finals.insert(terminal.clone());
         self.retention
             .set_pinned(terminal, self.terminals.is_attached(terminal));
         self.collect_garbage(store);
@@ -842,26 +863,24 @@ impl GenericTerminalCoordinator {
     /// every exited record whose final the authority collected loses its
     /// durable record and its output journal, and the store is rewritten once.
     ///
-    /// Only a final the authority evicted with a typed marker is removed, so a
-    /// record the ledger never accounted for is never deleted by accident. The
-    /// work is bounded by the collection batch, and a failed store write leaves
-    /// the removal to converge on a later pass or the next startup import
-    /// rather than resurrecting the runtime.
+    /// A final is swept when the authority holds a typed eviction marker or
+    /// when it was registered by this owner and has already aged out of the
+    /// bounded marker window, so marker overflow never leaks exited records.
     pub fn collect_garbage(&mut self, store: &mut dyn TerminalStore) -> usize {
         let collected: Vec<TerminalRef> = self
             .records
             .values()
             .filter(|record| record.state == TerminalRuntimeState::Exited)
-            .filter(|record| {
-                matches!(
-                    self.retention.lookup(&record.terminal),
-                    FinalLookup::Evicted(_)
-                )
+            .filter(|record| match self.retention.lookup(&record.terminal) {
+                FinalLookup::Evicted(_) => true,
+                FinalLookup::Unknown => self.retention_finals.contains(&record.terminal),
+                FinalLookup::Retained(_) => false,
             })
             .map(|record| record.terminal.clone())
             .collect();
         for terminal in &collected {
             self.records.remove(&terminal.terminal_id.as_str());
+            self.retention_finals.remove(terminal);
             self.terminals.forget(terminal);
         }
         if !collected.is_empty() {
@@ -883,7 +902,11 @@ impl GenericTerminalCoordinator {
         store: &mut dyn TerminalStore,
     ) -> Result<(), GenericTerminalError> {
         let record = self.record_mut(terminal)?;
-        record.state = match observation {
+        if record.state == TerminalRuntimeState::Exited {
+            return Ok(());
+        }
+        let previous = record.state;
+        let next_state = match observation {
             ProcessObservation::Gone => TerminalRuntimeState::Reclaimed,
             ProcessObservation::VerifiedAlive(actual)
                 if record.process.as_ref() == Some(&actual) =>
@@ -892,7 +915,19 @@ impl GenericTerminalCoordinator {
             }
             _ => TerminalRuntimeState::ReconcileRequired(TerminalReconcileState::IdentityUnknown),
         };
-        self.persist(store)
+        record.state = next_state;
+        if let Err(error) = self.persist(store) {
+            self.record_mut(terminal)
+                .expect("validated terminal remains present")
+                .state = previous;
+            return Err(error);
+        }
+        if next_state == TerminalRuntimeState::Reclaimed {
+            self.terminals.forget(terminal);
+            self.retention.forget(terminal);
+            self.retention_finals.remove(terminal);
+        }
+        Ok(())
     }
     /// Borrow authoritative records for projections that do not need a durable snapshot.
     pub(crate) fn records(&self) -> impl Iterator<Item = &DurableTerminalRecord> {
@@ -942,7 +977,7 @@ impl GenericTerminalCoordinator {
         spawner: &mut dyn GenericPtySpawner,
     ) -> Result<usize, GenericTerminalError> {
         self.close_matching(
-            |record| record.terminal.workspace_id == workspace,
+            &|record| record.terminal.workspace_id == workspace,
             store,
             spawner,
         )
@@ -963,7 +998,7 @@ impl GenericTerminalCoordinator {
         spawner: &mut dyn GenericPtySpawner,
     ) -> Result<usize, GenericTerminalError> {
         self.close_matching(
-            |record| record.terminal.session_id == Some(session),
+            &|record| record.terminal.session_id == Some(session),
             store,
             spawner,
         )
@@ -971,7 +1006,7 @@ impl GenericTerminalCoordinator {
 
     fn close_matching(
         &mut self,
-        selected: impl Fn(&DurableTerminalRecord) -> bool,
+        selected: &dyn Fn(&DurableTerminalRecord) -> bool,
         store: &mut dyn TerminalStore,
         spawner: &mut dyn GenericPtySpawner,
     ) -> Result<usize, GenericTerminalError> {
@@ -1009,6 +1044,20 @@ impl GenericTerminalCoordinator {
                 TerminalReconcileState::OrphanRunning,
             ));
         }
+        // A `Reserved` record never spawned an OS child (or rolled back after a
+        // definite spawn failure whose persist failed), so teardown may safely
+        // release its global capacity claim as `Reclaimed`. `ReconcileRequired`
+        // records without observed exit must NOT be projected to `Reclaimed` so
+        // the durable shard fences them as `OwnershipUnknown` until OS proof.
+        for record in &targets {
+            let retained = self.record_mut(&record.terminal)?;
+            if retained.state == TerminalRuntimeState::Reserved {
+                retained.state = TerminalRuntimeState::Reclaimed;
+                retained.process = None;
+                self.unsaved_closes
+                    .insert(record.terminal.terminal_id.as_str());
+            }
+        }
         // Publish every reaped or exited target's terminal state before removing
         // it from the snapshot, exactly as the Agent close does. The sharded
         // store releases a capacity claim only against a record it is shown as
@@ -1029,6 +1078,7 @@ impl GenericTerminalCoordinator {
             // A generation that runs no cleanup pass would otherwise keep one
             // key per closed terminal.
             self.unsaved_closes.remove(&key);
+            self.retention_finals.remove(&record.terminal);
             self.terminals.forget(&record.terminal);
             self.retention.forget(&record.terminal);
         }
@@ -1116,7 +1166,7 @@ impl GenericTerminalCoordinator {
             // a terminal record, which the following passes save and forget,
             // or none: that shell is closed and must not be reported as a
             // terminal that is still running.
-            let _ = self.close_matching(|record| record.terminal == terminal, store, spawner);
+            let _ = self.close_matching(&|record| record.terminal == terminal, store, spawner);
             let state = self
                 .records
                 .get(&terminal.terminal_id.as_str())
@@ -1155,7 +1205,7 @@ impl GenericTerminalCoordinator {
                 continue;
             }
             let _ = self.close_matching(
-                |record| {
+                &|record| {
                     record.terminal.terminal_id.as_str() == key
                         && record.state == TerminalRuntimeState::Reclaimed
                 },
@@ -2950,6 +3000,185 @@ mod tests {
         assert_eq!(
             store.0.last().unwrap().records,
             [] as [crate::usecase::generic_terminal::DurableTerminalRecord; 0]
+        );
+    }
+
+    #[test]
+    fn marker_overflow_gc_reconcile_close_and_definite_spawn_keep_resources_bounded() {
+        struct FailSecondSave(usize);
+        impl TerminalStore for FailSecondSave {
+            fn save(&mut self, _: TerminalStoreSnapshot) -> Result<(), StoreError> {
+                self.0 += 1;
+                if self.0 == 2 {
+                    Err(StoreError::Unavailable)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let mut budget = crate::usecase::terminal_retention_ipc::tests::small_budget();
+        budget.max_eviction_markers = 1;
+        budget.max_gc_batch = 8;
+        let clock = std::sync::Arc::new(
+            crate::usecase::terminal_retention_ipc::tests::ManualClock::default(),
+        );
+        let retention = SharedTerminalRetention::with_budget_and_clock(budget, clock.clone());
+        let mut coordinator =
+            GenericTerminalCoordinator::with_retention(8, 64, 1, retention.clone());
+        let mut store = Store::default();
+
+        // 1. Marker-overflow GC still sweeps exited terminals whose markers aged out.
+        let t1 = run_terminal(&mut coordinator, &mut store, b"1");
+        clock.advance(1);
+        let t2 = run_terminal(&mut coordinator, &mut store, b"2");
+        clock.advance(1);
+        let t3 = run_terminal(&mut coordinator, &mut store, b"3");
+        clock.advance(1000);
+        retention.collect();
+        assert!(matches!(retention.lookup(&t1), FinalLookup::Unknown));
+        assert!(matches!(retention.lookup(&t2), FinalLookup::Unknown));
+        assert!(matches!(retention.lookup(&t3), FinalLookup::Evicted(_)));
+        assert_eq!(coordinator.collect_garbage(&mut store), 3);
+        assert_eq!(
+            coordinator.snapshot().records,
+            [] as [DurableTerminalRecord; 0]
+        );
+
+        // 2. reconcile on Exited is a no-op; reconcile with store error rolls back;
+        //    reconcile(Gone) transitions to Reclaimed and forgets screen + retention.
+        let exited = run_terminal(&mut coordinator, &mut store, b"done");
+        coordinator
+            .reconcile(&exited, ProcessObservation::Gone, &mut store)
+            .unwrap();
+        assert_eq!(
+            coordinator.snapshot().records[0].state,
+            TerminalRuntimeState::Exited
+        );
+        let req = request();
+        let (live, op) = refs(&req);
+        coordinator
+            .launch(
+                &req,
+                live.clone(),
+                op,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            )
+            .unwrap();
+        // A failed launch for a terminal that already holds a reservation in the
+        // shared retention ledger (`reserved_fresh == false`) must not release it.
+        let (pre_reserved, pre_op) = refs(&req);
+        retention.reserve(&pre_reserved).unwrap();
+        assert_eq!(retention.metrics().reserved_finals, 2);
+        assert_eq!(
+            coordinator.launch(
+                &req,
+                pre_reserved.clone(),
+                pre_op,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut FailingStore,
+                &mut Spawner(Ok(process())),
+            ),
+            Err(GenericTerminalError::Store)
+        );
+        assert_eq!(retention.metrics().reserved_finals, 2);
+        retention.release(&pre_reserved);
+        assert_eq!(retention.metrics().reserved_finals, 1);
+
+        assert_eq!(
+            coordinator.reconcile(&live, ProcessObservation::Gone, &mut FailingStore),
+            Err(GenericTerminalError::Store)
+        );
+        assert_eq!(
+            coordinator
+                .snapshot()
+                .records
+                .iter()
+                .find(|record| record.terminal == live)
+                .unwrap()
+                .state,
+            TerminalRuntimeState::Running
+        );
+        coordinator
+            .reconcile(&live, ProcessObservation::Gone, &mut store)
+            .unwrap();
+        assert_eq!(retention.metrics().reserved_finals, 0);
+        assert_eq!(
+            coordinator.terminal_snapshot(&live),
+            Err(GenericTerminalError::Terminal(RegistryError::StaleTarget))
+        );
+
+        // 3. Definite spawn failure forgets screen and rolls back state if persist fails.
+        let (fail_save_t, fail_save_op) = refs(&req);
+        assert_eq!(
+            coordinator.launch(
+                &req,
+                fail_save_t.clone(),
+                fail_save_op,
+                Geometry { cols: 80, rows: 24 },
+                &mut Resolver,
+                &mut FailSecondSave(0),
+                &mut Spawner(Err(SpawnFailure::Definite)),
+            ),
+            Err(GenericTerminalError::Store)
+        );
+        assert_eq!(
+            coordinator
+                .snapshot()
+                .records
+                .iter()
+                .find(|record| record.terminal == fail_save_t)
+                .unwrap()
+                .state,
+            TerminalRuntimeState::Reserved
+        );
+        assert_eq!(
+            coordinator.terminal_snapshot(&fail_save_t),
+            Err(GenericTerminalError::Terminal(RegistryError::StaleTarget))
+        );
+
+        // 4. close_workspace transitions non-live Reserved targets to Reclaimed
+        //    before the first crash-fence persist so global claims are released.
+        store.0.clear();
+        let closed = coordinator
+            .close_workspace(
+                req.scope.workspace_id,
+                &mut store,
+                &mut Spawner(Ok(process())),
+            )
+            .unwrap();
+        assert!(closed >= 1);
+        assert_eq!(
+            store.0[0]
+                .records
+                .iter()
+                .find(|record| record.terminal == fail_save_t)
+                .unwrap()
+                .state,
+            TerminalRuntimeState::Reclaimed
+        );
+        assert!(
+            store.0[0]
+                .records
+                .iter()
+                .filter(|record| record.terminal.workspace_id == req.scope.workspace_id)
+                .all(|record| matches!(
+                    record.state,
+                    TerminalRuntimeState::Exited | TerminalRuntimeState::Reclaimed
+                ))
+        );
+        assert!(
+            store
+                .0
+                .last()
+                .unwrap()
+                .records
+                .iter()
+                .all(|record| record.terminal.workspace_id != req.scope.workspace_id)
         );
     }
 

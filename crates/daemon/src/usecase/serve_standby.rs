@@ -74,6 +74,27 @@ pub trait StandbyEndpoint {
     ///
     /// Returns the join or unlink failure.
     fn retire(&self) -> io::Result<()>;
+
+    /// Stop accepting promotion and join background supervision before shutdown
+    /// inspects [`is_promoted`](Self::is_promoted). Idempotent.
+    fn prepare_shutdown(&self) {}
+
+    /// Whether this standby generation was promoted to active authority during
+    /// its lifetime. A promoted generation owns `current.json` and `daemon.json`,
+    /// so its shutdown retires the endpoint before releasing registry authority.
+    fn is_promoted(&self) -> bool {
+        false
+    }
+
+    /// Complete active-owner cleanup (such as conditionally clearing `daemon.json`)
+    /// after a promoted generation has retired its endpoint and registry entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns any cleanup failure.
+    fn finish_promoted(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// This process's participation in the durable registry as a standby.
@@ -156,31 +177,35 @@ pub fn serve_standby(
         return Err(error);
     }
 
-    // The entry goes first, then the endpoint. Both are attempted even when the
-    // first fails, and the first failure is the one reported.
-    //
-    // Retiring after a failed release is not a violation of the ordering: what
-    // the order protects is the window *while this process still runs*, where an
-    // entry naming a live socket is a state a rollover may act on and a retained
-    // entry naming a dead one is not. Once this returns the process exits, so
-    // the socket stops answering whether or not its file survives — keeping the
-    // file would leave residue for the next sweep to reclaim without making the
-    // retained entry any more reachable. A standby whose process is gone is
-    // refused as a successor by the liveness check every handoff performs.
-    let released = authority.release();
-    let retired = endpoint.retire();
-    released.and(retired)?;
+    // Freeze promotion before checking whether this process was promoted.
+    // An unpromoted standby releases its registry entry before retiring its
+    // private socket. Once promoted to active authority, it owns `current.json`
+    // and `daemon.json`, so it retires the endpoint first, and only on success
+    // releases its registry entry and clears its active lifecycle record.
+    endpoint.prepare_shutdown();
+    if endpoint.is_promoted() {
+        endpoint.retire()?;
+        authority.release()?;
+        endpoint.finish_promoted()?;
+    } else {
+        let released = authority.release();
+        let retired = endpoint.retire();
+        released.and(retired)?;
+    }
     writeln!(out, "{describe}: daemon standby stopped (pid {pid})")
 }
 
 /// Best-effort stand-down that preserves a primary error.
-///
-/// The order is the successful path's order: the entry that names the endpoint
-/// is released before the endpoint is unlinked, so no observer sees a retained
-/// standby whose socket is already gone while this process is still running.
 fn stand_down(endpoint: &dyn StandbyEndpoint, authority: &dyn StandbyAuthority) {
-    let _ = authority.release();
-    let _ = endpoint.retire();
+    endpoint.prepare_shutdown();
+    if endpoint.is_promoted() {
+        if endpoint.retire().is_ok() && authority.release().is_ok() {
+            let _ = endpoint.finish_promoted();
+        }
+    } else {
+        let _ = authority.release();
+        let _ = endpoint.retire();
+    }
 }
 
 #[cfg(test)]

@@ -470,6 +470,34 @@ mod tests {
 
         fs::set_permissions(&dir, original).unwrap();
         assert!(err.to_string().contains("failed to open"));
+        assert!(!err.to_string().contains("read-only"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_rejects_symlink_lock_files_and_sets_cloexec() {
+        use std::os::fd::AsRawFd;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("store");
+        fs::create_dir_all(&dir).unwrap();
+        let target = tmp.path().join("outside");
+        fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, StoreLock::path(&dir)).unwrap();
+        assert!(StoreLock::acquire(&dir).is_err());
+
+        fs::remove_file(StoreLock::path(&dir)).unwrap();
+        let guard = StoreLock::acquire(&dir).unwrap();
+        let flags = unsafe { libc::fcntl(guard.file.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        // Dropping `StoreLock` explicitly calls `unlock` so even a duplicated
+        // descriptor does not keep the advisory lock held.
+        let dup = guard.file.try_clone().unwrap();
+        drop(guard);
+        let reacquired = StoreLock::acquire_with_timeout(&dir, Duration::from_millis(50)).unwrap();
+        drop(reacquired);
+        drop(dup);
     }
 
     #[cfg(unix)]

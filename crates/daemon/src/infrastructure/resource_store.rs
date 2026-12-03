@@ -4,7 +4,7 @@
 //! <data-dir>/daemon/allocations.json          the global allocator document
 //! <data-dir>/daemon/allocations.lock          serializes its read-modify-write
 //! <data-dir>/daemon/shards/<generation>.json  one owner generation's shard
-//! <data-dir>/daemon/shards/<generation>.lock  serializes that shard's swap
+//! <data-dir>/daemon/shards/shards.lock        serializes shard swap and collection
 //! ```
 //!
 //! Every compare-and-swap is byte exact and holds one cross-process lock across
@@ -24,7 +24,9 @@
 //! A legacy store is renamed rather than deleted, so the bytes stay inspectable
 //! while no build reads them again.
 
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use usagi_core::domain::id::DaemonGeneration;
@@ -42,6 +44,7 @@ const ALLOCATOR_FILE: &str = "allocations.json";
 const ALLOCATOR_LOCK: &str = "allocations.lock";
 const ALLOCATOR_TEMP_PREFIX: &str = ".allocations.json.tmp.";
 const SHARD_DIR: &str = "shards";
+const SHARDS_LOCK: &str = "shards.lock";
 const MIGRATION_FILE: &str = "runtime-migration.json";
 const MIGRATION_TEMP_PREFIX: &str = ".runtime-migration.json.tmp.";
 const MIGRATION_LOCK: &str = "runtime-migration.lock";
@@ -94,7 +97,6 @@ impl CasFile for AllocatorFile {
 pub struct OwnerShardFile {
     shards: PathBuf,
     file: String,
-    lock: String,
     temp_prefix: String,
 }
 
@@ -114,7 +116,6 @@ impl OwnerShardFile {
         Ok(Self {
             shards,
             file: format!("{name}.json"),
-            lock: format!("{name}.lock"),
             temp_prefix: format!(".{name}.json.tmp."),
         })
     }
@@ -123,13 +124,13 @@ impl OwnerShardFile {
 impl CasFile for OwnerShardFile {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_resources
     fn read(&self) -> io::Result<Option<String>> {
-        let _lock = lock_private_node(&self.shards, &self.lock)?;
+        let _lock = lock_private_node(&self.shards, SHARDS_LOCK)?;
         read_document(&self.shards.join(&self.file))
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_resources
     fn compare_and_write(&self, expected: Option<&str>, contents: &str) -> io::Result<bool> {
-        let _lock = lock_private_node(&self.shards, &self.lock)?;
+        let _lock = lock_private_node(&self.shards, SHARDS_LOCK)?;
         if read_document(&self.shards.join(&self.file))?.as_deref() != expected {
             return Ok(false);
         }
@@ -176,14 +177,16 @@ impl ShardArchiveFiles {
 impl ShardArchive for ShardArchiveFiles {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
     fn documents(&self) -> io::Result<Vec<String>> {
-        let mut names: Vec<PathBuf> = std::fs::read_dir(&self.shards)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .collect();
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&self.shards)? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                names.push(path);
+            }
+        }
         names.sort();
         let mut documents = Vec::new();
         for path in names {
@@ -204,7 +207,7 @@ impl ShardArchive for ShardArchiveFiles {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
     fn collect(&self, owner: DaemonGeneration) -> io::Result<()> {
         let name = owner.as_str();
-        let _lock = lock_private_node(&self.shards, &format!("{name}.lock"))?;
+        let _lock = lock_private_node(&self.shards, SHARDS_LOCK)?;
         remove_if_present(&self.shards.join(format!("{name}.json")))
     }
 
@@ -220,6 +223,33 @@ impl ShardArchive for ShardArchiveFiles {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
     fn seal_legacy(&self, marker: &str) -> io::Result<()> {
         let _lock = lock_private_node(&self.daemon, MIGRATION_LOCK)?;
+        // Validate every legacy store entry before writing the migration marker
+        // or renaming any file so a symlink or non-regular entry never leaves
+        // partial migration state.
+        let mut present = Vec::new();
+        for name in LEGACY_STORES {
+            let legacy = self.daemon.join(name);
+            match std::fs::symlink_metadata(&legacy) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to migrate symlink {}", legacy.display()),
+                    ));
+                }
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to migrate non-regular legacy store {}",
+                            legacy.display()
+                        ),
+                    ));
+                }
+                Ok(_) => present.push((name, legacy)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         // The marker is durable before the stores are retired: a crash between
         // the two leaves a marker plus readable legacy bytes, which the next pass
         // adopts again idempotently.
@@ -229,14 +259,14 @@ impl ShardArchive for ShardArchiveFiles {
             MIGRATION_TEMP_PREFIX,
             marker.as_bytes(),
         )?;
-        for name in LEGACY_STORES {
-            let legacy = self.daemon.join(name);
-            if legacy.exists() {
-                std::fs::rename(
-                    &legacy,
-                    self.daemon.join(format!("{name}{MIGRATED_SUFFIX}")),
-                )?;
-            }
+        for (name, legacy) in present {
+            std::fs::rename(
+                &legacy,
+                self.daemon.join(format!("{name}{MIGRATED_SUFFIX}")),
+            )?;
+        }
+        if let Ok(dir) = std::fs::File::open(&self.daemon) {
+            let _ = dir.sync_all();
         }
         Ok(())
     }
@@ -258,11 +288,33 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 /// start, so migration reads the bytes plainly and hardens what it writes instead.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
 fn read_legacy(path: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to read symlink {}", path.display()),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to read non-regular legacy store {}",
+                path.display()
+            ),
+        ));
     }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(Some(contents))
 }
 
 /// Largest runtime document this lock-free reader will accept.
@@ -291,6 +343,8 @@ const READER_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Returns an error only when the shard directory itself cannot be listed.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_shard_state
 pub fn read_shard_documents(data_dir: &Path) -> io::Result<Vec<ShardDocument>> {
+    use crate::usecase::resources::CasDocument as _;
+
     let shards = data_dir.join("daemon").join(SHARD_DIR);
     let entries = match std::fs::read_dir(&shards) {
         Ok(entries) => entries,
@@ -306,6 +360,7 @@ pub fn read_shard_documents(data_dir: &Path) -> io::Result<Vec<ShardDocument>> {
         }
         if let Ok(Some(document)) =
             json_file::read_bounded::<ShardDocument>(&path, READER_MAX_BYTES)
+            && document.validate().is_ok()
         {
             documents.push(document);
         }
@@ -325,9 +380,24 @@ pub fn read_shard_documents(data_dir: &Path) -> io::Result<Vec<ShardDocument>> {
 /// Returns an error when the bytes cannot be read or do not parse.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_resources
 pub fn read_allocator_document(data_dir: &Path) -> io::Result<Option<AllocatorDocument>> {
+    use crate::usecase::resources::CasDocument as _;
+
     let path = data_dir.join("daemon").join(ALLOCATOR_FILE);
-    json_file::read_bounded::<AllocatorDocument>(&path, READER_MAX_BYTES)
-        .map_err(|error| io::Error::other(format!("{error:#}")))
+    let Some(document) =
+        (match json_file::read_bounded::<AllocatorDocument>(&path, READER_MAX_BYTES) {
+            Ok(document) => document,
+            Err(error) => return Err(io::Error::other(format!("{error:#}"))),
+        })
+    else {
+        return Ok(None);
+    };
+    if let Err(error) = document.validate() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            error.to_string(),
+        ));
+    }
+    Ok(Some(document))
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=runtime_resources

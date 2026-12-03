@@ -493,7 +493,12 @@ impl RetentionLedger {
         }
         let workspace = terminal.workspace_id;
         if self.headroom(workspace).is_err() || self.under_soft_pressure() {
-            let _ = self.collect(now);
+            let report = self.collect(now);
+            let remaining = self
+                .budget
+                .max_gc_batch
+                .saturating_sub(report.evicted.len());
+            self.relieve_headroom(now, workspace, remaining);
         }
         if let Err(rejection) = self.headroom(workspace) {
             self.counters.admission_rejections =
@@ -587,6 +592,7 @@ impl RetentionLedger {
     /// unbounded records use this; the import is admitted even when it puts the
     /// ledger over a cap, and the next collection brings it back inside.
     pub fn import_existing(&mut self, record: RetainedFinal) {
+        let _ = self.release(&record.terminal);
         let _ = self.take_final(&record.terminal);
         self.markers.remove(&record.terminal);
         self.marker_order.retain(|key| key != &record.terminal);
@@ -725,29 +731,72 @@ impl RetentionLedger {
         self.next_victim(now, pass).is_some()
     }
 
+    /// Evicts past-TTL unpinned finals from the rejected scope when a tight
+    /// soft reserve left a byte dead-zone between `soft_reserve_bytes` and
+    /// `max_bytes - worst_case_final_bytes`.
+    fn relieve_headroom(&mut self, now: DateTime<Utc>, workspace: WorkspaceId, remaining: usize) {
+        let mut evicted = 0;
+        while evicted < remaining {
+            let Err(rejection) = self.headroom(workspace) else {
+                return;
+            };
+            let scope = match rejection.scope {
+                RetentionScope::Daemon => Scopes {
+                    daemon: true,
+                    workspaces: BTreeSet::new(),
+                },
+                RetentionScope::Workspace => Scopes {
+                    daemon: false,
+                    workspaces: [workspace].into_iter().collect(),
+                },
+            };
+            let Some(terminal) = self.next_pressure_victim(now, &scope) else {
+                return;
+            };
+            self.evict(&terminal, EvictionReason::Pressure, now);
+            evicted += 1;
+        }
+    }
+
     /// The next final this pass must take, or `None` when the pass is done.
     /// Ordering is total, so a pass is deterministic for a given ledger.
     fn next_victim(&self, now: DateTime<Utc>, pass: Pass) -> Option<TerminalRef> {
-        let pressured = (pass == Pass::Pressure).then(|| self.pressured_scopes());
-        let over_hard = (pass == Pass::Emergency).then(|| self.over_hard_scopes());
+        match pass {
+            Pass::Pressure => self.next_pressure_victim(now, &self.pressured_scopes()),
+            Pass::Aged => self
+                .finals
+                .values()
+                .filter(|record| {
+                    !record.pinned && record.age_secs(now) >= self.budget.max_final_age_secs
+                })
+                .min_by(|left, right| {
+                    pass_order(Pass::Aged, left).cmp(&pass_order(Pass::Aged, right))
+                })
+                .map(|record| record.terminal.clone()),
+            Pass::Emergency => {
+                let over_hard = self.over_hard_scopes();
+                self.finals
+                    .values()
+                    .filter(|record| over_hard.covers(record))
+                    .min_by(|left, right| {
+                        pass_order(Pass::Emergency, left).cmp(&pass_order(Pass::Emergency, right))
+                    })
+                    .map(|record| record.terminal.clone())
+            }
+        }
+    }
+
+    fn next_pressure_victim(&self, now: DateTime<Utc>, scopes: &Scopes) -> Option<TerminalRef> {
         self.finals
             .values()
-            .filter(|record| match pass {
-                Pass::Aged => {
-                    !record.pinned && record.age_secs(now) >= self.budget.max_final_age_secs
-                }
-                Pass::Pressure => {
-                    !record.pinned
-                        && record.age_secs(now) >= self.budget.min_visibility_ttl_secs
-                        && pressured
-                            .as_ref()
-                            .is_some_and(|scopes| scopes.covers(record))
-                }
-                Pass::Emergency => over_hard
-                    .as_ref()
-                    .is_some_and(|scopes| scopes.covers(record)),
+            .filter(|record| {
+                !record.pinned
+                    && record.age_secs(now) >= self.budget.min_visibility_ttl_secs
+                    && scopes.covers(record)
             })
-            .min_by(|left, right| pass_order(pass, left).cmp(&pass_order(pass, right)))
+            .min_by(|left, right| {
+                pass_order(Pass::Pressure, left).cmp(&pass_order(Pass::Pressure, right))
+            })
             .map(|record| record.terminal.clone())
     }
 
@@ -784,8 +833,9 @@ impl RetentionLedger {
     }
 
     fn daemon_soft_pressure(&self) -> bool {
-        self.daemon.count() >= self.budget.soft_reserve_finals
-            || self.daemon.total_bytes() >= self.budget.soft_reserve_bytes
+        !self.daemon.is_idle()
+            && (self.daemon.count() >= self.budget.soft_reserve_finals
+                || self.daemon.total_bytes() >= self.budget.soft_reserve_bytes)
     }
 
     fn workspace_pressure(&self, workspace: WorkspaceId) -> bool {
@@ -1756,5 +1806,146 @@ mod tests {
             format!("{:?}", GcReport::default()),
             format!("{:?}", GcReport::default())
         );
+    }
+
+    #[test]
+    fn import_existing_consumes_any_lingering_reservation_for_the_same_terminal() {
+        let mut ledger = RetentionLedger::new(small_budget());
+        let space = workspace();
+        let term = terminal_in(space);
+        ledger.reserve(at(0), &term).unwrap();
+        assert_eq!(ledger.metrics(at(0)).reserved_finals, 1);
+
+        ledger.import_existing(RetainedFinal::new(
+            term.clone(),
+            TerminalKind::Agent,
+            512,
+            at(1),
+        ));
+        let metrics = ledger.metrics(at(1));
+        assert_eq!(metrics.reserved_finals, 0);
+        assert_eq!(metrics.reserved_bytes, 0);
+        assert_eq!(metrics.retained_finals, 1);
+        assert_eq!(metrics.retained_bytes, 512);
+        assert!(!ledger.is_reserved(&term));
+    }
+
+    #[test]
+    fn reserve_relieves_byte_dead_zone_for_daemon_and_workspace_scopes() {
+        // Daemon byte dead-zone: soft_reserve_bytes == max_bytes leaves
+        // total_bytes < soft_reserve_bytes while total_bytes + worst_case > max_bytes.
+        let mut budget = small_budget();
+        budget.max_bytes = 1500;
+        budget.soft_reserve_bytes = 1500;
+        budget.max_bytes_per_workspace = 1500;
+        budget.soft_reserve_bytes_per_workspace = 1500;
+        budget.worst_case_final_bytes = 1024;
+        budget.max_gc_batch = 1;
+        let mut ledger = RetentionLedger::new(budget);
+        let ws_a = workspace();
+        let ws_b = workspace();
+        let old = admit_and_exit(&mut ledger, ws_a, TerminalKind::Terminal, at(0), 600);
+
+        // Past visibility TTL: daemon-scope relief evicts `old` and admits ws_b.
+        let next = terminal_in(ws_b);
+        ledger.reserve(at(20), &next).unwrap();
+        assert!(matches!(ledger.lookup(&old), FinalLookup::Evicted(_)));
+
+        // Workspace byte dead-zone: daemon cap has plenty of room, workspace cap
+        // is in the dead-zone; only the rejected workspace's final is evicted.
+        let mut ws_budget = small_budget();
+        ws_budget.max_bytes = 8192;
+        ws_budget.soft_reserve_bytes = 8192;
+        ws_budget.max_bytes_per_workspace = 1500;
+        ws_budget.soft_reserve_bytes_per_workspace = 1500;
+        ws_budget.worst_case_final_bytes = 1024;
+        ws_budget.max_gc_batch = 1;
+        let mut ws_ledger = RetentionLedger::new(ws_budget);
+        let ws_1 = workspace();
+        let ws_2 = workspace();
+        let keep = admit_and_exit(&mut ws_ledger, ws_2, TerminalKind::Terminal, at(0), 600);
+        let drop_me = admit_and_exit(&mut ws_ledger, ws_1, TerminalKind::Terminal, at(1), 600);
+        ws_ledger.reserve(at(20), &terminal_in(ws_1)).unwrap();
+        assert!(ws_ledger.lookup(&keep).retained().is_some());
+        assert!(matches!(
+            ws_ledger.lookup(&drop_me),
+            FinalLookup::Evicted(_)
+        ));
+
+        // When max_gc_batch caps relief before enough bytes are freed, reserve
+        // fails closed rather than exceeding max_gc_batch.
+        let mut batch_budget = ws_budget;
+        batch_budget.max_finals = 10;
+        batch_budget.soft_reserve_finals = 10;
+        batch_budget.max_finals_per_workspace = 10;
+        batch_budget.soft_reserve_finals_per_workspace = 10;
+        batch_budget.max_bytes_per_workspace = 1500;
+        batch_budget.soft_reserve_bytes_per_workspace = 1500;
+        batch_budget.max_gc_batch = 1;
+        let mut batch_ledger = RetentionLedger::new(batch_budget);
+        let ws_3 = workspace();
+        for secs in [0, 1, 2] {
+            batch_ledger.import_existing(RetainedFinal::new(
+                terminal_in(ws_3),
+                TerminalKind::Terminal,
+                300,
+                at(secs),
+            ));
+        }
+        assert_eq!(
+            batch_ledger.reserve(at(20), &terminal_in(ws_3)),
+            Err(AdmissionRejection {
+                scope: RetentionScope::Workspace,
+                dimension: RetentionDimension::Bytes,
+            })
+        );
+
+        // When `collect(now)` itself spends the entire `max_gc_batch` budget
+        // on an aged final in another workspace, `relieve_headroom` receives
+        // zero remaining budget and must not evict a TTL-eligible final.
+        let mut shared_budget = batch_budget;
+        shared_budget.max_final_age_secs = 15;
+        shared_budget.max_gc_batch = 1;
+        let mut shared_ledger = RetentionLedger::new(shared_budget);
+        let ws_other = workspace();
+        let ws_target = workspace();
+        let aged = terminal_in(ws_other);
+        shared_ledger.import_existing(RetainedFinal::new(
+            aged.clone(),
+            TerminalKind::Terminal,
+            100,
+            at(0),
+        ));
+        let target_final = terminal_in(ws_target);
+        shared_ledger.import_existing(RetainedFinal::new(
+            target_final.clone(),
+            TerminalKind::Terminal,
+            600,
+            at(8),
+        ));
+        assert_eq!(
+            shared_ledger.reserve(at(20), &terminal_in(ws_target)),
+            Err(AdmissionRejection {
+                scope: RetentionScope::Workspace,
+                dimension: RetentionDimension::Bytes,
+            })
+        );
+        assert!(matches!(
+            shared_ledger.lookup(&aged),
+            FinalLookup::Evicted(_)
+        ));
+        assert!(shared_ledger.lookup(&target_final).retained().is_some());
+    }
+
+    #[test]
+    fn empty_ledger_is_never_under_soft_pressure_even_with_zero_soft_reserves() {
+        let mut budget = small_budget();
+        budget.soft_reserve_finals = 0;
+        budget.soft_reserve_bytes = 0;
+        let mut ledger = RetentionLedger::new(budget);
+        assert!(!ledger.under_soft_pressure());
+        let term = terminal_in(workspace());
+        ledger.reserve(at(0), &term).unwrap();
+        assert!(ledger.under_soft_pressure());
     }
 }

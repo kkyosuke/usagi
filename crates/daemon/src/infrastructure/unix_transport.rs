@@ -909,6 +909,9 @@ pub fn retire_stale_current_preserving(
     // `current.lock` excludes every cooperative publish/retire writer. Keep an
     // exact comparison anyway so this function remains fail-closed if its
     // locking contract is accidentally weakened later.
+    if preserve(&locator.generation.0) {
+        return Ok(());
+    }
     remove_locator_if_unchanged(&daemon, &locator)
 }
 
@@ -4538,6 +4541,31 @@ mod tests {
         retire_stale_current(temp.path()).unwrap();
         assert!(!live_socket.exists());
         drop(dead);
+        drop(live);
+    }
+
+    #[test]
+    fn stale_recovery_preserves_current_locator_for_a_live_generation() {
+        let temp = TempDir::new_in("/tmp").unwrap();
+        let live = SecureUnixListener::bind(temp.path(), generation()).unwrap();
+        let live_socket = live.cleanup.socket_path();
+        let live_generation = live.cleanup.locator.generation.0.clone();
+        let current = temp.path().join("daemon").join("current.json");
+
+        retire_stale_current_preserving(temp.path(), &|generation| generation == live_generation)
+            .unwrap();
+
+        assert!(
+            live_socket.exists(),
+            "a live active generation lost its endpoint"
+        );
+        assert!(
+            current.exists(),
+            "a live active generation lost current.json"
+        );
+        let locator: EndpointLocator =
+            serde_json::from_str(&fs::read_to_string(&current).unwrap()).unwrap();
+        assert_eq!(locator.generation.0, live_generation);
         drop(live);
     }
 

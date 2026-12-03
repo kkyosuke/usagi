@@ -678,7 +678,15 @@ impl OrphanCleanupPass for AutomaticOrphanCleanup {
         {
             ErrorLog::record(&line);
         }
-        for tenant in self.workspaces.all() {
+        let tenants = self.workspaces.all();
+        let active_workspaces = tenants
+            .iter()
+            .map(usagi_daemon::usecase::tenant::Tenant::workspace_id)
+            .collect::<BTreeSet<_>>();
+        if let Err(error) = self.cache_jobs.retain_workspaces(&active_workspaces) {
+            ErrorLog::record(error);
+        }
+        for tenant in tenants {
             let Some(_lease) = active_cleanup_lease(&self.gate) else {
                 break;
             };
@@ -976,19 +984,27 @@ pub(super) fn start_retention_gc_worker(
     spawn_retention_gc_worker(
         move || {
             // The in-memory budgets first: what the owners stop retaining is what
-            // the durable pass is then allowed to collect.
+            // the durable pass is then allowed to collect. Never prune visibility
+            // or durable state from a partial census if either lock is poisoned.
             let mut retained = BTreeSet::new();
+            let mut complete = true;
             if let Ok(mut terminal) = terminal.lock() {
                 terminal.collect_retention_garbage();
                 retained.extend(terminal.retained_resources());
+            } else {
+                complete = false;
             }
             if let Ok(mut agent) = agent.lock() {
                 agent.collect_retention_garbage();
                 retained.extend(agent.retained_resources());
+            } else {
+                complete = false;
             }
-            visibility.retain_terminal_ids(&retained);
-            if let Err(error) = durable.collect(&retained, &limits) {
-                ErrorLog::record(&format!("durable runtime collection deferred: {error}"));
+            if complete {
+                visibility.retain_terminal_ids(&retained);
+                if let Err(error) = durable.collect(&retained, &limits) {
+                    ErrorLog::record(&format!("durable runtime collection deferred: {error}"));
+                }
             }
             let _ = checkpoints.gc_from_owners(&agent, &terminal, &gate, &registry);
         },

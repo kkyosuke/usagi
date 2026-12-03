@@ -83,7 +83,7 @@ pub(crate) trait MarkdownEntry: Sync {
     fn write_extra_derived(dir: &Path, summaries: &[Self::Summary]) -> Result<()>;
 }
 
-struct MarkdownIndex<E: MarkdownEntry> {
+pub(crate) struct MarkdownIndex<E: MarkdownEntry> {
     version: u32,
     source_fingerprint: String,
     summaries: Vec<E::Summary>,
@@ -115,6 +115,7 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     }
 
     pub(crate) fn lock(&self) -> Result<StoreLock> {
+        ensure_not_symlink(&self.dir)?;
         StoreLock::acquire_cancellable(self.dir(), || {
             self.lock_cancellation
                 .as_ref()
@@ -131,7 +132,8 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     }
 
     /// Read parseable entries with their exact source filenames, logging and
-    /// skipping corrupt siblings so healthy entries remain available.
+    /// skipping unreadable or corrupt siblings so healthy entries remain
+    /// available on unlocked read paths.
     pub(crate) fn scan_sources_lenient(&self) -> Result<Vec<MarkdownSource<E::Entry>>> {
         use rayon::prelude::*;
 
@@ -227,16 +229,62 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
                 hasher.update(&buffer[..read]);
             }
         }
-        let digest =
-            hasher
-                .finalize()
-                .iter()
-                .fold(String::with_capacity(64), |mut output, byte| {
-                    use std::fmt::Write as _;
-                    let _ = write!(output, "{byte:02x}");
-                    output
-                });
-        Ok(format!("{FINGERPRINT_ALGORITHM}:{digest}"))
+        Ok(finalize_fingerprint(hasher))
+    }
+
+    /// Scan every markdown entry once, computing parsed entries and the
+    /// fingerprint from the exact same bytes so `index.json` can never stamp a
+    /// newer file's digest over older parsed metadata.
+    fn scan_sources_with_fingerprint(&self) -> Result<(Vec<MarkdownSource<E::Entry>>, String)> {
+        use rayon::prelude::*;
+
+        struct ScannedEntry<T> {
+            file: String,
+            bytes: Vec<u8>,
+            parsed: Result<T>,
+        }
+
+        let mut files = self.entry_files()?;
+        files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+        let scanned: Vec<Result<ScannedEntry<E::Entry>>> = files
+            .into_par_iter()
+            .map(|path| {
+                ensure_not_symlink(&path)?;
+                let file = source_file_name(&path)?;
+                let bytes =
+                    fs::read(&path).context(format!("failed to read {}", path.display()))?;
+                let parsed = std::str::from_utf8(&bytes)
+                    .map_err(anyhow::Error::new)
+                    .and_then(|text| E::Entry::from_markdown(text).map_err(anyhow::Error::new))
+                    .with_context(|| format!("failed to parse {}", path.display()));
+                Ok(ScannedEntry {
+                    file,
+                    bytes,
+                    parsed,
+                })
+            })
+            .collect();
+
+        let mut hasher = Sha256::new();
+        let mut sources = Vec::with_capacity(scanned.len());
+        for item in scanned {
+            let ScannedEntry {
+                file,
+                bytes,
+                parsed,
+            } = item?;
+            hash_entry_bytes(&mut hasher, &file, &bytes);
+            match parsed {
+                Ok(entry) => sources.push(MarkdownSource { entry, file }),
+                Err(error) => ErrorLog::record(&format!(
+                    "skipping unparseable {} file {}: {error:#}",
+                    E::NAME,
+                    self.dir.join(&file).display()
+                )),
+            }
+        }
+        E::sort_sources(&mut sources);
+        Ok((sources, finalize_fingerprint(hasher)))
     }
 
     // Takes `&self` for call-site consistency with the store's other methods
@@ -328,10 +376,27 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     /// Metadata summaries for every entry. The index is used only when it is
     /// parseable and fresh relative to the markdown files.
     pub(crate) fn summaries(&self) -> Result<Vec<E::Summary>> {
-        match self.load_fresh_index()? {
-            Some(index) => Ok(index.summaries),
-            None => self.rebuild_derived(),
+        self.summaries_with_lock_hook(None)
+    }
+
+    pub(crate) fn summaries_with_lock_hook(
+        &self,
+        before_lock: Option<&mut dyn FnMut()>,
+    ) -> Result<Vec<E::Summary>> {
+        if let Some(index) = self.load_fresh_index()? {
+            return Ok(index.summaries);
         }
+        if !self.dir.exists() {
+            return self.source_summaries();
+        }
+        if let Some(hook) = before_lock {
+            hook();
+        }
+        let _lock = self.lock()?;
+        if let Some(index) = self.load_fresh_index()? {
+            return Ok(index.summaries);
+        }
+        self.rebuild_derived()
     }
 
     /// Build summaries directly from source without publishing derived files.
@@ -343,39 +408,46 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
             .collect())
     }
 
-    /// Write `index.json` and any store-specific derived artifact.
-    pub(crate) fn write_derived(&self, summaries: &[E::Summary]) -> Result<()> {
-        self.write_index(summaries)?;
-        E::write_extra_derived(&self.dir, summaries)
-    }
-
-    /// Write the sorted summaries to `index.json` as a rebuildable cache.
-    pub(crate) fn write_index(&self, summaries: &[E::Summary]) -> Result<()> {
+    /// Write the sorted summaries to `index.json` with a precomputed source
+    /// fingerprint.
+    fn write_index_with_fingerprint(
+        &self,
+        summaries: &[E::Summary],
+        fingerprint: &str,
+    ) -> Result<()> {
         ensure_not_symlink(&self.dir)?;
         fs::create_dir_all(&self.dir)
             .context(format!("failed to create {}", self.dir.display()))?;
         let index_path = self.index_path();
         ensure_not_symlink(&index_path)?;
-        let fingerprint = Self::source_fingerprint(self.entry_files()?)?;
-        let index = E::index_file_ref(summaries, &fingerprint);
+        let index = E::index_file_ref(summaries, fingerprint);
         json_file::write_atomic_cache(&self.dir, &index_path, &index)
+    }
+
+    /// Write the sorted summaries to `index.json` as a rebuildable cache.
+    #[cfg(test)]
+    pub(crate) fn write_index(&self, summaries: &[E::Summary]) -> Result<()> {
+        let fingerprint = Self::source_fingerprint(self.entry_files()?)?;
+        self.write_index_with_fingerprint(summaries, &fingerprint)
     }
 
     /// Rebuild all derived files from the complete markdown source set, so an
     /// unrelated manual edit cannot be hidden behind a newly stamped identity.
     pub(crate) fn rebuild_derived(&self) -> Result<Vec<E::Summary>> {
-        let summaries = self.source_summaries()?;
-        if summaries.is_empty() && !self.dir.exists() {
-            return Ok(summaries);
-        }
-        self.write_derived(&summaries)?;
+        let (sources, fingerprint) = self.scan_sources_with_fingerprint()?;
+        let summaries: Vec<E::Summary> = sources
+            .iter()
+            .map(|source| E::summary(&source.entry, &source.file))
+            .collect();
+        self.write_index_with_fingerprint(&summaries, &fingerprint)?;
+        E::write_extra_derived(&self.dir, &summaries)?;
         Ok(summaries)
     }
 
     /// Load `index.json` only when it is fresh relative to the markdown files.
     /// A missing, unreadable, corrupt, legacy, unknown-version, or identity-
     /// mismatched cache returns `None` so callers rebuild from markdown.
-    fn load_fresh_index(&self) -> Result<Option<MarkdownIndex<E>>> {
+    pub(crate) fn load_fresh_index(&self) -> Result<Option<MarkdownIndex<E>>> {
         let Some(index) = self.load_index()? else {
             return Ok(None);
         };
@@ -463,6 +535,26 @@ pub(crate) fn ensure_not_symlink(path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+fn hash_entry_bytes(hasher: &mut Sha256, name: &str, bytes: &[u8]) {
+    let name = name.as_bytes();
+    hasher.update((name.len() as u64).to_be_bytes());
+    hasher.update(name);
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn finalize_fingerprint(hasher: Sha256) -> String {
+    let digest = hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut output, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(output, "{byte:02x}");
+            output
+        });
+    format!("{FINGERPRINT_ALGORITHM}:{digest}")
 }
 
 fn valid_fingerprint(fingerprint: &str) -> bool {

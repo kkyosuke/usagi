@@ -466,3 +466,80 @@ fn a_census_reads_every_generation_and_the_unmigrated_legacy_stores() {
             .exists()
     );
 }
+
+#[test]
+fn legacy_migration_rejects_symlinks_and_non_regular_files_and_readers_return_documents() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use usagi_daemon::infrastructure::resource_store::{
+        read_allocator_document, read_shard_documents,
+    };
+    use usagi_daemon::usecase::resources::durable::ShardArchive as _;
+
+    // 1. Symlink rejection in both `legacy()` and `seal_legacy()`.
+    let symlink_dir = TempDir::new().unwrap();
+    let archive = ShardArchiveFiles::new(symlink_dir.path()).unwrap();
+    let outside = symlink_dir.path().join("outside.json");
+    fs::write(&outside, "{}").unwrap();
+    let legacy_agents = symlink_dir.path().join("daemon").join("agents.json");
+    std::os::unix::fs::symlink(&outside, &legacy_agents).unwrap();
+    assert_eq!(
+        archive.legacy().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        archive.seal_legacy("{}").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert!(
+        !symlink_dir
+            .path()
+            .join("daemon")
+            .join("runtime-migration.json")
+            .exists()
+    );
+
+    // 2. Directory rejection in both `legacy()` and `seal_legacy()`.
+    let dir_case = TempDir::new().unwrap();
+    let archive = ShardArchiveFiles::new(dir_case.path()).unwrap();
+    fs::create_dir(dir_case.path().join("daemon").join("terminals.json")).unwrap();
+    assert_eq!(
+        archive.legacy().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        archive.seal_legacy("{}").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+
+    // 3. Named pipe (FIFO) rejection without blocking (`O_NONBLOCK`).
+    let fifo_dir = TempDir::new().unwrap();
+    let archive = ShardArchiveFiles::new(fifo_dir.path()).unwrap();
+    let fifo_path = fifo_dir.path().join("daemon").join("agents.json");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: valid NUL-terminated path with owner-only mode.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    assert_eq!(
+        archive.legacy().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        archive.seal_legacy("{}").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+
+    // 4. Lock-free readers return persisted shard and allocator documents.
+    let read_dir = TempDir::new().unwrap();
+    assert_eq!(read_shard_documents(read_dir.path()).unwrap().len(), 0);
+    assert!(read_allocator_document(read_dir.path()).unwrap().is_none());
+    let owner = DaemonGeneration::new();
+    let saved = record(owner, TerminalRuntimeState::Running);
+    ShardedTerminalStore::new(state(read_dir.path(), owner))
+        .save(snapshot(vec![saved.clone()]))
+        .unwrap();
+    let shards = read_shard_documents(read_dir.path()).unwrap();
+    assert_eq!(shards.len(), 1);
+    assert_eq!(shards[0].owner, owner);
+    let allocator = read_allocator_document(read_dir.path()).unwrap().unwrap();
+    assert!(allocator.claim(&saved.terminal).is_some());
+}

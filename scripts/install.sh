@@ -544,6 +544,8 @@ if [ "$SYNC_DAEMON_ONLY" -eq 1 ]; then
     # This path performs no download and does not replace any binary.
     acquire_lock
     [ ! -L "$BIN_DIR" ] || fail "bin directory must not be a symlink"
+    [ ! -L "$TARGET" ] || fail "target binary must not be a symlink"
+    [ -f "$TARGET" ] || fail "target binary must be a regular file"
     publish_legacy_pid
     USAGI_UPDATE_SYNC_OUTCOMES=1 USAGI_UPDATE_SYNC_RETRY=1 "$TARGET" daemon sync-after-update
     exit 0

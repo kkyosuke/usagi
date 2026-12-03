@@ -2340,3 +2340,24 @@ fn shared_resize_reclaims_for_resolved_target_and_exact_per_terminal_limit() {
     );
     assert_eq!(registry.entries[&key(&busy)].screen_cells, 32);
 }
+
+#[test]
+fn clear_primary_for_user_clears_journal_and_rejects_stale_target() {
+    let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2);
+    let live = reference();
+    let stale = reference();
+    registry
+        .register(live.clone(), Geometry { cols: 80, rows: 24 })
+        .unwrap();
+    registry
+        .append_output(&live, b"hello\r\nworld\r\n".to_vec())
+        .unwrap();
+    assert!(registry.entries[&key(&live)].retained_bytes > 0);
+    assert!(registry.clear_primary_for_user(&live).unwrap());
+    assert_eq!(registry.entries[&key(&live)].retained_bytes, 0);
+    assert!(registry.entries[&key(&live)].journal.is_empty());
+    assert_eq!(
+        registry.clear_primary_for_user(&stale),
+        Err(RegistryError::StaleTarget)
+    );
+}

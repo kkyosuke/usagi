@@ -575,4 +575,31 @@ fn a_committed_handoff_with_a_missing_successor_entry_fails_closed() {
         plan.outcome,
         RecoveryOutcome::FailedClosed(RecoveryRefusal::SuccessorGone)
     );
+    let repaired = plan.document.unwrap();
+    assert_eq!(
+        repaired.entry(old).unwrap().revision,
+        document.entry(old).unwrap().revision + 1
+    );
+}
+
+#[test]
+fn a_committed_handoff_whose_successor_is_no_longer_active_fails_closed() {
+    let Scenario {
+        mut document,
+        old,
+        next,
+    } = scenario();
+    let op = operation("a");
+    begin_handoff(&mut document, &op, Some(old), next).unwrap();
+    commit_registry(&mut document, &op).unwrap();
+    // Simulate a successor that already retired itself while still alive before exit.
+    document.transition(next, GenerationRole::Retired).unwrap();
+
+    let plan = plan_recovery(&document, &LocatorObservation::Absent, &mut all_alive);
+    assert_eq!(
+        plan.outcome,
+        RecoveryOutcome::FailedClosed(RecoveryRefusal::SuccessorGone)
+    );
+    assert!(plan.retire_locator);
+    assert!(plan.publish.is_none());
 }

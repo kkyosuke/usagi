@@ -33,7 +33,6 @@ use super::admission::{AdmissionGate, LeaseClass};
 use super::registry::GenerationRegistry;
 use super::rollover::{HandoffFailure, collect_retired};
 use super::workers::{ClientWorkers, RetireReport};
-use crate::usecase::generation::GenerationRole;
 use crate::usecase::resources::ResourceFailure;
 use crate::usecase::resources::durable::ShardedRuntimeState;
 use crate::usecase::resources::shard::CollectionBlocker;
@@ -130,7 +129,7 @@ pub fn collect_if_drained(
     generation: DaemonGeneration,
     runtime: &dyn DrainObservation,
 ) -> Result<Collection, CollectionFailure> {
-    if gate.role() != GenerationRole::Draining {
+    if !gate.is_durably_draining() {
         return Ok(Collection::NotDraining);
     }
     if let Some(blocker) = runtime.blocker()? {

@@ -2811,4 +2811,217 @@ fn claims_are_assessed_from_the_allocator_the_shards_and_the_registry() {
     );
 }
 
+#[test]
+fn standby_hydrate_skips_legacy_migration_and_gone_claim_releases() {
+    let legacy_agents = serde_json::to_string(&RuntimeStoreSnapshot::default()).unwrap();
+    let world = World::with_legacy(Some(&legacy_agents), None);
+    let old = DaemonGeneration::new();
+    let resource = terminal(old);
+    let op = OperationId::new();
+    let mut old_store =
+        ShardedTerminalStore::new(world.state(old, ObservedChildren::new().with(91, "start-91")));
+    old_store
+        .save(terminal_snapshot(vec![terminal_record(
+            &resource,
+            op,
+            TerminalRuntimeState::Running,
+            Some(process(91, "start-91")),
+        )]))
+        .unwrap();
+
+    let standby = world.role(
+        DaemonGeneration::new(),
+        GenerationRole::Standby,
+        ObservedChildren::new(),
+    );
+    let hydrated = standby.hydrate().unwrap();
+    assert!(hydrated.migration.is_none());
+    assert!(
+        world.archive.marker().is_none(),
+        "standby hydrate must never seal or migrate legacy stores"
+    );
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Live,
+        "standby hydrate must never mutate the global allocator"
+    );
+}
+
+#[test]
+fn draining_generation_skips_foreign_release() {
+    let world = World::new();
+    let foreign = DaemonGeneration::new();
+    let foreign_res = terminal(foreign);
+    let foreign_op = OperationId::new();
+    let mut foreign_store = ShardedTerminalStore::new(
+        world.state(foreign, ObservedChildren::new().with(92, "start-92")),
+    );
+    foreign_store
+        .save(terminal_snapshot(vec![terminal_record(
+            &foreign_res,
+            foreign_op,
+            TerminalRuntimeState::Running,
+            Some(process(92, "start-92")),
+        )]))
+        .unwrap();
+
+    let draining_gen = DaemonGeneration::new();
+    let mut draining_store = ShardedTerminalStore::new(world.role(
+        draining_gen,
+        GenerationRole::Draining,
+        ObservedChildren::new(),
+    ));
+    draining_store
+        .save(terminal_snapshot(vec![terminal_record(
+            &foreign_res,
+            foreign_op,
+            TerminalRuntimeState::Reclaimed,
+            None,
+        )]))
+        .unwrap();
+    assert_eq!(
+        world.allocator().claim(&foreign_res).unwrap().state,
+        ClaimState::Live
+    );
+}
+
+#[test]
+fn draining_generation_preserves_unconsumed_exit_outbox_on_gc() {
+    let world = World::new();
+    let draining_gen = DaemonGeneration::new();
+    let own_res = terminal(draining_gen);
+    let own_op = OperationId::new();
+    let sibling_res = terminal(draining_gen);
+    let sibling_live = terminal_record(
+        &sibling_res,
+        OperationId::new(),
+        TerminalRuntimeState::Running,
+        Some(process(94, "start-94")),
+    );
+    let mut draining_store = ShardedTerminalStore::new(
+        world.role(
+            draining_gen,
+            GenerationRole::Draining,
+            ObservedChildren::new()
+                .with(93, "start-93")
+                .with(94, "start-94"),
+        ),
+    );
+    draining_store
+        .save(terminal_snapshot(vec![
+            terminal_record(
+                &own_res,
+                own_op,
+                TerminalRuntimeState::Running,
+                Some(process(93, "start-93")),
+            ),
+            sibling_live.clone(),
+        ]))
+        .unwrap();
+
+    // Transition own_res to Exited -> publishes Exit event in draining outbox.
+    draining_store
+        .save(terminal_snapshot(vec![
+            terminal_record(
+                &own_res,
+                own_op,
+                TerminalRuntimeState::Exited,
+                Some(process(93, "start-93")),
+            ),
+            sibling_live.clone(),
+        ]))
+        .unwrap();
+    assert_eq!(world.shard(draining_gen).unacked_outbox(), 1);
+    assert_eq!(
+        world.allocator().claim(&own_res).unwrap().state,
+        ClaimState::Live
+    );
+
+    // GC removes own_res BEFORE Active consumes the outbox, keeping sibling_res
+    // intact so both matching and non-matching entries are visited.
+    draining_store
+        .save(terminal_snapshot(vec![sibling_live]))
+        .unwrap();
+    let shard = world.shard(draining_gen);
+    assert_eq!(shard.unacked_outbox(), 1);
+    assert!(
+        shard
+            .resources
+            .iter()
+            .find(|r| r.resource == own_res)
+            .unwrap()
+            .payload
+            .is_none()
+    );
+    assert!(
+        shard
+            .resources
+            .iter()
+            .find(|r| r.resource == sibling_res)
+            .unwrap()
+            .payload
+            .is_some()
+    );
+
+    // Once the Active generation consumes retained shards, the capacity claim is released.
+    let active = world.state(
+        DaemonGeneration::new(),
+        ObservedChildren::new().with(94, "start-94"),
+    );
+    active.hydrate().unwrap();
+    assert_eq!(
+        world.allocator().claim(&own_res).unwrap().state,
+        ClaimState::Released
+    );
+    assert_eq!(
+        world.allocator().claim(&sibling_res).unwrap().state,
+        ClaimState::Live
+    );
+}
+
+#[test]
+fn standby_hydrate_does_not_release_gone_claims_and_active_hydrate_skips_empty_release() {
+    let world = World::new();
+    let old = DaemonGeneration::new();
+    let standby = DaemonGeneration::new();
+    let active = DaemonGeneration::new();
+    let resource = terminal(old);
+    ShardedAgentStore::new(world.state(old, ObservedChildren::new().with(95, "start-95")))
+        .save(agent_snapshot(vec![agent_record(
+            &resource,
+            OperationId::new(),
+            RuntimeState::Running,
+            Some(process(95, "start-95")),
+        )]))
+        .unwrap();
+
+    // Even when the foreign child is provably gone, a Standby hydrate must
+    // remain strictly read-only and leave the allocator untouched.
+    let rev_before_standby = world.allocator().revision;
+    world
+        .role(
+            standby,
+            GenerationRole::Standby,
+            ObservedChildren::new().with_gone(95),
+        )
+        .hydrate()
+        .unwrap();
+    assert_eq!(world.allocator().revision, rev_before_standby);
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Live
+    );
+
+    // An Active hydrate with no gone children also avoids writing the allocator.
+    world
+        .state(active, ObservedChildren::new().with(95, "start-95"))
+        .hydrate()
+        .unwrap();
+    assert_eq!(world.allocator().revision, rev_before_standby);
+    assert_eq!(
+        world.allocator().claim(&resource).unwrap().state,
+        ClaimState::Live
+    );
+}
+
 mod retention;

@@ -161,9 +161,9 @@ pub(super) fn spawn_ipc_server(
     daemon_process: DaemonRecord,
     custody: Option<FsCustodyProbe>,
     hydration: RuntimeHydration,
-    // The fence `serve` took for `workspace_root`, when this process holds one it
-    // may give back. A promoted standby holds no workspace fence at all, and an
-    // aliased singleton guard shares the descriptor, so both pass `None`.
+    // The fence for `workspace_root`, when this process may acquire and release
+    // it once handed off and idle (including a promoted standby sharing a
+    // fence with its custody worker). An aliased singleton guard passes `None`.
     initial_fence: Option<Arc<FileWorkspaceFence>>,
     shutdown: Arc<ShutdownRequest>,
 ) -> std::io::Result<std::thread::JoinHandle<SecureUnixListener>> {
@@ -1270,6 +1270,23 @@ impl<'a> IpcReady<'a> {
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=daemon_lifecycle_recovers_a_crash_record_whose_pid_was_reused
 impl DaemonReady for IpcReady<'_> {
     fn recover_stale_endpoint(&self) -> std::io::Result<()> {
+        // A promoted standby may not have acquired `daemon.lock` yet when its
+        // draining predecessor exits. Check the durable registry before touching
+        // endpoints or proceeding to publish a conflicting active daemon.
+        if let Ok(Some(document)) = super::read_registry_document(self.data_dir)
+            && let Some(active) = document.active()
+            && active.process.pid != std::process::id()
+            && observe_generation_process(&active.process)
+                == ProcessObservation::VerifiedAlive(active.process.clone())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "active daemon generation {} is already live",
+                    active.generation
+                ),
+            ));
+        }
         // The instance lock excludes another *active* daemon, not every daemon:
         // a standby runs in this data directory without holding it, so its live
         // socket must be told apart from residue by the durable registry rather

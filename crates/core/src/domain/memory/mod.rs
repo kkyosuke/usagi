@@ -82,10 +82,11 @@ pub use crate::domain::frontmatter::ParseError as ParseMemoryError;
 
 /// Turn an arbitrary string into a filename-safe slug: lowercase, with every run
 /// of non-alphanumeric characters collapsed to a single hyphen. Falls back to
-/// `"memory"` when the input has no usable characters.
+/// `"note"` when the input has no usable characters so it never collides with
+/// `MEMORY.md` on case-insensitive filesystems.
 #[must_use]
 pub fn slugify(text: &str) -> String {
-    crate::domain::frontmatter::slugify(text, "memory")
+    crate::domain::frontmatter::slugify(text, "note")
 }
 
 impl Memory {

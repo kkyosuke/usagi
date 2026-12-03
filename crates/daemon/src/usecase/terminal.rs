@@ -1372,6 +1372,7 @@ impl TerminalRegistry {
         &mut self,
         reference: &TerminalRef,
     ) -> Result<bool, RegistryError> {
+        let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
         let entry = self.entry_mut(reference)?;
         let cleared = entry.screen.clear_primary_for_user();
         if cleared {
@@ -1492,10 +1493,14 @@ impl TerminalRegistry {
     /// terminal is a no-op, so a retried collection cannot remove another
     /// incarnation.
     pub fn forget(&mut self, reference: &TerminalRef) -> bool {
+        let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
         if self.entry(reference).is_err() {
             return false;
         }
-        self.entries.remove(&key(reference)).is_some()
+        let removed = self.entries.remove(&key(reference));
+        let existed = removed.is_some();
+        drop(removed);
+        existed
     }
 
     /// Drops a terminal's scrollback while keeping its visible grids, and
