@@ -217,6 +217,14 @@ mod tests {
             Err(ScreenCheckpointError::InvalidFormat)
         );
         assert_eq!(
+            store.write_immutable(id, &"g".repeat(64), b"x"),
+            Err(ScreenCheckpointError::InvalidFormat)
+        );
+        assert_eq!(
+            store.write_immutable(id, &"a".repeat(63), b"x"),
+            Err(ScreenCheckpointError::InvalidFormat)
+        );
+        assert_eq!(
             store.read_immutable(id, "short"),
             Err(ScreenCheckpointError::InvalidFormat)
         );

@@ -539,21 +539,54 @@ mod tests {
                 && item.reason.as_deref() == Some("session is no longer available")
         }));
         assert!(plan.items.iter().any(|item| {
+            item.kind == RestoreItemKind::Agent
+                && item.continuation == super::RestoreContinuationRef::Agent(gone_session_cont)
+                && !item.resumable
+                && item.target.is_none()
+                && item.reason.as_deref() == Some("session is no longer available")
+        }));
+        assert!(plan.items.iter().any(|item| {
+            item.kind == RestoreItemKind::Agent
+                && item.continuation == super::RestoreContinuationRef::Agent(missing_meta_cont)
+                && !item.resumable
+                && item.target.is_none()
+                && item.label == "agy"
+                && item.reason.as_deref() == Some("provider conversation id was not captured")
+        }));
+        assert!(plan.items.iter().any(|item| {
             item.kind == RestoreItemKind::Terminal
                 && !item.resumable
                 && item.reason.as_deref() == Some("terminal cannot be resumed")
         }));
 
-        // Exercise remaining agent reason text strings.
-        for reason in [
-            ProviderResumeReason::ExplicitResumeAvailable,
-            ProviderResumeReason::LiveOrOwnershipUnknown,
-            ProviderResumeReason::ProviderMetadataUnavailable,
-            ProviderResumeReason::AmbiguousProviderMetadata,
-            ProviderResumeReason::IncompatibleProviderMetadata,
-            ProviderResumeReason::SourceAlreadySuperseded,
+        // Exercise remaining agent reason text strings with exact expected text.
+        for (reason, expected) in [
+            (
+                ProviderResumeReason::ExplicitResumeAvailable,
+                "interrupted; ready to resume",
+            ),
+            (
+                ProviderResumeReason::LiveOrOwnershipUnknown,
+                "conversation already has a live or unverified runtime",
+            ),
+            (
+                ProviderResumeReason::ProviderMetadataUnavailable,
+                "provider conversation id was not captured",
+            ),
+            (
+                ProviderResumeReason::AmbiguousProviderMetadata,
+                "provider resume metadata is ambiguous",
+            ),
+            (
+                ProviderResumeReason::IncompatibleProviderMetadata,
+                "agent integration or provider metadata is incompatible",
+            ),
+            (
+                ProviderResumeReason::SourceAlreadySuperseded,
+                "conversation was already resumed",
+            ),
         ] {
-            assert_ne!(super::agent_reason_text(reason), "");
+            assert_eq!(super::agent_reason_text(reason), expected);
         }
 
         // Tie-break deterministic ordering by source_terminal when two entries
@@ -597,5 +630,104 @@ mod tests {
         );
         assert_eq!(tied.items.len(), 2);
         assert!(tied.items[0].source_terminal <= tied.items[1].source_terminal);
+    }
+
+    #[test]
+    fn restore_items_require_both_resumable_flag_and_target() {
+        let ws = WorkspaceId::new();
+        let wt = WorktreeId::new();
+        let cont_no_target = AgentContinuationRef::new();
+        let cont_unavailable = AgentContinuationRef::new();
+        let mk_rt = |cont| AgentRuntimeInventoryItem {
+            runtime: AgentRuntimeRef::new(AgentRuntimeId::new(), term(ws, None, wt), None).unwrap(),
+            operation_id: None,
+            agent_id: None,
+            continuation: cont,
+            state: AgentRuntimeInventoryState::Interrupted,
+            resumed_from: None,
+            launch_provenance: None,
+        };
+        let rt_no_target = mk_rt(cont_no_target);
+        let rt_unavailable = mk_rt(cont_unavailable);
+        let unavail_target = AgentResumeTarget {
+            continuation: cont_unavailable,
+            source: AgentResumeSourceId::new(),
+            workspace_id: ws,
+            session_id: None,
+            worktree_id: wt,
+            runtime_id: rt_unavailable.runtime.agent_runtime_id,
+            adapter_revision: 1,
+        };
+        let inventory = AgentInventory {
+            workspace_id: ws,
+            runtimes: vec![rt_no_target.clone(), rt_unavailable.clone()],
+            resumable: vec![
+                AgentResumableInventoryItem {
+                    runtime_id: rt_no_target.runtime.agent_runtime_id,
+                    target: None,
+                    available: true,
+                    reason: ProviderResumeReason::ProviderMetadataUnavailable,
+                    provider: Some(ProviderKind::Claude),
+                    last_known_phase: None,
+                },
+                AgentResumableInventoryItem {
+                    runtime_id: rt_unavailable.runtime.agent_runtime_id,
+                    target: Some(unavail_target),
+                    available: false,
+                    reason: ProviderResumeReason::LiveOrOwnershipUnknown,
+                    provider: Some(ProviderKind::Codex),
+                    last_known_phase: None,
+                },
+            ],
+        };
+        let term_no_target = term(ws, None, wt);
+        let term_unavail = term(ws, None, wt);
+        let term_unavail_cont = TerminalContinuationRef::new();
+        let term_target = TerminalResumeTarget {
+            workspace_id: ws,
+            session_id: None,
+            worktree_id: wt,
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            profile_revision: 1,
+            continuation: term_unavail_cont,
+            source_id: TerminalResumeSourceId::new(),
+            source_terminal: term_unavail.clone(),
+        };
+        let generic_entries = vec![
+            GenericTerminalRestoreEntry {
+                workspace_id: ws,
+                session_id: None,
+                source_terminal: term_no_target,
+                continuation: TerminalContinuationRef::new(),
+                profile_id: TerminalProfileId::new("login-shell").unwrap(),
+                target: None,
+                resumable: true,
+                reason: None,
+                screen_checkpoint: None,
+            },
+            GenericTerminalRestoreEntry {
+                workspace_id: ws,
+                session_id: None,
+                source_terminal: term_unavail,
+                continuation: term_unavail_cont,
+                profile_id: TerminalProfileId::new("login-shell").unwrap(),
+                target: Some(term_target),
+                resumable: false,
+                reason: None,
+                screen_checkpoint: None,
+            },
+        ];
+        let plan = build_workspace_restore_plan(
+            ws,
+            &inventory,
+            &BTreeMap::new(),
+            &generic_entries,
+            &BTreeSet::new(),
+        );
+        assert_eq!(plan.items.len(), 4);
+        for item in &plan.items {
+            assert!(!item.resumable);
+            assert!(item.target.is_none());
+        }
     }
 }
