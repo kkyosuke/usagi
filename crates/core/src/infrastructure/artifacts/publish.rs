@@ -407,7 +407,56 @@ mod tests {
         fs::write(output.join(ARTIFACT_INDEX), "bad index").unwrap();
         assert!(publish(root.path(), &session, spec(&[])).is_err());
         fs::remove_file(output.join(ARTIFACT_INDEX)).unwrap();
+        // A symlinked index fails with a non-NotFound error and must not be
+        // replaced by the legacy-directory fallback.
+        symlink("target.json", output.join(ARTIFACT_INDEX)).unwrap();
+        assert!(publish(root.path(), &session, spec(&[])).is_err());
+        assert!(
+            fs::symlink_metadata(output.join(ARTIFACT_INDEX))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_file(output.join(ARTIFACT_INDEX)).unwrap();
         fs::create_dir(output.join(ARTIFACT_INDEX)).unwrap();
         assert!(publish(root.path(), &session, spec(&[])).is_err());
+        fs::remove_dir(output.join(ARTIFACT_INDEX)).unwrap();
+
+        // Legacy fallback freezes only displayable deliverables, not raw assets.
+        fs::create_dir_all(output.join("assets")).unwrap();
+        fs::write(output.join("assets/raw.png"), "raw").unwrap();
+        fs::write(output.join("legacy.md"), "keep").unwrap();
+        publish(root.path(), &session, spec(&[])).unwrap();
+        let listed = super::super::presented_files(&output).unwrap();
+        assert!(listed.contains(&PathBuf::from("legacy.md")));
+        assert!(!listed.contains(&PathBuf::from("assets/raw.png")));
+
+        // Asset count ceiling: MAX_ASSETS + 1 is refused.
+        let too_many_assets = (0..=super::super::MAX_ASSETS)
+            .map(|i| PathBuf::from(format!("a-{i}.txt")))
+            .collect::<Vec<_>>();
+        assert!(
+            publish(
+                root.path(),
+                &session,
+                Publication {
+                    source: ".work/spec.md".into(),
+                    purpose: "Confirm".into(),
+                    assets: too_many_assets,
+                }
+            )
+            .is_err()
+        );
+
+        // Index byte ceiling independent of entry count.
+        let oversized_entries = (0..4000)
+            .map(|i| format!("{}/{i}.md", "a".repeat(250)))
+            .collect::<Vec<_>>();
+        let oversized_index = oversized_entries
+            .into_iter()
+            .map(|p| (PathBuf::from(&p), Entry::Path(PathBuf::from(p))))
+            .collect::<Index>();
+        assert!(oversized_index.len() <= MAX_ENTRIES);
+        assert!(index_bytes(&oversized_index).is_err());
     }
 }

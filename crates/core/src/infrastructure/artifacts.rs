@@ -216,11 +216,11 @@ fn load_index(root: &Path) -> io::Result<Option<Index>> {
 }
 
 fn valid_path(path: &Path) -> bool {
-    path.components().next().is_some()
-        && path
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        && displayable_path(path)
+    path.to_str().is_some_and(|text| {
+        text.split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+            && text.chars().all(presentation_character_is_safe)
+    })
 }
 
 fn valid_purpose(purpose: &str) -> bool {
@@ -255,7 +255,10 @@ pub fn indexed_session_files(
         return Err(invalid());
     }
     let mut paths = Vec::new();
-    for relative in read_index(&mut index)?.into_keys().take(limit) {
+    for relative in read_index(&mut index)?.into_keys() {
+        if paths.len() >= limit {
+            break;
+        }
         let Ok(file) = open_relative(workspace, &prefix.join(&relative)) else {
             continue;
         };
@@ -276,13 +279,15 @@ fn read_index(input: &mut dyn Read) -> io::Result<Index> {
     let mut result = Index::new();
     for entry in entries {
         let path = entry.path();
-        if !valid_path(path) || path == Path::new(ARTIFACT_INDEX) || path == Path::new(".gitignore")
+        if !valid_path(path)
+            || path.components().count() > MAX_DEPTH
+            || path == Path::new(ARTIFACT_INDEX)
+            || path == Path::new(".gitignore")
         {
             return Err(invalid());
         }
         if let Entry::Review(review) = &entry
             && (!valid_purpose(&review.purpose)
-                || path.components().count() > MAX_DEPTH
                 || review.assets.len() > MAX_ASSETS
                 || review.assets.iter().any(|asset| {
                     !valid_path(asset)
@@ -640,6 +645,8 @@ mod tests {
         let artifacts = root.join(".usagi/sessions/task/artifacts");
         std::fs::create_dir_all(&artifacts).unwrap();
         assert!(super::indexed_session_files(root, "../task", 1).is_err());
+        assert!(super::indexed_session_files(root, ".", 1).is_err());
+        assert!(super::indexed_session_files(root, "a/b", 1).is_err());
         assert!(super::indexed_session_files(root, "", 1).is_err());
         assert_eq!(
             super::indexed_session_files(root, "task", 20).unwrap(),
@@ -658,6 +665,16 @@ mod tests {
         assert_eq!(
             super::indexed_session_files(root, "task", 10).unwrap(),
             ["a.md", "spec.md"]
+        );
+        // Limit applies to surviving valid files, not raw index slots consumed by
+        // missing, non-regular, or symlinked entries sorting earlier.
+        assert_eq!(
+            super::indexed_session_files(root, "task", 2).unwrap(),
+            ["a.md", "spec.md"]
+        );
+        assert_eq!(
+            super::indexed_session_files(root, "task", 1).unwrap(),
+            ["a.md"]
         );
         assert_eq!(
             super::indexed_session_files(root, "task", 0).unwrap(),
@@ -840,6 +857,9 @@ mod tests {
             r#"["../report.md"]"#,
             r#"["a/../report.md"]"#,
             r#"["./report.md"]"#,
+            r#"["a/./report.md"]"#,
+            r#"["a//report.md"]"#,
+            r#"["a/"]"#,
             r#"[".index.json"]"#,
             r#"[".gitignore"]"#,
             r#"[{"path":"spec.md","purpose":"review","assets":["../private"]}]"#,
@@ -848,10 +868,22 @@ mod tests {
             assert!(read_index(&mut input.as_bytes()).is_err(), "{input}");
         }
         assert!(read_index(&mut "[]".as_bytes()).unwrap().is_empty());
+        let deep_path = format!(
+            r#"["{}"]"#,
+            std::iter::repeat_n("d", MAX_DEPTH + 1)
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        assert!(read_index(&mut deep_path.as_bytes()).is_err());
         let too_many = serde_json::to_vec(&vec!["report.md"; MAX_ENTRIES + 1]).unwrap();
         assert!(read_index(&mut too_many.as_slice()).is_err());
-        let too_large = vec![b' '; usize::try_from(MAX_INDEX_BYTES + 1).unwrap()];
-        assert!(read_index(&mut too_large.as_slice()).is_err());
+        // Valid JSON padded past MAX_INDEX_BYTES must be rejected by the byte limit,
+        // not merely by a parse failure.
+        let mut exact_size = b"[]".to_vec();
+        exact_size.resize(usize::try_from(MAX_INDEX_BYTES).unwrap(), b' ');
+        assert!(read_index(&mut exact_size.as_slice()).unwrap().is_empty());
+        exact_size.push(b' ');
+        assert!(read_index(&mut exact_size.as_slice()).is_err());
 
         assert!(read_index(&mut BrokenRead).is_err());
 
