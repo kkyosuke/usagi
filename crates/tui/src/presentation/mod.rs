@@ -1514,9 +1514,10 @@ fn workspace_drawer_header_key(key: &Key, width: usize, home: &HomeProjection) -
     }
 }
 
-/// Focus the visible workspace drawer under a pointer press. Director is
-/// tested first because it is composed last; a Shell remains clickable only in
-/// the portion the right-side overlay does not cover.
+/// Focus the visible workspace drawer under a pointer press. Hit-testing
+/// matches the rendered stacking order: side-by-side drawers occupy disjoint
+/// bands, while at the narrow full-width breakpoint whichever drawer owns focus
+/// is painted on top and tested first.
 fn focus_workspace_drawer_from_pointer(
     runtime: &mut WorkspaceRuntime,
     key: &Key,
@@ -1535,14 +1536,15 @@ fn focus_workspace_drawer_from_pointer(
         }) => (usize::from(*column), usize::from(*row)),
         _ => return None,
     };
-    let director = runtime.state().director_drawer_open().then(|| {
-        let geometry = director_drawer::geometry(height, width);
+    let director_geometry = runtime
+        .state()
+        .director_drawer_open()
+        .then(|| director_drawer::geometry(height, width));
+    let in_director = director_geometry.is_some_and(|geometry| {
         (geometry.left..geometry.left.saturating_add(geometry.width)).contains(&column)
             && (geometry.top..geometry.top.saturating_add(geometry.height)).contains(&row)
     });
-    let focus = if director == Some(true) {
-        Some(WorkspaceDrawerFocus::Director)
-    } else if runtime.state().root_terminal_drawer_open() {
+    let in_terminal = runtime.state().root_terminal_drawer_open() && {
         let geometry = root_terminal_drawer::geometry_for_mode(
             height,
             width,
@@ -1553,9 +1555,17 @@ fn focus_workspace_drawer_from_pointer(
             ),
             runtime.state().root_terminal_full_height(),
         );
-        ((geometry.left..geometry.left.saturating_add(geometry.width)).contains(&column)
-            && (geometry.top..geometry.top.saturating_add(geometry.height)).contains(&row))
-        .then_some(WorkspaceDrawerFocus::Terminal)
+        (geometry.left..geometry.left.saturating_add(geometry.width)).contains(&column)
+            && (geometry.top..geometry.top.saturating_add(geometry.height)).contains(&row)
+    };
+    let shell_in_front = director_geometry.is_some_and(|geometry| geometry.full_width)
+        && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Terminal);
+    let focus = if shell_in_front && in_terminal {
+        Some(WorkspaceDrawerFocus::Terminal)
+    } else if in_director {
+        Some(WorkspaceDrawerFocus::Director)
+    } else if in_terminal {
+        Some(WorkspaceDrawerFocus::Terminal)
     } else {
         None
     }?;

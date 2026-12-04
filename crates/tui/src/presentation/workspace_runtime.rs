@@ -683,15 +683,6 @@ impl WorkspaceRuntime {
                 (DirectorNew::Choosing(_) | DirectorNew::Empty, Key::Down) => {
                     self.apply_event(AppEvent::Key(AppKey::Down))
                 }
-                (DirectorNew::Choosing(_), Key::Backspace) => {
-                    self.apply_event(AppEvent::Key(AppKey::Backspace))
-                }
-                (DirectorNew::Choosing(_), Key::Char(character)) => {
-                    self.apply_event(AppEvent::Key(AppKey::Char(character)))
-                }
-                (DirectorNew::Choosing(_), Key::Paste(value)) => {
-                    self.apply_event(AppEvent::Key(AppKey::Paste(value)))
-                }
                 (DirectorNew::Choosing(_) | DirectorNew::Empty, Key::Enter) => {
                     self.apply_event(AppEvent::Key(AppKey::Enter))
                 }
@@ -710,7 +701,8 @@ impl WorkspaceRuntime {
                     Key::Live(crate::usecase::terminal_input::LiveTerminalAction::DirectorBack),
                 ) => self.apply_event(AppEvent::Key(AppKey::DirectorBack)),
                 (DirectorNew::Idle, Key::Enter)
-                    if self.state.director_route() == DirectorRoute::Organization =>
+                    if self.state.director_route() == DirectorRoute::Organization
+                        && self.director_selection().is_some() =>
                 {
                     self.apply_event(AppEvent::Key(AppKey::OpenDirectorConsole))
                 }
@@ -1174,10 +1166,15 @@ impl WorkspaceRuntime {
     /// modal) owns input.
     #[must_use]
     pub fn wants_live_input(&self) -> bool {
-        let live_surface = matches!(self.state.route(), Route::Home(HomeMode::Closeup))
-            || self.state.workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Terminal)
-            || (self.state.workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Director)
-                && matches!(self.state.director_route(), DirectorRoute::Console));
+        let live_surface = if self.state.workspace_drawer_open() {
+            self.state.workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Terminal)
+                || (self.state.workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Director)
+                    && matches!(self.state.director_route(), DirectorRoute::Console)
+                    && matches!(self.state.director_new(), DirectorNew::Idle)
+                    && self.state.director_launching().is_none())
+        } else {
+            matches!(self.state.route(), Route::Home(HomeMode::Closeup))
+        };
         live_surface
             && self.state.has_live_pane()
             && (!self.state.workspace_drawer_open() || self.focused_terminal().is_some())
@@ -2164,10 +2161,19 @@ impl WorkspaceRuntime {
         effects
     }
 
+    fn reorder_command(&self, direction: TabDirection) -> PaneTabCommand {
+        if let Some(kind) = self.open_root_surface_kind() {
+            PaneTabCommand::ReorderOfKind { direction, kind }
+        } else {
+            PaneTabCommand::Reorder(direction)
+        }
+    }
+
     /// Move the selected tab in the active target while retaining its stable
     /// selection identity. The shell persists the resulting Agent order.
     pub fn reorder_tab(&mut self, direction: TabDirection) -> Vec<PaneRegistryEffect> {
-        let effects = route_tab_command(&mut self.panes, PaneTabCommand::Reorder(direction));
+        let command = self.reorder_command(direction);
+        let effects = route_tab_command(&mut self.panes, command);
         self.sync_live_pane();
         effects
     }
@@ -2187,7 +2193,7 @@ impl WorkspaceRuntime {
             .map(PaneTab::selection)
             .collect();
         let mut panes = self.panes.clone();
-        let _ = route_tab_command(&mut panes, PaneTabCommand::Reorder(direction));
+        let _ = route_tab_command(&mut panes, self.reorder_command(direction));
         let next = panes
             .active_pane()
             .tabs()
@@ -4018,7 +4024,16 @@ mod tests {
         let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
         assert!(runtime.state().director_drawer_open());
         let _ = runtime.handle_key(Key::Down);
+        // With no conversation selected, Enter stays on Organization instead of opening a blank Console.
         let _ = runtime.handle_key(Key::Enter);
+        assert_eq!(
+            runtime.state().director_route(),
+            DirectorRoute::Organization
+        );
+        let root_pending = OperationId::new();
+        let _ = runtime.request_pane(Target::Root(workspace), root_pending, PaneKind::Agent);
+        let _ = runtime.handle_key(Key::Enter);
+        assert_eq!(runtime.state().director_route(), DirectorRoute::Console);
         assert_eq!(
             (
                 runtime.state().route(),
@@ -4097,6 +4112,10 @@ mod tests {
     fn director_back_cancels_the_picker_then_returns_to_organization() {
         let workspace = WorkspaceId::new();
         let mut runtime = WorkspaceRuntime::new(workspace, Vec::new());
+        runtime.set_agent_models(
+            AvailableModels::new([DefaultModel::Claude, DefaultModel::OpenAi]),
+            DefaultModel::Claude,
+        );
         let background = (runtime.state().route(), runtime.active_pane().clone());
         let back = Key::Live(LiveTerminalAction::DirectorBack);
 
@@ -4104,16 +4123,34 @@ mod tests {
             runtime.handle_key(Key::Live(LiveTerminalAction::Director)),
             [] as [Effect; 0]
         );
+        // Enter on empty Organization stays on Organization.
+        assert_eq!(runtime.handle_key(Key::Enter), [] as [Effect; 0]);
+        assert_eq!(
+            runtime.state().director_route(),
+            DirectorRoute::Organization
+        );
+        let root_pending = OperationId::new();
+        let _ = runtime.request_pane(Target::Root(workspace), root_pending, PaneKind::Agent);
         assert_eq!(runtime.handle_key(Key::Enter), [] as [Effect; 0]);
         assert_eq!(runtime.state().director_route(), DirectorRoute::Console);
         assert_eq!(
             runtime.handle_key(Key::Live(LiveTerminalAction::DirectorNew)),
             [] as [Effect; 0]
         );
-        assert!(matches!(
+        assert_eq!(
             runtime.state().director_new(),
-            DirectorNew::Choosing(_)
-        ));
+            DirectorNew::Choosing(DefaultModel::Claude)
+        );
+        assert_eq!(runtime.handle_key(Key::Down), [] as [Effect; 0]);
+        assert_eq!(
+            runtime.state().director_new(),
+            DirectorNew::Choosing(DefaultModel::OpenAi)
+        );
+        assert_eq!(runtime.handle_key(Key::Up), [] as [Effect; 0]);
+        assert_eq!(
+            runtime.state().director_new(),
+            DirectorNew::Choosing(DefaultModel::Claude)
+        );
 
         assert_eq!(runtime.handle_key(back.clone()), [] as [Effect; 0]);
         assert!(runtime.state().director_drawer_open());

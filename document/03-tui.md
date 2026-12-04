@@ -901,7 +901,8 @@ attachment は変えず、全高 drawer に完全に覆われても維持する�
 2 つの drawer は同時に同じ layer へ開ける。Director が背景を残す通常幅では workspace terminal drawer の右端を
 Director の左端に合わせ、Shell と Director を左右に並べる。Shell の terminal viewport と PTY はこの狭い幅へ resize し、
 Director を閉じると単独時の全幅へ戻す。選択 session の Agent pane は drawer 背景として通常の Home geometry を維持する。
-Director が全幅へ縮退する狭幅では Shell をゼロ幅に resize せず、従来の全幅 geometry のまま背面に維持して Director を前面に描く。
+Director が全幅へ縮退する狭幅では Shell をゼロ幅に resize せず、従来の全幅 geometry のまま維持し、
+入力を所有する drawer を前面に描く（Director にフォーカスがあれば Director が Shell を覆い、Shell にフォーカスがあれば Shell を下段前面に重ねる）。
 最後に開いた drawer が入力を所有し、もう一方の見えている panel をクリックすると、drawer を閉じずに入力を移す。
 2 つの drawer の toggle（`Ctrl-O Ctrl-T` / `Ctrl-O t`、`Ctrl-O Ctrl-G` / `Ctrl-O g` と header button）は入力の所有と無関係に独立しており、開いている drawer は
 閉じ、閉じている drawer は開いて入力を所有させる。入力を所有する drawer を閉じた場合は、残った drawer へ入力を戻す。
@@ -988,8 +989,8 @@ drawer 全体を閉じるのは `Ctrl-O g`、header button、またはOrganizati
 
 picker の viewport は selection に追従し、候補が picker の行数を超える端末でも highlight 中の候補を必ず描く。
 窓の外に残る候補は `↑ N more` / `↓ N more` へ畳むが、この indicator は候補と同じ行数を分け合うため、
-両立できない高さでは候補行を優先して indicator を落とす。候補を 1 行も置けない高さ（drawer chrome が
-端末の 6 行を占めるため 6 行以下、80x6 相当）では footer を `Terminal too short to choose` に替え、
+両立できない高さでは候補行を優先して indicator を落とす。候補を 1 行も置けない高さ（Home header を含め drawer chrome が
+8 行を占めるため Home 高さ 8 行以下、80x8 相当）では footer を `Terminal too short to choose` に替え、
 `Enter` は launch を発行しない。表示されていない CLI が起動することはない。
 
 picker の確定は fresh `OperationId`、`session_id: None`、選択した explicit profile を持つ既存 daemon Agent

@@ -497,7 +497,9 @@ pub(super) fn is_director_new_pointer(
         }
         _ => return false,
     };
-    runtime.state().director_drawer_open()
+    runtime.state().overlay().is_none()
+        && runtime.state().director_drawer_open()
+        && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Director)
         && super::director_drawer::new_button_at(height, width, column, row, false)
 }
 

@@ -848,6 +848,7 @@ impl HomeProjection {
         let garden_workspaces =
             garden_workspace_index(state.workspace(), garden_sessions.as_deref());
         let decision_owners = project_decision_owners(state.workspace(), workspace_name, &sessions);
+        let (director_drawer, root_terminal_drawer) = project_workspace_drawers(state);
         Self {
             workspace_name: workspace_name.to_owned(),
             icon_mode: IconMode::default(),
@@ -932,12 +933,8 @@ impl HomeProjection {
             // the reducer never owns the pending name because its snapshot arrives
             // through the daemon transport, not `AppState`.
             create_pending: None,
-            director_drawer: state
-                .director_drawer_open()
-                .then(DirectorDrawerProjection::default),
-            root_terminal_drawer: state
-                .root_terminal_drawer_open()
-                .then(RootTerminalDrawerProjection::default),
+            director_drawer,
+            root_terminal_drawer,
         }
     }
 
@@ -1377,21 +1374,26 @@ impl HomeProjection {
     }
 
     /// Replace the open drawer's presentation material without changing its
-    /// controller-owned open/closed state. A closed drawer ignores supplied
-    /// material, keeping runtime inventory from opening UI implicitly.
+    /// controller-owned open/closed or focus state. A closed drawer ignores
+    /// supplied material, keeping runtime inventory from opening UI implicitly.
     #[must_use]
-    pub fn with_director_drawer(mut self, projection: DirectorDrawerProjection) -> Self {
-        if self.director_drawer.is_some() {
+    pub fn with_director_drawer(mut self, mut projection: DirectorDrawerProjection) -> Self {
+        if let Some(existing) = &self.director_drawer {
+            projection.focused = existing.focused;
             self.director_drawer = Some(projection);
         }
         self
     }
 
     /// Replace the open root-terminal drawer's presentation material without
-    /// allowing runtime inventory to open the surface implicitly.
+    /// changing its controller-owned open/closed or focus state.
     #[must_use]
-    pub fn with_root_terminal_drawer(mut self, projection: RootTerminalDrawerProjection) -> Self {
-        if self.root_terminal_drawer.is_some() {
+    pub fn with_root_terminal_drawer(
+        mut self,
+        mut projection: RootTerminalDrawerProjection,
+    ) -> Self {
+        if let Some(existing) = &self.root_terminal_drawer {
+            projection.focused = existing.focused;
             self.root_terminal_drawer = Some(projection);
         }
         self
@@ -1855,6 +1857,39 @@ pub fn home_header_action_at(
         .flatten()
 }
 
+fn project_workspace_drawers(
+    state: &AppState,
+) -> (
+    Option<DirectorDrawerProjection>,
+    Option<RootTerminalDrawerProjection>,
+) {
+    use crate::usecase::application::controller::WorkspaceDrawerFocus;
+
+    let focus = state.workspace_drawer_focus();
+    let director = state
+        .director_drawer_open()
+        .then(|| DirectorDrawerProjection {
+            focused: focus == Some(WorkspaceDrawerFocus::Director),
+            ..DirectorDrawerProjection::default()
+        });
+    let root_terminal = state
+        .root_terminal_drawer_open()
+        .then(|| RootTerminalDrawerProjection {
+            focused: focus == Some(WorkspaceDrawerFocus::Terminal),
+            ..RootTerminalDrawerProjection::default()
+        });
+    (director, root_terminal)
+}
+
+fn header_drawer_button(icon: char, label: &str, focused: bool) -> String {
+    let text = format!("[ {icon} {label} ]");
+    if focused {
+        Role::Accent.style().bold().reverse().paint(&text)
+    } else {
+        Style::new().dim().paint(&text)
+    }
+}
+
 fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     let icons = icon_set(home.icon_mode);
     let mode = match home.mode {
@@ -1863,20 +1898,16 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     };
     // The drawer button reads as one more entry in the same right-hand strip as
     // the mode toggle, so it follows the toggle's active/inactive contrast: the
-    // accent belongs to whatever is currently in front. A closed drawer is dim
-    // like an unselected mode; an open one takes the accent plus reverse so the
-    // frontmost surface is unambiguous.
-    let director = if home.director_drawer.is_some() {
-        Role::Accent
-            .style()
-            .bold()
-            .reverse()
-            .paint(&format!("[ {DIRECTOR_ICON} Director ]"))
-    } else {
-        Style::new()
-            .dim()
-            .paint(&format!("[ {DIRECTOR_ICON} Director ]"))
-    };
+    // accent belongs to whatever is currently in front. A closed or unfocused
+    // drawer is dim like an unselected mode; only the focused drawer takes the
+    // accent plus reverse so input ownership is unambiguous.
+    let director = header_drawer_button(
+        DIRECTOR_ICON,
+        "Director",
+        home.director_drawer
+            .as_ref()
+            .is_some_and(|drawer| drawer.focused),
+    );
     // The badge stays while any decision is pending, so a decision that was
     // seen in the list but not answered is still discoverable. Unread
     // decisions are emphasized in bold.
@@ -1900,17 +1931,13 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
             ))
         })
     };
-    let root_terminal = if home.root_terminal_drawer.is_some() {
-        Role::Accent
-            .style()
-            .bold()
-            .reverse()
-            .paint(&format!("[ {ROOT_TERMINAL_ICON} Shell ]"))
-    } else {
-        Style::new()
-            .dim()
-            .paint(&format!("[ {ROOT_TERMINAL_ICON} Shell ]"))
-    };
+    let root_terminal = header_drawer_button(
+        ROOT_TERMINAL_ICON,
+        "Shell",
+        home.root_terminal_drawer
+            .as_ref()
+            .is_some_and(|drawer| drawer.focused),
+    );
     let mode = mode_toggle(mode, home.icon_mode);
 
     // Preserve the drawer entry first, then the mode indicator, then the notice.
@@ -2724,9 +2751,15 @@ pub fn render_home_at(
     frame.truncate(height);
     // Side-by-side drawers are peers: paint Director's dimmed Home background
     // first, then restore the Shell in its left-hand band. At the narrow
-    // full-width breakpoint they overlap, so Director remains foreground.
+    // full-width breakpoint they overlap, so whichever drawer owns focus paints
+    // last on top and input always lands on a visible surface.
     let director_is_full_width = director_geometry.is_some_and(|geometry| geometry.full_width);
-    if !director_is_full_width && let Some(drawer) = &home.director_drawer {
+    let shell_focused = home
+        .root_terminal_drawer
+        .as_ref()
+        .is_some_and(|drawer| drawer.focused);
+    let director_in_front = director_is_full_width && !shell_focused;
+    if !director_in_front && let Some(drawer) = &home.director_drawer {
         frame = director_drawer::render_over(height, width, &frame, drawer);
     }
     if let Some(drawer) = &home.root_terminal_drawer {
@@ -2738,7 +2771,7 @@ pub fn render_home_at(
             drawer,
         );
     }
-    if director_is_full_width && let Some(drawer) = &home.director_drawer {
+    if director_in_front && let Some(drawer) = &home.director_drawer {
         frame = director_drawer::render_over(height, width, &frame, drawer);
     }
     render_home_modals(height, width, home, frame, now)
@@ -5955,8 +5988,71 @@ mod tests {
         assert!(narrow_text.contains("director agent output"));
         assert!(
             !narrow_text.contains("workspace shell output"),
-            "a full-width Director overlay occludes the Shell at the narrow breakpoint"
+            "a full-width focused Director overlay occludes the Shell at the narrow breakpoint"
         );
+        // Header button accent belongs exclusively to the focused drawer.
+        let director_active = Role::Accent
+            .style()
+            .bold()
+            .reverse()
+            .paint(&format!("[ {DIRECTOR_ICON} Director ]"));
+        let director_dim = Style::new()
+            .dim()
+            .paint(&format!("[ {DIRECTOR_ICON} Director ]"));
+        let shell_active = Role::Accent
+            .style()
+            .bold()
+            .reverse()
+            .paint(&format!("[ {ROOT_TERMINAL_ICON} Shell ]"));
+        let shell_dim = Style::new()
+            .dim()
+            .paint(&format!("[ {ROOT_TERMINAL_ICON} Shell ]"));
+        let director_focused_header = &render_home(30, 160, &concurrent)[0];
+        assert!(director_focused_header.contains(&director_active));
+        assert!(director_focused_header.contains(&shell_dim));
+
+        // Focusing Shell while Director remains open moves header accent to
+        // Shell and brings Shell in front at the narrow full-width breakpoint.
+        let mut shell_focused_state = concurrent_state;
+        let _ = update(
+            &mut shell_focused_state,
+            AppEvent::WorkspaceDrawerFocused(
+                crate::usecase::application::controller::WorkspaceDrawerFocus::Terminal,
+            ),
+        );
+        let shell_focused = HomeProjection::from_state(&shell_focused_state, "atlas", &sessions)
+            .with_director_drawer(DirectorDrawerProjection {
+                focused: false,
+                route: crate::usecase::application::controller::DirectorRoute::Console,
+                terminal_view: Some(TerminalViewProjection {
+                    rows: vec!["director agent output".to_owned()],
+                    row_offset: 0,
+                    total_rows: 1,
+                    scroll: 0,
+                    feedback: None,
+                }),
+                ..DirectorDrawerProjection::default()
+            })
+            .with_root_terminal_drawer(RootTerminalDrawerProjection {
+                focused: true,
+                terminal_view: Some(TerminalViewProjection {
+                    rows: vec!["workspace shell output".to_owned()],
+                    row_offset: 0,
+                    total_rows: 1,
+                    scroll: 0,
+                    feedback: None,
+                }),
+                ..RootTerminalDrawerProjection::default()
+            });
+        let shell_focused_header = &render_home(30, 160, &shell_focused)[0];
+        assert!(shell_focused_header.contains(&shell_active));
+        assert!(shell_focused_header.contains(&director_dim));
+        let narrow_shell_focused = render_home(30, 79, &shell_focused).join("\n");
+        assert!(
+            narrow_shell_focused.contains("workspace shell output"),
+            "a focused Shell must remain visible above full-width Director at narrow widths"
+        );
+        assert!(narrow_shell_focused.contains("Director · click to focus"));
     }
 
     #[test]
