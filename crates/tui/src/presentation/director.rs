@@ -470,19 +470,35 @@ pub(super) fn open_director_from_new_button(
 }
 
 /// Apply a workspace-drawer header button while Director is open, before its
-/// exclusive picker consumes the press. Existing modals keep precedence, and a
-/// closed Director continues through the ordinary Home header route.
+/// exclusive picker consumes the press. Existing modals keep precedence, a
+/// full-height workspace terminal occluding the clicked row-0 column owns that
+/// border cell instead of the covered header button, and a closed Director
+/// continues through the ordinary Home header route.
 pub(super) fn apply_drawer_header_while_director_open(
     runtime: &mut WorkspaceRuntime,
     key: &Key,
+    height: usize,
     width: usize,
     home: &HomeProjection,
 ) -> Option<Vec<Effect>> {
     if runtime.state().overlay().is_some() || !runtime.state().director_drawer_open() {
         return None;
     }
-    let key = workspace_drawer_header_key(key, width, home)?;
-    Some(runtime.apply_event(AppEvent::Key(key)))
+    let header_key = workspace_drawer_header_key(key, width, home)?;
+    if runtime.state().root_terminal_drawer_open()
+        && runtime.state().root_terminal_full_height()
+        && let Key::Click { column, .. }
+        | Key::Pointer(PointerEvent {
+            kind: PointerKind::Down,
+            column,
+            ..
+        }) = key
+        && usize::from(*column)
+            < super::views::workspace::root_terminal_available_width(height, width, true)
+    {
+        return None;
+    }
+    Some(runtime.apply_event(AppEvent::Key(header_key)))
 }
 
 pub(super) fn is_director_new_pointer(
