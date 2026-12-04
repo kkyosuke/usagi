@@ -289,6 +289,7 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Decision answer | 文字 / paste / `Backspace` | freeform編集 |
 | Decision answer | `Enter` / `Esc` | submit / listへ戻る |
 | Organization | `↑` / `↓` | Conversation 選択 |
+| Organization | `Ctrl-O ↑` / `Ctrl-O ↓` / `Ctrl-O End` | Organization tree の scroll |
 | Organization | `Enter` | 選択 Conversation の Director Console |
 | Organization | `Esc` | Director を閉じる |
 | Director Console | `Ctrl-O [` / `Ctrl-O ]` | conversation 選択 |

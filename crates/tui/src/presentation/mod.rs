@@ -1514,9 +1514,10 @@ fn workspace_drawer_header_key(key: &Key, width: usize, home: &HomeProjection) -
     }
 }
 
-/// Focus the visible workspace drawer under a pointer press. Director is
-/// tested first because it is composed last; a Shell remains clickable only in
-/// the portion the right-side overlay does not cover.
+/// Focus the visible workspace drawer under a pointer press. Hit-testing
+/// matches the rendered stacking order: side-by-side drawers occupy disjoint
+/// bands, while at the narrow full-width breakpoint whichever drawer owns focus
+/// is painted on top and tested first.
 fn focus_workspace_drawer_from_pointer(
     runtime: &mut WorkspaceRuntime,
     key: &Key,

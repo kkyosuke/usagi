@@ -2605,6 +2605,18 @@ fn director_tab_selection_and_organization_projection_cover_live_pending_and_con
     ));
     assert_eq!(
         runtime.director_selection(),
+        Some(TabSelection::Live(first.clone()))
+    );
+    let _ = runtime.handle_key(Key::Enter);
+    assert!(runtime.state().director_launching().is_some());
+    assert!(crate::presentation::select_director_tab_and_activate(
+        &Key::Live(LiveTerminalAction::NextTab),
+        &mut ui,
+        &mut runtime,
+        &mut pending_targets,
+    ));
+    assert_eq!(
+        runtime.director_selection(),
         Some(TabSelection::Live(first))
     );
 }

@@ -1374,8 +1374,8 @@ impl HomeProjection {
     }
 
     /// Replace the open drawer's presentation material without changing its
-    /// controller-owned open/closed state. A closed drawer ignores supplied
-    /// material, keeping runtime inventory from opening UI implicitly.
+    /// controller-owned open/closed or focus state. A closed drawer ignores
+    /// supplied material, keeping runtime inventory from opening UI implicitly.
     #[must_use]
     pub fn with_director_drawer(mut self, mut projection: DirectorDrawerProjection) -> Self {
         if let Some(existing) = &self.director_drawer {
@@ -1386,7 +1386,7 @@ impl HomeProjection {
     }
 
     /// Replace the open root-terminal drawer's presentation material without
-    /// allowing runtime inventory to open the surface implicitly.
+    /// changing its controller-owned open/closed or focus state.
     #[must_use]
     pub fn with_root_terminal_drawer(
         mut self,
