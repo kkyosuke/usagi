@@ -56,8 +56,7 @@ pub fn render(raw_height: usize, raw_width: usize, frame: usize) -> Vec<String> 
     header.push(String::new());
     header.push(faded_title_line(width, title_fade_step(frame)));
 
-    // Welcome と同じ mascot-screen の通常位置（端末高の約 1/5）に置く。
-    let mut lines = vec![String::new(); height / 5];
+    let mut lines = vec![String::new(); mascot_screen::header_top_padding(height)];
     lines.append(&mut header);
     lines.resize(height, String::new());
     lines
@@ -101,7 +100,23 @@ mod tests {
         assert!(before_text.iter().any(|line| line.contains("(='-')")));
         assert!(!before_text.iter().any(|line| line.contains(TITLE)));
         assert!(after_text.iter().any(|line| line.contains(TITLE)));
-        assert_eq!(before_text[4..7], after_text[4..7]);
+    }
+
+    #[test]
+    fn mascot_stays_in_place_through_the_transition_to_welcome() {
+        use crate::presentation::views::welcome::{self, Welcome};
+
+        for (height, width) in [(0, 0), (20, 41), (24, 80), (47, 101)] {
+            let welcome = welcome::render(height, width, &Welcome::empty(), chrono::Utc::now());
+            let row = welcome
+                .iter()
+                .position(|line| line.contains("(='-')"))
+                .unwrap();
+            for frame in 0..FRAMES {
+                let splash = render(height, width, frame);
+                assert_eq!(splash[row], welcome[row]);
+            }
+        }
     }
 
     #[test]
