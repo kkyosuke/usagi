@@ -1156,7 +1156,7 @@ fn drawer_header_buttons_remain_active_while_the_director_picker_owns_input() {
         None
     );
     assert_eq!(
-        apply_drawer_header_while_director_open(&mut runtime, &background_click, 100, &home),
+        apply_drawer_header_while_director_open(&mut runtime, &background_click, 24, 100, &home),
         None
     );
 
@@ -1170,8 +1170,9 @@ fn drawer_header_buttons_remain_active_while_the_director_picker_owns_input() {
         column: shell_column,
         row: 0,
     };
-    let effects = apply_drawer_header_while_director_open(&mut runtime, &shell_click, 100, &home)
-        .expect("the Director priority seam must retain the Shell button");
+    let effects =
+        apply_drawer_header_while_director_open(&mut runtime, &shell_click, 24, 100, &home)
+            .expect("the Director priority seam must retain the Shell button");
     assert!(matches!(
         effects.as_slice(),
         [Effect::OpenTerminal {
@@ -1193,7 +1194,7 @@ fn drawer_header_buttons_remain_active_while_the_director_picker_owns_input() {
         WorkspaceDrawerFocus::Director,
     ));
     assert_eq!(
-        apply_drawer_header_while_director_open(&mut runtime, &director_click, 100, &home),
+        apply_drawer_header_while_director_open(&mut runtime, &director_click, 24, 100, &home),
         Some(Vec::new())
     );
     assert!(!runtime.state().director_drawer_open());
@@ -1202,7 +1203,7 @@ fn drawer_header_buttons_remain_active_while_the_director_picker_owns_input() {
     // route instead of this close-only priority seam.
     let closed = HomeProjection::from_state(runtime.state(), "demo", &[]);
     assert_eq!(
-        apply_drawer_header_while_director_open(&mut runtime, &director_click, 100, &closed),
+        apply_drawer_header_while_director_open(&mut runtime, &director_click, 24, 100, &closed),
         None
     );
 }
@@ -2619,4 +2620,199 @@ fn director_tab_selection_and_organization_projection_cover_live_pending_and_con
         runtime.director_selection(),
         Some(TabSelection::Live(first))
     );
+}
+
+#[test]
+fn full_height_shell_occludes_covered_drawer_header_buttons_only() {
+    let workspace = WorkspaceId::new();
+    let mut runtime = WorkspaceRuntime::new(workspace, Vec::new());
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::RootTerminal));
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleRootTerminalFullHeight));
+    assert!(runtime.state().director_drawer_open());
+    assert!(runtime.state().root_terminal_drawer_open());
+    assert!(runtime.state().root_terminal_full_height());
+
+    // At narrow width (75x24), full-height Shell paints across all of row 0,
+    // covering both [ Shell ] and [ Director ]; clicks on those occluded cells
+    // must not toggle either drawer.
+    let narrow_home = HomeProjection::from_state(runtime.state(), "demo", &[]);
+    let narrow_director_col = (0..75)
+        .find(|col| {
+            crate::presentation::home_header_action_at(75, &narrow_home, *col, 0)
+                == Some(crate::presentation::HomeHeaderAction::Director)
+        })
+        .expect("narrow header exposes Director");
+    let narrow_shell_col = (0..75)
+        .find(|col| {
+            crate::presentation::home_header_action_at(75, &narrow_home, *col, 0)
+                == Some(crate::presentation::HomeHeaderAction::RootTerminal)
+        })
+        .expect("narrow header exposes Shell");
+    for key in [
+        Key::Click {
+            column: narrow_director_col,
+            row: 0,
+        },
+        Key::Pointer(PointerEvent {
+            kind: PointerKind::Down,
+            column: narrow_director_col,
+            row: 0,
+        }),
+        Key::Click {
+            column: narrow_shell_col,
+            row: 0,
+        },
+    ] {
+        assert_eq!(
+            apply_drawer_header_while_director_open(&mut runtime, &key, 24, 75, &narrow_home),
+            None
+        );
+    }
+    assert!(runtime.state().director_drawer_open());
+    assert!(runtime.state().root_terminal_drawer_open());
+
+    // At wide width (100x24), full-height Shell only covers columns 0..40, so
+    // the visible [ Director ] button on the right remains clickable.
+    let wide_home = HomeProjection::from_state(runtime.state(), "demo", &[]);
+    let wide_director_col = (0..100)
+        .find(|col| {
+            crate::presentation::home_header_action_at(100, &wide_home, *col, 0)
+                == Some(crate::presentation::HomeHeaderAction::Director)
+        })
+        .expect("wide header exposes Director");
+    assert_eq!(
+        apply_drawer_header_while_director_open(
+            &mut runtime,
+            &Key::Click {
+                column: wide_director_col,
+                row: 0,
+            },
+            24,
+            100,
+            &wide_home,
+        ),
+        Some(Vec::new())
+    );
+    assert!(!runtime.state().director_drawer_open());
+
+    // Exiting full-height restores narrow-width [ Director ] header clicks.
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    assert!(!runtime.state().root_terminal_full_height());
+    let unzoomed_narrow = HomeProjection::from_state(runtime.state(), "demo", &[]);
+    assert_eq!(
+        apply_drawer_header_while_director_open(
+            &mut runtime,
+            &Key::Click {
+                column: narrow_director_col,
+                row: 0,
+            },
+            24,
+            75,
+            &unzoomed_narrow,
+        ),
+        Some(Vec::new())
+    );
+    assert!(!runtime.state().director_drawer_open());
+}
+
+#[test]
+fn director_tab_activation_resumes_interrupted_only_on_console_selection() {
+    let workspace = WorkspaceId::new();
+    let first = interrupted_history(workspace, None, true);
+    let second = interrupted_history(workspace, None, true);
+    let (first_cont, second_cont) = (first.continuation, second.continuation);
+    let mut intent = AgentTabIntent::empty(workspace);
+    for (tab, select) in [(&first, true), (&second, false)] {
+        intent.apply(AgentTabIntentMutation::Upsert {
+            session_id: None,
+            continuation: tab.continuation,
+            terminal: tab.last_terminal.clone(),
+            select,
+        });
+    }
+    let durable = Arc::new(Mutex::new(intent));
+    let mutations = Arc::new(Mutex::new(Vec::new()));
+    let view = WorkspaceView::with_runtime_ids(ws("demo"), empty_state("demo"), Vec::new());
+    let mut ui = io_runtime(view, Box::new(UnavailableSessionCommandPort))
+        .with_agent_context(workspace, Vec::new(), Box::new(UnavailableAgentCommandPort))
+        .with_agent_tab_intent(
+            workspace,
+            BTreeSet::new(),
+            Box::new(MemoryIntentPort {
+                state: Arc::clone(&durable),
+                mutations: Arc::clone(&mutations),
+            }),
+        );
+    let mut runtime = WorkspaceRuntime::new(workspace, Vec::new());
+    runtime.set_agent_models(
+        AvailableModels::new([DefaultModel::Claude]),
+        DefaultModel::Claude,
+    );
+    let fence = runtime.restore_fence();
+    assert!(runtime.restore_snapshot(
+        fence.0,
+        fence.1,
+        vec![crate::presentation::PaneRestoreTarget {
+            target: Target::Root(workspace),
+            panes: Vec::new(),
+            selected: None,
+            selected_interrupted: Some(first_cont),
+            interrupted: vec![first, second],
+        }],
+    ));
+
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    assert_eq!(
+        runtime.state().director_route(),
+        DirectorRoute::Organization
+    );
+    let mut pending_targets = std::collections::HashMap::new();
+    // Selecting another interrupted conversation on Organization stays read-only.
+    assert!(crate::presentation::select_director_tab_and_activate(
+        &Key::Down,
+        &mut ui,
+        &mut runtime,
+        &mut pending_targets,
+    ));
+    assert_eq!(
+        runtime.director_selection(),
+        Some(TabSelection::Interrupted(second_cont))
+    );
+    assert!(pending_targets.is_empty());
+
+    // Enter Console on the interrupted tab: non-selection keys (Unhandled / Handled)
+    // must not trigger resume either.
+    let _ = runtime.handle_key(Key::Enter);
+    assert_eq!(runtime.state().director_route(), DirectorRoute::Console);
+    assert!(!crate::presentation::select_director_tab_and_activate(
+        &Key::Char('x'),
+        &mut ui,
+        &mut runtime,
+        &mut pending_targets,
+    ));
+    assert!(pending_targets.is_empty());
+
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::DirectorNew));
+    assert!(crate::presentation::select_director_tab_and_activate(
+        &Key::Live(LiveTerminalAction::NextTab),
+        &mut ui,
+        &mut runtime,
+        &mut pending_targets,
+    ));
+    assert!(pending_targets.is_empty());
+    let _ = runtime.handle_key(Key::Escape);
+
+    // Explicit tab switch inside Console activates the newly selected interrupted tab.
+    assert!(crate::presentation::select_director_tab_and_activate(
+        &Key::Live(LiveTerminalAction::PreviousTab),
+        &mut ui,
+        &mut runtime,
+        &mut pending_targets,
+    ));
+    assert_eq!(
+        runtime.director_selection(),
+        Some(TabSelection::Interrupted(first_cont))
+    );
+    assert_eq!(pending_targets.len(), 1);
 }

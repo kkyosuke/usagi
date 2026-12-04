@@ -5287,4 +5287,54 @@ mod tests {
         );
         assert!(!lineages.iter().any(|item| item.session == retired));
     }
+
+    #[test]
+    fn load_workspace_lifecycles_combines_adopted_and_distinct_legacy_workspaces() {
+        use crate::domain::session_lifecycle::{ManagedSession, WorkspaceLifecycleState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon_dir = tmp.path().join("daemon");
+        let adopted_root = tmp.path().join("repo-adopted");
+        let legacy_root = tmp.path().join("repo-legacy");
+        for dir in [&daemon_dir, &adopted_root, &legacy_root] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let adopted_dir = workspace_state::resolve(&daemon_dir, &adopted_root).unwrap();
+
+        let adopted_ws = WorkspaceId::new();
+        let adopted_parent = ManagedSession::adopt_available("adopted-parent".into(), now());
+        let mut adopted_child = ManagedSession::adopt_available("adopted-child".into(), now());
+        adopted_child.parent_session_id = Some(adopted_parent.session_id);
+        let (adopted_parent_id, adopted_child_id) =
+            (adopted_parent.session_id, adopted_child.session_id);
+        let mut adopted_lifecycle = WorkspaceLifecycleState::new(adopted_ws, now());
+        adopted_lifecycle.sessions = vec![adopted_parent, adopted_child];
+        DaemonLifecycleStore::new(adopted_dir.dir())
+            .initialize(&adopted_lifecycle, &adopted_root)
+            .unwrap();
+
+        // A distinct unmigrated workspace in legacy `<daemon>/sessions.json`
+        // must be loaded alongside the adopted workspace subtree.
+        let legacy_ws = WorkspaceId::new();
+        let legacy_parent = ManagedSession::adopt_available("legacy-parent".into(), now());
+        let mut legacy_child = ManagedSession::adopt_available("legacy-child".into(), now());
+        legacy_child.parent_session_id = Some(legacy_parent.session_id);
+        let (legacy_parent_id, legacy_child_id) =
+            (legacy_parent.session_id, legacy_child.session_id);
+        let mut legacy_lifecycle = WorkspaceLifecycleState::new(legacy_ws, now());
+        legacy_lifecycle.sessions = vec![legacy_parent, legacy_child];
+        DaemonLifecycleStore::new(&daemon_dir)
+            .initialize(&legacy_lifecycle, &legacy_root)
+            .unwrap();
+
+        let store = DispatchStore::new(&daemon_dir);
+        assert_eq!(
+            store.session_parent(adopted_ws, adopted_child_id).unwrap(),
+            Some(adopted_parent_id)
+        );
+        assert_eq!(
+            store.session_parent(legacy_ws, legacy_child_id).unwrap(),
+            Some(legacy_parent_id)
+        );
+    }
 }

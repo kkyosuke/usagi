@@ -2342,6 +2342,7 @@ pub(super) fn drive_workspace_controller(
             apply_drawer_header_while_director_open(
                 &mut runtime,
                 &key,
+                material.height,
                 material.width,
                 &material.projection,
             )
