@@ -62,6 +62,7 @@ impl WorkspaceRuntime {
                 .as_ref()
                 .is_some_and(|modal| !modal.input().is_empty())
             || self.state.director_new() != super::DirectorNew::Idle
+            || self.state.director_launching().is_some()
     }
 
     pub(crate) fn palette_action_available(&self, workspace: WorkspaceId, action: &Action) -> bool {

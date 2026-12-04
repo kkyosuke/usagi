@@ -768,6 +768,31 @@ fn director_new_chooser_steps_across_workspace_configured_models() {
         Some("claude-opus-4-6")
     );
 
+    // With 3 candidates (`claude`, `claude:claude-opus-4-6`, `codex`), `Up`
+    // must move strictly backward (`claude:claude-opus-4-6` -> `claude` -> `codex`)
+    // rather than forward.
+    let _ = update(&mut state, AppEvent::Key(AppKey::Up));
+    assert_eq!(
+        state.director_new(),
+        DirectorNew::Choosing(DefaultModel::Claude)
+    );
+    assert_eq!(state.director_new_model(), None);
+    let _ = update(&mut state, AppEvent::Key(AppKey::Up));
+    assert_eq!(
+        state.director_new(),
+        DirectorNew::Choosing(DefaultModel::OpenAi)
+    );
+    assert_eq!(state.director_new_model(), None);
+    let _ = update(&mut state, AppEvent::Key(AppKey::Up));
+    assert_eq!(
+        state.director_new(),
+        DirectorNew::Choosing(DefaultModel::Claude)
+    );
+    assert_eq!(
+        state.director_new_model().map(ModelSelector::as_str),
+        Some("claude-opus-4-6")
+    );
+
     let effects = update(&mut state, AppEvent::Key(AppKey::Enter));
     assert!(matches!(
         effects.as_slice(),

@@ -289,3 +289,34 @@ fn unified_search_artifact_activation_emits_exact_open_effect_and_rejects_stale_
         );
     }
 }
+
+#[test]
+fn director_launch_in_flight_blocks_palette_navigation_until_completion() {
+    let workspace = WorkspaceId::new();
+    let session = SessionId::new();
+    let mut runtime = WorkspaceRuntime::new(workspace, vec![session]);
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::OpenDirectorNew));
+    assert!(runtime.palette_navigation_blocked());
+
+    let effects = runtime.apply_event(AppEvent::Key(AppKey::Enter));
+    let [Effect::LaunchAgent { operation_id, .. }] = effects.as_slice() else {
+        panic!("expected LaunchAgent effect");
+    };
+    assert_eq!(
+        runtime.state().director_new(),
+        crate::usecase::application::controller::DirectorNew::Idle
+    );
+    assert_eq!(runtime.state().director_launching(), Some(*operation_id));
+    assert!(runtime.palette_navigation_blocked());
+    assert!(
+        runtime
+            .activate_palette_action(workspace, &Action::Session(session))
+            .is_err()
+    );
+
+    let _ = runtime.apply_event(AppEvent::DirectorLaunchFinished {
+        operation: *operation_id,
+        succeeded: false,
+    });
+    assert!(!runtime.palette_navigation_blocked());
+}

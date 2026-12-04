@@ -1058,7 +1058,8 @@ pub(super) fn intercept_live_terminal_control(
     rows_len: usize,
     scroll: usize,
 ) -> bool {
-    if runtime.state().root_terminal_drawer_open()
+    if runtime.state().overlay().is_none()
+        && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Terminal)
         && let Key::Click { column, row } = key
     {
         let projection = runtime.root_terminal_projection(None);
@@ -1197,7 +1198,8 @@ pub(super) fn intercept_live_terminal_control(
             Key::Live(
                 action @ (LiveTerminalAction::MoveTabNext | LiveTerminalAction::MoveTabPrevious),
             ) => {
-                if runtime.state().root_terminal_drawer_open() {
+                if runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Terminal)
+                {
                     return true;
                 }
                 let direction = if *action == LiveTerminalAction::MoveTabNext {

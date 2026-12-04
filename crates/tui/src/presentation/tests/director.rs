@@ -2226,3 +2226,385 @@ fn direct_welcome_recent_and_open_entries_share_the_director_drawer_shell() {
     .unwrap();
     assert!(has_director_drawer(&open_term.frames));
 }
+
+#[test]
+fn director_non_console_surfaces_do_not_expose_live_input_over_closeup_background() {
+    let workspace = WorkspaceId::new();
+    let session = SessionId::new();
+    let mut runtime = WorkspaceRuntime::new(workspace, vec![session]);
+    runtime.set_agent_models(
+        AvailableModels::new([DefaultModel::Claude]),
+        DefaultModel::Claude,
+    );
+    // Enter managed Closeup with a live managed agent in the background.
+    let _ = runtime.handle_key(Key::Enter);
+    let managed_op = OperationId::new();
+    let managed_term = scoped_terminal_ref(workspace, Some(session));
+    let _ = runtime.request_pane(Target::Session(session), managed_op, PaneKind::Agent);
+    let _ = runtime.complete_pane(Target::Session(session), managed_op, managed_term);
+    assert!(runtime.wants_live_input());
+
+    // Open Director with a live root conversation: Organization must not
+    // advertise live input even though Closeup sits behind the drawer.
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    let root_op = OperationId::new();
+    let root_term = scoped_terminal_ref(workspace, None);
+    let _ = runtime.request_pane(Target::Root(workspace), root_op, PaneKind::Agent);
+    let _ = runtime.complete_pane(Target::Root(workspace), root_op, root_term);
+    assert_eq!(
+        runtime.state().director_route(),
+        DirectorRoute::Organization
+    );
+    assert!(!runtime.wants_live_input());
+    assert!(!crate::presentation::drawer_agent_owns_escape(&runtime));
+
+    // Console with Idle + not launching owns live input and Escape.
+    let _ = runtime.handle_key(Key::Enter);
+    assert_eq!(runtime.state().director_route(), DirectorRoute::Console);
+    assert!(runtime.wants_live_input());
+    assert!(crate::presentation::drawer_agent_owns_escape(&runtime));
+
+    // Opening New Conversation (Choosing) or Launching over Console revokes
+    // live input until the launch completes or is cancelled.
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::DirectorNew));
+    assert!(!runtime.wants_live_input());
+    let effects = runtime.handle_key(Key::Enter);
+    let [Effect::LaunchAgent { operation_id, .. }] = effects.as_slice() else {
+        panic!("expected LaunchAgent");
+    };
+    assert_eq!(runtime.state().director_launching(), Some(*operation_id));
+    assert!(!runtime.wants_live_input());
+
+    let _ = runtime.apply_event(AppEvent::DirectorLaunchFinished {
+        operation: *operation_id,
+        succeeded: false,
+    });
+    assert!(runtime.wants_live_input());
+}
+
+#[test]
+fn narrow_pointer_focus_respects_shell_in_front_and_outside_shell_returns_none() {
+    let workspace = WorkspaceId::new();
+    let mut runtime = WorkspaceRuntime::new(workspace, Vec::new());
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::RootTerminal));
+    let shell_geometry = root_terminal_drawer::geometry_for_mode(24, 75, 75, false);
+    // Click above the Shell drawer (same column, outside vertical bounds) must
+    // return None rather than focusing Shell.
+    assert_eq!(
+        focus_workspace_drawer_from_pointer(
+            &mut runtime,
+            &Key::Click {
+                column: 5,
+                row: u16::try_from(shell_geometry.top.saturating_sub(2)).unwrap(),
+            },
+            24,
+            75,
+        ),
+        None
+    );
+
+    // Open Director at narrow width (full-width), then focus Shell in front.
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    let _ = runtime.apply_event(AppEvent::WorkspaceDrawerFocused(
+        WorkspaceDrawerFocus::Terminal,
+    ));
+    assert!(director_drawer::geometry(24, 75).full_width);
+    // Clicking inside the visible lower Shell keeps Terminal focus.
+    assert_eq!(
+        focus_workspace_drawer_from_pointer(
+            &mut runtime,
+            &Key::Click {
+                column: 5,
+                row: u16::try_from(shell_geometry.top + 2).unwrap(),
+            },
+            24,
+            75,
+        ),
+        Some(WorkspaceDrawerFocus::Terminal)
+    );
+    // Clicking the visible upper band of full-width Director moves focus back to Director.
+    assert_eq!(
+        focus_workspace_drawer_from_pointer(
+            &mut runtime,
+            &Key::Click {
+                column: 5,
+                row: u16::try_from(shell_geometry.top.saturating_sub(2)).unwrap(),
+            },
+            24,
+            75,
+        ),
+        Some(WorkspaceDrawerFocus::Director)
+    );
+    // Now full-width Director covers Shell; clicking the occluded Shell row stays on Director.
+    assert_eq!(
+        focus_workspace_drawer_from_pointer(
+            &mut runtime,
+            &Key::Click {
+                column: 5,
+                row: u16::try_from(shell_geometry.top + 2).unwrap(),
+            },
+            24,
+            75,
+        ),
+        Some(WorkspaceDrawerFocus::Director)
+    );
+}
+
+#[test]
+fn director_tab_reorder_skips_root_shell_tabs_and_works_while_shell_drawer_is_open() {
+    let (mut ui, mut runtime, first) = launch_fixture(None);
+    let workspace = first.workspace_id;
+    let root = Target::Root(workspace);
+    let shell_op = OperationId::new();
+    let shell = scoped_terminal_ref(workspace, None);
+    let _ = runtime.request_pane(root, shell_op, PaneKind::Terminal);
+    let _ = runtime.complete_pane(root, shell_op, shell);
+
+    let second_op = start_conversation(&mut runtime);
+    let second_admission = new_conversation(&first);
+    let second = second_admission.terminal.clone();
+    finish_conversation(&mut ui, &mut runtime, second_op, Ok(second_admission));
+    assert_eq!(runtime.director_terminal(), Some(second.clone()));
+
+    let first_cont = ui.agent_continuation_for(&first).unwrap();
+    let second_cont = ui.agent_continuation_for(&second).unwrap();
+    let order = |ui: &WorkspaceIoRuntime| {
+        ui.agent_tab_intent.as_ref().unwrap().state.targets[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.continuation)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&ui), vec![first_cont, second_cont]);
+
+    let mut controls = LiveTerminalControls::default();
+    let mut term = FakeTerminal::default();
+    let mut browser = UnavailableBrowserOpener;
+    let mut pending = std::collections::HashMap::new();
+
+    // Even with a closed root Shell tab between/beside the two conversations,
+    // a single Ctrl-O } immediately swaps the Director conversation order.
+    assert!(intercept_live_terminal_control(
+        &Key::Live(LiveTerminalAction::MoveTabNext),
+        &mut ui,
+        &mut runtime,
+        &mut controls,
+        &mut term,
+        &mut browser,
+        &mut pending,
+        24,
+        120,
+        0,
+        0,
+    ));
+    assert_eq!(order(&ui), vec![second_cont, first_cont]);
+
+    // Open Shell drawer beside Director, then refocus Director: Ctrl-O { must
+    // still reorder Director conversations while Shell is open unfocused.
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::RootTerminal));
+    let _ = runtime.apply_event(AppEvent::WorkspaceDrawerFocused(
+        WorkspaceDrawerFocus::Director,
+    ));
+    assert!(runtime.state().root_terminal_drawer_open());
+    assert!(intercept_live_terminal_control(
+        &Key::Live(LiveTerminalAction::MoveTabPrevious),
+        &mut ui,
+        &mut runtime,
+        &mut controls,
+        &mut term,
+        &mut browser,
+        &mut pending,
+        24,
+        120,
+        0,
+        0,
+    ));
+    assert_eq!(order(&ui), vec![first_cont, second_cont]);
+
+    // When Shell itself has focus, MoveTabNext is inert on Director intent.
+    let _ = runtime.apply_event(AppEvent::WorkspaceDrawerFocused(
+        WorkspaceDrawerFocus::Terminal,
+    ));
+    assert!(intercept_live_terminal_control(
+        &Key::Live(LiveTerminalAction::MoveTabNext),
+        &mut ui,
+        &mut runtime,
+        &mut controls,
+        &mut term,
+        &mut browser,
+        &mut pending,
+        24,
+        120,
+        0,
+        0,
+    ));
+    assert_eq!(order(&ui), vec![first_cont, second_cont]);
+}
+
+#[test]
+fn occluded_shell_tab_and_new_button_clicks_respect_focus_and_overlay_guards() {
+    let workspace = WorkspaceId::new();
+    let root = Target::Root(workspace);
+    let mut runtime = WorkspaceRuntime::new(workspace, Vec::new());
+    let mut seed_live = |kind| {
+        let op = OperationId::new();
+        let term = scoped_terminal_ref(workspace, None);
+        let _ = runtime.request_pane(root, op, kind);
+        let _ = runtime.complete_pane(root, op, term.clone());
+        term
+    };
+    let _agent = seed_live(PaneKind::Agent);
+    let shell_one = seed_live(PaneKind::Terminal);
+    let shell_two = seed_live(PaneKind::Terminal);
+
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::RootTerminal));
+    let _ = runtime.select_tab_selection(TabSelection::Live(shell_two.clone()));
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    // Director is focused at narrow width (full-width occluding Shell).
+    let shell_geom = root_terminal_drawer::geometry_for_mode(24, 75, 75, false);
+    let occluded_tab_click = Key::Click {
+        column: 4,
+        row: u16::try_from(shell_geom.top + 2).unwrap(),
+    };
+    let view = WorkspaceView::with_runtime_ids(ws("demo"), empty_state("demo"), Vec::new());
+    let mut ui = io_runtime(view, Box::new(UnavailableSessionCommandPort));
+    let mut controls = LiveTerminalControls::default();
+    let mut term = FakeTerminal::default();
+    let mut browser = UnavailableBrowserOpener;
+    let mut pending = std::collections::HashMap::new();
+    let mut intercept = |runtime: &mut WorkspaceRuntime| {
+        intercept_live_terminal_control(
+            &occluded_tab_click,
+            &mut ui,
+            runtime,
+            &mut controls,
+            &mut term,
+            &mut browser,
+            &mut pending,
+            24,
+            75,
+            0,
+            0,
+        )
+    };
+    // On Organization (not live), clicking occluded Shell tab coordinates must not be intercepted.
+    assert!(!intercept(&mut runtime));
+    // Switching back to Shell confirms Terminal 2 stayed selected; now clicking Terminal 1 works.
+    let _ = runtime.apply_event(AppEvent::WorkspaceDrawerFocused(
+        WorkspaceDrawerFocus::Terminal,
+    ));
+    assert_eq!(runtime.focused_terminal(), Some(shell_two));
+    assert!(intercept(&mut runtime));
+    assert_eq!(runtime.focused_terminal(), Some(shell_one));
+
+    // `is_director_new_pointer` is true only when Director is open, focused, and unobscured.
+    let drawer = director_drawer::geometry(24, 100);
+    let new_click = Key::Click {
+        column: u16::try_from(drawer.left + drawer.width - 4).unwrap(),
+        row: u16::try_from(drawer.top + 2).unwrap(),
+    };
+    assert!(!crate::presentation::is_director_new_pointer(
+        &new_click, &runtime, 24, 100
+    ));
+    let _ = runtime.apply_event(AppEvent::WorkspaceDrawerFocused(
+        WorkspaceDrawerFocus::Director,
+    ));
+    assert!(crate::presentation::is_director_new_pointer(
+        &new_click, &runtime, 24, 100
+    ));
+    // An async overlay above the drawers disables both Shell tab and Director New clicks.
+    let _ = runtime.apply_event(AppEvent::AgentLaunchFailed(
+        crate::usecase::application::controller::Notice::new("launch failed"),
+    ));
+    assert!(runtime.state().overlay().is_some());
+    assert!(!crate::presentation::is_director_new_pointer(
+        &new_click, &runtime, 24, 100
+    ));
+    let _ = runtime.apply_event(AppEvent::WorkspaceDrawerFocused(
+        WorkspaceDrawerFocus::Terminal,
+    ));
+    assert!(!intercept(&mut runtime));
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::Escape));
+    assert!(runtime.state().overlay().is_none());
+    let _ = runtime.apply_event(AppEvent::WorkspaceDrawerFocused(
+        WorkspaceDrawerFocus::Director,
+    ));
+    // Closing Director disables New pointer interception.
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleDirectorDrawer));
+    assert!(!crate::presentation::is_director_new_pointer(
+        &new_click, &runtime, 24, 100
+    ));
+}
+
+#[test]
+fn director_tab_selection_and_organization_projection_cover_live_pending_and_console_guards() {
+    let (mut ui, mut runtime, first) = launch_fixture(None);
+    let workspace = first.workspace_id;
+    let first_cont = ui.agent_continuation_for(&first).unwrap();
+
+    // Seed a session owned by the live Director conversation and verify
+    // `director_drawer_projection` projects it under the Live selection.
+    let session = SessionId::new();
+    let mut workspace_state = state("demo");
+    workspace_state.sessions.truncate(1);
+    workspace_state.sessions[0].name = "owned-worker".into();
+    ui.workspace = WorkspaceView::with_runtime_ids(ws("demo"), workspace_state, vec![session]);
+    ui.workspace
+        .set_session_roles(std::collections::BTreeMap::from([(
+            session,
+            crate::usecase::application::controller::SessionRoleProjection {
+                role_id: Some(usagi_core::domain::role::RoleId::new("worker").unwrap()),
+                role_summary: None,
+                parent_session_id: None,
+                creator_continuation: Some(first_cont),
+                director_continuation: Some(first_cont),
+                agent_status: Some(usagi_core::domain::agent::AgentStatus::Running),
+            },
+        )]));
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    let live_projection = crate::presentation::director_drawer_projection(&ui, &runtime, None);
+    assert_eq!(live_projection.organization.len(), 2);
+    assert_eq!(live_projection.organization[0].status, "active");
+    assert!(
+        live_projection.organization[1]
+            .label
+            .contains("owned-worker")
+    );
+
+    // Selecting a Pending root Agent tab projects `"starting"` status on the root row.
+    let pending_op = OperationId::new();
+    let _ = runtime.request_pane(Target::Root(workspace), pending_op, PaneKind::Agent);
+    let _ = runtime.select_tab_selection(TabSelection::Pending(pending_op));
+    let pending_projection = crate::presentation::director_drawer_projection(&ui, &runtime, None);
+    assert_eq!(pending_projection.organization[0].status, "starting");
+
+    // In Console route, Up/Down are unhandled by `select_director_tab_and_activate`;
+    // while Choosing or Launching, NextTab is handled without changing selection.
+    let _ = runtime.select_tab_selection(TabSelection::Live(first.clone()));
+    let _ = runtime.handle_key(Key::Enter);
+    assert_eq!(runtime.state().director_route(), DirectorRoute::Console);
+    let mut pending_targets = std::collections::HashMap::new();
+    assert!(!crate::presentation::select_director_tab_and_activate(
+        &Key::Down,
+        &mut ui,
+        &mut runtime,
+        &mut pending_targets,
+    ));
+    assert!(!crate::presentation::select_director_tab_and_activate(
+        &Key::Up,
+        &mut ui,
+        &mut runtime,
+        &mut pending_targets,
+    ));
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::DirectorNew));
+    assert!(crate::presentation::select_director_tab_and_activate(
+        &Key::Live(LiveTerminalAction::NextTab),
+        &mut ui,
+        &mut runtime,
+        &mut pending_targets,
+    ));
+    assert_eq!(
+        runtime.director_selection(),
+        Some(TabSelection::Live(first))
+    );
+}

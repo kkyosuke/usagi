@@ -238,6 +238,12 @@ pub enum PaneTabCommand {
     Close,
     /// Move the selected stable tab within this target's display order.
     Reorder(TabDirection),
+    /// Move the selected stable tab among siblings sharing one `PaneKind`,
+    /// skipping tabs belonging to other root surfaces.
+    ReorderOfKind {
+        direction: TabDirection,
+        kind: PaneKind,
+    },
     /// terminal input を runtime へ渡す。
     Passthrough,
 }
@@ -487,6 +493,13 @@ pub fn route_tab_command(
                 event: PaneEvent::ReorderSelected(direction),
             },
         ),
+        PaneTabCommand::ReorderOfKind { direction, kind } => reduce_registry(
+            registry,
+            PaneRegistryEvent::Pane {
+                target,
+                event: PaneEvent::ReorderSelectedOfKind { direction, kind },
+            },
+        ),
         PaneTabCommand::Passthrough => vec![PaneRegistryEffect::Passthrough { target }],
     }
 }
@@ -503,6 +516,7 @@ fn event_belongs_to_target(event: &PaneEvent, target: Target) -> bool {
         | PaneEvent::Failed { .. }
         | PaneEvent::Feedback { .. }
         | PaneEvent::ReorderSelected(_)
+        | PaneEvent::ReorderSelectedOfKind { .. }
         | PaneEvent::CloseSelected
         | PaneEvent::DismissInterrupted { .. }
         | PaneEvent::ResumeStarted { .. }
@@ -588,6 +602,12 @@ pub enum PaneEvent {
     },
     /// Move the selected stable tab without changing its selection identity.
     ReorderSelected(TabDirection),
+    /// Move the selected stable tab among siblings of one `PaneKind`, skipping
+    /// tabs owned by another root drawer surface.
+    ReorderSelectedOfKind {
+        direction: TabDirection,
+        kind: PaneKind,
+    },
     /// Close the selected pane tab. Selecting a target without a tab is a no-op.
     CloseSelected,
     /// Remove one interrupted tab by its stable lineage, even if its target is
@@ -689,7 +709,10 @@ pub fn reduce(state: &mut PaneState, event: PaneEvent) -> Vec<PaneEffect> {
             selected,
             replace_order,
         } => restore_batch(state, panes, selected, replace_order),
-        PaneEvent::ReorderSelected(direction) => reorder_selected(state, direction),
+        PaneEvent::ReorderSelected(direction) => reorder_selected(state, direction, None),
+        PaneEvent::ReorderSelectedOfKind { direction, kind } => {
+            reorder_selected(state, direction, Some(kind))
+        }
         PaneEvent::CloseSelected => close_selected(state),
         PaneEvent::DismissInterrupted { continuation } => dismiss_interrupted(state, continuation),
         PaneEvent::RestoreInterrupted { tabs } => restore_interrupted(state, tabs),
@@ -1029,25 +1052,45 @@ fn terminal_resume_failed(
     Vec::new()
 }
 
-fn reorder_selected(state: &mut PaneState, direction: TabDirection) -> Vec<PaneEffect> {
-    if state.tabs.len() < 2 {
+fn tab_kind(tab: &PaneTab) -> PaneKind {
+    match tab {
+        PaneTab::Pending(pane) | PaneTab::Ready(pane) => pane.kind,
+        PaneTab::Live(pane) => pane.kind,
+        PaneTab::Interrupted(_) => PaneKind::Agent,
+        PaneTab::InterruptedTerminal(_) => PaneKind::Terminal,
+    }
+}
+
+fn reorder_selected(
+    state: &mut PaneState,
+    direction: TabDirection,
+    kind: Option<PaneKind>,
+) -> Vec<PaneEffect> {
+    let eligible = state
+        .tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tab)| {
+            kind.is_none_or(|expected| tab_kind(tab) == expected)
+                .then_some(index)
+        })
+        .collect::<Vec<_>>();
+    if eligible.len() < 2 {
         return Vec::new();
     }
     let PaneSelection::Tab(selected) = &state.selected else {
         return Vec::new();
     };
-    let Some(index) = state
-        .tabs
-        .iter()
-        .position(|tab| selection_for(tab) == PaneSelection::Tab(selected.clone()))
-    else {
+    let Some(position) = eligible.iter().position(|&index| {
+        selection_for(&state.tabs[index]) == PaneSelection::Tab(selected.clone())
+    }) else {
         return Vec::new();
     };
     let destination = match direction {
-        TabDirection::Next => (index + 1) % state.tabs.len(),
-        TabDirection::Previous => (index + state.tabs.len() - 1) % state.tabs.len(),
+        TabDirection::Next => (position + 1) % eligible.len(),
+        TabDirection::Previous => (position + eligible.len() - 1) % eligible.len(),
     };
-    state.tabs.swap(index, destination);
+    state.tabs.swap(eligible[position], eligible[destination]);
     Vec::new()
 }
 
@@ -3550,5 +3593,113 @@ mod tests {
             registry.active_pane().selected(),
             &PaneSelection::Target(target)
         );
+    }
+
+    #[test]
+    fn reorder_of_kind_moves_only_matching_kind_tabs_and_skips_other_surfaces() {
+        let target = Target::Root(WorkspaceId::new());
+        let first_agent = terminal(target);
+        let shell = terminal(target);
+        let second_agent = terminal(target);
+        let pending_agent = OperationId::new();
+        let ready_diff = OperationId::new();
+        let interrupted_shell = InterruptedTerminalTab {
+            session_id: None,
+            continuation: TerminalContinuationRef::new(),
+            last_terminal: terminal(target),
+            profile_id: usagi_core::domain::terminal_launch::TerminalProfileId::new("login-shell")
+                .unwrap(),
+            target: None,
+            reason: None,
+        };
+
+        let mut registry = PaneRegistry::new(target);
+        for event in [
+            PaneEvent::Restore(LivePane {
+                terminal: first_agent.clone(),
+                kind: PaneKind::Agent,
+            }),
+            PaneEvent::Restore(LivePane {
+                terminal: shell.clone(),
+                kind: PaneKind::Terminal,
+            }),
+            PaneEvent::Restore(LivePane {
+                terminal: second_agent.clone(),
+                kind: PaneKind::Agent,
+            }),
+            PaneEvent::Request {
+                operation: pending_agent,
+                target,
+                kind: PaneKind::Agent,
+            },
+            PaneEvent::Request {
+                operation: ready_diff,
+                target,
+                kind: PaneKind::Diff,
+            },
+            PaneEvent::Resolved {
+                operation: ready_diff,
+            },
+            PaneEvent::RestoreInterrupted {
+                tabs: vec![interrupted(target, true)],
+            },
+            PaneEvent::RestoreInterruptedTerminals {
+                tabs: vec![interrupted_shell],
+            },
+        ] {
+            let _ = reduce_registry(&mut registry, PaneRegistryEvent::Pane { target, event });
+        }
+
+        // Select second_agent and move Previous among Agent tabs: skips the
+        // interleaved Terminal tab and swaps directly with first_agent.
+        let _ = route_tab_command(
+            &mut registry,
+            PaneTabCommand::Select(TabSelection::Live(second_agent.clone())),
+        );
+        let _ = route_tab_command(
+            &mut registry,
+            PaneTabCommand::ReorderOfKind {
+                direction: TabDirection::Previous,
+                kind: PaneKind::Agent,
+            },
+        );
+        let tabs = registry.active_pane().tabs();
+        assert_eq!(
+            tabs[0].selection(),
+            TabSelection::Live(second_agent.clone())
+        );
+        assert_eq!(tabs[1].selection(), TabSelection::Live(shell));
+        assert_eq!(tabs[2].selection(), TabSelection::Live(first_agent.clone()));
+
+        // Moving Next swaps second_agent back past the Terminal tab in one step.
+        let _ = route_tab_command(
+            &mut registry,
+            PaneTabCommand::ReorderOfKind {
+                direction: TabDirection::Next,
+                kind: PaneKind::Agent,
+            },
+        );
+        assert_eq!(
+            registry.active_pane().tabs()[0].selection(),
+            TabSelection::Live(first_agent)
+        );
+        assert_eq!(
+            registry.active_pane().tabs()[2].selection(),
+            TabSelection::Live(second_agent)
+        );
+
+        // Reordering a kind with fewer than 2 tabs (Diff) or a kind that does
+        // not match the currently selected tab is a safe no-op.
+        let before = registry.active_pane().tabs().to_vec();
+        for kind in [PaneKind::Diff, PaneKind::Terminal] {
+            let _ = route_tab_command(
+                &mut registry,
+                PaneTabCommand::ReorderOfKind {
+                    direction: TabDirection::Next,
+                    kind,
+                },
+            );
+        }
+        assert_eq!(registry.active_pane().tabs(), before.as_slice());
     }
 }

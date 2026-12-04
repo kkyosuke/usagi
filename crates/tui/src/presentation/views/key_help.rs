@@ -385,6 +385,7 @@ impl Context {
             ],
             Self::Organization => &[
                 ("↑ / ↓", "select conversation"),
+                ("Ctrl-O ↑ / ↓ / End", "scroll organization tree"),
                 ("Enter", "open its Director Console"),
                 ("Ctrl-O n", "new conversation"),
                 ("Esc", "close Director"),

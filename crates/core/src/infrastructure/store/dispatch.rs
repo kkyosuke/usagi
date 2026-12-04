@@ -25,6 +25,7 @@ use crate::domain::agent::{
 use crate::domain::id::{AgentId, OperationId, SessionId, WorkspaceId};
 use crate::infrastructure::persistence::{json_file, store_lock::StoreLock};
 use crate::infrastructure::store::lifecycle::DaemonLifecycleStore;
+use crate::infrastructure::workspace_state;
 
 mod messages;
 
@@ -281,7 +282,7 @@ fn record_lineage(
 fn prune_workspace_registry_entry(
     workspace_registry: &mut WorkspaceRegistry,
     registry: &Registry,
-    lifecycle: Option<&crate::domain::session_lifecycle::WorkspaceLifecycleState>,
+    lifecycles: &[crate::domain::session_lifecycle::WorkspaceLifecycleState],
 ) -> bool {
     let before_agents = workspace_registry.agent_workspaces.len();
     workspace_registry.agent_workspaces.retain(|agent_id, _| {
@@ -300,7 +301,7 @@ fn prune_workspace_registry_entry(
         return true;
     }
     let mut protected = BTreeSet::new();
-    if let Some(state) = lifecycle {
+    for state in lifecycles {
         protected.extend(
             state
                 .sessions
@@ -1117,14 +1118,42 @@ impl DispatchStore {
             .and_then(|lineage| lineage.parent))
     }
 
+    fn load_workspace_lifecycles(
+        &self,
+    ) -> Result<Vec<crate::domain::session_lifecycle::WorkspaceLifecycleState>> {
+        let mut states = Vec::new();
+        for workspace in workspace_state::adopted(&self.dir)? {
+            if let Some(state) = DaemonLifecycleStore::new(workspace.dir()).load()? {
+                states.push(state);
+            }
+        }
+        if let Some(legacy) = DaemonLifecycleStore::new(&self.dir).load()?
+            && states
+                .iter()
+                .all(|state| state.workspace_id != legacy.workspace_id)
+        {
+            states.push(legacy);
+        }
+        Ok(states)
+    }
+
+    fn load_workspace_lifecycle(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<crate::domain::session_lifecycle::WorkspaceLifecycleState>> {
+        Ok(self
+            .load_workspace_lifecycles()?
+            .into_iter()
+            .find(|state| state.workspace_id == workspace_id))
+    }
+
     fn managed_session_parent(
         &self,
         workspace_id: WorkspaceId,
         session_id: SessionId,
     ) -> Result<Option<ManagedSessionParent>> {
-        Ok(DaemonLifecycleStore::new(&self.dir)
-            .load()?
-            .filter(|state| state.workspace_id == workspace_id)
+        Ok(self
+            .load_workspace_lifecycle(workspace_id)?
             .and_then(|state| {
                 state
                     .sessions
@@ -1175,9 +1204,7 @@ impl DispatchStore {
             .get(&caller.agent_id)
             .copied()
             .ok_or_else(|| anyhow::anyhow!("caller workspace ownership is unavailable"))?;
-        let lifecycle = DaemonLifecycleStore::new(&self.dir)
-            .load()?
-            .filter(|state| state.workspace_id == workspace_id);
+        let lifecycle = self.load_workspace_lifecycle(workspace_id)?;
         let mut depth = 0usize;
         let mut cursor = caller.session_id;
         let mut seen = BTreeSet::new();
@@ -1895,9 +1922,9 @@ impl DispatchStore {
             owned_registry = self.load_registry()?;
             &owned_registry
         };
-        let lifecycle = DaemonLifecycleStore::new(&self.dir).load()?;
+        let lifecycles = self.load_workspace_lifecycles()?;
         while serialized_document_len(workspace_registry)? > self.limits.workspace_registry_bytes {
-            if !prune_workspace_registry_entry(workspace_registry, registry, lifecycle.as_ref()) {
+            if !prune_workspace_registry_entry(workspace_registry, registry, &lifecycles) {
                 anyhow::bail!("dispatch workspace registry capacity is exhausted");
             }
         }
@@ -5000,7 +5027,7 @@ mod tests {
         assert!(prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            None
+            &[]
         ));
         assert!(!workspace_registry.agent_workspaces.contains_key(&orphan));
         assert!(
@@ -5021,7 +5048,7 @@ mod tests {
         assert!(!prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            None
+            &[]
         ));
     }
 
@@ -5095,7 +5122,7 @@ mod tests {
         assert!(prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            Some(&lifecycle)
+            std::slice::from_ref(&lifecycle)
         ));
         assert!(
             !workspace_registry
@@ -5106,7 +5133,7 @@ mod tests {
         assert!(!prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            Some(&lifecycle)
+            std::slice::from_ref(&lifecycle)
         ));
     }
 
@@ -5154,5 +5181,110 @@ mod tests {
         assert!(
             format!("{:#}", result.unwrap_err()).contains("failed to inspect dispatch fixture")
         );
+    }
+
+    #[test]
+    fn multi_workspace_adopted_lifecycles_drive_delegation_depth_and_pruning() {
+        use crate::domain::session_lifecycle::{ManagedSession, WorkspaceLifecycleState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon_dir = tmp.path().join("daemon");
+        let alpha_root = tmp.path().join("repo-alpha");
+        let beta_root = tmp.path().join("repo-beta");
+        let empty_root = tmp.path().join("repo-empty");
+        for dir in [&daemon_dir, &alpha_root, &beta_root, &empty_root] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let alpha_dir = workspace_state::resolve(&daemon_dir, &alpha_root).unwrap();
+        let beta_dir = workspace_state::resolve(&daemon_dir, &beta_root).unwrap();
+        // Adopted workspace with no sessions.json yet exercises the `None` load path.
+        let _empty_dir = workspace_state::resolve(&daemon_dir, &empty_root).unwrap();
+
+        let alpha_ws = WorkspaceId::new();
+        let beta_ws = WorkspaceId::new();
+        let parent = ManagedSession::adopt_available("mgr-alpha".into(), now());
+        let mut child = ManagedSession::adopt_available("wrk-alpha".into(), now());
+        child.parent_session_id = Some(parent.session_id);
+        let (parent_id, child_id) = (parent.session_id, child.session_id);
+        let mut alpha_lifecycle = WorkspaceLifecycleState::new(alpha_ws, now());
+        alpha_lifecycle.sessions = vec![parent, child];
+        DaemonLifecycleStore::new(alpha_dir.dir())
+            .initialize(&alpha_lifecycle, &alpha_root)
+            .unwrap();
+
+        // Stale legacy sessions.json for the same workspace must be ignored in
+        // favor of the adopted workspace subtree.
+        let stale_legacy = WorkspaceLifecycleState::new(alpha_ws, now());
+        DaemonLifecycleStore::new(&daemon_dir)
+            .initialize(&stale_legacy, &alpha_root)
+            .unwrap();
+
+        let beta_session = ManagedSession::adopt_available("mgr-beta".into(), now());
+        let beta_session_id = beta_session.session_id;
+        let mut beta_lifecycle = WorkspaceLifecycleState::new(beta_ws, now());
+        beta_lifecycle.sessions = vec![beta_session];
+        DaemonLifecycleStore::new(beta_dir.dir())
+            .initialize(&beta_lifecycle, &beta_root)
+            .unwrap();
+
+        let store = DispatchStore::new(&daemon_dir);
+        let child_agent = store
+            .upsert_agent_by_runtime_model(
+                alpha_ws,
+                Some(child_id),
+                AgentProfileId::new("codex").unwrap(),
+                ModelSelector::new("child").unwrap(),
+            )
+            .unwrap();
+        let caller = CallerRef {
+            session_id: Some(child_id),
+            agent_id: child_agent.agent_id,
+        };
+        // No sidecar lineage was recorded; depth and parent must come directly
+        // from `<daemon>/w/<digest>/sessions.json`.
+        assert_eq!(store.delegation_depth(&caller).unwrap(), 2);
+        assert_eq!(
+            store.session_parent(alpha_ws, child_id).unwrap(),
+            Some(parent_id)
+        );
+        assert_eq!(store.session_parent(alpha_ws, parent_id).unwrap(), None);
+
+        // Byte-pressure pruning protects live sessions in every adopted workspace
+        // while evicting retired lineages.
+        let retired = SessionId::new();
+        for (ws, session, parent_ref) in [
+            (alpha_ws, retired, None),
+            (alpha_ws, parent_id, None),
+            (alpha_ws, child_id, Some(parent_id)),
+            (beta_ws, beta_session_id, None),
+        ] {
+            store
+                .record_session_parent(ws, session, parent_ref)
+                .unwrap();
+        }
+        let full_bytes =
+            serialized_document_len(&store.load_workspace_registry().unwrap()).unwrap();
+        let bounded = DispatchStore::with_limits(
+            &daemon_dir,
+            DispatchStoreLimits {
+                workspace_registry_bytes: full_bytes,
+                ..DispatchStoreLimits::default()
+            },
+        );
+        bounded
+            .record_session_parent(beta_ws, SessionId::new(), None)
+            .unwrap();
+        let lineages = bounded.load_workspace_registry().unwrap().lineages;
+        assert!(
+            lineages
+                .iter()
+                .any(|item| item.workspace == alpha_ws && item.session == child_id)
+        );
+        assert!(
+            lineages
+                .iter()
+                .any(|item| item.workspace == beta_ws && item.session == beta_session_id)
+        );
+        assert!(!lineages.iter().any(|item| item.session == retired));
     }
 }
