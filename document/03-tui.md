@@ -567,7 +567,7 @@ cwd に native terminal を開くため、controller は両者を別 effect と�
 decision / PR / browser / notification は daemon または platform adapter の結果を controller へ還流する。
 従来 silent no-op だった操作も成功扱いせず、画面に安全な結果を返す。永続データの migration は発生しない。
 
-対話的な `usagi` / `usagi hop` の Welcome 起動時は、110ms 間隔で 14 フレームのスプラッシュを再生する。
+対話的な `usagi` / `usagi hop` の Welcome 起動時は、110ms 間隔で 14 フレームのスプラッシュを再生する。うさぎは Welcome と同じ位置に表示する。
 ピンクの usagi を先に表示し、`USAGI` を暗い緑から Success の太字へフェードインしてから Welcome を描く。
 非対話環境と `usagi config` はスプラッシュを再生しない。
 
