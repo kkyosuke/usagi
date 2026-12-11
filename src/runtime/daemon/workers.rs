@@ -842,12 +842,13 @@ pub(super) fn close_idle_terminals_for_workspaces(
         .load_settings()
         .map(|settings| settings.terminal_idle_close_hours)
         .ok();
+    let configured_threshold =
+        hours.and_then(usagi_core::domain::settings::TerminalIdleCloseHours::threshold);
     let mut guard = terminal.lock().ok()?;
-    let (threshold, excluded) = match kept_alive_sessions(workspaces) {
-        Some(excluded) => (
-            hours.and_then(usagi_core::domain::settings::TerminalIdleCloseHours::threshold),
-            excluded,
-        ),
+    let (threshold, excluded) = match configured_threshold
+        .and_then(|threshold| kept_alive_sessions(workspaces).map(|excluded| (threshold, excluded)))
+    {
+        Some((threshold, excluded)) => (Some(threshold), excluded),
         None => (None, BTreeSet::new()),
     };
     let report = guard.close_idle_terminals_excluding(threshold, &excluded);

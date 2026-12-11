@@ -1162,14 +1162,7 @@ impl GenericTerminalCoordinator {
             return report;
         };
         let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
-        for (terminal, idle_ms) in self.count_idle_time() {
-            if terminal
-                .session_id
-                .is_some_and(|session_id| excluded_sessions.contains(&session_id))
-            {
-                self.note_activity(&terminal);
-                continue;
-            }
+        for (terminal, idle_ms) in self.count_idle_time(excluded_sessions) {
             if idle_ms < threshold_ms {
                 continue;
             }
@@ -1243,9 +1236,12 @@ impl GenericTerminalCoordinator {
     }
 
     /// Adds the time since the last idle pass to every running terminal that
-    /// was neither used nor open on a client since then, and returns each
-    /// running, unattached terminal with its idle time.
-    fn count_idle_time(&mut self) -> Vec<(TerminalRef, u64)> {
+    /// was neither used, open on a client, nor exempted by `keep_alive` since
+    /// then, and returns each eligible running terminal with its idle time.
+    fn count_idle_time(
+        &mut self,
+        excluded_sessions: &BTreeSet<SessionId>,
+    ) -> Vec<(TerminalRef, u64)> {
         let now = self.retention.now_ms();
         let max_step = u64::try_from(IDLE_PASS_MAX_STEP.as_millis()).unwrap_or(u64::MAX);
         // A wall clock that moved backwards counts as no time at all.
@@ -1256,6 +1252,10 @@ impl GenericTerminalCoordinator {
         for record in self.records.values() {
             if record.state != TerminalRuntimeState::Running
                 || self.terminals.is_attached(&record.terminal)
+                || record
+                    .terminal
+                    .session_id
+                    .is_some_and(|session_id| excluded_sessions.contains(&session_id))
             {
                 continue;
             }
@@ -1267,7 +1267,8 @@ impl GenericTerminalCoordinator {
             unattached.push((record.terminal.clone(), idle_ms));
             counted.insert(key, idle_ms);
         }
-        // Terminals that ended, were closed, or are open on a client drop out.
+        // Terminals that ended, were closed, are open on a client, or are
+        // protected by `keep_alive` drop out unconditionally.
         self.idle_ms = counted;
         unattached
     }

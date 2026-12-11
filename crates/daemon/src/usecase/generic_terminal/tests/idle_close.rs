@@ -814,4 +814,58 @@ fn close_idle_terminals_excluding_skips_kept_alive_session() {
         fixture.state(&kept_terminal),
         Some(TerminalRuntimeState::Running)
     );
+    assert_eq!(fixture.coordinator.idle_ms.len(), 1);
+}
+
+#[test]
+fn keep_alive_resets_idle_time_even_when_an_earlier_terminal_closes_on_the_same_pass() {
+    let mut fixture = Fixture::new();
+    let first_session = SessionId::new();
+    let second_session = SessionId::new();
+    let mut first_req = request();
+    first_req.scope.session_id = Some(first_session);
+    let mut second_req = request();
+    second_req.scope.session_id = Some(second_session);
+
+    // Order the two launched terminals by `terminal_id` so the closing terminal
+    // is deterministically visited first and triggers the early `break`.
+    let launched = sorted(vec![
+        fixture.launch_in(&first_req),
+        fixture.launch_in(&second_req),
+    ]);
+    let (closing, kept) = (launched[0].clone(), launched[1].clone());
+    let kept_session = kept.session_id.unwrap();
+
+    // Advance both terminals to the threshold boundary without exclusions.
+    assert_eq!(fixture.steps(DAY_STEPS), Vec::new());
+    assert_eq!(fixture.coordinator.idle_ms.len(), 2);
+
+    // Protect `kept` right before the threshold pass: `closing` closes and
+    // breaks the loop, yet `kept` must still be cleared from `idle_ms`.
+    fixture.advance_minutes(STEP_MINUTES);
+    let report = fixture.coordinator.close_idle_terminals_excluding(
+        Some(DAY),
+        &BTreeSet::from([kept_session]),
+        &mut fixture.store,
+        &mut fixture.pty,
+    );
+    assert_eq!(report.closed.len(), 1);
+    assert_eq!(report.closed[0].terminal, closing);
+    assert!(
+        !fixture
+            .coordinator
+            .idle_ms
+            .contains_key(&kept.terminal_id.as_str())
+    );
+
+    // Disabling keep-alive immediately after must grant a fresh idle window.
+    fixture.advance_minutes(STEP_MINUTES);
+    let after = fixture.coordinator.close_idle_terminals_excluding(
+        Some(DAY),
+        &BTreeSet::new(),
+        &mut fixture.store,
+        &mut fixture.pty,
+    );
+    assert_eq!(after.closed, Vec::new());
+    assert_eq!(fixture.state(&kept), Some(TerminalRuntimeState::Running));
 }

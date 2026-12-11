@@ -1506,14 +1506,16 @@ impl TerminalRegistry {
         existed
     }
 
-    /// Drops a terminal's scrollback while keeping its visible grids, and
-    /// returns the cells handed back to the screen budget.
+    /// Drops a terminal's scrollback, retained output journal, attachments,
+    /// viewports, and connection-local input ledgers while keeping its visible
+    /// grids and cross-connection durable operation ledger, returning the cells
+    /// handed back to the screen budget.
     ///
     /// A slept Agent has no process left to extend its history and no client
-    /// can attach to it, yet its screen would otherwise keep that history
-    /// charged against the process ceiling until the record is collected. The
-    /// grids stay so the last screen remains inspectable. An unknown or stale
-    /// terminal releases nothing.
+    /// can attach to it, yet its screen and journal would otherwise keep that
+    /// history charged against the process budgets until the record is
+    /// collected. The grids stay so the last screen remains inspectable. An
+    /// unknown or stale terminal releases nothing.
     pub fn release_history(&mut self, reference: &TerminalRef) -> usize {
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
         let Ok(entry) = self.entry_mut(reference) else {
@@ -1928,6 +1930,8 @@ fn checkpoint_bytes(checkpoint: &ScreenCheckpoint) -> usize {
     // Serializing a well-formed checkpoint cannot fail; an unmeasurable payload
     // is treated as over budget so the trimming loop stays fail-closed.
     let mut counter = CountingWriter(0);
+    // `serde_json::to_writer` does not call `flush`; invoke the no-op flush
+    // here so `CountingWriter::flush` stays exercised under strict function coverage.
     let _ = std::io::Write::flush(&mut counter);
     serde_json::to_writer(&mut counter, checkpoint).map_or(usize::MAX, |()| counter.0)
 }

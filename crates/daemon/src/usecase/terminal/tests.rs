@@ -2420,13 +2420,14 @@ fn release_history_also_frees_journal_attachments_viewports_and_input_ledgers() 
 #[test]
 fn checkpoint_halving_compacts_orphaned_styles_and_matches_json_length() {
     // Primary-only buffer: fill scrollback with many distinct 24-bit RGB styles,
-    // leaving a plain visible grid at the bottom.
+    // leaving a styled visible grid at the bottom so style preservation is verified.
     let mut screen = VtScreen::new(2, 16);
     for i in 0..80_u8 {
-        let line = format!("\x1b[38;2;{};{};10mline-{i:02}\x1b[0m\r\n", i, 255 - i);
+        let green = 255 - i;
+        let line = format!("\x1b[38;2;{i};{green};10mline-{i:02}\x1b[0m\r\n");
         screen.advance(line.as_bytes());
     }
-    screen.advance(b"visible-top\r\nvisible-bot");
+    screen.advance(b"\x1b[38;2;200;100;50mvisible-top\r\nvisible-bot");
 
     let full = screen.checkpoint();
     let full_bytes = checkpoint_bytes(&full);
@@ -2445,9 +2446,14 @@ fn checkpoint_halving_compacts_orphaned_styles_and_matches_json_length() {
     let trimmed = checkpoint_within(&screen, min_compacted_bytes + 64).unwrap();
     assert!(trimmed.styles.len() < full.styles.len());
     assert!(checkpoint_bytes(&trimmed) <= min_compacted_bytes + 64);
+    assert!(trimmed.styles.iter().any(|s| s == "\x1b[38;2;200;100;50m"));
     let restored_screen = VtScreen::from_checkpoint(&trimmed).unwrap();
     assert!(restored_screen.cells()[0].starts_with("visible-top"));
     assert!(restored_screen.cells()[1].starts_with("visible-bot"));
+    assert_eq!(
+        restored_screen.grid()[0][0].style(),
+        "\x1b[38;2;200;100;50m"
+    );
 
     // Alternate-active screen: verify alternate buffer styles remap cleanly too.
     screen.advance(b"\x1b[?1049h\x1b[38;2;1;2;3malt-line");
@@ -2461,6 +2467,7 @@ fn checkpoint_halving_compacts_orphaned_styles_and_matches_json_length() {
     assert!(alt_trimmed.styles.len() < alt_full.styles.len());
     let alt_restored = VtScreen::from_checkpoint(&alt_trimmed).unwrap();
     assert!(alt_restored.cells()[0].starts_with("alt-line"));
+    assert_eq!(alt_restored.grid()[0][0].style(), "\x1b[38;2;1;2;3m");
 }
 
 #[test]
