@@ -187,6 +187,40 @@ pub(super) fn forward_live_terminal_input(
     true
 }
 
+/// Result of attempting to insert a Prompt Snippet into the focused live pane.
+pub(super) enum SnippetInsertOutcome {
+    Sent,
+    NoFocusedTerminal,
+    MultiLineRequiresBracketedPaste,
+}
+
+/// Insert a prompt snippet into the focused live terminal while refusing raw
+/// multi-line injection into programs that have not opted into bracketed paste
+/// (e.g. unsandboxed generic shells where embedded newlines execute immediately).
+pub(super) fn insert_snippet_into_live_terminal(
+    ui: &mut WorkspaceIoRuntime,
+    runtime: &WorkspaceRuntime,
+    controls: &mut LiveTerminalControls,
+    term: &mut dyn Terminal,
+    body: String,
+) -> SnippetInsertOutcome {
+    let Some(terminal) = runtime
+        .wants_live_input()
+        .then(|| runtime.focused_terminal())
+        .flatten()
+    else {
+        return SnippetInsertOutcome::NoFocusedTerminal;
+    };
+    let bracketed_paste = ui
+        .terminal_input_modes(&terminal)
+        .is_some_and(|modes| modes.paste == PasteMode::Bracketed);
+    if !bracketed_paste && body.contains(['\n', '\r']) {
+        return SnippetInsertOutcome::MultiLineRequiresBracketedPaste;
+    }
+    let _ = forward_live_terminal_input(ui, runtime, controls, term, &Key::Paste(body));
+    SnippetInsertOutcome::Sent
+}
+
 pub(super) struct UnavailableExternalTerminalPort;
 
 impl ExternalTerminalPort for UnavailableExternalTerminalPort {

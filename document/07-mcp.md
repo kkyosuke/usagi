@@ -533,7 +533,7 @@ replay される。
 
 memory の store 系 tool は、`usagi-core` usecase に store root と実時計を束縛する薄い adapter である。
 daemon が起動した Agent の MCP child は、OS process lineage で claim した
-credential と同時に memory 用の workspace 共有 root を受け取り、接続中は固定する。
+credential と同時に、`memory` tool family が有効な場合に限り memory 用の workspace 共有 root を受け取り、接続中は固定する（`memory_enabled = false` のときは `agent-memory/<workspace-id>` を作成・sandbox マウントせず、claim 応答でも `memory_root` を省略する）。
 memory root は Git 追跡外の daemon data home `agent-memory/<workspace-id>` であり、同じ workspace の
 root/session caller が共有する。provider が MCP child を
 別の cwd から起動しても保存先は変わらない。手動の未認証、または store root を返さない旧 daemon と接続した

@@ -45,10 +45,11 @@ use frame_loop::{
 use workspace_io::WorkspaceIoRuntime;
 
 use terminal_io::{
-    PaneLaunch, PaneLaunchCompletion, UnavailableExternalTerminalPort, UnavailablePaneLaunchPort,
-    close_exited_panes, controller_terminal_view, drain_pane_completions_into_runtime,
-    drain_pane_launches, enqueue_pane_launch, fail_terminal_launch, foreground_terminal_geometry,
-    forward_live_terminal_input, intercept_live_terminal_control, live_action_to_app_key,
+    PaneLaunch, PaneLaunchCompletion, SnippetInsertOutcome, UnavailableExternalTerminalPort,
+    UnavailablePaneLaunchPort, close_exited_panes, controller_terminal_view,
+    drain_pane_completions_into_runtime, drain_pane_launches, enqueue_pane_launch,
+    fail_terminal_launch, foreground_terminal_geometry, forward_live_terminal_input,
+    insert_snippet_into_live_terminal, intercept_live_terminal_control, live_action_to_app_key,
     managed_background_terminal, managed_background_terminal_geometry, select_right_pane_tab,
     sync_terminal_selection_motions, workspace_terminal_attachments,
 };

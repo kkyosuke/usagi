@@ -5296,12 +5296,11 @@ pub(super) fn platform_open_command(url: &str) -> Result<Command, String> {
         command.arg(url);
         command
     } else if cfg!(target_os = "windows") {
-        // `start` is a `cmd` builtin, so it is launched through `cmd /C`. Its
-        // first quoted argument is the (empty) window title `start` consumes,
-        // so a URL beginning with `"` is never mistaken for the title. The URL
-        // stays a distinct argv item — `cmd` does not re-parse it as a command.
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", url]);
+        // Launch via `rundll32` instead of `cmd /C start` so shell
+        // metacharacters valid in HTTP(S) URLs (`&`, `|`, `%`, `^`) are never
+        // re-parsed by `cmd.exe`.
+        let mut command = Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
         command
     } else {
         return Err("browser opening is unsupported on this platform".to_owned());

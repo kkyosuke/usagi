@@ -382,6 +382,9 @@ fn build_gh_command(root: &Path, args: &[&str]) -> Command {
     command.current_dir(root);
     confine_git_environment(&mut command);
     command.env_remove("GH_REPO");
+    command.env_remove("GH_HOST");
+    command.env_remove("GH_ENTERPRISE_TOKEN");
+    command.env_remove("GITHUB_ENTERPRISE_TOKEN");
     command.env("GH_PROMPT_DISABLED", "1");
     command.env("GH_PAGER", "");
     command.args(args);
@@ -396,6 +399,15 @@ fn run_git_confined(root: &Path, args: &[&str]) -> ChildOutputObservation {
     let mut command = confined_git_command(root);
     command.args(args);
     observe_command_output(command, GIT_FETCH_POLICY)
+}
+
+fn origin_github_repository(workspace_root: &Path, run_git: ProcessRunner<'_>) -> Option<String> {
+    let ChildOutputObservation::Success { stdout, .. } =
+        run_git(workspace_root, &["remote", "get-url", "origin"])
+    else {
+        return None;
+    };
+    parse_github_remote_repository(&String::from_utf8_lossy(&stdout))
 }
 
 fn verify_pr_origin_matches(
@@ -431,6 +443,7 @@ fn lookup_github_metadata_with(
     run_gh: ProcessRunner<'_>,
     run_git: ProcessRunner<'_>,
 ) -> Result<LookedUpGitHubSource, SessionRuntimeError> {
+    let mut pinned_pr_url = None;
     if source.kind == GitHubSourceKind::PullRequest {
         if !single_repo {
             return Err(SessionRuntimeError::DurableFailure(
@@ -439,10 +452,17 @@ fn lookup_github_metadata_with(
         }
         if let Some(target_repo) = source.repository.as_deref() {
             verify_pr_origin_matches(workspace_root, target_repo, run_git)?;
+        } else if let Some(origin_repo) = origin_github_repository(workspace_root, run_git) {
+            // Pin shorthand PR lookups to `origin` when it is a GitHub remote so
+            // `gh pr view` cannot resolve `upstream` while `git fetch` fetches `origin`.
+            pinned_pr_url = Some(format!(
+                "https://github.com/{origin_repo}/pull/{}",
+                source.number
+            ));
         }
     }
 
-    let gh_arg = source.gh_argument();
+    let gh_arg = pinned_pr_url.unwrap_or_else(|| source.gh_argument());
     let gh_observation = match source.kind {
         GitHubSourceKind::PullRequest => run_gh(
             workspace_root,
@@ -569,7 +589,7 @@ pub(super) fn seed_session_memo(workspace_root: &Path, session_id: SessionId, me
     if trimmed.is_empty() {
         return;
     }
-    let _ = store.transact(|tx| {
+    if let Err(error) = store.transact(|tx| {
         let mut state = tx.load()?.unwrap_or_default();
         if state.session_notes.contains_key(&session_id) {
             return Ok(());
@@ -581,7 +601,11 @@ pub(super) fn seed_session_memo(workspace_root: &Path, session_id: SessionId, me
         state.session_notes.insert(session_id, scratchpad);
         state.updated_at = Utc::now();
         tx.save(&state)
-    });
+    }) {
+        usagi_core::infrastructure::error_log::ErrorLog::record(&format!(
+            "failed to seed initial scratchpad memo for session {session_id}: {error:#}"
+        ));
+    }
 }
 
 /// Machine-readable summary attached to the `SessionAction::Create` reply body
@@ -888,7 +912,7 @@ mod tests {
             "refs/remotes/origin/pr/42"
         );
 
-        // Numeric PR ref without repository skips origin remote verification.
+        // Numeric PR ref without repository pins to the GitHub origin URL when available.
         let plain_pr_ref = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#42").unwrap();
         let looked_up_plain_pr =
             lookup_github_metadata_with(root, &plain_pr_ref, true, &mut ok_gh, &mut ok_git)
@@ -1293,6 +1317,61 @@ mod tests {
         assert_eq!(
             note::read(&store, note::Target::Managed(id)).unwrap().note,
             None
+        );
+
+        // Store write failure is logged rather than panicking.
+        let broken = tempfile::tempdir().unwrap();
+        let broken_store = WorkspaceStateStore::new(broken.path());
+        fs::create_dir_all(broken_store.state_path()).unwrap();
+        seed_session_memo(broken.path(), id, "# PR #2: Broken store");
+        assert!(broken_store.load().is_err());
+    }
+
+    #[test]
+    fn build_gh_command_confines_host_and_shorthand_pr_pins_github_origin() {
+        let root = Path::new("/repo");
+        let command = build_gh_command(root, &["pr", "view", "42"]);
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert!(removed.iter().any(|key| key == "GH_REPO"));
+        assert!(removed.iter().any(|key| key == "GH_HOST"));
+        assert!(removed.iter().any(|key| key == "GH_ENTERPRISE_TOKEN"));
+        assert!(removed.iter().any(|key| key == "GITHUB_ENTERPRISE_TOKEN"));
+
+        let plain_pr = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#42").unwrap();
+        let mut seen_args = Vec::new();
+        let mut record_gh = |_: &Path, args: &[&str]| {
+            seen_args.push(args[2].to_owned());
+            ok_stdout(
+                r#"{"number":42,"title":"Pin origin","url":"https://github.com/kkyosuke/usagi/pull/42","body":""}"#,
+            )
+        };
+        let mut github_origin =
+            |_: &Path, _: &[&str]| ok_stdout("git@github.com:kkyosuke/usagi.git\n");
+        let _ =
+            lookup_github_metadata_with(root, &plain_pr, true, &mut record_gh, &mut github_origin)
+                .unwrap();
+
+        let mut local_origin = |_: &Path, _: &[&str]| ok_stdout("/tmp/local-origin.git\n");
+        let _ =
+            lookup_github_metadata_with(root, &plain_pr, true, &mut record_gh, &mut local_origin)
+                .unwrap();
+
+        let mut missing_origin = |_: &Path, _: &[&str]| ChildOutputObservation::ExitFailure;
+        let _ =
+            lookup_github_metadata_with(root, &plain_pr, true, &mut record_gh, &mut missing_origin)
+                .unwrap();
+
+        assert_eq!(
+            seen_args,
+            vec![
+                "https://github.com/kkyosuke/usagi/pull/42".to_owned(),
+                "42".to_owned(),
+                "42".to_owned(),
+            ]
         );
     }
 

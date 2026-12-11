@@ -6497,7 +6497,7 @@ fn removed_local_llm_setting_is_ignored_before_daemon_provisioning() {
     // Production selects the base itself, so its settings file is the base's.
     let data_home = paths::DataHome::new(base.path(), paths::RuntimeMode::Production);
     let storage = Storage::new(data_home.selected());
-    let tools = configured_mcp_tools(&data_home, workspace.path()).unwrap();
+    let tools = configured_mcp_tools(&data_home.selected(), workspace.path()).unwrap();
     assert_eq!(tools.families, McpToolFamilies { memory: true });
 
     std::fs::create_dir_all(storage.dir()).unwrap();
@@ -6506,7 +6506,7 @@ fn removed_local_llm_setting_is_ignored_before_daemon_provisioning() {
         r#"{"local_llm":{"enabled":true,"model":"qwen2.5-coder:7b"}}"#,
     )
     .unwrap();
-    let tools = configured_mcp_tools(&data_home, workspace.path()).unwrap();
+    let tools = configured_mcp_tools(&data_home.selected(), workspace.path()).unwrap();
     assert_eq!(tools.families, McpToolFamilies { memory: true });
 }
 
@@ -6527,7 +6527,7 @@ fn tool_families_follow_the_registered_workspace_and_fail_closed_when_unreadable
         })
         .unwrap();
     assert_eq!(
-        configured_mcp_tools(&data_home, workspace.path())
+        configured_mcp_tools(&data_home.selected(), workspace.path())
             .unwrap()
             .families,
         McpToolFamilies { memory: false }
@@ -6536,7 +6536,7 @@ fn tool_families_follow_the_registered_workspace_and_fail_closed_when_unreadable
     // A prompt that advertised tools the MCP server cannot register would be
     // worse than no launch, so an unreadable layer fails the provision.
     std::fs::write(store.path(), "{ not json").unwrap();
-    assert!(configured_mcp_tools(&data_home, workspace.path()).is_err());
+    assert!(configured_mcp_tools(&data_home.selected(), workspace.path()).is_err());
 }
 
 #[test]
@@ -7439,7 +7439,7 @@ fn the_agent_child_data_home_follows_the_runtime_mode_in_every_channel() {
             })
             .unwrap();
         assert!(
-            !configured_mcp_tools(&data_home, home.path())
+            !configured_mcp_tools(&data_home.selected(), home.path())
                 .unwrap()
                 .families
                 .memory
@@ -7629,12 +7629,89 @@ fn agy_workspace_documents_are_scoped_and_shell_safe() {
         Some(&sandbox_home),
         DefaultModel::Agy,
         &data_home,
-        workspace,
+        Some(workspace),
     )
     .unwrap();
     assert!(writable.iter().all(|root| {
         !plugin_workspace.starts_with(root) && !root.starts_with(&plugin_workspace)
     }));
+}
+
+#[test]
+fn agent_writable_roots_gates_memory_store_on_enabled_workspace() {
+    std::fs::create_dir_all("target").unwrap();
+    let fixture = tempfile::tempdir_in("target").unwrap();
+    let data_home = paths::DataHome::new(fixture.path(), paths::RuntimeMode::Production);
+    let workspace = WorkspaceId::new();
+    let sandbox_home = fixture.path().join("home");
+    std::fs::create_dir(&sandbox_home).unwrap();
+    let expected_memory_dir = data_home
+        .selected()
+        .join("agent-memory")
+        .join(workspace.to_string());
+
+    let enabled = super::agent_provisioning::ConfiguredMcpTools {
+        families: usagi_core::domain::agent::mcp_tools::McpToolFamilies { memory: true },
+    };
+    let disabled = super::agent_provisioning::ConfiguredMcpTools {
+        families: usagi_core::domain::agent::mcp_tools::McpToolFamilies { memory: false },
+    };
+    assert_eq!(
+        super::agent_provisioning::memory_workspace_for_tools(Some(&enabled), workspace),
+        Some(workspace)
+    );
+    assert_eq!(
+        super::agent_provisioning::memory_workspace_for_tools(Some(&disabled), workspace),
+        None
+    );
+    assert_eq!(
+        super::agent_provisioning::memory_workspace_for_tools(None, workspace),
+        None
+    );
+
+    let without_memory = agent_writable_roots(
+        SandboxMode::Root,
+        Path::new("/workspace"),
+        None,
+        Some(&sandbox_home),
+        DefaultModel::Agy,
+        &data_home,
+        None,
+    )
+    .unwrap();
+    assert!(!expected_memory_dir.exists());
+
+    let with_memory = agent_writable_roots(
+        SandboxMode::Root,
+        Path::new("/workspace"),
+        None,
+        Some(&sandbox_home),
+        DefaultModel::Agy,
+        &data_home,
+        Some(workspace),
+    )
+    .unwrap();
+    let memory_root = expected_memory_dir.canonicalize().unwrap();
+    assert!(with_memory.contains(&memory_root));
+    assert!(!without_memory.contains(&memory_root));
+
+    let with_claim = super::dispatch::mcp_claim_response_body(
+        "cred-1",
+        Path::new("/workspace"),
+        Some(&memory_root),
+    );
+    assert_eq!(with_claim["credential"], "cred-1");
+    assert_eq!(with_claim["store_root"], "/workspace");
+    assert_eq!(
+        with_claim["memory_root"],
+        paths::wire_workspace_root(&memory_root)
+    );
+
+    let without_claim =
+        super::dispatch::mcp_claim_response_body("cred-2", Path::new("/workspace"), None);
+    assert_eq!(without_claim["credential"], "cred-2");
+    assert_eq!(without_claim["store_root"], "/workspace");
+    assert!(without_claim.get("memory_root").is_none());
 }
 
 #[test]

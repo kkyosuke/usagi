@@ -441,8 +441,12 @@ fn render_list(snippets: &Snippets, lines: &mut Vec<String>, height: usize) {
         }
         if let Some(selected) = rows.get(snippets.cursor) {
             lines.push("Preview:".into());
+            let total_lines = selected.body.lines().count();
             for preview_line in selected.body.lines().take(3) {
                 lines.push(format!("  {}", sanitize_presentation_line(preview_line)));
+            }
+            if total_lines > 3 {
+                lines.push(format!("  … +{} more line(s)", total_lines - 3));
             }
         }
     }

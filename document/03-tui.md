@@ -351,12 +351,12 @@ Current session は対象 project / session を絞ってから上限を適用す
 `title`（最大 128 文字、制御文字・双方向制御文字禁止）と `body`（最大 64 KiB、改行・タブ以外の制御文字および双方向制御文字禁止）を持つ。`<id>` は小文字 ASCII kebab-case（1–64 バイト）。
 保存と削除はディレクトリ単位の advisory lock（`StoreLock`）と 1 MiB 上限検査付きの atomic write で保護する。
 
-一覧では ID・タイトル・本文の大文字小文字を区別しない部分一致フィルタと下部プレビューを提供し、確定したスニペット本文は
-フォーカス中の live Agent / terminal へ bracketed paste モードに追従して送信する。新規作成・元の scope での編集・削除確認
+一覧では ID・タイトル・本文の大文字小文字を区別しない部分一致フィルタと下部プレビュー（3 行を超える場合は省略行数を表示）を提供し、確定したスニペット本文は
+フォーカス中の live Agent / terminal へ bracketed paste モードに追従して送信する。改行を含む複数行スニペットは bracketed paste を有効化した端末へのみ挿入し、非対応端末での意図しないコマンド実行を防ぐ。新規作成・元の scope での編集・削除確認
 （workspace 上書きを削除するとグローバル定義へ復帰）も同じモーダル内で完結し、編集中・削除確認中の再読込は下書きを保護する。
 キー操作の正本は [11. キーバインド](11-keybindings.md#workspace-画面) を参照する。
 
-フォーカス中の live terminal が無い状態で挿入した場合は、モーダル内に案内メッセージを表示して安全に留まる。
+フォーカス中の live terminal が無い状態、または複数行スニペットを bracketed paste 非対応の端末へ挿入しようとした場合は、モーダル内に案内メッセージを表示して安全に留まる。
 読み書きは単一の背景 worker で実行し、stale な応答はトークンで破棄する。
 
 ## 横断コマンドパレット
@@ -1747,8 +1747,7 @@ shutdown の正本は [daemon の PR refresh scheduler](05-daemon.md#pr-refresh-
 
 modal 上部は All / Open / Closed / Merged の status tab を横に並べ、`←→` で tab、`↑↓` で表示中の PR を循環する。tab の絞り込みは対象 target の同じ inventory を読み直すため、tab を往復しても一覧は失われない。選択した tab に一致する PR がなくても modal は閉じず、空表示のまま別の tab へ移動できる。dismissed でない PR が inventory 全体からなくなった場合だけ modal を閉じる。
 `c` は canonical URL の clipboard copy、`Ctrl-X` は daemon に dismissed tombstone を保存する。Enter は選択中の canonical HTTPS PR URL を browser effect に 1 回渡す。合成ルートは macOS では
-`open`、Linux では `xdg-open`、Windows では `cmd /C start "" <url>`（空文字は `start` が消費する
-window title 引数）を argv として実行する。URL を shell command に補間せず、検証失敗、
+`open`、Linux では `xdg-open`、Windows では `rundll32 url.dll,FileProtocolHandler <url>` を argv として実行する。URL を shell command に補間せず、検証失敗、
 未対応 platform、起動失敗は TUI を終了させず safe feedback にする。同じ browser effect は
 [live terminal の URL クリック](#live-terminal-の出力表示と入力)でも再利用する。
 PR が Merged へ遷移した session は短時間の celebration state を持ち、その間 Garden が表示中なら当該 plot のうさぎが
@@ -2462,7 +2461,7 @@ burst も1件ずつ収束する。入力は1 MiB、stdout/stderr は各8 KiBを�
 URL 上でないセルのクリックはブラウザを開かず、通常クリックとして保持中の選択だけを解除し、scrollback offset は変えない。検出・検証は純粋コアが担い（`http(s)`
 スキームのみ許可し、制御文字・ESC・空白・非 ASCII を拒否する）、起動直前にも再検証してから argv で spawn するため、ANSI/端末制御
 列がブラウザ引数へ渡らない。起動は [PR modal と browser effect](#pr-modal-と-browser-effect) と同じ browser effect（macOS `open` /
-Linux `xdg-open` / Windows `cmd /C start "" <url>`）を使い、未対応 platform・起動失敗は TUI を乱さず safe feedback にする。
+Linux `xdg-open` / Windows `rundll32 url.dll,FileProtocolHandler <url>`）を使い、未対応 platform・起動失敗は TUI を乱さず safe feedback にする。
 pointer の release は PTY へ入力として転送しない。
 
 live terminal に focus がある間、leader が無い `Ctrl-C` / `Ctrl-Q` / `Ctrl-D` / `Ctrl-X` / `Ctrl-?`（`Ctrl-/`）以外の
