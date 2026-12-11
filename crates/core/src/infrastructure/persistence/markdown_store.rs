@@ -553,7 +553,7 @@ fn valid_fingerprint(fingerprint: &str) -> bool {
     })
 }
 
-fn is_not_found(error: &anyhow::Error) -> bool {
+pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<std::io::Error>())

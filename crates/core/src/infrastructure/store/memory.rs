@@ -202,7 +202,9 @@ impl MemoryStore {
         let path = self.dir().join(memory_file_name(name)?);
         match self.inner.read_existing_path(&path) {
             Ok(memory) => Ok(Some(memory)),
-            Err(e) if path_missing(&e) => Ok(None),
+            Err(e) if crate::infrastructure::persistence::markdown_store::is_not_found(&e) => {
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }
@@ -351,13 +353,6 @@ impl MemoryRepository for MemoryStore {
     }
 }
 
-fn path_missing(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-}
-
 fn escape_toc_label(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -376,13 +371,12 @@ fn escape_toc_label(text: &str) -> String {
 fn escape_toc_destination(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for ch in path.chars() {
-        match ch {
-            ' ' => out.push_str("%20"),
-            '(' => out.push_str("%28"),
-            ')' => out.push_str("%29"),
-            '<' => out.push_str("%3C"),
-            '>' => out.push_str("%3E"),
-            other => out.push(other),
+        if ch.is_ascii_control()
+            || matches!(ch, ' ' | '(' | ')' | '<' | '>' | '%' | '#' | '?' | '\\')
+        {
+            let _ = write!(out, "%{:02X}", u32::from(ch));
+        } else {
+            out.push(ch);
         }
     }
     out
@@ -1405,14 +1399,14 @@ mod tests {
             title: "Use [tags]\\here\nline2\rline3".into(),
             kind: MemoryType::Project,
             related: Vec::new(),
-            file: "my (note) <1>.md".into(),
+            file: "my (note) <1>%#?\\\t\r\n.md".into(),
             created_at: now,
             updated_at: now,
         };
         let toc = render_toc(&[summary]);
         assert!(
             toc.contains(
-                "- [Use \\[tags\\]\\\\here line2 line3](my%20%28note%29%20%3C1%3E.md) — project\n"
+                "- [Use \\[tags\\]\\\\here line2 line3](my%20%28note%29%20%3C1%3E%25%23%3F%5C%09%0D%0A.md) — project\n"
             ),
             "{toc}"
         );

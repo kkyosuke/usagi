@@ -33,7 +33,10 @@ impl KnowledgeSearch {
 
     fn active_root(&self) -> &Path {
         let primary_present = dir_is_symlink(&self.root.join(".usagi"))
-            || std::fs::symlink_metadata(self.root.join(".usagi/memory")).is_ok();
+            || !matches!(
+                std::fs::symlink_metadata(self.root.join(".usagi/memory")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
         if primary_present || !has_usable_memory_dir(&self.fallback) {
             &self.root
         } else {
@@ -236,7 +239,8 @@ impl KnowledgeSearchPort for KnowledgeSearch {
     fn delete_memory(&mut self, path: &str) -> Result<bool, String> {
         let stem = memory_source_stem(path)?;
         ensure_memory_dirs_not_symlink(self.active_root(), "Failed to delete memory")?;
-        memory::delete(&MemoryStore::new(self.active_root()), stem)
+        MemoryStore::new(self.active_root())
+            .remove(stem)
             .map_err(|_| "Failed to delete memory".to_owned())
     }
 }
