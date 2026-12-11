@@ -2352,25 +2352,20 @@ pub(super) fn drive_workspace_controller(
             .is_none()
             .then(|| open_director_from_new_button(&mut runtime, &key, height, width))
             .flatten();
-        let director_org_visit_effects = drawer_header_effects
-            .is_none()
-            .then(|| {
-                director_new_effects.is_none().then(|| {
-                    drawn_material.as_ref().and_then(|material| {
-                        let projection = material.projection.director_drawer()?;
-                        open_director_organization_session(
-                            &mut runtime,
-                            &key,
-                            material.height,
-                            material.width,
-                            projection,
-                        )
-                    })
-                })
-            })
-            .flatten()
-            .flatten();
-        let director_new_clicked = director_new_effects.is_some();
+        let mut director_org_visit_effects = None;
+        if drawer_header_effects.is_none()
+            && director_new_effects.is_none()
+            && let Some(material) = drawn_material.as_ref()
+            && let Some(projection) = material.projection.director_drawer()
+        {
+            director_org_visit_effects = open_director_organization_session(
+                &mut runtime,
+                &key,
+                material.height,
+                material.width,
+                projection,
+            );
+        }
         let input_route = match garden_route {
             Some(GardenInputRoute::Local(effects)) => WorkspaceInputRoute::Garden(effects),
             Some(GardenInputRoute::Agent(effects)) => {
@@ -2381,7 +2376,7 @@ pub(super) fn drive_workspace_controller(
             None if drawer_header_effects.is_some() => {
                 WorkspaceInputRoute::Drawer(drawer_header_effects.expect("matched above"))
             }
-            None if director_new_clicked => WorkspaceInputRoute::Drawer(
+            None if director_new_effects.is_some() => WorkspaceInputRoute::Drawer(
                 director_new_effects.expect("matched Director New button"),
             ),
             None if director_org_visit_effects.is_some() => WorkspaceInputRoute::Drawer(
@@ -2420,7 +2415,7 @@ pub(super) fn drive_workspace_controller(
         }
         if pointer_drawer_focus.is_some()
             && matches!(key, Key::Click { .. })
-            && !director_new_clicked
+            && !matches!(input_route, WorkspaceInputRoute::Drawer(_))
         {
             // Drawer chrome owns its whole rectangle. A click outside the PTY
             // viewport must not activate the Home sidebar hidden underneath.

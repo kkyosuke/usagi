@@ -3411,6 +3411,11 @@ fn production_root_director_end_to_end_session_create_impl_review_and_sleep_redi
         })
         .unwrap();
 
+    // Create an operator-owned session before switching to the root Director caller
+    // so we can prove `session_list` and `session_sleep` never leak sibling sessions.
+    let manual = mcp.tool("session_create", &json!({"name": "manual-other"}));
+    assert!(manual.get("error").is_none(), "{manual}");
+
     let caller_credential = mcp.launch_root_caller();
     mcp.restart_with_credential(&caller_credential);
 
@@ -3531,6 +3536,26 @@ while IFS= read -r _line; do :; done
 
     let slept = mcp.tool("session_sleep", &json!({"name": "impl-brief"}));
     assert!(slept.get("error").is_none(), "{slept}");
+    let slept_body = tool_text(&slept);
+    let slept_names: Vec<&str> = slept_body["sessions"]
+        .as_array()
+        .expect("session_sleep returns caller-scoped sessions")
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        slept_names.contains(&"impl-brief") && slept_names.contains(&"impl-direct"),
+        "caller-owned sessions should appear in session_sleep response: {slept_body}"
+    );
+    assert!(
+        !slept_names.contains(&"manual-other"),
+        "session_sleep must never leak another caller's sessions: {slept_body}"
+    );
+    let sleep_other = mcp.tool("session_sleep", &json!({"name": "manual-other"}));
+    assert!(
+        sleep_other.get("error").is_some(),
+        "authenticated caller must not be allowed to sleep another owner's session: {sleep_other}"
+    );
 
     mcp.replace_fixture_agent(
         "claude",

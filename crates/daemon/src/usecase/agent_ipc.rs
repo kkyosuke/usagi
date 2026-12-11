@@ -384,7 +384,9 @@ fn mcp_child_matches_process_lineage(
         if hop_group != hop_pid && !allowed_groups.contains(&hop_group) {
             return false;
         }
-        allowed_groups.push(hop_pid);
+        if hop_group == hop_pid {
+            allowed_groups.push(hop_pid);
+        }
     }
     true
 }

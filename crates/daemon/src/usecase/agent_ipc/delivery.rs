@@ -641,7 +641,7 @@ impl AgentRuntime {
                     self.inbox_wake_notified.get(&message.run_id).is_none_or(
                         |(notified_run, last)| {
                             *notified_run != context.run_id
-                                || now.duration_since(*last) >= RETRY_AFTER
+                                || now.saturating_duration_since(*last) >= RETRY_AFTER
                         },
                     )
                 })

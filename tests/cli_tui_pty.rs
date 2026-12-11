@@ -4030,37 +4030,43 @@ fn real_pty_director_narrow_shell_protection_new_launch_and_tab_switch() {
     send(&mut master, b"\x0fb");
     wait_for_organization_conversations(&captured, baseline, 2);
 
-    // 2. Open Shell drawer (`Ctrl-O t`), maximize Shell (`Ctrl-O z`), then
-    // resize to narrow width (75x24) and focus Director on top (`Ctrl-O g` twice).
-    // With Director focused on top at narrow width, the Home header row (row 1,
-    // right below the project tab bar) must still show `[ ⌂ Shell ]` and
-    // `[ ♛ Director ]` instead of being overwritten by the hidden full-height Shell!
+    // 2. Open Shell drawer (`Ctrl-O t`), maximize Shell (`Ctrl-O z`) so it covers
+    // `[switch]` on row 1, then click inside the side-by-side Director drawer so
+    // Director takes focus (`Director · FOCUS`, un-zooming Shell back to side-by-side
+    // drawer height while keeping Shell open behind it). Resizing to narrow width
+    // (75x24) must skip the hidden Shell render (`generic-ready-unique:` disappears)
+    // and preserve `[ ⌂ Shell ]` and `[ ♛ Director ]` on row 1.
     send(&mut master, b"\x0ft");
     wait_for_screen_since(&captured, baseline, "generic-ready-unique:");
+    wait_for_screen_since(&captured, baseline, "Director · click to focus");
     send(&mut master, b"\x0fz");
-    wait_for_screen_since(&captured, baseline, "Ctrl-O z");
+    wait_for_screen_absent_since(&captured, baseline, "[switch]");
+
+    click_visible_label(&mut master, &captured, baseline, "Director / Organization");
+    wait_for_screen_since(&captured, baseline, "Director · FOCUS");
+    wait_for_screen_since(&captured, baseline, "generic-ready-unique:");
+
     resize_pty(&master, 75, 24).unwrap();
-    wait_for_screen_since_at_size(&captured, baseline, 24, 75, "generic-ready-unique:");
-    // At 75x24 full-height Shell covers the entire frame (including Director
-    // behind it). Toggle Director off then on so Director takes foreground focus
-    // while full-height Shell remains open behind it.
-    send(&mut master, b"\x0fg");
-    thread::sleep(Duration::from_millis(150));
-    send(&mut master, b"\x0fg");
-    wait_for_screen_since_at_size(&captured, baseline, 24, 75, "Director / Organization");
+    wait_for_screen_absent_since_at_size(&captured, baseline, 24, 75, "generic-ready-unique:");
     let narrow = screen_since_at_size(&captured, baseline, 24, 75).unwrap_or_default();
     let header_row = narrow.lines().nth(1).unwrap_or_default();
     assert!(
         header_row.contains("Director") && header_row.contains("Shell"),
-        "narrow focused Director must preserve Home header row over full-height Shell: {header_row}\n{narrow}"
+        "narrow focused Director must preserve Home header row over hidden Shell: {header_row}\n{narrow}"
+    );
+    assert!(
+        narrow.contains("Director · FOCUS"),
+        "narrow focused Director should keep focus indicator:\n{narrow}"
     );
 
-    // Close Director & Shell cleanly and exit.
+    // Resize back to 100x24 and confirm Shell reappears side-by-side behind Director,
+    // then close Director & Shell cleanly and exit.
     resize_pty(&master, 100, 24).unwrap();
-    wait_for_screen_since(&captured, baseline, "Director / Organization");
+    wait_for_screen_since(&captured, baseline, "generic-ready-unique:");
     send(&mut master, b"\x0fg");
     wait_for_screen_absent_since(&captured, baseline, "Director / Organization");
     send(&mut master, b"\x0ft");
+    wait_for_screen_absent_since(&captured, baseline, "generic-ready-unique:");
     wait_for_screen_since(&captured, baseline, "[switch]");
     let status = quit_from_switch(&mut master, &mut tui, &captured, baseline);
     assert!(

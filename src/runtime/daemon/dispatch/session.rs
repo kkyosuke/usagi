@@ -579,11 +579,16 @@ pub(super) fn dispatch_session_action(
             SleepRequest::Named(name) => {
                 let id = target_session(&name)?;
                 let slept = sleep_single_session(agent, id)?;
+                let list_payload = if let Some(credential) = payload.get("_caller_credential") {
+                    serde_json::json!({ "_caller_credential": credential })
+                } else {
+                    serde_json::json!({})
+                };
                 let mut snapshot = dispatch_session_action(
                     context,
                     SessionAction::List,
                     operation_id,
-                    &serde_json::json!({}),
+                    &list_payload,
                 )?;
                 snapshot.body["slept"] = serde_json::json!(slept);
                 snapshot.body["slept_session"] = serde_json::json!(name);
@@ -596,12 +601,13 @@ pub(super) fn dispatch_session_action(
                 parse_keep_alive_request(payload, authenticated_caller.is_some())?;
             let id = target_session(&name)?;
             set_session_keep_alive(bound.sessions(), id, keep_alive)?;
-            let mut snapshot = dispatch_session_action(
-                context,
-                SessionAction::List,
-                operation_id,
-                &serde_json::json!({}),
-            )?;
+            let list_payload = if let Some(credential) = payload.get("_caller_credential") {
+                serde_json::json!({ "_caller_credential": credential })
+            } else {
+                serde_json::json!({})
+            };
+            let mut snapshot =
+                dispatch_session_action(context, SessionAction::List, operation_id, &list_payload)?;
             snapshot.body["keep_alive"] = serde_json::json!(keep_alive);
             snapshot.body["keep_alive_session"] = serde_json::json!(name);
             Ok(snapshot)

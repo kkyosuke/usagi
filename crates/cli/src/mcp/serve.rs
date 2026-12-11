@@ -645,9 +645,13 @@ fn tools_call(
     {
         return protocol::error(id, error_code::INVALID_PARAMS, &message);
     }
-    if descriptor.route() == ToolRoute::Session(SessionAction::Create)
-        && let Err(message) = validate_session_create_arguments(&arguments)
-    {
+    if matches!(
+        descriptor.route(),
+        ToolRoute::Session(SessionAction::Create | SessionAction::DelegateBrief)
+    ) && let Err(message) = validate_session_source_arguments(
+        &arguments,
+        descriptor.route() == ToolRoute::Session(SessionAction::Create),
+    ) {
         return protocol::error(id, error_code::INVALID_PARAMS, message);
     }
     apply_caller_policy(
@@ -670,7 +674,10 @@ fn tools_call(
     )
 }
 
-fn validate_session_create_arguments(arguments: &Value) -> Result<(), &'static str> {
+fn validate_session_source_arguments(
+    arguments: &Value,
+    require_identifier: bool,
+) -> Result<(), &'static str> {
     use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
     use usagi_core::domain::session_lifecycle::validate_session_name;
 
@@ -710,7 +717,7 @@ fn validate_session_create_arguments(arguments: &Value) -> Result<(), &'static s
         GitHubSourceRef::parse(GitHubSourceKind::Issue, raw)
             .map_err(|_| "issue must be a valid GitHub Issue number or URL")?;
     }
-    if name.is_none() && pr.is_none() && issue.is_none() {
+    if require_identifier && name.is_none() && pr.is_none() && issue.is_none() {
         return Err("one of name, pr, or issue is required");
     }
     Ok(())
@@ -1417,6 +1424,49 @@ mod tests {
             minimal_detail,
             serde_json::json!({"created_session": "plain-session"})
         );
+    }
+
+    #[test]
+    fn session_delegate_brief_validates_source_combinations_before_daemon_call() {
+        let input = initialized_input(concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_delegate_brief\",\"arguments\":{\"brief\":\"x\",\"pr\":\"42\",\"issue\":\"7\",\"agent\":{\"runtime\":\"codex\",\"model\":\"default\"}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"session_delegate_brief\",\"arguments\":{\"brief\":\"x\",\"pr\":\"42\",\"base_ref\":\"main\",\"agent\":{\"runtime\":\"codex\",\"model\":\"default\"}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_delegate_brief\",\"arguments\":{\"brief\":\"x\",\"agent\":{\"runtime\":\"codex\",\"model\":\"default\"}}}}\n",
+        ));
+        let mut out = Vec::new();
+        let mut client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"name": "triage-1"}))),
+            requests: vec![],
+        };
+        let snapshot = RuntimeModelSnapshot::capture(
+            &WorkspaceAgentConfig::from_allowlists(vec![], vec!["default".into()]),
+            &FakeServeLocator(&["codex"]),
+        );
+        serve_with_client_and_features(
+            input.as_bytes(),
+            &mut out,
+            "9.9.9",
+            &mut client,
+            &snapshot,
+            McpToolFamilies::all(),
+        )
+        .unwrap();
+
+        let responses = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            responses[1]["error"]["code"],
+            super::error_code::INVALID_PARAMS
+        );
+        assert_eq!(
+            responses[2]["error"]["code"],
+            super::error_code::INVALID_PARAMS
+        );
+        assert!(responses[3].get("error").is_none(), "{}", responses[3]);
+        assert_eq!(client.requests.len(), 1);
     }
 
     #[test]
