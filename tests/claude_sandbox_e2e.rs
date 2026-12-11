@@ -1051,13 +1051,17 @@ fn deny_read_root_hides_client_auth_token_and_blocks_ancestor_rename_escape() {
     // rename escapes under real macOS `sandbox-exec` / Linux `bwrap`.
     let tmp_data = PathBuf::from("/tmp").join(format!("usagi-deny-e2e-{}", std::process::id()));
     let _tmp_cleanup = RemoveDirGuard::clean_new(tmp_data.clone());
+    let scratch_dir =
+        PathBuf::from("/tmp").join(format!("usagi-deny-scratch-{}", std::process::id()));
+    let _scratch_cleanup = RemoveDirGuard::clean_new(scratch_dir.clone());
     let daemon_dir = tmp_data.join("daemon");
     let auth_dir = daemon_dir.join("client-auth");
     let token = auth_dir.join("gen-1.token");
     let moved_daemon = tmp_data.join("daemon-moved");
-    let scratch = tmp_data.join("unrelated-scratch");
+    let scratch = scratch_dir.join("unrelated-scratch");
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&auth_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
     fs::write(&token, "super-secret-host-token").unwrap();
 
     let protected = repo.canonicalize().unwrap();

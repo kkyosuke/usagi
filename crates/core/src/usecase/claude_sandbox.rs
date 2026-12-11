@@ -1597,6 +1597,24 @@ mod tests {
         );
         assert_eq!(linux_argv[tmpfs_pos + 1], "/tmp/usagi/daemon/client-auth");
 
+        // When a writable root sits under the same `/tmp/usagi` parent (such as
+        // `agent-memory`), `/tmp/usagi` must not be mounted read-only over it,
+        // while `/tmp/usagi/daemon` is still protected.
+        let mut linux_with_memory = linux.clone();
+        linux_with_memory
+            .launch_roots
+            .push(PathBuf::from("/tmp/usagi/agent-memory/ws-1"));
+        let (_, linux_mem_argv) = plan(&linux_with_memory).into_launch().unwrap();
+        assert!(
+            !linux_mem_argv
+                .windows(3)
+                .any(|window| window == ["--ro-bind-try", "/tmp/usagi", "/tmp/usagi"]),
+            "ancestor of a writable launch_root must not be shadowed read-only"
+        );
+        assert!(linux_mem_argv.windows(3).any(|window| {
+            window == ["--ro-bind-try", "/tmp/usagi/daemon", "/tmp/usagi/daemon"]
+        }));
+
         for invalid in ["/", "relative/path", "/tmp/../secret", "/tmp/bad\npath"] {
             let mut bad = request(Platform::Linux, Some("/usr/bin/bwrap"));
             bad.deny_read_roots = vec![PathBuf::from(invalid)];
