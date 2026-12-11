@@ -323,10 +323,18 @@ pub(super) fn dispatch_session_action(
                 _ => return Err(SessionRuntimeError::InvalidRequest),
             };
             let workspace = bound_workspace()?;
+            let delegation = authenticated_caller
+                .as_ref()
+                .filter(|_| target.is_some())
+                .and_then(|authenticated| {
+                    usagi_core::domain::id::OperationId::parse(operation_id)
+                        .ok()
+                        .map(|op| (authenticated.caller.clone(), op))
+                });
             let delivery = agent
                 .lock()
                 .map_err(|_| SessionRuntimeError::Storage)?
-                .prompt(workspace, target, prompt, mode)
+                .prompt_with_caller(workspace, target, prompt, mode, delegation)
                 .map_err(|error| SessionRuntimeError::Delivery(error.message))?;
             reply(
                 serde_json::json!({"name": name, "delivered_to": delivery.delivered_to, "queued": delivery.queued}),
@@ -433,45 +441,61 @@ pub(super) fn dispatch_session_action(
             let caller_context = super::github_source::CreateCallerContext::from_authenticated(
                 authenticated_caller.as_ref(),
             );
-            let (mut created, effective_name, resolved_source) =
-                match super::github_source::extract_create_source_request(payload)? {
-                    super::github_source::CreateSourceRequest::Named(name) => {
-                        authorize_create_or_reuse(&name)?;
-                        let create_payload = super::github_source::build_create_payload(
-                            payload,
-                            &name,
-                            None,
-                            caller_context,
-                            None,
-                        );
-                        let created = perform_create(
-                            bound.sessions(),
-                            &SystemGit,
-                            operation_id,
-                            &create_payload,
-                        )?;
-                        (created, Some(name), None)
-                    }
+            let source_request = super::github_source::extract_create_source_request(payload)?;
+            if let Some(authenticated) = authenticated_caller.as_ref() {
+                let existing_name = match &source_request {
+                    super::github_source::CreateSourceRequest::Named(name) => Some(name.as_str()),
                     super::github_source::CreateSourceRequest::FromGitHub {
-                        explicit_name,
-                        source,
-                    } => {
-                        let outcome = super::github_source::perform_github_source_create(
-                            bound.sessions(),
-                            &SystemGit,
-                            bound.tenant.root(),
-                            super::github_source::GitHubCreateRequest {
-                                operation_id,
-                                payload,
-                                explicit_name,
-                                source: &source,
-                                caller: caller_context,
-                            },
-                            &authorize_create_or_reuse,
-                        )?;
-                        (outcome.reply, outcome.effective_name, outcome.resolved)
-                    }
+                        explicit_name, ..
+                    } => explicit_name.as_deref(),
                 };
+                let _ = authorize_delegation(
+                    bound,
+                    agent,
+                    &authenticated.caller,
+                    payload.get("role"),
+                    existing_name,
+                    None,
+                )?;
+            }
+            let (mut created, effective_name, resolved_source) = match source_request {
+                super::github_source::CreateSourceRequest::Named(name) => {
+                    authorize_create_or_reuse(&name)?;
+                    let create_payload = super::github_source::build_create_payload(
+                        payload,
+                        &name,
+                        None,
+                        caller_context,
+                        None,
+                    );
+                    let created = perform_create(
+                        bound.sessions(),
+                        &SystemGit,
+                        operation_id,
+                        &create_payload,
+                    )?;
+                    (created, Some(name), None)
+                }
+                super::github_source::CreateSourceRequest::FromGitHub {
+                    explicit_name,
+                    source,
+                } => {
+                    let outcome = super::github_source::perform_github_source_create(
+                        bound.sessions(),
+                        &SystemGit,
+                        bound.tenant.root(),
+                        super::github_source::GitHubCreateRequest {
+                            operation_id,
+                            payload,
+                            explicit_name,
+                            source: &source,
+                            caller: caller_context,
+                        },
+                        &authorize_create_or_reuse,
+                    )?;
+                    (outcome.reply, outcome.effective_name, outcome.resolved)
+                }
+            };
             let mut target_id = None;
             if let Some(effective_name) = effective_name {
                 let id = record_session_lineage(
@@ -698,13 +722,17 @@ impl Drop for DelegationPermit {
     }
 }
 
+/// Checks delegation policy (`enabled`, `child_roles`, `max_depth`) and, when
+/// `operation_id` is `Some`, reserves a worker concurrency slot. `session_create`
+/// passes `None` (no worker spawned yet); dispatch paths pass `Some(operation_id)`.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_delegate_brief_counts_active_children_against_concurrency
 pub(super) fn authorize_delegation(
     bound: &ConnectionWorkspace,
     agent: &SharedAgentRuntime,
     caller: &usagi_core::domain::agent::CallerRef,
     requested_role: Option<&serde_json::Value>,
-    operation_id: &str,
+    existing_session_name: Option<&str>,
+    operation_id: Option<&str>,
 ) -> Result<DelegationPermit, SessionRuntimeError> {
     use usagi_core::domain::role::{RoleId, RoleScope};
     use usagi_core::infrastructure::store::dispatch::DelegationReservationOutcome;
@@ -726,8 +754,17 @@ pub(super) fn authorize_delegation(
             .resolve(None, RoleScope::Root)
             .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))?,
     };
+    let effective_requested = match requested {
+        Some(role) => Some(role),
+        None => match existing_session_name {
+            Some(name) => sessions
+                .existing_session_role_for_caller(name, caller)?
+                .flatten(),
+            None => None,
+        },
+    };
     let child_role = catalog
-        .resolve(requested.as_ref(), RoleScope::Session)
+        .resolve(effective_requested.as_ref(), RoleScope::Session)
         .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))?;
     let Some(policy) = parent_role
         .as_ref()
@@ -762,6 +799,9 @@ pub(super) fn authorize_delegation(
             policy.max_depth
         )));
     }
+    let Some(operation_id) = operation_id else {
+        return Ok(DelegationPermit::inert());
+    };
     let operation_id = usagi_core::domain::id::OperationId::parse(operation_id)
         .map_err(|_| SessionRuntimeError::InvalidRequest)?;
     match store
@@ -797,8 +837,9 @@ pub(in crate::runtime::daemon) fn required_payload_string<'a>(
         .ok_or(SessionRuntimeError::InvalidRequest)
 }
 
-/// Creates a triage session for a brief and dispatches a fresh worker into it,
-/// as one operation that either takes effect completely or leaves nothing.
+/// Creates a session for a brief (named or seeded from a GitHub PR/Issue) and
+/// dispatches a fresh worker into it, as one operation that either takes effect
+/// completely or leaves nothing.
 ///
 /// The order is what makes that true. Every rejection the daemon can decide
 /// without a side effect — the selector, the caller, the runtime/model
@@ -829,16 +870,31 @@ fn delegate_brief(
         .filter(char::is_ascii_alphanumeric)
         .take(8)
         .collect::<String>();
-    let name = payload
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map_or_else(|| format!("triage-{suffix}"), str::to_owned);
+    let has_github_source = payload.get("pr").is_some_and(|value| !value.is_null())
+        || payload.get("issue").is_some_and(|value| !value.is_null());
+    let source_request = if has_github_source {
+        super::github_source::extract_create_source_request(payload)?
+    } else {
+        let name = payload
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| format!("triage-{suffix}"), str::to_owned);
+        super::github_source::CreateSourceRequest::Named(name)
+    };
     let prompt = format!(
-        "このセッションの worktree 内で次の依頼をトリアージし、実装へつなげてください。リポジトリの規約に従ってください。\n\n{brief}"
+        "このセッションの worktree 内で次の依頼を実行してください。リポジトリの規約に従い、完了または失敗時は結果を報告してください。\n\n{brief}"
     );
     let (runtime, model) = new_agent_selector(payload.get("agent"))?;
 
     let credential = required_payload_string(payload, "_caller_credential")?;
+    let pre_authorized_name = match &source_request {
+        super::github_source::CreateSourceRequest::Named(name) => Some(name.as_str()),
+        super::github_source::CreateSourceRequest::FromGitHub { explicit_name, .. } => {
+            explicit_name.as_deref()
+        }
+    };
     let (workspace, caller, repository_root, parent_dispatch_run, creator_continuation) = {
         let agent_runtime = agent.lock().map_err(|_| SessionRuntimeError::Storage)?;
         let authenticated = agent_runtime
@@ -852,7 +908,9 @@ fn delegate_brief(
         if authenticated.workspace_id != workspace {
             return Err(SessionRuntimeError::ScopeUnavailable);
         }
-        sessions.authorize_create_or_reuse(&name, &authenticated.caller)?;
+        if let Some(name) = pre_authorized_name {
+            sessions.authorize_create_or_reuse(name, &authenticated.caller)?;
+        }
         (
             workspace,
             authenticated.caller,
@@ -861,8 +919,14 @@ fn delegate_brief(
             authenticated.continuation,
         )
     };
-    let _delegation_permit =
-        authorize_delegation(bound, agent, &caller, payload.get("role"), operation_id)?;
+    let _delegation_permit = authorize_delegation(
+        bound,
+        agent,
+        &caller,
+        payload.get("role"),
+        pre_authorized_name,
+        Some(operation_id),
+    )?;
     // Machine-local runtime/model policy belongs to the workspace root and is
     // not copied into managed worktrees. Decide every read-only refusal here;
     // `dispatch` still re-reads the same trusted root and stays the authority.
@@ -875,28 +939,86 @@ fn delegate_brief(
             message: error.message,
         })?;
 
-    let mut created = perform_delegated_create(
-        bound.sessions(),
-        &SystemGit,
-        operation_id,
-        &serde_json::json!({
-            "name": name,
-            "role": payload.get("role").cloned(),
-            "parent_session_id": caller.session_id,
-            "creator_agent_id": caller.agent_id,
-            "creator_continuation": creator_continuation,
-        }),
-    )
-    .map_err(|error| {
-        compensate_failed_delegated_initialize(
-            bound.sessions(),
-            teardown,
-            &caller,
-            &name,
-            operation_id,
-            error,
-        )
-    })?;
+    let caller_context = super::github_source::CreateCallerContext {
+        parent_session_id: caller.session_id,
+        creator_agent_id: Some(caller.agent_id),
+        creator_continuation,
+    };
+    let (mut created, name, resolved_source) = match source_request {
+        super::github_source::CreateSourceRequest::Named(name) => {
+            let mut create_payload = serde_json::json!({
+                "name": name,
+                "role": payload.get("role").cloned(),
+                "parent_session_id": caller.session_id,
+                "creator_agent_id": caller.agent_id,
+                "creator_continuation": creator_continuation,
+            });
+            if let Some(base_ref) = payload.get("base_ref").filter(|value| !value.is_null()) {
+                create_payload["base_ref"] = base_ref.clone();
+            }
+            let created = perform_delegated_create(
+                bound.sessions(),
+                &SystemGit,
+                operation_id,
+                &create_payload,
+            )
+            .map_err(|error| {
+                compensate_failed_delegated_initialize(
+                    bound.sessions(),
+                    teardown,
+                    &caller,
+                    &name,
+                    operation_id,
+                    error,
+                )
+            })?;
+            (created, name, None)
+        }
+        super::github_source::CreateSourceRequest::FromGitHub {
+            explicit_name,
+            source,
+        } => {
+            let last_name = std::cell::RefCell::new(explicit_name.clone());
+            let authorize = |candidate: &str| {
+                bound
+                    .sessions()
+                    .lock()
+                    .map_err(|_| SessionRuntimeError::Storage)?
+                    .authorize_create_or_reuse(candidate, &caller)?;
+                *last_name.borrow_mut() = Some(candidate.to_owned());
+                Ok(())
+            };
+            let outcome = super::github_source::perform_github_source_delegated_create(
+                bound.sessions(),
+                &SystemGit,
+                &repository_root,
+                super::github_source::GitHubCreateRequest {
+                    operation_id,
+                    payload,
+                    explicit_name,
+                    source: &source,
+                    caller: caller_context,
+                },
+                &authorize,
+            )
+            .map_err(|error| {
+                if let Some(candidate) = last_name.borrow().as_deref() {
+                    compensate_failed_delegated_initialize(
+                        bound.sessions(),
+                        teardown,
+                        &caller,
+                        candidate,
+                        operation_id,
+                        error,
+                    )
+                } else {
+                    error
+                }
+            })?;
+            let effective_name = outcome.effective_name.ok_or(SessionRuntimeError::Storage)?;
+            (outcome.reply, effective_name, outcome.resolved)
+        }
+    };
     let id = session_id_by_name(&created.body, &name).ok_or(SessionRuntimeError::Storage)?;
     if record_session_lineage(agent, workspace, &created.body, &name).is_err() {
         return Err(compensate_delegation(
@@ -910,6 +1032,10 @@ fn delegate_brief(
                 "session parentage is unavailable",
             ),
         ));
+    }
+    if let Some(resolved) = resolved_source.as_ref() {
+        super::github_source::seed_session_memo(&repository_root, id, &resolved.initial_memo);
+        created.body["source"] = super::github_source::source_summary_json(&resolved.metadata);
     }
     if let Some(sessions) = created
         .body
@@ -955,15 +1081,32 @@ fn delegate_brief(
             ));
         }
     };
+    let agent_id = usagi_core::domain::id::OperationId::parse(&admission.operation_id)
+        .ok()
+        .and_then(|run_id| {
+            agent
+                .lock()
+                .ok()?
+                .dispatch_store()
+                .run(run_id)
+                .ok()
+                .flatten()
+                .map(|run| run.agent_id)
+        });
 
-    Ok(serde_json::json!({
+    let mut body = serde_json::json!({
         "name": name,
         "session_id": id,
+        "agent_id": agent_id,
         "created": created.body,
         "run_id": admission.operation_id,
         "terminal": admission.terminal,
         "completed": admission.completed,
-    }))
+    });
+    if let Some(source) = created.body.get("source").cloned() {
+        body["source"] = source;
+    }
+    Ok(body)
 }
 
 /// Compensates a delegated create only when its exact durable operation failed.

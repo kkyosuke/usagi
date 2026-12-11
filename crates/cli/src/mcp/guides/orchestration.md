@@ -24,9 +24,10 @@ session lifecycle 利用手順である。tool の名前・引数は `tools/list
 | session 作成 | `session_create` | daemon が session を lifecycle store に記録し、git worktree を作る |
 | 一覧・進捗観測 | `session_list` / `session_status` | 自身が作成した session の lifecycle snapshot と agent phase・worktree の dirty/merged を返す |
 | 追加指示 | `session_prompt` | 自身が作成した session の live Agent PTY または durable next-launch queue へ prompt を配送する |
+| session 休止 | `session_sleep` | 自身が作成した session の worktree を保持したまま稼働中 Agent を停止する（次の `session_dispatch` に備える） |
 | resume 候補の観測 | `agent_resume_inventory` | 自身が作成した session の Agent history から provider ID を含まない safe metadata と exact target を返す |
 | 明示 resume | `session_resume` | inventory が返した exact target から新しい daemon-owned Agent runtime を起動する |
-| ブリーフ委譲 | `session_delegate_brief` | session 作成と authenticated worker の即時 dispatch を不可分に行う |
+| ブリーフ委譲 | `session_delegate_brief` | session 作成（任意で `pr` / `issue` / `base_ref` 指定可）と authenticated worker の即時 dispatch を不可分に行う |
 | PR 観測 | `session_pr` | `name` 省略時は呼び出し元自身、指定時は対象 session の daemon-owned PR inventory と merged 集約を返す |
 | 完了報告 | `session_complete` | 呼び出し元 session を credential から復元し、dispatch binding が示す直近 caller の inbox へ報告する |
 | scratchpad | `session_note_*` / `session_todo_*` / `session_decision_*` | workspace の machine-local store で呼び出し元 session ID の scratchpad を操作する。TUI の session memo と共有する |
@@ -36,6 +37,15 @@ session lifecycle 利用手順である。tool の名前・引数は `tools/list
 | terminal 出力の観測 | `terminal_list` / `terminal_read` | 呼び出し元 Agent と同じ scope の generic terminal を列挙し、ANSI-free の bounded tail を読む。effect はない |
 | worker の報告 | `agent_complete` / `agent_fail` | authenticated current run の報告を保存済み caller inbox へ配送する |
 | caller の受信 | `agent_inbox` / `agent_inbox_ack` | authenticated caller 自身の durable inbox をbounded pageで読み、処理後に明示ACKする |
+
+## Director（root 統括）の標準ワークフロー
+
+Director は workspace root で動作する read-only の統括者である。コード変更・テスト実行・レビューの隔離作業は session へ委譲し、自身は `agent_inbox` の結果確認・統合・利用者への報告を担う（root 自身は `agent_complete` を呼ばない）。
+
+- **実装を新規委譲する**: `session_delegate_brief` に `brief`・`agent`・必要なら `name` / `role`（`hierarchical` / `flat` では `"worker"` 等）・`issue` / `base_ref` を渡す。1 回の呼び出しで worktree 作成と worker 起動が完了する。
+- **PR・差分を独立レビューさせる**: `session_delegate_brief` に `pr`（PR 番号または URL）と `role: "reviewer"`（`hierarchical` / `flat` の組み込み role、または独自 role）、レビュー観点の `brief` を渡す。PR head を基点にした隔離 worktree で reviewer が検証し、`agent_complete` で結果を返す。
+- **session だけ先に作る**: `session_create` に `name` または `pr` / `issue` を渡す。応答には受理 operation と作成した `created_session` / `session_id` / `source` が含まれる。
+- **完了した live worker へ新しい run として追指示する**: 対話的な追記だけなら `session_prompt {"name":"...","prompt":"..."}`（`mode: "live"`）を使う。新しい `run_id` と `agent_complete` 報告サイクルを回したい場合は、先に `session_sleep {"name":"..."}` で対象 session の live Agent を休止してから `session_dispatch` で再投入する。
 
 ## observe と prompt
 
@@ -65,7 +75,7 @@ reviewer は `agent_messages {"unread_only":true}` を読み、編集せず指�
 
 `session_list` は durable session identity の軽量一覧、`session_status` は Git 観測を含む詳細一覧である。
 どちらも認証済み caller が作成した session だけを返す。名前が分かっていても別 caller の session を
-`session_status` / `session_prompt` / `session_remove` / 明示 `session_pr` で操作することはできない。
+`session_status` / `session_prompt` / `session_sleep` / `session_remove` / 明示 `session_pr` で操作することはできない。
 coordinator は session の生存を `session_status`、成果の統合を `session_pr` の `merged` で判定する。
 認証済み worker は `session_pr {}` で自分の session を読み、coordinator は
 `session_pr {"name":"fix-cache"}` のように対象名を明示する。name 省略時に caller credential が無ければ、
@@ -73,7 +83,9 @@ daemon は cwd や branch から session を推測しない。
 
 `session_prompt` の `mode` は `live`（既定）/ `queue` である。`live` は live Agent の PTY へ送り、
 live Agent が無ければエラーになる。停止中の Agent を起動して実行させる場合は
-`session_dispatch` を使う。`queue` は次回の fresh launch まで待たせることを明示的に意図した場合だけ使い、
+`session_dispatch` を使う。完了済みの live worker へ新しい run を割り当て直したい場合は、
+`session_sleep {"name":"..."}` で worktree を保ったまま Agent を停止してから `session_dispatch` を使う。
+`queue` は次回の fresh launch まで待たせることを明示的に意図した場合だけ使い、
 live Agent がいる場合はエラーになる。
 
 ```json
@@ -95,7 +107,7 @@ inventory の取得、workspace open、daemon reconnect だけでは発火しな
 ## delegate
 
 新しい依頼の委譲には `session_delegate_brief` を使う。`session_delegate_brief` は caller credential を
-検証してから worktree を作成し、worker を直ちに dispatch する。brief の `agent` には allowlist にある
+検証してから worktree を作成し、worker を直ちに dispatch する。任意の `pr` / `issue` / `base_ref`（`pr` と `base_ref` は併用不可）や `role` も指定でき、`pr` / `issue` 指定時は `name` を省略するとタイトルから自動導出される。brief の `agent` には allowlist にある
 `{"runtime":"codex","model":"gpt-5"}` 形式だけを指定する。この呼び出しが新しい session と
 worker を作るため、既存 agent の `id` は指定できない。
 実行可能な selector が 1 つも無い場合、この tool 自体が `tools/list` に現れない。credential・selector・session 作成のいずれかが

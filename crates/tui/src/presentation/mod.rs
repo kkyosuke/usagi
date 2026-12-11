@@ -94,7 +94,8 @@ use restore::{
 use director::{
     apply_drawer_header_while_director_open, complete_director_launch, director_drawer_projection,
     handle_director_picker_input, is_director_new_click, is_director_new_pointer,
-    open_director_from_new_button, select_director_tab_and_activate,
+    open_director_from_new_button, open_director_organization_session,
+    select_director_tab_and_activate,
 };
 #[cfg(test)]
 use director::{director_organization, select_director_tab};

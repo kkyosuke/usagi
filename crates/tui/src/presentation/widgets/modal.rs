@@ -284,6 +284,34 @@ pub fn bounded_list_rows(rows: &[String], selected: usize, capacity: usize) -> V
     bounded_list_rows_with(rows.len(), selected, capacity, |index| rows[index].clone())
 }
 
+/// Compute `(start, end, show_above, show_below)` for a bounded list viewport.
+#[must_use]
+pub fn bounded_list_window(
+    len: usize,
+    selected: usize,
+    capacity: usize,
+) -> (usize, usize, bool, bool) {
+    if capacity == 0 || len == 0 {
+        return (0, 0, false, false);
+    }
+    let mut window = capacity;
+    loop {
+        let (start, end) = list_window(len, selected, window);
+        let show_above = start > 0;
+        let show_below = end < len;
+        let indicators = usize::from(show_above) + usize::from(show_below);
+        if end - start + indicators <= capacity {
+            return (start, end, show_above, show_below);
+        }
+        if window == 1 {
+            break;
+        }
+        window -= 1;
+    }
+    let (start, end) = list_window(len, selected, capacity);
+    (start, end, false, false)
+}
+
 /// Format only the candidate rows that fit the list viewport.
 #[must_use]
 pub fn bounded_list_rows_with(
@@ -292,31 +320,20 @@ pub fn bounded_list_rows_with(
     capacity: usize,
     mut render: impl FnMut(usize) -> String,
 ) -> Vec<String> {
-    if capacity == 0 || len == 0 {
+    let (start, end, show_above, show_below) = bounded_list_window(len, selected, capacity);
+    if start == end {
         return Vec::new();
     }
-    let mut window = capacity;
-    loop {
-        let (start, end) = list_window(len, selected, window);
-        let indicators = usize::from(start > 0) + usize::from(end < len);
-        if end - start + indicators <= capacity {
-            let mut rows = Vec::with_capacity(end - start + indicators);
-            if start > 0 {
-                rows.push(scroll_above(start));
-            }
-            rows.extend((start..end).map(&mut render));
-            if end < len {
-                rows.push(scroll_below(len - end));
-            }
-            return rows;
-        }
-        if window == 1 {
-            break;
-        }
-        window -= 1;
+    let mut rows =
+        Vec::with_capacity((end - start) + usize::from(show_above) + usize::from(show_below));
+    if show_above {
+        rows.push(scroll_above(start));
     }
-    let (start, end) = list_window(len, selected, capacity);
-    (start..end).map(render).collect()
+    rows.extend((start..end).map(&mut render));
+    if show_below {
+        rows.push(scroll_below(len - end));
+    }
+    rows
 }
 
 /// A dim inline subcommand row under a palette action: a plain `›` / space

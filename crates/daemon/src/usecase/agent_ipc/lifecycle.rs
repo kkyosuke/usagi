@@ -851,6 +851,23 @@ impl AgentRuntime {
         self.require_peer_stopped_except(agent_id, None)
     }
 
+    pub(super) fn require_target_stopped(
+        &self,
+        agent_id: AgentId,
+        same_session: bool,
+    ) -> Result<(), ProtocolError> {
+        if same_session {
+            return self.require_peer_stopped(agent_id);
+        }
+        if !self.peer_is_stopped_except(agent_id, None)? {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                "target agent runtime is still live; use session_prompt for live follow-up or session_sleep before re-dispatching",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn require_peer_stopped_except(
         &self,
         agent_id: AgentId,
@@ -883,6 +900,8 @@ impl AgentRuntime {
                 && !matches!(
                     record.state,
                     crate::usecase::runtime::RuntimeState::Exited
+                        | crate::usecase::runtime::RuntimeState::Sleeping
+                        | crate::usecase::runtime::RuntimeState::Interrupted
                         | crate::usecase::runtime::RuntimeState::Reclaimed
                         | crate::usecase::runtime::RuntimeState::SpawnFailed
                 )

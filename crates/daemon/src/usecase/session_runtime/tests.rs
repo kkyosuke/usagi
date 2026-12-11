@@ -6585,7 +6585,7 @@ fn replay_prepared_create_validates_prefix_suffix_lifecycle_and_case() {
 
     assert_eq!(
         runtime
-            .replay_prepared_create(live_op, scope("pr:42", None))
+            .replay_prepared_create(CreateOrigin::Direct, live_op, scope("pr:42", None))
             .unwrap()
             .unwrap()
             .1
@@ -6594,7 +6594,11 @@ fn replay_prepared_create_validates_prefix_suffix_lifecycle_and_case() {
     );
     assert_eq!(
         runtime
-            .replay_prepared_create(mixed_op, scope("pr:77", Some("FixPR42")))
+            .replay_prepared_create(
+                CreateOrigin::Direct,
+                mixed_op,
+                scope("pr:77", Some("FixPR42")),
+            )
             .unwrap()
             .unwrap()
             .1
@@ -6608,7 +6612,7 @@ fn replay_prepared_create_validates_prefix_suffix_lifecycle_and_case() {
     ] {
         assert_eq!(
             runtime
-                .replay_prepared_create(op_id, scope(key, None))
+                .replay_prepared_create(CreateOrigin::Direct, op_id, scope(key, None))
                 .unwrap()
                 .unwrap()
                 .1,
@@ -6617,13 +6621,13 @@ fn replay_prepared_create_validates_prefix_suffix_lifecycle_and_case() {
     }
     assert_eq!(
         runtime
-            .replay_prepared_create(live_op, scope("pr:99", None))
+            .replay_prepared_create(CreateOrigin::Direct, live_op, scope("pr:99", None))
             .unwrap_err(),
         SessionRuntimeError::IdempotencyConflict
     );
     assert_eq!(
         runtime
-            .replay_prepared_create(non_create_op, scope("pr:42", None))
+            .replay_prepared_create(CreateOrigin::Direct, non_create_op, scope("pr:42", None))
             .unwrap_err(),
         SessionRuntimeError::IdempotencyConflict
     );
@@ -6663,6 +6667,7 @@ fn replay_prepared_create_enforces_mcp_caller_ownership() {
     assert_eq!(
         runtime
             .replay_prepared_create(
+                CreateOrigin::Direct,
                 owned_op,
                 PreparedCreateReplayScope {
                     expected_source_key: "pr:88",
@@ -6681,6 +6686,7 @@ fn replay_prepared_create_enforces_mcp_caller_ownership() {
         assert_eq!(
             runtime
                 .replay_prepared_create(
+                    CreateOrigin::Direct,
                     owned_op,
                     PreparedCreateReplayScope {
                         expected_source_key: "pr:88",
@@ -6769,5 +6775,91 @@ fn set_keep_alive_persists_excludes_from_sleepable_and_rejects_unavailable_sessi
     assert_eq!(
         runtime.sleepable_sessions().unwrap(),
         vec![(two_id, "two".to_owned())]
+    );
+}
+
+#[test]
+fn delegated_prepare_create_and_existing_session_role_lookup_preserve_caller_ownership() {
+    let (tmp, runtime) = runtime(FakeSessionGit::ok());
+    std::fs::write(
+        tmp.path().join(".usagi/roles.toml"),
+        "version = 1\n[defaults]\nsession = \"worker\"\n[roles.worker]\nsummary = \"Implement\"\nscopes = [\"session\"]\ninstructions = \"work\"\n[roles.reviewer]\nsummary = \"Review\"\nscopes = [\"session\"]\ninstructions = \"review\"\n",
+    )
+    .unwrap();
+    let runtime = std::sync::Mutex::new(runtime);
+    let git = FakeSessionGit::ok();
+    let creator_agent = AgentId::new();
+    let other_agent = AgentId::new();
+    let caller = CallerRef {
+        session_id: None,
+        agent_id: creator_agent,
+    };
+    let other_caller = CallerRef {
+        session_id: None,
+        agent_id: other_agent,
+    };
+    let op_id = operation();
+    let scope = PreparedCreateReplayScope {
+        expected_source_key: "issue:77",
+        explicit_name: Some("delegated-77"),
+        parent_session_id: None,
+        creator_agent_id: Some(creator_agent),
+    };
+    let (reply, replayed, prepared) =
+        perform_delegated_create_with_prepare(&runtime, &git, &op_id, scope, || {
+            Ok((
+                json!({
+                    "name": "delegated-77",
+                    "role": "reviewer",
+                    "parent_session_id": null,
+                    "creator_agent_id": creator_agent,
+                    "github_source_key": "issue:77",
+                }),
+                "prepared-meta",
+            ))
+        })
+        .unwrap();
+    assert_eq!(reply.body["sessions"][0]["name"], "delegated-77");
+    assert_eq!(replayed, None);
+    assert_eq!(prepared, Some("prepared-meta"));
+
+    // Idempotent replay skips prepare and returns the created session name.
+    let (_replay_reply, replayed_name, replay_prepared) = perform_delegated_create_with_prepare(
+        &runtime,
+        &git,
+        &op_id,
+        scope,
+        || -> Result<(Value, &'static str), SessionRuntimeError> {
+            panic!("replay must not re-run prepare")
+        },
+    )
+    .unwrap();
+    assert_eq!(replayed_name.as_deref(), Some("delegated-77"));
+    assert_eq!(replay_prepared, None);
+
+    // Caller-owned role lookup returns the saved role only to its exact creator.
+    let guard = runtime.lock().unwrap();
+    let state = guard.state().unwrap();
+    assert!(names_session_operation(
+        &state.operations[0].semantic_key,
+        &semantic_key(SessionAction::DelegateBrief, "delegated-77"),
+    ));
+    assert_eq!(
+        guard
+            .existing_session_role_for_caller("delegated-77", &caller)
+            .unwrap(),
+        Some(Some(RoleId::new("reviewer").unwrap()))
+    );
+    assert_eq!(
+        guard
+            .existing_session_role_for_caller("delegated-77", &other_caller)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        guard
+            .existing_session_role_for_caller("missing-session", &caller)
+            .unwrap(),
+        None
     );
 }

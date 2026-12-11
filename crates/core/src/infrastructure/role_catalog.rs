@@ -195,16 +195,16 @@ fn hierarchical_catalog() -> EffectiveRoleCatalog {
                 "director",
                 "全体方針と結果統合",
                 RoleScope::Root,
-                "要求を分解し、小さいタスクはWorkerへ、大きいタスクはManagerへ委譲して結果を統合する。",
-                &["manager", "worker"],
+                "要求を分解し、小さいタスクはWorkerへ、大きいタスクはManagerへ、レビューはReviewerへ委譲して結果を統合する。",
+                &["manager", "worker", "reviewer"],
                 2,
             ),
             built_in_role(
                 "manager",
                 "タスクの分解と統合",
                 RoleScope::Session,
-                "担当範囲をWorkerへ委譲し、各結果を検証して直近のcallerへ報告する。",
-                &["worker"],
+                "担当範囲をWorkerやReviewerへ委譲し、各結果を検証して直近のcallerへ報告する。",
+                &["worker", "reviewer"],
                 2,
             ),
             built_in_role(
@@ -212,6 +212,14 @@ fn hierarchical_catalog() -> EffectiveRoleCatalog {
                 "実行と検証",
                 RoleScope::Session,
                 "依頼された作業を実行し、結果と検証内容をcallerへ報告する。",
+                &[],
+                2,
+            ),
+            built_in_role(
+                "reviewer",
+                "差分と品質のレビュー",
+                RoleScope::Session,
+                "対象のPRや差分を正しさ・回帰・テスト・規約の観点で検証し、コードを直接変更せず指摘と判定をcallerへ報告する。",
                 &[],
                 2,
             ),
@@ -227,8 +235,8 @@ fn flat_catalog() -> EffectiveRoleCatalog {
                 "director",
                 "全体調整と結果統合",
                 RoleScope::Root,
-                "独立した作業をWorkerへ直接委譲し、結果を統合する。",
-                &["worker"],
+                "独立した作業をWorkerやReviewerへ直接委譲し、結果を統合する。",
+                &["worker", "reviewer"],
                 1,
             ),
             built_in_role(
@@ -236,6 +244,14 @@ fn flat_catalog() -> EffectiveRoleCatalog {
                 "実行と検証",
                 RoleScope::Session,
                 "依頼された作業を自律的に実行し、結果と検証内容をDirectorへ報告する。",
+                &[],
+                1,
+            ),
+            built_in_role(
+                "reviewer",
+                "差分と品質のレビュー",
+                RoleScope::Session,
+                "対象のPRや差分を正しさ・回帰・テスト・規約の観点で検証し、コードを直接変更せず指摘と判定をDirectorへ報告する。",
                 &[],
                 1,
             ),
@@ -696,7 +712,7 @@ mod tests {
 
         let hierarchical = builtin_catalog(TeamTemplate::Hierarchical);
         assert_eq!(hierarchical.defaults.session.unwrap().as_str(), "manager");
-        assert_eq!(hierarchical.roles.len(), 3);
+        assert_eq!(hierarchical.roles.len(), 4);
         let director = &hierarchical.roles[&role_id("director")];
         assert_eq!(
             director
@@ -707,12 +723,27 @@ mod tests {
                 .iter()
                 .map(RoleId::as_str)
                 .collect::<Vec<_>>(),
-            ["manager", "worker"]
+            ["manager", "reviewer", "worker"]
+        );
+        assert!(
+            hierarchical.roles[&role_id("manager")]
+                .delegation
+                .as_ref()
+                .unwrap()
+                .child_roles
+                .contains(&role_id("reviewer"))
+        );
+        assert!(
+            !hierarchical.roles[&role_id("reviewer")]
+                .delegation
+                .as_ref()
+                .unwrap()
+                .enabled
         );
 
         let flat = builtin_catalog(TeamTemplate::Flat);
         assert_eq!(flat.defaults.session.unwrap().as_str(), "worker");
-        assert_eq!(flat.roles.len(), 2);
+        assert_eq!(flat.roles.len(), 3);
         assert_eq!(
             flat.roles[&role_id("director")]
                 .delegation
@@ -720,6 +751,21 @@ mod tests {
                 .unwrap()
                 .max_depth,
             1
+        );
+        assert!(
+            flat.roles[&role_id("director")]
+                .delegation
+                .as_ref()
+                .unwrap()
+                .child_roles
+                .contains(&role_id("reviewer"))
+        );
+        assert!(
+            !flat.roles[&role_id("reviewer")]
+                .delegation
+                .as_ref()
+                .unwrap()
+                .enabled
         );
 
         let pipeline = builtin_catalog(TeamTemplate::Pipeline);

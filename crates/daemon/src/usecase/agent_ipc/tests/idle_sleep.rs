@@ -479,3 +479,129 @@ fn sleep_sessions_sleeps_idle_skips_busy_or_empty_and_surfaces_reap_failures() {
     failing.report(&fail_cred, AgentPhase::Ready);
     assert!(failing.agent.sleep_sessions(&[fail_session]).is_err());
 }
+
+#[test]
+fn idle_sleep_and_capacity_eviction_protect_active_delegation_parents_and_prefer_workers_over_directors()
+ {
+    let mut fixture = Fixture::reaping();
+    let worktree = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(bin.path().join("claude"), "fixture").unwrap();
+    fixture.agent.locator = Box::new(FixtureLocator(bin.path().to_path_buf()));
+    fixture.scope = configured_scope(worktree.path());
+
+    // Launch a root Director (session: None) and mark it idle.
+    let dir = fixture
+        .agent
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace: fixture.workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(fixture.scope.clone())),
+        )
+        .unwrap();
+    let dir_cred = fixture.agent.mcp_callers.keys().next().unwrap().clone();
+    let dir_ctx = fixture.agent.mcp_dispatch_context(&dir_cred).unwrap();
+    fixture.report(&dir_cred, AgentPhase::Ready);
+
+    // Delegate an active child worker from the Director.
+    let child_session = SessionId::new();
+    let child_op = OperationId::new();
+    let child = fixture
+        .agent
+        .dispatch(
+            &child_op.to_string(),
+            &DispatchIntent {
+                workspace: fixture.workspace,
+                session_name: "active-child".into(),
+                caller: dir_ctx.caller.clone(),
+                agent: DispatchAgentIntent::New {
+                    runtime: AgentProfileId::new("claude").unwrap(),
+                    model: ModelSelector::new("test").unwrap(),
+                },
+                prompt: "work".into(),
+            },
+            child_session,
+            &FakeScope(Ok(fixture.scope.clone())),
+        )
+        .unwrap();
+    let child_cred = fixture
+        .agent
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == child.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    fixture.report(&child_cred, AgentPhase::Running);
+
+    // Launch a separate idle session worker (self-bound, no active children).
+    let idle_session = SessionId::new();
+    fixture.session = idle_session;
+    let (idle_worker, idle_worker_cred) = fixture.launch();
+    fixture.report(&idle_worker_cred, AgentPhase::Ready);
+
+    // Advance 25 hours: idle_worker sleeps, Director is protected by active child run!
+    fixture.advance_hours(25);
+    assert_eq!(fixture.agent.sleep_idle_agents(DAY), Ok(1));
+    assert_eq!(fixture.state(&dir.terminal), RuntimeState::Running);
+    assert_eq!(fixture.state(&child.terminal), RuntimeState::Running);
+    assert_eq!(fixture.state(&idle_worker), RuntimeState::Sleeping);
+
+    // Finish child run so Director no longer has active children, mark both
+    // Director and child Ended + exact-resumable, then verify capacity eviction
+    // sleeps the session worker (`child`) BEFORE the root Director (`dir`),
+    // even though `dir` is older!
+    fixture
+        .agent
+        .report_from_mcp(&child_cred, None, InboxKind::Completed, "done".into(), None)
+        .unwrap();
+    fixture.report(&dir_cred, AgentPhase::Ended);
+    fixture.report(&child_cred, AgentPhase::Ended);
+    fixture.advance_hours(1);
+
+    // Rehydrate coordinator at capacity = 2 (currently holding Director + child)
+    // and launch a 3rd agent -> capacity eviction must sleep `child` (session worker),
+    // keeping `dir` (root Director) running!
+    let snapshot = fixture.agent.coordinator.snapshot();
+    fixture.agent.coordinator = RuntimeCoordinator::hydrate_with_retention(
+        snapshot,
+        2,
+        64 * 1024,
+        64,
+        SharedTerminalRetention::with_budget_and_clock(
+            RetentionBudget::default(),
+            Arc::new(FakeClock(Arc::clone(&fixture.now))),
+        ),
+    )
+    .unwrap();
+    let extra_session = SessionId::new();
+    fixture.session = extra_session;
+    let (_extra, _extra_cred) = fixture.launch();
+    assert_eq!(fixture.state(&dir.terminal), RuntimeState::Running);
+    assert_eq!(fixture.state(&child.terminal), RuntimeState::Sleeping);
+}
+
+#[test]
+fn agent_id_for_record_falls_back_to_dispatch_binding_when_provenance_is_missing() {
+    let mut fixture = Fixture::reaping();
+    let (terminal, _cred) = fixture.launch();
+    let mut record = fixture
+        .agent
+        .coordinator
+        .snapshot()
+        .records
+        .into_iter()
+        .find(|record| record.runtime.terminal == terminal)
+        .expect("launched runtime has durable record");
+    let expected = record
+        .launch_provenance
+        .as_ref()
+        .and_then(|provenance| provenance.agent_id)
+        .expect("launched record has agent_id");
+    record.launch_provenance = None;
+    assert_eq!(fixture.agent.agent_id_for_record(&record), Some(expected));
+}

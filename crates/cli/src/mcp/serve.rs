@@ -871,11 +871,38 @@ fn session_tool_response(id: Value, reply: Result<DaemonReply, ClientError>) -> 
         Ok(DaemonReply::Accepted {
             operation_id,
             revision,
-            ..
-        }) => protocol::success(
-            id,
-            json!({"content":[{"type":"text","text":format!("accepted operation {operation_id} (revision {revision})")}]}),
-        ),
+            body,
+        }) => {
+            let summary = format!("accepted operation {operation_id} (revision {revision})");
+            let text = if let Some(created_session) =
+                body.get("created_session").and_then(Value::as_str)
+            {
+                let mut detail = serde_json::Map::new();
+                detail.insert("created_session".to_owned(), json!(created_session));
+                if let Some(session_id) = body
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .and_then(|sessions| {
+                        sessions
+                            .iter()
+                            .find(|session| {
+                                session.get("name").and_then(Value::as_str) == Some(created_session)
+                            })
+                            .and_then(|session| session.get("session_id"))
+                    })
+                    .cloned()
+                {
+                    detail.insert("session_id".to_owned(), session_id);
+                }
+                if let Some(source) = body.get("source").cloned() {
+                    detail.insert("source".to_owned(), source);
+                }
+                format!("{summary}\n{}", Value::Object(detail))
+            } else {
+                summary
+            };
+            protocol::success(id, json!({"content":[{"type":"text","text":text}]}))
+        }
         Ok(DaemonReply::Ok(value)) => protocol::success(
             id,
             json!({"content":[{"type":"text","text":value.to_string()}]}),
@@ -1341,7 +1368,8 @@ mod tests {
     fn tools_list_returns_every_tool_with_schema() {
         let v = call(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 44);
+        assert_eq!(tools.len(), 45);
+        assert!(tools.iter().any(|tool| tool["name"] == "session_sleep"));
         assert!(tools.iter().any(|tool| tool["name"] == "user_decision_ack"));
         // 各要素が name / description / inputSchema(object) を持つ。
         for tool in tools {
@@ -1349,6 +1377,46 @@ mod tests {
             assert!(tool["description"].as_str().is_some());
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
+    }
+
+    #[test]
+    fn session_tool_response_preserves_created_session_and_source_metadata() {
+        let reply = session_tool_response(
+            serde_json::json!(7),
+            Ok(DaemonReply::Accepted {
+                operation_id: "op-create".to_owned(),
+                revision: 9,
+                body: serde_json::json!({
+                    "created_session": "pr-42-fix-director",
+                    "sessions": [{"name": "pr-42-fix-director", "session_id": "sid-42"}],
+                    "source": {"kind": "pr", "number": 42, "title": "Fix director"}
+                }),
+            }),
+        );
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("accepted operation op-create (revision 9)\n"));
+        let detail: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(detail["created_session"], "pr-42-fix-director");
+        assert_eq!(detail["session_id"], "sid-42");
+        assert_eq!(detail["source"]["number"], 42);
+
+        let minimal = session_tool_response(
+            serde_json::json!(8),
+            Ok(DaemonReply::Accepted {
+                operation_id: "op-plain".to_owned(),
+                revision: 10,
+                body: serde_json::json!({
+                    "created_session": "plain-session"
+                }),
+            }),
+        );
+        let minimal_text = minimal["result"]["content"][0]["text"].as_str().unwrap();
+        let minimal_detail: Value =
+            serde_json::from_str(minimal_text.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(
+            minimal_detail,
+            serde_json::json!({"created_session": "plain-session"})
+        );
     }
 
     #[test]
@@ -1383,7 +1451,8 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 40);
+        assert_eq!(names.len(), 41);
+        assert!(names.contains(&"session_sleep"));
         assert!(names.contains(&"user_decision_ack"));
         assert!(names.iter().all(|name| !name.starts_with("memory_")));
         for response in &responses[2..] {

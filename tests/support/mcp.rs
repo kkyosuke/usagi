@@ -462,20 +462,45 @@ impl McpHarness {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Launch a long-lived caller Agent and switch this harness to the canonical
-    /// MCP child which that Agent starts inside its own PTY process group.
+    /// Launch a long-lived caller Agent in a managed session (`mcp-caller`) and
+    /// switch this harness to the canonical MCP child which that Agent starts
+    /// inside its own PTY process group.
     pub fn launch_caller(&mut self) -> String {
-        self.launch_caller_with_channel(true)
+        self.launch_caller_target(true, true)
+    }
+
+    /// Launch a long-lived root-scoped Director Agent (`session: None`) and
+    /// switch this harness to the canonical MCP child started inside its PTY
+    /// process group.
+    pub fn launch_root_caller(&mut self) -> String {
+        self.launch_caller_target(false, true)
+    }
+
+    /// Replace one fixture runtime with a wrapper that spawns `usagi mcp`
+    /// through an intermediate child shell (grandchild depth 2, matching
+    /// `node`/`bwrap`/shell-wrapped provider launchers).
+    pub fn install_grandchild_mcp_wrapper(&self, runtime: &str) {
+        assert!(matches!(runtime, "codex" | "claude"));
+        let relay_lock = self.fixture_mcp_input.with_extension("lock");
+        let script = format!(
+            "#!/bin/sh\nif {{ [ \"$1\" = login ] && [ \"$2\" = status ]; }} || {{ [ \"$1\" = auth ] && [ \"$2\" = status ]; }} || [ \"$1\" = models ]; then exit 0; fi\nprintf 'spawn:%s\\n' \"${{0##*/}}\" >> \"$USAGI_MCP_FIXTURE_LOG\"\nprintf 'fixture-ready\\n' >> \"$USAGI_MCP_FIXTURE_LOG\"\nif mkdir \"{}\" 2>/dev/null; then\n  cd \"$USAGI_WORKSPACE_ROOT\" || exit 1\n  while true; do\n    /bin/sh -c '\"$1\" mcp; rc=$?; exit $rc' _ \"$USAGI_E2E_USAGI\" < \"{}\" > \"{}\" 2>&1\n    printf 'mcp-exit:%s\\n' \"$?\" >> \"$USAGI_MCP_FIXTURE_LOG\"\n  done\nelse\n  while IFS= read -r line; do printf 'fixture-input:%s\\n' \"$line\"; done\nfi\n",
+            relay_lock.display(),
+            self.fixture_mcp_input.display(),
+            self.fixture_mcp_output.display()
+        );
+        self.replace_fixture_agent(runtime, &script);
     }
 
     /// Launchs the fixture Agent without requiring it to host an MCP facade.
     pub fn launch_caller_without_mcp(&mut self) {
-        drop(self.launch_caller_with_channel(false));
+        drop(self.launch_caller_target(true, false));
     }
 
-    fn launch_caller_with_channel(&mut self, connect_mcp: bool) -> String {
-        let created = self.tool("session_create", &json!({"name":"mcp-caller"}));
-        assert!(created.get("error").is_none(), "{created}");
+    fn launch_caller_target(&mut self, in_session: bool, connect_mcp: bool) -> String {
+        if in_session {
+            let created = self.tool("session_create", &json!({"name":"mcp-caller"}));
+            assert!(created.get("error").is_none(), "{created}");
+        }
         let mut client = self.daemon_client();
         let listed = client
             .request(DaemonRequest::Session {
@@ -488,22 +513,28 @@ impl McpHarness {
             DaemonReply::Accepted { body, .. } | DaemonReply::Ok(body) => body,
         };
         let workspace: WorkspaceId = serde_json::from_value(body["workspace_id"].clone()).unwrap();
-        let session: SessionId = serde_json::from_value(
-            body["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|session| session["name"] == "mcp-caller")
-                .unwrap()["session_id"]
-                .clone(),
-        )
-        .unwrap();
+        let session: Option<SessionId> = if in_session {
+            Some(
+                serde_json::from_value(
+                    body["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|session| session["name"] == "mcp-caller")
+                        .unwrap()["session_id"]
+                        .clone(),
+                )
+                .unwrap(),
+            )
+        } else {
+            None
+        };
         let launched = client
             .request(DaemonRequest::Agent {
                 operation_id: OperationId::new().to_string(),
                 intent: AgentLaunchIntent {
                     workspace,
-                    session: Some(session),
+                    session,
                     profile: Some(AgentProfileId::new("codex").unwrap()),
                     model: None,
                 },

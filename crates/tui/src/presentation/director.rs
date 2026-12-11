@@ -320,6 +320,7 @@ pub(super) fn director_organization(
                 usagi_core::domain::presentation_text::sanitize_presentation_line(&session.name)
             ),
             status: status.to_owned(),
+            session_id: Some(*session_id),
         };
         members.push((
             *session_id,
@@ -334,6 +335,7 @@ pub(super) fn director_organization(
         depth: 0,
         label: format!("{} Director", super::director_drawer::DIRECTOR_ICON),
         status: "active".into(),
+        session_id: None,
     }];
     let mut emitted = std::collections::BTreeSet::new();
     append_children(None, 1, &members, &mut emitted, &mut rows);
@@ -450,12 +452,12 @@ pub(super) fn is_director_new_click(
         }) => (*column, *row),
         _ => return false,
     };
+    let launching = runtime.state().director_launching().is_some();
     runtime.state().overlay().is_none()
         && runtime.state().director_drawer_open()
         && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Director)
         && matches!(runtime.state().director_new(), DirectorNew::Idle)
-        && runtime.state().director_launching().is_none()
-        && super::director_drawer::new_button_at(height, width, column, row, false)
+        && super::director_drawer::new_button_at(height, width, column, row, launching)
 }
 
 /// Resolve the Director's New button before route-local input.
@@ -467,6 +469,43 @@ pub(super) fn open_director_from_new_button(
 ) -> Option<Vec<Effect>> {
     is_director_new_click(key, runtime, height, width)
         .then(|| runtime.apply_event(AppEvent::Key(AppKey::OpenDirectorNew)))
+}
+
+/// Resolve a click on a child session row inside `Director / Organization`
+/// into an immediate Closeup visit.
+pub(super) fn open_director_organization_session(
+    runtime: &mut WorkspaceRuntime,
+    key: &Key,
+    height: usize,
+    width: usize,
+    projection: &DirectorDrawerProjection,
+) -> Option<Vec<Effect>> {
+    let (column, row) = match key {
+        Key::Click { column, row }
+        | Key::Pointer(PointerEvent {
+            kind: PointerKind::Down,
+            column,
+            row,
+        }) => (*column, *row),
+        _ => return None,
+    };
+    if runtime.state().overlay().is_some()
+        || !runtime.state().director_drawer_open()
+        || runtime.state().workspace_drawer_focus() != Some(WorkspaceDrawerFocus::Director)
+        || runtime.state().director_launching().is_some()
+        || !matches!(runtime.state().director_new(), DirectorNew::Idle)
+        || runtime.state().director_route() != DirectorRoute::Organization
+    {
+        return None;
+    }
+    let session =
+        super::director_drawer::organization_session_at(height, width, projection, column, row)?;
+    let mut effects = runtime.apply_event(AppEvent::Key(AppKey::ToggleDirectorDrawer));
+    if runtime.state().root_terminal_drawer_open() {
+        effects.extend(runtime.apply_event(AppEvent::Key(AppKey::ToggleRootTerminalDrawer)));
+    }
+    effects.extend(runtime.apply_event(AppEvent::VisitSession(session)));
+    Some(effects)
 }
 
 /// Apply a workspace-drawer header button while Director is open, before its
@@ -485,16 +524,11 @@ pub(super) fn apply_drawer_header_while_director_open(
         return None;
     }
     let header_key = workspace_drawer_header_key(key, width, home)?;
-    if runtime.state().root_terminal_drawer_open()
+    let full_width_shell_in_front = super::director_drawer::geometry(height, width).full_width
+        && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Terminal);
+    if full_width_shell_in_front
+        && runtime.state().root_terminal_drawer_open()
         && runtime.state().root_terminal_full_height()
-        && let Key::Click { column, .. }
-        | Key::Pointer(PointerEvent {
-            kind: PointerKind::Down,
-            column,
-            ..
-        }) = key
-        && usize::from(*column)
-            < super::views::workspace::root_terminal_available_width(height, width, true)
     {
         return None;
     }
@@ -513,10 +547,11 @@ pub(super) fn is_director_new_pointer(
         }
         _ => return false,
     };
+    let launching = runtime.state().director_launching().is_some();
     runtime.state().overlay().is_none()
         && runtime.state().director_drawer_open()
         && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Director)
-        && super::director_drawer::new_button_at(height, width, column, row, false)
+        && super::director_drawer::new_button_region_at(height, width, column, row, launching)
 }
 
 pub(super) fn complete_director_launch(

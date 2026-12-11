@@ -1080,3 +1080,143 @@ fn session_resume_status(
         .unwrap_or_default();
     (observation.resumable, observation.resume_reason)
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // One real-PTY root Director lifecycle covers launch, exit without self NoReport, fresh root AgentId isolation, and exact resume.
+fn real_pty_root_director_exits_cleanly_without_self_no_report_and_resumes_exact() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let binaries = tempfile::tempdir().unwrap();
+    let claude = binaries.path().join("claude");
+    std::fs::write(&claude, "#!/bin/sh\nprintf 'director-real-pty-ready\\n'\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if std::env::var_os("USAGI_ROOT_DIRECTOR_REAL_PTY_HELPER").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "real_pty_root_director_exits_cleanly_without_self_no_report_and_resumes_exact",
+                "--nocapture",
+            ])
+            .env("USAGI_ROOT_DIRECTOR_REAL_PTY_HELPER", "1")
+            .env("PATH", binaries.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (sender, observations): (Sender<Observation>, Receiver<Observation>) = mpsc::channel();
+    let mut registry = AdapterRegistry::new();
+    let adapter = ClaudeAdapter::new(UnavailableBinaryProvisioner);
+    registry
+        .register(adapter.profile().clone(), Box::new(adapter))
+        .unwrap();
+    let store = SharedMemoryStore::default();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let mut runtime = AgentRuntime::new(
+        DaemonGeneration::new(),
+        registry,
+        store.clone(),
+        MemoryJournal::default(),
+        RealPtySpawner {
+            observations: sender,
+            environment: vec![(
+                "PATH".to_owned(),
+                binaries.path().to_string_lossy().into_owned(),
+            )],
+            terminals: BTreeMap::new(),
+            spawns: Arc::clone(&spawns),
+            terminations: Arc::new(AtomicUsize::new(0)),
+            break_registry_after_spawn: None,
+        },
+        AgentProfileId::new("claude").unwrap(),
+        Geometry { cols: 80, rows: 24 },
+    );
+    let workspace = WorkspaceId::new();
+    let scope = FixedScope {
+        worktree_id: WorktreeId::new(),
+        working_directory: PathBuf::from("/"),
+    };
+    let root_intent = AgentLaunchIntent {
+        workspace,
+        session: None,
+        profile: Some(AgentProfileId::new("claude").unwrap()),
+        model: None,
+    };
+
+    // 1. Launch root Director on a real PTY, report provider session identity,
+    // drain output + exit, and verify ZERO phantom self NoReport in its inbox.
+    let first = runtime
+        .launch(&OperationId::new().to_string(), &root_intent, &scope)
+        .unwrap();
+    report_real_session_start(&mut runtime, &store, &first.terminal, "root-dir-session");
+    finish_real_pty(&mut runtime, &observations, &first.terminal);
+
+    let first_record = store
+        .0
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .records
+        .iter()
+        .find(|record| record.runtime.terminal == first.terminal)
+        .unwrap()
+        .clone();
+    let first_agent_id = first_record
+        .launch_provenance
+        .as_ref()
+        .and_then(|prov| prov.agent_id)
+        .expect("root Director stamps agent_id provenance");
+    let first_caller = usagi_core::domain::agent::CallerRef {
+        session_id: None,
+        agent_id: first_agent_id,
+    };
+    assert!(
+        runtime
+            .dispatch_store()
+            .inbox(&first_caller)
+            .unwrap()
+            .is_empty(),
+        "self-bound root Director exit on real PTY must not synthesize self NoReport"
+    );
+
+    // 2. Launching a second fresh root Director mints a distinct AgentId,
+    // while the first remains exact-resumable on a real PTY.
+    let second = runtime
+        .launch(&OperationId::new().to_string(), &root_intent, &scope)
+        .unwrap();
+    finish_real_pty(&mut runtime, &observations, &second.terminal);
+    let second_record = store
+        .0
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .records
+        .iter()
+        .find(|record| record.runtime.terminal == second.terminal)
+        .unwrap()
+        .clone();
+    let second_agent_id = second_record
+        .launch_provenance
+        .as_ref()
+        .and_then(|prov| prov.agent_id)
+        .unwrap();
+    assert_ne!(first_agent_id, second_agent_id);
+
+    let target = AgentResumeTarget {
+        continuation: first_record.continuation.unwrap(),
+        source: first_record.resume_source.unwrap(),
+        workspace_id: first_record.runtime.terminal.workspace_id,
+        session_id: None,
+        worktree_id: first_record.runtime.terminal.worktree_id,
+        runtime_id: first_record.runtime.agent_runtime_id,
+        adapter_revision: first_record.launch.plan.profile_revision,
+    };
+    let resumed = runtime
+        .resume_exact(&OperationId::new().to_string(), &target, &scope)
+        .expect("root Director exact resume succeeds on real PTY");
+    finish_real_pty(&mut runtime, &observations, &resumed.terminal);
+    assert_eq!(spawns.load(Ordering::SeqCst), 3);
+}

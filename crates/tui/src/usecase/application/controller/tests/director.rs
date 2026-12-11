@@ -615,6 +615,7 @@ fn director_picker_maps_each_cli_fixture_to_one_explicit_profile() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // Exhaustive match across every Overlay variant guarantees new modals cannot silently bypass the Director entry guard.
 fn every_existing_modal_blocks_director_drawer_entry() {
     let (workspace, first, _) = ids();
     for overlay in [
@@ -622,10 +623,12 @@ fn every_existing_modal_blocks_director_drawer_entry() {
         Overlay::Daemon,
         Overlay::Closeup,
         Overlay::QuitConfirmation,
+        Overlay::ForceRemoveConfirmation,
         Overlay::Notes,
         Overlay::Environment,
         Overlay::Roles,
         Overlay::CreateSession,
+        Overlay::RenameSession,
         Overlay::Decisions,
         Overlay::CleanupQueue,
         Overlay::RemoveSessions,
@@ -636,6 +639,7 @@ fn every_existing_modal_blocks_director_drawer_entry() {
         Overlay::AgentLaunchError,
         Overlay::RestorePlan,
         Overlay::Diff,
+        Overlay::Garden,
     ] {
         let mut state = AppState::home(workspace, vec![first]);
         state.overlay = Some(overlay);
@@ -645,6 +649,16 @@ fn every_existing_modal_blocks_director_drawer_entry() {
         match overlay {
             Overlay::CreateSession => {
                 state.create_session = Some(CreateSessionForm::new(Vec::new()));
+            }
+            Overlay::ForceRemoveConfirmation => {
+                state.force_remove_confirmation = Some((first, false));
+            }
+            Overlay::RenameSession => {
+                state.session_labels.insert(first, "alpha".to_owned());
+                state.selected = Selection::Target(Target::Session(first));
+                state.overlay = None;
+                let _ = update(&mut state, AppEvent::Key(AppKey::Char('r')));
+                assert_eq!(state.overlay(), Some(Overlay::RenameSession));
             }
             Overlay::Prs => {
                 state.pr_overlay =
@@ -692,16 +706,19 @@ fn every_existing_modal_blocks_director_drawer_entry() {
             | Overlay::Daemon
             | Overlay::Closeup
             | Overlay::QuitConfirmation
-            | Overlay::ForceRemoveConfirmation
             | Overlay::CreateSessionError
             | Overlay::TerminalLaunchError
             | Overlay::AgentLaunchError
-            | Overlay::RenameSession
             | Overlay::Garden => {}
         }
         for key in [AppKey::ToggleDirectorDrawer, AppKey::OpenDirectorNew] {
             assert_eq!(update(&mut state, AppEvent::Key(key)), [] as [Effect; 0]);
-            assert_eq!(state.overlay(), Some(overlay));
+            if overlay == Overlay::Garden {
+                assert_eq!(state.overlay(), None);
+                state.overlay = Some(Overlay::Garden);
+            } else {
+                assert_eq!(state.overlay(), Some(overlay));
+            }
             assert!(!state.director_drawer_open());
         }
     }
