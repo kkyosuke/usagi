@@ -1198,6 +1198,22 @@ allowlist が丸ごと使えなくなるためである。Linux の `bwrap` は 
 動かす shell の `> /dev/stdout` や `> /dev/fd/1` が `Operation not permitted` になる。そこで path は
 `(subpath "/dev")` のまま、許可する操作を `file-write-data` だけに絞る。`/dev` への node 作成・削除・
 属性変更は deny のまま残る。
+
+#### daemon host-client 認証 token の不可視化（`--deny-read-root`）
+
+daemon の各 generation は `<data_dir>/daemon/client-auth/<generation>.token`（`0700` directory、`0600` file）に
+256-bit の host-client 認証 token を生成し、host 側の CLI / TUI / 手動 `usagi mcp` は `ClientHello.client_auth` で
+この token を提示する。Agent provisioner（Claude / Codex / AGY）は `usagi claude-sandbox` に
+`--deny-read-root <data_dir>/daemon/client-auth` を渡し、macOS では SBPL 末尾に
+`(deny file-read* (subpath …))` と `(deny file-write* (subpath …))`（`/var`↔`/private/var`・`/tmp`↔`/private/tmp`・
+`/etc`↔`/private/etc` の双方向 alias 含む）、Linux では `bwrap` 末尾に `--tmpfs <dir>` を重ねて
+sandbox 内からこの directory を完全に不可視化する。
+
+これにより、sandbox 内のプロセスが double-fork + `setsid()` や深い subshell で OS プロセス系譜
+（`is_managed_agent_descendant`）を切り離しても host-client token を取得できず、daemon 側の
+`authorize_peer_request` は MCP bearer または許可済み hook（`mcp_child_claim` / `codex_session_capture` /
+`agent_phase_report`）以外の特権 IPC を `PermissionDenied` で拒否する。
+
 Codex は合成済み system prompt を TOML basic string として escape し、
 既存の MCP / hook override の後へ `-c developer_instructions="<prompt>"` として配線する。この override は
 resume subcommand と durable argv の `--` / initial prompt より前に置き、本文は `SpawnProvision` だけに保持する。

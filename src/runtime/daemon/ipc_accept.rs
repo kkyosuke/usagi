@@ -456,11 +456,18 @@ pub(super) fn spawn_ipc_server(
             Arc::clone(&shutdown),
         )?);
     }
+    let client_auth = Arc::new(
+        usagi_daemon::infrastructure::unix_transport::create_client_auth_token(
+            data_dir,
+            &generation.0,
+        )?,
+    );
     start_ipc_accept_loop(
         listener,
         server,
         IpcAcceptContext {
             data_dir: data_dir.to_path_buf(),
+            client_auth,
             initial,
             tenants,
             workspaces,
@@ -624,6 +631,7 @@ where
 /// argument list as new daemon capabilities are introduced.
 pub(super) struct IpcAcceptContext {
     pub(super) data_dir: PathBuf,
+    pub(super) client_auth: Arc<usagi_daemon::infrastructure::unix_transport::ClientAuthTokenGuard>,
     pub(super) initial: usagi_daemon::usecase::tenant::Tenant<SharedSessionRuntime>,
     pub(super) tenants: Arc<TenantRegistry<FileWorkspaceFences, SystemTenantOpener>>,
     pub(super) workspaces: Workspaces,
@@ -658,6 +666,7 @@ pub(super) fn start_ipc_accept_loop(
 ) -> std::io::Result<std::thread::JoinHandle<SecureUnixListener>> {
     let IpcAcceptContext {
         data_dir,
+        client_auth,
         initial,
         tenants,
         workspaces,
@@ -805,6 +814,7 @@ pub(super) fn start_ipc_accept_loop(
                         let pipeline_metrics = Arc::clone(&pipeline_metrics);
                         let connection_fence = Arc::clone(&fence);
                         let connection_data_dir = data_dir.clone();
+                        let connection_client_auth = Arc::clone(&client_auth);
                         let connection_cleanup = disconnected.clone();
                         let connection_shutdown = Arc::clone(&shutdown);
                         // A worker without a shutdown half cannot participate in
@@ -860,6 +870,8 @@ pub(super) fn start_ipc_accept_loop(
                                     cleanup: connection_cleanup,
                                     peer_pid: peer_process.pid,
                                     peer_ancestors: &peer_ancestors,
+                                    expected_client_auth: Some(connection_client_auth.token()),
+                                    human_authenticated: AtomicBool::new(false),
                                     agent: Some(&agent_launch),
                                 };
                                 let admitted =

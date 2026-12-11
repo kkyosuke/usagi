@@ -675,13 +675,18 @@ impl McpHarness {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Ok(stream) = connect_current(&self.data_dir()) {
-                return IpcClient::connect(
+                let auth =
+                    usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(
+                        &self.data_dir(),
+                    );
+                return IpcClient::connect_with_auth(
                     stream,
                     "mcp-production-e2e".into(),
                     OperationId::new().to_string(),
                     ClientPolicy::cli(),
                     shipping_build_identity(),
                     super::daemon::client_workspace(&self.data_dir()),
+                    auth.as_deref(),
                 )
                 .unwrap();
             }

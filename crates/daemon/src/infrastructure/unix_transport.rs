@@ -841,6 +841,168 @@ pub fn connect_generation(
     UnixStream::connect(path).map_err(classify_published_endpoint_error)
 }
 
+const CLIENT_AUTH_DIR: &str = "client-auth";
+const CLIENT_AUTH_MAX_BYTES: usize = 256;
+
+/// Directory holding per-generation host-client authentication tokens.
+///
+/// Managed Agent sandboxes mask this directory with `--deny-read-root`, so
+/// sandboxed processes (including orphaned double-fork/`setsid` children) cannot
+/// read a daemon's token while host CLI/TUI/manual MCP processes can.
+#[must_use]
+pub fn client_auth_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon").join(CLIENT_AUTH_DIR)
+}
+
+/// Ensures the private `client-auth` directory exists and returns its canonical
+/// path for sandbox `--deny-read-root` masking.
+///
+/// # Errors
+///
+/// Returns an error if the directory cannot be created, verified private, or
+/// canonicalized.
+pub fn ensure_client_auth_dir(data_dir: &Path) -> io::Result<PathBuf> {
+    let dir = client_auth_dir(data_dir);
+    ensure_private_dir_all(&dir)?;
+    verify_private(&dir, DIR_MODE, true)?;
+    dir.canonicalize()
+}
+
+/// Validates a daemon generation identifier and returns its host-client auth
+/// token path under [`client_auth_dir`].
+///
+/// # Errors
+///
+/// Returns `InvalidInput` when `generation` is empty or contains unsafe path
+/// characters.
+pub fn client_auth_token_path(data_dir: &Path, generation: &str) -> io::Result<PathBuf> {
+    if generation.is_empty()
+        || !generation
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid daemon generation identifier for client auth token",
+        ));
+    }
+    Ok(client_auth_dir(data_dir).join(format!("{generation}.token")))
+}
+
+/// Constant-time comparison for host-client authentication tokens.
+#[must_use]
+pub fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Owns a daemon generation's host-client authentication token file and removes
+/// it when dropped.
+#[derive(Debug)]
+pub struct ClientAuthTokenGuard {
+    path: PathBuf,
+    token: String,
+}
+
+impl ClientAuthTokenGuard {
+    /// Returns the in-memory host-client authentication token.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl Drop for ClientAuthTokenGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Creates a fresh 256-bit host-client authentication token for `generation`
+/// inside `<data_dir>/daemon/client-auth/<generation>.token` (`0700` dir,
+/// `0600` regular file published atomically via rename).
+///
+/// # Errors
+///
+/// Returns an error when the directory or token file cannot be created safely.
+pub fn create_client_auth_token(
+    data_dir: &Path,
+    generation: &str,
+) -> io::Result<ClientAuthTokenGuard> {
+    let path = client_auth_token_path(data_dir, generation)?;
+    let dir = client_auth_dir(data_dir);
+    ensure_private_dir_all(&dir)?;
+    verify_private(&dir, DIR_MODE, true)?;
+    let token = format!(
+        "{}{}",
+        usagi_core::domain::id::OperationId::new(),
+        usagi_core::domain::id::OperationId::new(),
+    );
+    let temp = dir.join(format!(
+        ".{generation}.token.tmp.{}.{}",
+        std::process::id(),
+        LOCATOR_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(SOCKET_MODE)
+        .custom_flags(PRIVATE_FILE_FLAGS)
+        .open(&temp)?;
+    file.set_permissions(fs::Permissions::from_mode(SOCKET_MODE))?;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temp, &path)?;
+    Ok(ClientAuthTokenGuard { path, token })
+}
+
+/// Reads the host-client authentication token for `generation`, returning `None`
+/// when the token is absent, unreadable (e.g. masked by an Agent sandbox), or
+/// fails private-file ownership/mode checks.
+#[must_use]
+pub fn read_generation_client_auth_token(data_dir: &Path, generation: &str) -> Option<String> {
+    let path = client_auth_token_path(data_dir, generation).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(PRIVATE_FILE_FLAGS)
+        .open(&path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    let mode = metadata.mode() & 0o7777;
+    if !metadata.is_file() || metadata.uid() != effective_uid() || mode != SOCKET_MODE {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take((CLIENT_AUTH_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > CLIENT_AUTH_MAX_BYTES {
+        return None;
+    }
+    let token = String::from_utf8(buf).ok()?;
+    let trimmed = token.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Reads the active daemon generation's host-client authentication token using
+/// the published `current.json` locator.
+#[must_use]
+pub fn read_current_client_auth_token(data_dir: &Path) -> Option<String> {
+    let daemon = data_dir.join("daemon");
+    verify_private(&daemon, DIR_MODE, true).ok()?;
+    let locator = read_locator(&daemon).ok()?;
+    read_generation_client_auth_token(data_dir, &locator.generation.0)
+}
+
 fn classify_published_endpoint_error(error: io::Error) -> io::Error {
     if error.kind() == io::ErrorKind::NotFound {
         io::Error::new(
@@ -5088,5 +5250,79 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn client_auth_token_round_trip_guards_and_constant_time_eq() {
+        assert!(constant_time_eq("secret-token", "secret-token"));
+        assert!(!constant_time_eq("secret-token", "secret-tokeN"));
+        assert!(!constant_time_eq("short", "longer"));
+
+        let data = TempDir::new_in("/tmp").unwrap();
+        assert_eq!(
+            client_auth_token_path(data.path(), "").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            client_auth_token_path(data.path(), "../escape")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(read_current_client_auth_token(data.path()), None);
+
+        let generation = DaemonGeneration("gen-auth-1".into());
+        let ensured_dir = ensure_client_auth_dir(data.path()).unwrap();
+        assert_eq!(
+            ensured_dir,
+            client_auth_dir(data.path()).canonicalize().unwrap()
+        );
+        let guard = create_client_auth_token(data.path(), &generation.0).unwrap();
+        let token = guard.token().to_owned();
+        assert_ne!(token, "");
+        assert_eq!(
+            read_generation_client_auth_token(data.path(), &generation.0),
+            Some(token.clone())
+        );
+
+        // Publish an active locator for the same generation and read via `read_current_client_auth_token`.
+        let listener = SecureUnixListener::bind_private(data.path(), generation.clone()).unwrap();
+        let cleanup = listener.cleanup_handle();
+        cleanup.publish().unwrap();
+        assert_eq!(
+            read_current_client_auth_token(data.path()),
+            Some(token.clone())
+        );
+
+        let token_path = client_auth_token_path(data.path(), &generation.0).unwrap();
+        // Reject overly permissive mode.
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_generation_client_auth_token(data.path(), &generation.0),
+            None
+        );
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(SOCKET_MODE)).unwrap();
+
+        // Reject oversized token.
+        fs::write(&token_path, "x".repeat(CLIENT_AUTH_MAX_BYTES + 1)).unwrap();
+        assert_eq!(
+            read_generation_client_auth_token(data.path(), &generation.0),
+            None
+        );
+
+        // Reject whitespace-only token.
+        fs::write(&token_path, "   \n").unwrap();
+        assert_eq!(
+            read_generation_client_auth_token(data.path(), &generation.0),
+            None
+        );
+
+        drop(guard);
+        assert!(!token_path.exists());
+        assert_eq!(
+            read_generation_client_auth_token(data.path(), &generation.0),
+            None
+        );
+        cleanup.retire().unwrap();
     }
 }

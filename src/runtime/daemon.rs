@@ -191,12 +191,10 @@ use usagi_core::infrastructure::daemon::{
 use usagi_core::infrastructure::env_resolver::OpCli;
 use usagi_core::infrastructure::error_log::ErrorLog;
 use usagi_core::infrastructure::ipc::{
-    BuildArtifactDecision, BuildIdentity, BuildRolloverTrigger, ClientWorkspace, Envelope,
-    EnvelopeKind, ErrorCode, OperationId, ResponseOutcome, build_artifact_decision,
-    build_rollover_trigger,
+    BuildArtifactDecision, BuildIdentity, BuildRolloverTrigger, ClientError, ClientWorkspace,
+    DaemonRequest, DaemonRestartAgents, DispatchToolAction, Envelope, EnvelopeKind, ErrorCode,
+    OperationId, ResponseOutcome, build_artifact_decision, build_rollover_trigger,
 };
-use usagi_core::infrastructure::ipc::{ClientError, DaemonRestartAgents};
-use usagi_core::infrastructure::ipc::{DaemonRequest, DispatchToolAction};
 use usagi_core::infrastructure::paths;
 #[cfg(test)]
 use usagi_core::infrastructure::persistence::json_file;
@@ -218,8 +216,8 @@ use usagi_daemon::infrastructure::resource_store::{
 use usagi_daemon::infrastructure::session_worktree::{SystemGit, SystemSessionWorktreeIo};
 use usagi_daemon::infrastructure::unix_transport::{
     EndpointCleanup, EndpointLocator, SecureUnixListener, connect_generation, ensure_private_dir,
-    ensure_private_dir_all, parent_pid, peer_pid, process_group, read_locator,
-    retire_stale_current_preserving,
+    ensure_private_dir_all, parent_pid, peer_pid, process_group, read_current_client_auth_token,
+    read_generation_client_auth_token, read_locator, retire_stale_current_preserving,
 };
 use usagi_daemon::presentation::{
     DaemonCommand as PresentationDaemonCommand, DaemonEnv, ServeRole,
@@ -3512,13 +3510,15 @@ fn connect_deadline_client(
 ) -> std::io::Result<LaneClient> {
     let stream = usagi_daemon::infrastructure::unix_transport::connect_current(data_dir)?;
     let deadline = deadline_transport(clock, stream, budget_ms);
-    IpcClient::connect(
+    let auth = read_current_client_auth_token(data_dir);
+    IpcClient::connect_with_auth(
         deadline,
         client_incarnation().to_owned(),
         format!("{}", std::process::id()),
         policy,
         build,
         workspace,
+        auth.as_deref(),
     )
     .map_err(std::io::Error::other)
 }
@@ -4172,14 +4172,15 @@ fn connect_draining(
     let stream =
         usagi_daemon::infrastructure::unix_transport::connect_generation(&data_dir, endpoint)
             .map_err(|error| ClientError::Unavailable(error.to_string()))?;
-    let clock = SystemClock::new();
-    IpcClient::connect(
-        deadline_transport(clock, stream, connect_budget_ms),
+    let auth = read_generation_client_auth_token(&data_dir, &endpoint.generation.as_str());
+    IpcClient::connect_with_auth(
+        deadline_transport(SystemClock::new(), stream, connect_budget_ms),
         client_incarnation().to_owned(),
         format!("{}", std::process::id()),
         policy,
         current_build(),
         client_workspace(),
+        auth.as_deref(),
     )
 }
 
@@ -4406,7 +4407,7 @@ fn connect_client<S: Read + Write>(
         )
     })?;
     let peer = peer_pid(&stream)?;
-    let observation = ExactProcessControl.observe(&expected);
+    let auth = read_generation_client_auth_token(data_dir, &locator.generation.0);
     IpcClient::connect_expected_owner(
         arm(stream),
         client_incarnation().to_owned(),
@@ -4417,7 +4418,8 @@ fn connect_client<S: Read + Write>(
         &expected,
         &locator.generation,
         peer,
-        observation,
+        ExactProcessControl.observe(&expected),
+        auth.as_deref(),
     )
     .map_err(std::io::Error::other)
 }

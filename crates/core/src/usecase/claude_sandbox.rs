@@ -115,6 +115,10 @@ pub struct SandboxRequest {
     /// writable root の内側でも書き込みを再度閉じる read-only file / directory carve-out。
     /// 対象は launcher 起動前に実在・検証済みでなければならない。
     pub read_only_roots: Vec<PathBuf>,
+    /// sandbox から読み取りも書き込みも隠す directory（例: daemon の host-client auth token directory）。
+    /// macOS では SBPL 末尾に `(deny file-read* ...)` / `(deny file-write* ...)` を置き、
+    /// Linux では `bwrap` 末尾に `--tmpfs <dir>` を重ねる。
+    pub deny_read_roots: Vec<PathBuf>,
     /// `$TMPDIR`（あれば）。
     pub tmpdir: Option<PathBuf>,
     /// `$HOME`（あれば）。Claude state・macOS の Keychain に使う。
@@ -191,6 +195,7 @@ pub fn plan(request: &SandboxRequest) -> SandboxPlan {
                     &roots,
                     &prefixes,
                     &request.read_only_roots,
+                    &request.deny_read_roots,
                     program,
                     program_args,
                 ),
@@ -206,6 +211,7 @@ pub fn plan(request: &SandboxRequest) -> SandboxPlan {
                     request.home.as_deref(),
                     request.linux_home_entries.as_deref(),
                     &request.read_only_roots,
+                    &request.deny_read_roots,
                     program,
                     program_args,
                 ),
@@ -266,6 +272,12 @@ fn invalid_policy_reason(request: &SandboxRequest) -> Option<String> {
         let normalized = strip_trailing_slash(root);
         if !root.is_absolute() || normalized == Path::new("/") || !valid_sandbox_path(root) {
             return Some("read-only root が安全な absolute path ではありません".to_owned());
+        }
+    }
+    for root in &request.deny_read_roots {
+        let normalized = strip_trailing_slash(root);
+        if !root.is_absolute() || normalized == Path::new("/") || !valid_sandbox_path(root) {
+            return Some("deny-read root が安全な absolute path ではありません".to_owned());
         }
     }
     if request.platform == Platform::Linux && !writable_prefixes(request).is_empty() {
@@ -476,12 +488,13 @@ fn macos_argv(
     roots: &[PathBuf],
     prefixes: &[PathBuf],
     read_only_roots: &[PathBuf],
+    deny_read_roots: &[PathBuf],
     program: &str,
     program_args: &[String],
 ) -> Vec<String> {
     let mut argv = vec![
         "-p".to_owned(),
-        macos_profile(mode, roots, prefixes, read_only_roots),
+        macos_profile(mode, roots, prefixes, read_only_roots, deny_read_roots),
         program.to_owned(),
     ];
     argv.extend(program_args.iter().cloned());
@@ -490,7 +503,7 @@ fn macos_argv(
 
 /// 読み取りは許可し、書き込みを writable root の subpath だけに閉じ込める `sandbox-exec` profile。
 ///
-/// 最後の 1 行だけが例外で、`/dev` 配下の device node への **data 書き込み**を許す。`/dev/null` を
+/// `/dev` 配下の device node への **data 書き込み**を許す。`/dev/null` を
 /// `O_RDWR` で開けないと `git` すら
 /// "fatal: could not open '/dev/null' for reading and writing" で失敗するためである
 /// （Linux の `bwrap` は `--dev /dev` で新しい devtmpfs を張るため、この差は macOS だけに出る）。
@@ -498,12 +511,14 @@ fn macos_argv(
 /// `(literal "/dev/null")` のような列挙にしないのは、agent が動かす shell が `> /dev/stdout` や
 /// `> /dev/fd/1` を日常的に使い、literal 列挙ではそれらが `Operation not permitted` になるためである。
 /// 代わりに動詞を `file-write-data` に絞ってあるので、`/dev` への node 作成・削除・属性変更は
-/// deny のまま残る。
+/// deny のまま残る。`deny_read_roots` は SBPL の後勝ち評価を利用して末尾へ配置し、`/tmp` 配下などに
+/// 配置された daemon 秘匿 directory でも読み書き双方を閉じる。
 fn macos_profile(
     mode: SandboxMode,
     roots: &[PathBuf],
     prefixes: &[PathBuf],
     read_only_roots: &[PathBuf],
+    deny_read_roots: &[PathBuf],
 ) -> String {
     let subpaths = macos_write_roots(roots)
         .iter()
@@ -533,8 +548,17 @@ fn macos_profile(
                 );
                 acc
             });
+    let deny_read_rules =
+        macos_deny_roots(deny_read_roots)
+            .iter()
+            .fold(String::new(), |mut acc, root| {
+                let literal = sandbox_string_literal(root);
+                let _ = writeln!(acc, "(deny file-read* (subpath {literal}))");
+                let _ = writeln!(acc, "(deny file-write* (subpath {literal}))");
+                acc
+            });
     format!(
-        "(version 1)\n;; usagi claude-sandbox mode={}\n(allow default)\n(deny file-write*)\n(allow file-write*\n{subpaths})\n{prefix_rules}{read_only_rules}(allow file-write-data (subpath \"/dev\"))\n",
+        "(version 1)\n;; usagi claude-sandbox mode={}\n(allow default)\n(deny file-write*)\n(allow file-write*\n{subpaths})\n{prefix_rules}{read_only_rules}(allow file-write-data (subpath \"/dev\"))\n{deny_read_rules}",
         mode.as_str()
     )
 }
@@ -550,6 +574,19 @@ fn macos_write_roots(roots: &[PathBuf]) -> BTreeSet<PathBuf> {
             normalized.insert(private);
         }
         normalized.insert(root);
+    }
+    normalized
+}
+
+/// deny-read root を SBPL subpath 集合へ正規化する。`/var`↔`/private/var`、
+/// `/tmp`↔`/private/tmp`、`/etc`↔`/private/etc` の双方向別名を網羅する。
+fn macos_deny_roots(roots: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let mut normalized = macos_write_roots(roots);
+    for root in roots {
+        let root = strip_trailing_slash(root);
+        if let Some(public) = public_firmlink_variant(&root) {
+            normalized.insert(public);
+        }
     }
     normalized
 }
@@ -582,6 +619,16 @@ fn private_firmlink_variant(root: &Path) -> Option<PathBuf> {
     }
 }
 
+/// macOS で `/private/{var,tmp,etc}` 配下なら対応する `/{var,tmp,etc}` alias を返す。
+fn public_firmlink_variant(root: &Path) -> Option<PathBuf> {
+    let rest = root.strip_prefix("/private").ok()?;
+    matches!(
+        rest.components().next(),
+        Some(Component::Normal(top)) if matches!(top.to_str(), Some("var" | "tmp" | "etc"))
+    )
+    .then(|| Path::new("/").join(rest))
+}
+
 /// `sandbox-exec` profile の文字列リテラル（`"…"`。`\` と `"` を escape する）。
 fn sandbox_string_literal(path: &Path) -> String {
     let escaped = path
@@ -608,18 +655,20 @@ fn sandbox_regex_prefix_literal(path: &Path) -> String {
     format!("#\"^{escaped}\"")
 }
 
-/// Linux: `bwrap --ro-bind / / … --bind-try <root> <root> … <program> <args…>`。
+/// Linux: `bwrap --ro-bind / / … --bind-try <root> <root> … [--tmpfs <deny>]… <program> <args…>`。
 ///
 /// root 全体を read-only で束ね、writable root だけを read-write で再 bind する。global config の
 /// prefix がある場合は `$HOME` を read-write にし、起動直前に観測した直下 entry のうち prefix family
-/// 以外を read-only に戻す。最後に state / launch root を再 bind するため、それらの subtree は writable
-/// のまま残る。`--bind-try` / `--ro-bind-try` は列挙後に消えた entry や未作成の state で起動を止めない。
+/// 以外を read-only に戻す。最後に state / launch root を再 bind し、read-only carve-out と
+/// `deny_read_roots`（空の `--tmpfs`）を重ねることで host 秘匿 directory を不可視にする。
+#[allow(clippy::too_many_arguments)]
 fn linux_argv(
     roots: &[PathBuf],
     prefixes: &[PathBuf],
     home: Option<&Path>,
     home_entries: Option<&[PathBuf]>,
     read_only_roots: &[PathBuf],
+    deny_read_roots: &[PathBuf],
     program: &str,
     program_args: &[String],
 ) -> Vec<String> {
@@ -648,6 +697,10 @@ fn linux_argv(
     }
     for root in read_only_roots {
         push_linux_bind(&mut argv, "--ro-bind", root);
+    }
+    for root in deny_read_roots {
+        argv.push("--tmpfs".to_owned());
+        argv.push(strip_trailing_slash(root).to_string_lossy().into_owned());
     }
     argv.push(program.to_owned());
     argv.extend(program_args.iter().cloned());
@@ -679,6 +732,7 @@ mod tests {
             backend: backend.map(PathBuf::from),
             launch_roots: vec![PathBuf::from("/repo/.usagi/sessions/work")],
             read_only_roots: Vec::new(),
+            deny_read_roots: Vec::new(),
             tmpdir: Some(PathBuf::from("/tmp/user")),
             home: Some(PathBuf::from("/home/dev")),
             agent: None,
@@ -1182,6 +1236,7 @@ mod tests {
             None,
             None,
             &[],
+            &[],
             "claude",
             &[],
         );
@@ -1412,5 +1467,60 @@ mod tests {
         let request = request(Platform::MacOs, Some("/usr/bin/sandbox-exec"));
         assert_eq!(request.clone(), request);
         assert!(format!("{:?}", Platform::Linux).contains("Linux"));
+    }
+
+    #[test]
+    fn deny_read_roots_mask_paths_on_macos_and_linux_and_reject_unsafe_paths() {
+        let mut macos = request(Platform::MacOs, Some("/usr/bin/sandbox-exec"));
+        macos.deny_read_roots = vec![
+            PathBuf::from("/private/tmp/usagi/daemon/client-auth/"),
+            PathBuf::from("/var/usagi/daemon/client-auth"),
+            PathBuf::from("/private/other/client-auth"),
+            PathBuf::from("/home/dev/.usagi/daemon/client-auth"),
+        ];
+        let (_, macos_argv) = plan(&macos).into_launch().unwrap();
+        let profile = &macos_argv[1];
+        let dev_pos = profile
+            .find("(allow file-write-data (subpath \"/dev\"))")
+            .unwrap();
+        for expected in [
+            "(deny file-read* (subpath \"/tmp/usagi/daemon/client-auth\"))",
+            "(deny file-write* (subpath \"/tmp/usagi/daemon/client-auth\"))",
+            "(deny file-read* (subpath \"/private/tmp/usagi/daemon/client-auth\"))",
+            "(deny file-read* (subpath \"/var/usagi/daemon/client-auth\"))",
+            "(deny file-read* (subpath \"/private/var/usagi/daemon/client-auth\"))",
+            "(deny file-read* (subpath \"/private/other/client-auth\"))",
+            "(deny file-read* (subpath \"/home/dev/.usagi/daemon/client-auth\"))",
+        ] {
+            let pos = profile
+                .find(expected)
+                .unwrap_or_else(|| panic!("missing rule {expected} in {profile}"));
+            assert!(
+                pos > dev_pos,
+                "deny-read rule must appear at end of SBPL profile: {expected}"
+            );
+        }
+
+        let mut linux = request(Platform::Linux, Some("/usr/bin/bwrap"));
+        linux.read_only_roots = vec![PathBuf::from("/home/dev/.gemini/config")];
+        linux.deny_read_roots = vec![PathBuf::from("/tmp/usagi/daemon/client-auth/")];
+        let (_, linux_argv) = plan(&linux).into_launch().unwrap();
+        let ro_pos = linux_argv
+            .iter()
+            .position(|arg| arg == "--ro-bind")
+            .unwrap();
+        let tmpfs_pos = linux_argv.iter().position(|arg| arg == "--tmpfs").unwrap();
+        let cmd_pos = linux_argv.iter().position(|arg| arg == "claude").unwrap();
+        assert!(tmpfs_pos > ro_pos && tmpfs_pos + 1 < cmd_pos);
+        assert_eq!(linux_argv[tmpfs_pos + 1], "/tmp/usagi/daemon/client-auth");
+
+        for invalid in ["/", "relative/path", "/tmp/../secret", "/tmp/bad\npath"] {
+            let mut bad = request(Platform::Linux, Some("/usr/bin/bwrap"));
+            bad.deny_read_roots = vec![PathBuf::from(invalid)];
+            assert!(
+                plan(&bad).into_reject().unwrap().contains("deny-read root"),
+                "invalid deny-read root {invalid:?} must be rejected"
+            );
+        }
     }
 }

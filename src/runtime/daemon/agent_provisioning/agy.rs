@@ -7,7 +7,9 @@ use usagi_core::{
     infrastructure::persistence::json_file,
     usecase::claude_sandbox::SandboxMode,
 };
-use usagi_daemon::infrastructure::unix_transport::ensure_private_dir_all;
+use usagi_daemon::infrastructure::unix_transport::{
+    ensure_client_auth_dir, ensure_private_dir_all,
+};
 use usagi_daemon::usecase::{
     agy::{AgyProvision, AgyProvisionFailure, AgyProvisioner},
     runtime::{ProvisionContext, SpawnProvision},
@@ -54,23 +56,22 @@ impl AgyProvisioner for RootAgyProvisioner {
         &mut self,
         context: &ProvisionContext,
     ) -> Result<AgyProvision, AgyProvisionFailure> {
+        let fail = || AgyProvisionFailure::MaterializationFailed;
         let (working_directory, workspace_root) =
-            super::working_directories(&self.workspaces, context)
-                .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
+            super::working_directories(&self.workspaces, context).map_err(|()| fail())?;
         let mode = sandbox_mode(context);
         let role =
             effective_role_instruction(&self.workspaces, &self.data_home, &workspace_root, context)
-                .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
+                .map_err(|()| fail())?;
         let tools = context
             .inject_mcp
             .then(|| configured_mcp_tools(&self.data_home.selected(), &workspace_root))
             .transpose()
-            .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
+            .map_err(|()| fail())?;
         let user = configured_environment(self.environment.as_ref(), &workspace_root)
-            .map_err(|_| AgyProvisionFailure::MaterializationFailed)?;
+            .map_err(|_| fail())?;
         let session_git = if mode == SandboxMode::Session {
-            session_git_policy(&workspace_root, &working_directory)
-                .map_err(|()| AgyProvisionFailure::MaterializationFailed)?
+            session_git_policy(&workspace_root, &working_directory).map_err(|()| fail())?
         } else {
             None
         };
@@ -83,7 +84,7 @@ impl AgyProvisioner for RootAgyProvisioner {
             &self.data_home,
             super::memory_workspace_for_tools(tools.as_ref(), context.scope.workspace_id),
         )
-        .map_err(|_| AgyProvisionFailure::MaterializationFailed)?;
+        .map_err(|_| fail())?;
         sandbox_roots.extend(prepare_agy_writable_paths(self.sandbox_home.as_deref())?);
         sandbox_roots.sort();
         sandbox_roots.dedup();
@@ -100,8 +101,7 @@ impl AgyProvisioner for RootAgyProvisioner {
             passthrough: self.sandbox_passthrough,
             read_only_roots: &read_only_roots,
         };
-        validate_claude_sandbox_policy(&policy)
-            .map_err(|_| AgyProvisionFailure::MaterializationFailed)?;
+        validate_claude_sandbox_policy(&policy).map_err(|_| fail())?;
         let (arguments, integration) = agy_workspace_arguments(
             &self.data_home,
             context.scope.workspace_id,
@@ -111,19 +111,18 @@ impl AgyProvisioner for RootAgyProvisioner {
             &policy,
             &working_directory,
         )
-        .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
+        .map_err(|()| fail())?;
         read_only_roots.extend(integration);
         let mut spawn = SpawnProvision::new(
             launch_environment(
                 &user,
-                mcp_environment(context, &self.data_home, &workspace_root)
-                    .map_err(|()| AgyProvisionFailure::MaterializationFailed)?,
+                mcp_environment(context, &self.data_home, &workspace_root).map_err(|()| fail())?,
             ),
             arguments,
         );
-        let protected_root = workspace_root
-            .canonicalize()
-            .map_err(|_| AgyProvisionFailure::MaterializationFailed)?;
+        let protected_root = workspace_root.canonicalize().map_err(|_| fail())?;
+        let deny_read_root =
+            ensure_client_auth_dir(&self.data_home.selected()).map_err(|_| fail())?;
         let launcher = claude_sandbox_launcher(
             &self.mcp_command,
             mode,
@@ -134,11 +133,12 @@ impl AgyProvisioner for RootAgyProvisioner {
                 tmpdir: self.sandbox_tmpdir.as_deref(),
                 home: self.sandbox_home.as_deref(),
                 cache_dir: self.sandbox_cache_dir.as_deref(),
+                deny_read_root: Some(&deny_read_root),
             },
             &sandbox_roots,
             &read_only_roots,
         )
-        .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
+        .map_err(|()| fail())?;
         spawn.set_sandbox_launcher(launcher);
         if mode == SandboxMode::Root {
             insert_root_git_environment(&mut spawn);

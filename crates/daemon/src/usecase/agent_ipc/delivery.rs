@@ -733,24 +733,69 @@ impl AgentRuntime {
             })
     }
 
+    pub(super) fn sanitize_wake_summary(raw: &str) -> String {
+        const MAX_CHARS: usize = 200;
+        let mut stripped = String::with_capacity(raw.len().min(MAX_CHARS));
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for next in chars.by_ref() {
+                            if ('@'..='~').contains(&next) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(next) = chars.next() {
+                            if next == '\x07' {
+                                break;
+                            }
+                            if next == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        chars.next();
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            if ch.is_whitespace() {
+                stripped.push(' ');
+            } else if usagi_core::domain::presentation_text::presentation_character_is_safe(ch) {
+                stripped.push(ch);
+            }
+        }
+        let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed.chars().take(MAX_CHARS).collect()
+    }
+
     fn child_report_wake_notice(
         delivered_to: &CallerRef,
         run_id: OperationId,
         kind: InboxKind,
         summary: &str,
     ) -> String {
+        let safe_summary = Self::sanitize_wake_summary(summary);
         match (delivered_to.session_id.is_none(), kind) {
             (true, InboxKind::NoReport) => format!(
                 "A delegated child stopped without reporting (run {run_id}). Read agent_inbox, inspect the session status, acknowledge with agent_inbox_ack, and decide whether to retry or report to the user."
             ),
             (true, InboxKind::Completed | InboxKind::Failed) => format!(
-                "A child report is ready (run {run_id}). Read agent_inbox, verify and integrate the result, acknowledge with agent_inbox_ack, and report to the user. Summary: {summary}"
+                "A child report is ready (run {run_id}). Read agent_inbox, verify and integrate the result, acknowledge with agent_inbox_ack, and report to the user. Summary: {safe_summary}"
             ),
             (false, InboxKind::NoReport) => format!(
                 "A delegated child stopped without reporting (run {run_id}). Read your session inbox, inspect the child session, and decide whether to retry or report to your caller."
             ),
             (false, InboxKind::Completed | InboxKind::Failed) => format!(
-                "A child report is ready (run {run_id}). Read your session inbox, verify the result, aggregate all required children, then report only to your caller. Summary: {summary}"
+                "A child report is ready (run {run_id}). Read your session inbox, verify the result, aggregate all required children, then report only to your caller. Summary: {safe_summary}"
             ),
         }
     }

@@ -102,6 +102,33 @@ impl<S: Read + Write> IpcClient<S> {
         build: BuildIdentity,
         workspace: ClientWorkspace,
     ) -> Result<Self, ClientError> {
+        Self::connect_with_auth(
+            stream,
+            client_id,
+            connection_nonce,
+            policy,
+            build,
+            workspace,
+            None,
+        )
+    }
+
+    /// Performs the mandatory hello handshake with an optional host-client
+    /// authentication token read from the daemon's private auth directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed protocol error from the peer, or an unavailable error
+    /// when the byte stream cannot complete the handshake.
+    pub fn connect_with_auth(
+        stream: S,
+        client_id: String,
+        connection_nonce: String,
+        policy: ClientPolicy,
+        build: BuildIdentity,
+        workspace: ClientWorkspace,
+        client_auth: Option<&str>,
+    ) -> Result<Self, ClientError> {
         Self::connect_with(
             stream,
             client_id,
@@ -109,6 +136,7 @@ impl<S: Read + Write> IpcClient<S> {
             policy,
             build,
             workspace,
+            client_auth,
             None,
         )
     }
@@ -132,6 +160,7 @@ impl<S: Read + Write> IpcClient<S> {
         generation: &DaemonGeneration,
         peer_pid: u32,
         observation: DaemonProcessObservation,
+        client_auth: Option<&str>,
     ) -> Result<Self, ClientError> {
         Self::connect_with(
             stream,
@@ -140,6 +169,7 @@ impl<S: Read + Write> IpcClient<S> {
             policy,
             build,
             workspace,
+            client_auth,
             Some(ExpectedOwner {
                 record,
                 generation,
@@ -156,6 +186,7 @@ impl<S: Read + Write> IpcClient<S> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn connect_with(
         mut stream: S,
         client_id: String,
@@ -163,6 +194,7 @@ impl<S: Read + Write> IpcClient<S> {
         policy: ClientPolicy,
         build: BuildIdentity,
         workspace: ClientWorkspace,
+        client_auth: Option<&str>,
         expected_owner: Option<ExpectedOwner<'_>>,
     ) -> Result<Self, ClientError> {
         let expected_nonce = connection_nonce.clone();
@@ -190,6 +222,7 @@ impl<S: Read + Write> IpcClient<S> {
             required_capabilities,
             build,
             workspace: Some(workspace),
+            client_auth: client_auth.map(str::to_owned),
         });
         write_json_frame(&mut stream, &hello, DEFAULT_MAX_FRAME_BYTES)
             .map_err(|error| ClientError::Unavailable(transport_failure(&error)))?;
@@ -1381,6 +1414,7 @@ mod tests {
                 &generation,
                 record.pid,
                 DaemonProcessObservation::Exact,
+                Some("host-client-token"),
             )
         };
 
@@ -1569,6 +1603,7 @@ mod tests {
             &generation,
             record.pid,
             DaemonProcessObservation::Exact,
+            None,
         )
         .err()
         .unwrap();
@@ -1579,6 +1614,28 @@ mod tests {
             matches!(error, ClientError::Protocol(surfaced) if surfaced == refusal),
             "the refusal stays a typed protocol error"
         );
+
+        let stream = bootstrap_script(&Bootstrap::ServerHello(owner_hello(&record, &generation)));
+        let authed = IpcClient::connect_with_auth(
+            stream,
+            "client".into(),
+            "nonce".into(),
+            ClientPolicy::cli(),
+            client_build(),
+            test_workspace(),
+            Some("host-secret-token"),
+        )
+        .unwrap();
+        let sent: Bootstrap = read_json_frame(
+            &mut authed.stream.output.as_slice(),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            sent,
+            Bootstrap::ClientHello(hello) if hello.client_auth.as_deref() == Some("host-secret-token")
+        ));
     }
 
     #[test]

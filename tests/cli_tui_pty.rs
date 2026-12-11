@@ -609,13 +609,16 @@ fn daemon_client(home: &Path) -> IpcClient<std::os::unix::net::UnixStream> {
         assert!(Instant::now() < deadline, "daemon socket was unavailable");
         thread::sleep(Duration::from_millis(20));
     };
-    IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    IpcClient::connect_with_auth(
         stream,
         "agent-tab-intent-e2e".to_owned(),
         OperationId::new().to_string(),
         ClientPolicy::cli(),
         shipping_build_identity(),
         daemon_fixture::client_workspace(&data_dir),
+        auth.as_deref(),
     )
     .unwrap()
 }
@@ -637,7 +640,9 @@ fn daemon_client_at(
         assert!(Instant::now() < deadline, "daemon socket was unavailable");
         thread::sleep(Duration::from_millis(20));
     };
-    IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    IpcClient::connect_with_auth(
         stream,
         "workspace-switch-e2e".to_owned(),
         OperationId::new().to_string(),
@@ -649,6 +654,7 @@ fn daemon_client_at(
                     .expect("the fixture workspace resolves"),
             ),
         },
+        auth.as_deref(),
     )
     .unwrap()
 }

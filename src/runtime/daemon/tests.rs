@@ -9435,6 +9435,7 @@ fn a_session_claude_is_confined_to_its_worktree_and_gets_the_guard_hook() {
             tmpdir: Some(Path::new("/tmp/user")),
             home: Some(Path::new("/home/dev")),
             cache_dir: Some(Path::new("/cache")),
+            deny_read_root: None,
         },
         &roots,
         &[],
@@ -12042,6 +12043,7 @@ fn fence_client_hello(capabilities: Vec<String>) -> usagi_core::infrastructure::
         required_capabilities: Vec::new(),
         build: current_build(),
         workspace: Some(ClientWorkspace::Unbound),
+        client_auth: None,
     }
 }
 
@@ -12869,22 +12871,51 @@ fn census_fence_tracks_every_admitted_connection_until_disconnect() {
         cleanup: cleanup.clone(),
         peer_pid: 41,
         peer_ancestors: &[],
+        expected_client_auth: Some("host-token"),
+        human_authenticated: std::sync::atomic::AtomicBool::new(false),
         agent: Some(&agent),
     };
 
-    fence
-        .admitted(connection, &fence_client_hello(Vec::new()))
-        .unwrap();
+    let mut authed_hello = fence_client_hello(Vec::new());
+    authed_hello.client_auth = Some("host-token".to_owned());
+    fence.admitted(connection, &authed_hello).unwrap();
     assert_eq!(
         inbox.live(),
         (BTreeSet::from([connection]), BTreeSet::from([41]))
     );
     assert!(fence.admit(&serde_json::Value::Null).unwrap().is_none());
+
+    // A peer without the host-client auth token is refused on privileged requests
+    // even with empty ancestry (double-fork / setsid escape).
+    let unauthed_fence = CensusConnectionFence {
+        inner: &usagi_daemon::presentation::ipc::UnfencedConnection,
+        cleanup: cleanup.clone(),
+        peer_pid: 43,
+        peer_ancestors: &[],
+        expected_client_auth: Some("host-token"),
+        human_authenticated: std::sync::atomic::AtomicBool::new(false),
+        agent: Some(&agent),
+    };
+    let unauthed_connection = ConnectionId::new();
+    unauthed_fence
+        .admitted(unauthed_connection, &fence_client_hello(Vec::new()))
+        .unwrap();
+    assert_eq!(
+        unauthed_fence
+            .admit(&serde_json::json!({"kind": "terminal"}))
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    unauthed_fence.disconnected(unauthed_connection);
+
     let without_agent = CensusConnectionFence {
         inner: &usagi_daemon::presentation::ipc::UnfencedConnection,
         cleanup: cleanup.clone(),
         peer_pid: 41,
         peer_ancestors: &[],
+        expected_client_auth: None,
+        human_authenticated: std::sync::atomic::AtomicBool::new(false),
         agent: None,
     };
     assert!(

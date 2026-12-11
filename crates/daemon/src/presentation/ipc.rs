@@ -947,6 +947,7 @@ mod tests {
             workspace: Some(ClientWorkspace::Bound {
                 root: TRUSTED_ROOT.to_owned(),
             }),
+            client_auth: None,
         }
     }
     fn request() -> Envelope {

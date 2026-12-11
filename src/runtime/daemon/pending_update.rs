@@ -209,8 +209,12 @@ fn retry_installed_binary() -> io::Result<Option<i32>> {
     let request = usagi_cli::cli::commands::update::installer_request(false);
     let script = synchronization_script(&request)?;
     let mut child = Command::new("bash")
-        .args(["-s", "--", "--sync-daemon-only"])
+        .args(["--noprofile", "--norc", "-s", "--", "--sync-daemon-only"])
+        .current_dir("/")
         .env("USAGI_MANAGED_UPDATE", "1")
+        .env_remove("BASH_ENV")
+        .env_remove("ENV")
+        .env_remove("USAGI_VERSION")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -156,6 +156,7 @@ pub(super) struct RootCodexProvisioner {
 }
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_root_codex_launch_stays_in_the_repository_and_uses_the_daemon_mcp
 impl CodexProvisioner for RootCodexProvisioner {
+    #[allow(clippy::too_many_lines)] // One path keeps Codex's sandbox, prompt, and spawn arguments visibly atomic.
     fn provision(
         &mut self,
         context: &ProvisionContext,
@@ -228,6 +229,10 @@ impl CodexProvisioner for RootCodexProvisioner {
         let protected_root = workspace_root
             .canonicalize()
             .map_err(|_| CodexProvisionFailure::MaterializationFailed)?;
+        let deny_read_root = usagi_daemon::infrastructure::unix_transport::ensure_client_auth_dir(
+            &self.data_home.selected(),
+        )
+        .map_err(|_| CodexProvisionFailure::MaterializationFailed)?;
         let launcher = claude_sandbox_launcher(
             &self.mcp_command,
             mode,
@@ -238,6 +243,7 @@ impl CodexProvisioner for RootCodexProvisioner {
                 tmpdir: self.sandbox_tmpdir.as_deref(),
                 home: self.sandbox_home.as_deref(),
                 cache_dir: self.sandbox_cache_dir.as_deref(),
+                deny_read_root: Some(&deny_read_root),
             },
             &sandbox_roots,
             read_only_roots,
@@ -457,17 +463,6 @@ pub(super) struct RootClaudeProvisioner {
     pub(super) sandbox_passthrough: bool,
 }
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_root_claude_keeps_the_repository_read_only_and_gets_the_guard_hook
-impl RootClaudeProvisioner {
-    fn launcher_paths(&self) -> SandboxLauncherPaths<'_> {
-        SandboxLauncherPaths {
-            backend: self.sandbox_backend.as_deref(),
-            tmpdir: self.sandbox_tmpdir.as_deref(),
-            home: self.sandbox_home.as_deref(),
-            cache_dir: self.sandbox_cache_dir.as_deref(),
-        }
-    }
-}
-#[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_root_claude_keeps_the_repository_read_only_and_gets_the_guard_hook
 impl ClaudeProvisioner for RootClaudeProvisioner {
     #[allow(clippy::too_many_lines)] // One path keeps Claude's sandbox, hooks, prompt, and spawn arguments visibly atomic.
     fn provision(
@@ -507,7 +502,17 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
         let read_only_roots = session_git
             .as_ref()
             .map_or(&[][..], |policy| policy.read_only_roots.as_slice());
-        let paths = self.launcher_paths();
+        let deny_read_root = usagi_daemon::infrastructure::unix_transport::ensure_client_auth_dir(
+            &self.data_home.selected(),
+        )
+        .map_err(|_| ClaudeProvisionFailure::InvalidSandboxPolicy)?;
+        let paths = SandboxLauncherPaths {
+            backend: self.sandbox_backend.as_deref(),
+            tmpdir: self.sandbox_tmpdir.as_deref(),
+            home: self.sandbox_home.as_deref(),
+            cache_dir: self.sandbox_cache_dir.as_deref(),
+            deny_read_root: Some(&deny_read_root),
+        };
         validate_claude_sandbox_policy(&SandboxPolicyInputs {
             mode,
             agent: self.agent,
@@ -649,7 +654,7 @@ pub(super) fn insert_root_git_environment(spawn: &mut SpawnProvision) {
     for (name, value) in [
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
-        ("GIT_CONFIG_COUNT", "6"),
+        ("GIT_CONFIG_COUNT", "9"),
         ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
         ("GIT_CONFIG_VALUE_0", "false"),
         ("GIT_CONFIG_KEY_1", "core.hooksPath"),
@@ -662,9 +667,19 @@ pub(super) fn insert_root_git_environment(spawn: &mut SpawnProvision) {
         ("GIT_CONFIG_VALUE_4", "all"),
         ("GIT_CONFIG_KEY_5", "extensions.worktreeConfig"),
         ("GIT_CONFIG_VALUE_5", "false"),
+        ("GIT_CONFIG_KEY_6", "gpg.program"),
+        ("GIT_CONFIG_VALUE_6", "/dev/null"),
+        ("GIT_CONFIG_KEY_7", "gpg.ssh.program"),
+        ("GIT_CONFIG_VALUE_7", "/dev/null"),
+        ("GIT_CONFIG_KEY_8", "gpg.x509.program"),
+        ("GIT_CONFIG_VALUE_8", "/dev/null"),
         ("GIT_OPTIONAL_LOCKS", "0"),
         ("GIT_PAGER", ""),
         ("GIT_EXTERNAL_DIFF", ""),
+        ("GH_PAGER", ""),
+        ("PAGER", ""),
+        ("GH_BROWSER", ""),
+        ("GH_PROMPT_DISABLED", "1"),
     ] {
         spawn.insert_daemon_environment(
             EnvironmentVariableName::new(name).expect("literal environment variable name is valid"),
@@ -957,6 +972,7 @@ pub(super) fn validate_isolated_sandbox_root(
         backend: None,
         launch_roots: policy.launch_roots.to_vec(),
         read_only_roots: policy.read_only_roots.to_vec(),
+        deny_read_roots: Vec::new(),
         tmpdir: policy.tmpdir.map(Path::to_path_buf),
         home: policy.home.map(Path::to_path_buf),
         linux_home_entries: None,
@@ -1059,6 +1075,7 @@ pub(super) struct SandboxLauncherPaths<'a> {
     pub(super) home: Option<&'a Path>,
     /// macOS の per-user cache root。`<cache>/mds` を writable にするために渡す。
     pub(super) cache_dir: Option<&'a Path>,
+    pub(super) deny_read_root: Option<&'a Path>,
 }
 
 /// `usagi claude-sandbox --mode <mode> [--writable-root <path>]… [--read-only-root <path>]… --`,
@@ -1091,6 +1108,7 @@ pub(super) fn claude_sandbox_launcher(
         ("--tmpdir", paths.tmpdir),
         ("--cache-dir", paths.cache_dir),
         ("--home", paths.home),
+        ("--deny-read-root", paths.deny_read_root),
     ] {
         if let Some(path) = path {
             prefix.push(flag.to_owned());

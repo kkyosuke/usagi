@@ -1192,11 +1192,14 @@ impl AgentRuntime {
     }
 
     /// Refuses unauthenticated privileged IPC requests originating from a
-    /// currently running managed Agent runtime or its descendant tree.
+    /// currently running managed Agent runtime, its descendant tree, or any
+    /// peer lacking positive host-client authentication (such as a sandboxed
+    /// agent child that double-forked / called `setsid()` to shed ancestry).
     pub fn authorize_peer_request(
         &self,
         peer_pid: u32,
         ancestors: &[(u32, u32)],
+        human_authenticated: bool,
         body: &serde_json::Value,
     ) -> Result<(), ProtocolError> {
         let kind = body.get("kind").and_then(serde_json::Value::as_str);
@@ -1235,6 +1238,12 @@ impl AgentRuntime {
             return Err(ProtocolError::new(
                 ErrorCode::PermissionDenied,
                 "sandboxed agent processes must authenticate with a daemon-issued MCP credential",
+            ));
+        }
+        if !human_authenticated {
+            return Err(ProtocolError::new(
+                ErrorCode::PermissionDenied,
+                "privileged daemon requests require host client authentication or a daemon-issued MCP credential",
             ));
         }
         Ok(())

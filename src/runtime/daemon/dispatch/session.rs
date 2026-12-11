@@ -484,6 +484,24 @@ pub(super) fn dispatch_session_action(
                     explicit_name,
                     source,
                 } => {
+                    let needs_derived_delegation_check =
+                        authenticated_caller.is_some() && explicit_name.is_none();
+                    let authorize = |candidate: &str| {
+                        authorize_create_or_reuse(candidate)?;
+                        if needs_derived_delegation_check
+                            && let Some(authenticated) = authenticated_caller.as_ref()
+                        {
+                            let _ = authorize_delegation(
+                                bound,
+                                agent,
+                                &authenticated.caller,
+                                payload.get("role"),
+                                Some(candidate),
+                                None,
+                            )?;
+                        }
+                        Ok(())
+                    };
                     let outcome = super::github_source::perform_github_source_create(
                         bound.sessions(),
                         &SystemGit,
@@ -495,7 +513,7 @@ pub(super) fn dispatch_session_action(
                             source: &source,
                             caller: caller_context,
                         },
-                        &authorize_create_or_reuse,
+                        &authorize,
                     )?;
                     (outcome.reply, outcome.effective_name, outcome.resolved)
                 }
@@ -988,6 +1006,7 @@ fn delegate_brief(
             explicit_name,
             source,
         } => {
+            let needs_derived_delegation_check = explicit_name.is_none();
             let last_name = std::cell::RefCell::new(explicit_name.clone());
             let authorize = |candidate: &str| {
                 bound
@@ -995,6 +1014,16 @@ fn delegate_brief(
                     .lock()
                     .map_err(|_| SessionRuntimeError::Storage)?
                     .authorize_create_or_reuse(candidate, &caller)?;
+                if needs_derived_delegation_check {
+                    let _ = authorize_delegation(
+                        bound,
+                        agent,
+                        &caller,
+                        payload.get("role"),
+                        Some(candidate),
+                        None,
+                    )?;
+                }
                 *last_name.borrow_mut() = Some(candidate.to_owned());
                 Ok(())
             };

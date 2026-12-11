@@ -540,6 +540,10 @@ pub struct ClientHello {
     /// a typed refusal instead of an unreadable frame.
     #[serde(default)]
     pub workspace: Option<ClientWorkspace>,
+    /// Optional daemon-minted host-client authentication token read from the
+    /// daemon's private `client-auth` directory (masked inside Agent sandboxes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_auth: Option<String>,
 }
 
 /// The server's successful handshake result.

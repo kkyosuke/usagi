@@ -1097,6 +1097,7 @@ impl StandbyProbe for UnixStandbyProbe<'_> {
                 required_capabilities: Vec::new(),
                 build: self.build.clone(),
                 workspace: Some(ClientWorkspace::Unbound),
+                client_auth: None,
             }),
             DEFAULT_MAX_FRAME_BYTES,
         )?;

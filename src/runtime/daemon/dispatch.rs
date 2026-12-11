@@ -1911,7 +1911,7 @@ pub(super) fn dispatch_mcp_child_claim(
                 "invalid MCP child claim",
             ));
         }
-        let (credential, session_id) = {
+        let credential = {
             let mut runtime = agent
                 .lock()
                 .map_err(|_| unavailable("agent owner is unavailable"))?;
@@ -1931,7 +1931,7 @@ pub(super) fn dispatch_mcp_child_claim(
                             "MCP child process identity is unavailable",
                         )
                     })?;
-            let credential = runtime.claim_mcp_child_with_ancestors(
+            runtime.claim_mcp_child_with_ancestors(
                 peer_process.pid,
                 peer_start_identity,
                 &peer_process.ancestors,
@@ -1940,21 +1940,11 @@ pub(super) fn dispatch_mcp_child_claim(
                     Ok(actual_identity) => actual_identity == expected_identity,
                     Err(error) => error.kind() != std::io::ErrorKind::NotFound,
                 },
-            )?;
-            let session_id = runtime.caller_session(&credential);
-            (credential, session_id)
+            )?
         };
-        let store_root = if let Some(session_id) = session_id {
-            bound
-                .sessions()
-                .lock()
-                .map_err(|_| unavailable("MCP caller session scope is unavailable"))?
-                .session_scope_by_id(session_id)
-                .map_err(|_| unavailable("MCP caller session scope is unavailable"))?
-                .path
-        } else {
-            bound.tenant.root().to_path_buf()
-        };
+        // Always load MCP policy from the canonical workspace root (read-only
+        // to agents), never from an agent-writable session worktree.
+        let store_root = bound.tenant.root().to_path_buf();
         let memory_enabled =
             super::agent_provisioning::configured_mcp_tools(data_dir, bound.tenant.root())
                 .map_err(|()| unavailable("agent memory settings are unavailable"))?
