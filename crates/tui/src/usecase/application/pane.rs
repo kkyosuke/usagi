@@ -3658,7 +3658,7 @@ mod tests {
             TabSelection::Live(second_agent)
         );
 
-        // Reordering a kind with fewer than 2 tabs or a non-matching selected tab is a no-op.
+        // Reordering a kind with fewer than 2 tabs is a safe no-op.
         let before = registry.active_pane().tabs().to_vec();
         for kind in [PaneKind::Diff, PaneKind::Terminal] {
             let _ = route_tab_command(
@@ -3726,18 +3726,20 @@ mod tests {
             let _ = reduce_registry(&mut registry, PaneRegistryEvent::Pane { target, event });
         }
 
+        let select_and_reorder =
+            |registry: &mut PaneRegistry, selection: TabSelection, kind, direction| {
+                let _ = route_tab_command(registry, PaneTabCommand::Select(selection));
+                let _ =
+                    route_tab_command(registry, PaneTabCommand::ReorderOfKind { direction, kind });
+            };
+
         // Pending(Agent) <-> Interrupted(Agent)
         let interrupted_agent_sel = registry.active_pane().tabs()[3].selection();
-        let _ = route_tab_command(
+        select_and_reorder(
             &mut registry,
-            PaneTabCommand::Select(interrupted_agent_sel.clone()),
-        );
-        let _ = route_tab_command(
-            &mut registry,
-            PaneTabCommand::ReorderOfKind {
-                direction: TabDirection::Previous,
-                kind: PaneKind::Agent,
-            },
+            interrupted_agent_sel.clone(),
+            PaneKind::Agent,
+            TabDirection::Previous,
         );
         let tabs = registry.active_pane().tabs();
         assert_eq!(tabs[1].selection(), interrupted_agent_sel);
@@ -3745,16 +3747,11 @@ mod tests {
 
         // Live(Terminal) <-> InterruptedTerminal
         let interrupted_shell_sel = registry.active_pane().tabs()[4].selection();
-        let _ = route_tab_command(
+        select_and_reorder(
             &mut registry,
-            PaneTabCommand::Select(interrupted_shell_sel.clone()),
-        );
-        let _ = route_tab_command(
-            &mut registry,
-            PaneTabCommand::ReorderOfKind {
-                direction: TabDirection::Previous,
-                kind: PaneKind::Terminal,
-            },
+            interrupted_shell_sel.clone(),
+            PaneKind::Terminal,
+            TabDirection::Previous,
         );
         assert_eq!(
             registry.active_pane().tabs()[0].selection(),
@@ -3762,19 +3759,24 @@ mod tests {
         );
 
         // Ready(Diff) <-> Ready(Diff)
-        let _ = route_tab_command(
+        select_and_reorder(
             &mut registry,
-            PaneTabCommand::Select(TabSelection::Ready(second_diff)),
+            TabSelection::Ready(second_diff),
+            PaneKind::Diff,
+            TabDirection::Previous,
         );
+        let tabs = registry.active_pane().tabs().to_vec();
+        assert_eq!(tabs[2].selection(), TabSelection::Ready(second_diff));
+        assert_eq!(tabs[5].selection(), TabSelection::Ready(ready_diff));
+
+        // Reordering a kind with >= 2 tabs when the selected tab has another kind is a no-op.
         let _ = route_tab_command(
             &mut registry,
             PaneTabCommand::ReorderOfKind {
-                direction: TabDirection::Previous,
-                kind: PaneKind::Diff,
+                direction: TabDirection::Next,
+                kind: PaneKind::Agent,
             },
         );
-        let tabs = registry.active_pane().tabs();
-        assert_eq!(tabs[2].selection(), TabSelection::Ready(second_diff));
-        assert_eq!(tabs[5].selection(), TabSelection::Ready(ready_diff));
+        assert_eq!(registry.active_pane().tabs(), tabs.as_slice());
     }
 }

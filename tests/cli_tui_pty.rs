@@ -1360,8 +1360,8 @@ fn assert_terminal_modes_entered_and_restored(output: &str) {
 #[test]
 fn real_pty_entry_resize_quit_and_reattach_restore_terminal() {
     let _serial = serial();
-    let home = short_home();
     let roots = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = roots.path().join("pty-workspace");
     std::fs::create_dir(&workspace).unwrap();
 
@@ -1470,8 +1470,8 @@ fn real_pty_entry_resize_quit_and_reattach_restore_terminal() {
 #[test]
 fn real_pty_roles_editor_ctrl_s_persists_workspace_catalog() {
     let _serial = serial();
-    let home = short_home();
     let roots = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = roots.path().join("roles-editor-workspace");
     fs::create_dir(&workspace).unwrap();
 
@@ -1547,8 +1547,8 @@ fn real_pty_roles_editor_ctrl_s_persists_workspace_catalog() {
 #[test]
 fn real_pty_leaving_a_workspace_returns_to_welcome_and_re_entry_does_not_hang() {
     let _serial = serial();
-    let home = short_home();
     let roots = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = roots.path().join("leave-workspace");
     std::fs::create_dir(&workspace).unwrap();
 
@@ -1623,8 +1623,8 @@ fn real_pty_leaving_a_workspace_returns_to_welcome_and_re_entry_does_not_hang() 
 #[allow(clippy::too_many_lines)] // The two-project-tab switch is intentionally chronological.
 fn real_pty_project_tabs_add_switch_and_reattach_the_same_agent() {
     let _serial = serial();
-    let home = short_home();
     let roots = tempfile::tempdir().unwrap();
+    let home = short_home();
     let first = roots.path().join("switch-first");
     let second = roots.path().join("switch-second");
     for workspace in [&first, &second] {
@@ -1782,8 +1782,8 @@ fn real_pty_project_tabs_add_switch_and_reattach_the_same_agent() {
 #[allow(clippy::too_many_lines)] // The normal-exit and SIGKILL lifecycle is intentionally chronological.
 fn real_pty_generic_terminal_survives_normal_quit_and_tui_sigkill_without_respawn() {
     let _serial = serial();
-    let home = short_home();
     let workspace_root = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = workspace_root.path().join("generic-terminal-workspace");
     fs::create_dir(&workspace).unwrap();
     git(&workspace, &["init", "-q"]);
@@ -1959,8 +1959,8 @@ fn write_bursting_codex(fixtures: &AgentFixtures, trigger: &Path, done: &Path) {
 #[test]
 fn real_pty_root_launch_keeps_the_managed_agent_tab_live() {
     let _serial = serial();
-    let home = short_home();
     let workspace_root = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = workspace_root.path().join("director-freeze-workspace");
     fs::create_dir(&workspace).unwrap();
     git(&workspace, &["init", "-q"]);
@@ -2057,8 +2057,8 @@ fn real_pty_root_launch_keeps_the_managed_agent_tab_live() {
 #[test]
 fn real_pty_closeup_agent_m_codex_launches_codex_in_the_managed_session() {
     let _serial = serial();
-    let home = short_home();
     let workspace_root = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = workspace_root.path().join("agent-model-workspace");
     fs::create_dir(&workspace).unwrap();
     git(&workspace, &["init", "-q"]);
@@ -2131,8 +2131,8 @@ fn real_pty_hung_daemon_bounds_redraw_and_quit_with_an_attached_pane() {
     const QUIT_BOUND: Duration = Duration::from_secs(45);
 
     let _serial = serial();
-    let home = short_home();
     let workspace_root = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = workspace_root.path().join("hung-daemon-workspace");
     fs::create_dir(&workspace).unwrap();
     git(&workspace, &["init", "-q"]);
@@ -2235,8 +2235,8 @@ fn real_pty_hung_daemon_bounds_redraw_and_quit_with_an_attached_pane() {
 #[test]
 fn real_pty_background_terminal_exit_closes_its_tab_through_scope_inventory() {
     let _serial = serial();
-    let home = short_home();
     let workspace_root = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = workspace_root.path().join("background-exit-workspace");
     fs::create_dir(&workspace).unwrap();
     git(&workspace, &["init", "-q"]);
@@ -2337,8 +2337,8 @@ fn real_pty_background_terminal_exit_closes_its_tab_through_scope_inventory() {
 #[allow(clippy::too_many_lines)] // One chronological multi-open PTY lifecycle is easier to audit intact.
 fn real_pty_mixed_agents_keep_every_runtime_visible_across_reopen_without_respawn() {
     let _serial = serial();
-    let home = short_home();
     let workspace_root = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = workspace_root.path().join("agent-tabs-workspace");
     fs::create_dir(&workspace).unwrap();
     git(&workspace, &["init", "-q"]);
@@ -2890,8 +2890,8 @@ fn real_pty_mixed_agents_keep_every_runtime_visible_across_reopen_without_respaw
 #[test]
 fn real_pty_close_chord_exits_the_focused_live_agent() {
     let _serial = serial();
-    let home = short_home();
     let workspace_root = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = workspace_root.path().join("agent-close-workspace");
     fs::create_dir(&workspace).unwrap();
     git(&workspace, &["init", "-q"]);
@@ -3018,8 +3018,8 @@ fn agent_process_for(processes: &[(TerminalRef, u64)], terminal: &TerminalRef) -
 #[allow(clippy::too_many_lines)] // 1 本の cold-restart product flow を時系列のまま検証する。
 fn real_pty_cold_restart_resumes_or_dismisses_only_the_selected_interrupted_tab_from_real_keys() {
     let _serial = serial();
-    let home = short_home();
     let workspace_root = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = workspace_root.path().join("agent-resume-workspace");
     fs::create_dir(&workspace).unwrap();
     git(&workspace, &["init", "-q"]);
@@ -3370,11 +3370,11 @@ fn real_pty_cold_restart_resumes_or_dismisses_only_the_selected_interrupted_tab_
 #[test]
 fn real_pty_empty_workspace_drawer_is_safe_without_agent_clis_at_narrow_width() {
     let _serial = serial();
-    let home = short_home();
     let workspace_root = tempfile::tempdir().unwrap();
+    let empty_bin = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = workspace_root.path().join("empty-drawer-workspace");
     fs::create_dir(&workspace).unwrap();
-    let empty_bin = tempfile::tempdir().unwrap();
     let fixture_path = format!("{}:/usr/bin:/bin", empty_bin.path().display());
 
     let registered = home
@@ -3484,8 +3484,8 @@ fn durable_records(data_dir: &Path) -> Vec<serde_json::Value> {
 #[test]
 fn real_pty_director_drawer_holds_scrolled_rows_while_the_root_agent_writes() {
     let _serial = serial();
-    let home = short_home();
     let workspace_root = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = workspace_root.path().join("drawer-scroll-workspace");
     fs::create_dir(&workspace).unwrap();
     git(&workspace, &["init", "-q"]);
@@ -3870,8 +3870,8 @@ fn real_pty_prompt_snippets_create_insert_into_terminal_and_delete() {
     git(&workspace, &["add", "tracked.txt"]);
     git(&workspace, &["commit", "-m", "initial"]);
 
-    let home = short_home();
     let fixture = tempfile::tempdir().unwrap();
+    let home = short_home();
     let shell = fixture.path().join("fixture-shell");
     let spawn_count = fixture.path().join("shell-spawn-count");
     write_terminal_fixture(&shell, &spawn_count);

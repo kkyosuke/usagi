@@ -879,7 +879,10 @@ impl RemoveDirGuard {
 
 impl Drop for RemoveDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.0.exists() {
+            daemon_fixture::reap(&self.0.join("d"));
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 

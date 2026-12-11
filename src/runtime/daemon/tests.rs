@@ -6379,9 +6379,9 @@ fn failed_create_and_remove_replay_as_error_envelopes_without_success_hooks() {
 }
 
 #[test]
-fn session_response_envelope_covers_every_outcome_and_error_variant() {
+fn session_response_envelope_covers_every_ok_outcome_variant() {
     use usagi_core::infrastructure::ipc::{
-        EnvelopeKind, RequestId, ResponseOutcome, SessionAction,
+        EnvelopeKind, OperationId, RequestId, ResponseOutcome, SessionAction,
     };
     use usagi_daemon::usecase::session_runtime::SessionReply;
 
@@ -6403,14 +6403,16 @@ fn session_response_envelope_covers_every_outcome_and_error_variant() {
         else {
             panic!("expected Response");
         };
-        assert!(matches!(
+        assert_eq!(
             outcome,
             ResponseOutcome::Accepted {
+                operation_id: OperationId("op-1".into()),
                 operation_revision: 7,
-                ..
             }
-        ));
+        );
         assert_eq!(body["hook"]["kind"], expected_kind);
+        assert_eq!(body["hook"]["operation_id"], "op-1");
+        assert_eq!(body["hook"]["revision"], 7);
     }
 
     // Non-object Create body skips hook insertion cleanly; non-mutating List returns Ok.
@@ -6477,11 +6479,13 @@ fn session_response_envelope_covers_every_error_variant() {
         let ResponseOutcome::Error(error) = outcome else {
             panic!("expected Error");
         };
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(error.message, "delegation failed");
         assert_eq!(error.side_effect, expected_side_effect);
         assert!(error.details.is_some());
     }
 
-    // Non-delegation error variants map to their protocol error codes.
+    // Non-delegation error variants map to their protocol error codes and safe messages.
     for (error, expected_code) in [
         (
             SessionRuntimeError::IdempotencyConflict,
@@ -6507,6 +6511,7 @@ fn session_response_envelope_covers_every_error_variant() {
             ErrorCode::InvalidArgument,
         ),
     ] {
+        let expected_message = error.safe_message();
         let EnvelopeKind::Response { outcome, .. } =
             session_response_envelope(SessionAction::List, Err(error), req(), &hello).kind
         else {
@@ -6516,6 +6521,7 @@ fn session_response_envelope_covers_every_error_variant() {
             panic!("expected Error");
         };
         assert_eq!(proto_error.code, expected_code);
+        assert_eq!(proto_error.message, expected_message);
     }
 }
 

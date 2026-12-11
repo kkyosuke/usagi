@@ -839,7 +839,10 @@ mod tests {
         let missing_session = SessionId::new();
         let available_sessions = BTreeSet::from([session_a, session_b]);
 
-        let no_meta_ok_cont = AgentContinuationRef::new();
+        let mut same_session_conts = [AgentContinuationRef::new(), AgentContinuationRef::new()];
+        same_session_conts.sort();
+        let (no_meta_ok_cont, session_a_later_cont) =
+            (same_session_conts[0], same_session_conts[1]);
         let no_meta_missing_cont = AgentContinuationRef::new();
         let mk_rt = |session, cont| AgentRuntimeInventoryItem {
             runtime: AgentRuntimeRef::new(AgentRuntimeId::new(), term(ws, session, wt), session)
@@ -855,6 +858,7 @@ mod tests {
             workspace_id: ws,
             runtimes: vec![
                 mk_rt(Some(session_b), AgentContinuationRef::new()),
+                mk_rt(Some(session_a), session_a_later_cont),
                 mk_rt(Some(session_a), no_meta_ok_cont),
                 mk_rt(Some(missing_session), no_meta_missing_cont),
             ],
