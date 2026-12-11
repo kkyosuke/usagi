@@ -319,10 +319,6 @@ pub(super) fn render(
 }
 
 impl WorkspaceDeck {
-    pub(crate) fn palette_overlay_open(&self) -> bool {
-        matches!(self.overlay, Some(DeckOverlay::Palette(_)))
-    }
-
     pub(crate) fn open_command_palette(&mut self) {
         let mut palette = Palette::default();
         palette.select_first(&self.slots);

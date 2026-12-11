@@ -215,8 +215,8 @@ pub fn parse_clean(arguments: &str) -> Result<CleanCommand, &'static str> {
 }
 
 /// `session` が受け付ける workspace-level subcommand。実行の解釈は session
-/// handler が所有し、ここは palette の補完候補だけを一元化する。
-const SESSION_SUBCOMMANDS: &[&str] = &[
+/// handler が所有し、ここは palette の補完候補と展開一覧を一元化する。
+pub const SESSION_SUBCOMMANDS: &[&str] = &[
     "cache",
     "cleanup",
     "create",

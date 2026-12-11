@@ -503,7 +503,10 @@ pub(super) fn step_open(open: &mut Open, key: Key) -> OpenStep {
             open.toggle_unite_member();
             OpenStep::Stay
         }
-        Key::Char('C') if open.view() == super::views::open::OpenView::Projects => {
+        Key::Char('C')
+            if open.view() == super::views::open::OpenView::Projects
+                && open.filter().is_empty() =>
+        {
             open.request_cleanup();
             OpenStep::Stay
         }

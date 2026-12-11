@@ -1088,11 +1088,11 @@ fn quitting_from_a_recent_workspace_exits_the_runtime() {
 fn workspace_help_resolver_covers_every_frontmost_surface() {
     use crate::presentation::views::key_help::Context as HelpContext;
     use crate::presentation::{
-        WorkspaceBaseHelp, WorkspaceDeckHelp, WorkspaceHelpState, resolve_workspace_help_context,
+        WorkspaceBaseHelp, WorkspaceHelpState, resolve_workspace_help_context,
     };
 
     let base = WorkspaceHelpState {
-        deck: WorkspaceDeckHelp::None,
+        deck: None,
         overlay: None,
         decision_answer_open: false,
         artifacts_open: false,
@@ -1101,18 +1101,6 @@ fn workspace_help_resolver_covers_every_frontmost_surface() {
         drawer_focus: None,
         base: WorkspaceBaseHelp::Switch,
     };
-    assert_eq!(
-        WorkspaceDeckHelp::new(false, false),
-        WorkspaceDeckHelp::None
-    );
-    assert_eq!(
-        WorkspaceDeckHelp::new(true, true),
-        WorkspaceDeckHelp::AddWorkspace
-    );
-    assert_eq!(
-        WorkspaceDeckHelp::new(false, true),
-        WorkspaceDeckHelp::WorkspaceFinder
-    );
     assert_eq!(
         WorkspaceBaseHelp::new(Route::Home(HomeMode::Switch), false),
         WorkspaceBaseHelp::Switch
@@ -1126,20 +1114,25 @@ fn workspace_help_resolver_covers_every_frontmost_surface() {
         WorkspaceBaseHelp::LiveTerminal
     );
     assert_eq!(resolve_workspace_help_context(base), HelpContext::Switch);
-    assert_eq!(
-        resolve_workspace_help_context(WorkspaceHelpState {
-            deck: WorkspaceDeckHelp::AddWorkspace,
-            ..base
-        }),
-        HelpContext::AddWorkspace
-    );
-    assert_eq!(
-        resolve_workspace_help_context(WorkspaceHelpState {
-            deck: WorkspaceDeckHelp::WorkspaceFinder,
-            ..base
-        }),
-        HelpContext::WorkspaceFinder
-    );
+    for deck_help in [
+        HelpContext::AddWorkspace,
+        HelpContext::WorkspaceFinder,
+        HelpContext::Attention,
+        HelpContext::CommandPalette,
+        HelpContext::KnowledgeSearch,
+        HelpContext::Snippets,
+        HelpContext::UnifiedSearch,
+        HelpContext::OutputSearch,
+    ] {
+        assert_eq!(
+            resolve_workspace_help_context(WorkspaceHelpState {
+                deck: Some(deck_help),
+                ..base
+            }),
+            deck_help,
+            "{deck_help:?}"
+        );
+    }
 
     for (overlay, expected) in [
         (Overlay::Overview, HelpContext::Overview),

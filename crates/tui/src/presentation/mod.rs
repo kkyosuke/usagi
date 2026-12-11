@@ -2358,25 +2358,6 @@ fn workspace_navigation_target(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkspaceDeckHelp {
-    None,
-    AddWorkspace,
-    WorkspaceFinder,
-}
-
-impl WorkspaceDeckHelp {
-    const fn new(add_open: bool, any_overlay_open: bool) -> Self {
-        if add_open {
-            Self::AddWorkspace
-        } else if any_overlay_open {
-            Self::WorkspaceFinder
-        } else {
-            Self::None
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceBaseHelp {
     Switch,
     Closeup,
@@ -2395,7 +2376,7 @@ impl WorkspaceBaseHelp {
 
 #[derive(Debug, Clone, Copy)]
 struct WorkspaceHelpState {
-    deck: WorkspaceDeckHelp,
+    deck: Option<KeyHelpContext>,
     overlay: Option<Overlay>,
     decision_answer_open: bool,
     artifacts_open: bool,
@@ -2406,10 +2387,8 @@ struct WorkspaceHelpState {
 }
 
 fn resolve_workspace_help_context(state: WorkspaceHelpState) -> KeyHelpContext {
-    match state.deck {
-        WorkspaceDeckHelp::AddWorkspace => return KeyHelpContext::AddWorkspace,
-        WorkspaceDeckHelp::WorkspaceFinder => return KeyHelpContext::WorkspaceFinder,
-        WorkspaceDeckHelp::None => {}
+    if let Some(deck_help) = state.deck {
+        return deck_help;
     }
     if let Some(overlay) = state.overlay {
         return match overlay {
@@ -2462,12 +2441,9 @@ fn resolve_workspace_help_context(state: WorkspaceHelpState) -> KeyHelpContext {
 /// value is held for the lifetime of that Help overlay, so background daemon
 /// updates cannot make the shortcut list jump while it is being read.
 fn workspace_help_context(deck: &WorkspaceDeck, runtime: &WorkspaceRuntime) -> KeyHelpContext {
-    if deck.palette_overlay_open() {
-        return KeyHelpContext::CommandPalette;
-    }
     let state = runtime.state();
     resolve_workspace_help_context(WorkspaceHelpState {
-        deck: WorkspaceDeckHelp::new(deck.add_overlay_open(), deck.overlay_open()),
+        deck: deck.help_context(),
         overlay: state.overlay(),
         artifacts_open: state
             .preview_overlay()

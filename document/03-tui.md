@@ -691,7 +691,7 @@ snapshot の受け取り先は現在の workspace composition ID で fence し�
 `workspace <ID 先頭 8 桁>` / `session <ID 先頭 8 桁>`）と title を表示し、選択すると title、prompt、option label/description、期限、freeform が許可された場合だけその
 editor を表示する。Esc は editor から一覧へ戻り、一覧では overlay を閉じるだけで durable decision を変更しない。
 project の切替では最後に観測した pending 一覧と未読状態を引き継ぎ、閉じた質問を新着として再表示しない。
-次の daemon snapshot で新しく届いた質問だけを自動表示し、回答済み・期限切れの質問とその未読状態を取り除く。
+次の daemon snapshot で新しく届いた質問だけを Switch 上で自動表示し（Closeup で live PTY に集中している間は modal で入力を奪わず header badge と banner で通知する）、回答済み・期限切れの質問とその未読状態を取り除く。
 submit は質問元の workspace ID と stable decision ID を指定して stable option ID または空でない許可済み freeform を送る。row は daemon の resolve confirmation まで
 残り、resolve error・disconnect・resync 後も snapshot で再試行可能な pending state に収束する。modal が開いて
 いる間は Home、Closeup、terminal の背景入力を dispatch しない。
