@@ -3482,4 +3482,94 @@ mod deadline_and_retry_tests {
             TerminalLaneBudget::LAUNCH_MS
         );
     }
+
+    #[test]
+    fn retry_eligibility_matrix_and_exact_deadline_boundary() {
+        // Empty `launch_operation` must not be treated as a durable operation.
+        let empty_operation = DaemonRequest::Terminal {
+            action: TerminalAction::Launch,
+            payload: serde_json::json!({
+                "intent": {
+                    "launch_operation": "",
+                }
+            }),
+        };
+        assert_eq!(
+            RetryEligibility::classify(&empty_operation),
+            RetryEligibility::NoCrossConnectionEvidence
+        );
+
+        // Exhaustive check of read-only vs durable vs non-retryable session actions.
+        for action in [
+            SessionAction::Agents,
+            SessionAction::List,
+            SessionAction::Status,
+            SessionAction::Overview,
+            SessionAction::Pr,
+            SessionAction::NoteGet,
+            SessionAction::TodoList,
+            SessionAction::DecisionList,
+        ] {
+            let request = DaemonRequest::Session {
+                action,
+                operation_id: OperationId::new().to_string(),
+                payload: serde_json::json!({}),
+            };
+            assert_eq!(
+                RetryEligibility::classify(&request),
+                RetryEligibility::ReadOnly,
+                "{action:?}"
+            );
+        }
+        for action in [SessionAction::Create, SessionAction::Remove] {
+            let request = DaemonRequest::Session {
+                action,
+                operation_id: OperationId::new().to_string(),
+                payload: serde_json::json!({}),
+            };
+            assert_eq!(
+                RetryEligibility::classify(&request),
+                RetryEligibility::DurableOperation,
+                "{action:?}"
+            );
+        }
+        for action in [
+            SessionAction::Clean,
+            SessionAction::Cache,
+            SessionAction::Sleep,
+            SessionAction::KeepAlive,
+            SessionAction::Prompt,
+            SessionAction::Complete,
+            SessionAction::NoteUpdate,
+            SessionAction::TodoAdd,
+            SessionAction::TodoUpdate,
+            SessionAction::TodoRemove,
+            SessionAction::DecisionLog,
+            SessionAction::DelegateBrief,
+        ] {
+            let request = DaemonRequest::Session {
+                action,
+                operation_id: OperationId::new().to_string(),
+                payload: serde_json::json!({}),
+            };
+            assert_eq!(
+                RetryEligibility::classify(&request),
+                RetryEligibility::NoCrossConnectionEvidence,
+                "{action:?}"
+            );
+        }
+
+        // Exact deadline boundary (`now == deadline_ms`) must return TimedOut
+        // rather than arming a zero timeout.
+        let clock = FakeMonotonicClock::default();
+        clock.advance(100);
+        let stream =
+            DeadlineStream::new(clock.clone(), ScriptedConn::new(clock.clone(), vec![]), 0);
+        assert_eq!(
+            stream.remaining().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let stream_one_ms = DeadlineStream::new(clock.clone(), ScriptedConn::new(clock, vec![]), 1);
+        assert_eq!(stream_one_ms.remaining().unwrap(), Duration::from_millis(1));
+    }
 }

@@ -5337,4 +5337,136 @@ mod tests {
             Some(legacy_parent_id)
         );
     }
+
+    #[test]
+    fn delegation_depth_terminates_on_cyclic_lineage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DispatchStore::new(tmp.path());
+        let workspace = WorkspaceId::new();
+        let session_a = SessionId::new();
+        let session_b = SessionId::new();
+        let agent = store
+            .upsert_agent_by_runtime_model(
+                workspace,
+                Some(session_a),
+                AgentProfileId::new("codex").unwrap(),
+                ModelSelector::new("cycle").unwrap(),
+            )
+            .unwrap();
+        let caller = CallerRef {
+            session_id: Some(session_a),
+            agent_id: agent.agent_id,
+        };
+        store
+            .record_session_parent(workspace, session_a, Some(session_b))
+            .unwrap();
+        store
+            .record_session_parent(workspace, session_b, Some(session_a))
+            .unwrap();
+        // Cycle A -> B -> A must terminate via `seen.insert` instead of looping forever.
+        assert_eq!(store.delegation_depth(&caller).unwrap(), 2);
+    }
+
+    #[test]
+    fn inbox_index_rebuilds_when_any_structural_invariant_is_violated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DispatchStore::new(tmp.path());
+        let caller = CallerRef {
+            session_id: Some(SessionId::new()),
+            agent_id: AgentId::new(),
+        };
+        // Seed a 2-message inbox and tamper with each structural invariant in
+        // `inbox_index`; every tampered index must be rejected and rebuilt cleanly.
+        let worker = WorkerRef {
+            session_id: Some(SessionId::new()),
+            agent_id: AgentId::new(),
+        };
+        let records = [
+            InboxRecord {
+                sequence: 1,
+                message: message(OperationId::new(), worker.clone()),
+            },
+            InboxRecord {
+                sequence: 2,
+                message: message(OperationId::new(), worker),
+            },
+        ];
+        let valid_index = store.write_inbox_records(&caller, &records).unwrap();
+        assert_eq!(valid_index.entries.len(), 2);
+
+        let tamper_cases: Vec<InboxIndex> = vec![
+            // 1. valid_len > journal_len
+            InboxIndex {
+                valid_len: valid_index.journal_len + 1,
+                ..valid_index.clone()
+            },
+            // 2. first entry offset != 0
+            InboxIndex {
+                entries: vec![
+                    InboxIndexEntry {
+                        sequence: 1,
+                        offset: 1,
+                        ..valid_index.entries[0]
+                    },
+                    valid_index.entries[1],
+                ],
+                ..valid_index.clone()
+            },
+            // 3. first entry sequence == 0
+            InboxIndex {
+                entries: vec![
+                    InboxIndexEntry {
+                        sequence: 0,
+                        offset: 0,
+                        ..valid_index.entries[0]
+                    },
+                    valid_index.entries[1],
+                ],
+                ..valid_index.clone()
+            },
+            // 4. last entry offset >= valid_len
+            InboxIndex {
+                entries: vec![
+                    valid_index.entries[0],
+                    InboxIndexEntry {
+                        offset: valid_index.valid_len,
+                        ..valid_index.entries[1]
+                    },
+                ],
+                ..valid_index.clone()
+            },
+            // 5. non-increasing sequence
+            InboxIndex {
+                entries: vec![
+                    valid_index.entries[0],
+                    InboxIndexEntry {
+                        sequence: 1,
+                        ..valid_index.entries[1]
+                    },
+                ],
+                ..valid_index.clone()
+            },
+            // 6. non-increasing offset
+            InboxIndex {
+                entries: vec![
+                    valid_index.entries[0],
+                    InboxIndexEntry {
+                        offset: 0,
+                        ..valid_index.entries[1]
+                    },
+                ],
+                ..valid_index.clone()
+            },
+        ];
+        for tampered in tamper_cases {
+            store.write_inbox_index(&caller, &tampered).unwrap();
+            let rebuilt = store.inbox_index(&caller).unwrap();
+            assert_eq!(rebuilt.valid_len, valid_index.valid_len);
+            assert_eq!(rebuilt.entries.len(), 2);
+            assert_eq!(rebuilt.entries[0].sequence, 1);
+            assert_eq!(rebuilt.entries[0].offset, 0);
+            assert_eq!(rebuilt.entries[1].sequence, 2);
+            assert_eq!(rebuilt.entries[1].offset, valid_index.entries[1].offset);
+        }
+    }
 }

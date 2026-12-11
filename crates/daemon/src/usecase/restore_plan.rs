@@ -260,7 +260,9 @@ mod tests {
         DaemonGeneration, SessionId, TerminalContinuationRef, TerminalId, TerminalRef,
         TerminalResumeSourceId, WorkspaceId, WorktreeId,
     };
-    use usagi_core::domain::restore_plan::{RestoreItemKind, RestoreResumeTarget};
+    use usagi_core::domain::restore_plan::{
+        RestoreContinuationRef, RestoreItemKind, RestoreResumeTarget,
+    };
     use usagi_core::domain::terminal_launch::{
         ScreenCheckpointRef, TerminalProfileId, TerminalResumeTarget,
     };
@@ -728,6 +730,199 @@ mod tests {
         for item in &plan.items {
             assert!(!item.resumable);
             assert!(item.target.is_none());
+        }
+    }
+
+    #[test]
+    fn restore_plan_excludes_reserved_and_distinguishes_sleeping_from_interrupted() {
+        let ws = WorkspaceId::new();
+        let wt = WorktreeId::new();
+        let session = SessionId::new();
+        let available_sessions = BTreeSet::from([session]);
+
+        let reserved_cont = AgentContinuationRef::new();
+        let sleeping_cont = AgentContinuationRef::new();
+        let interrupted_cont = AgentContinuationRef::new();
+
+        let mk_rt = |cont, state| AgentRuntimeInventoryItem {
+            runtime: AgentRuntimeRef::new(
+                AgentRuntimeId::new(),
+                term(ws, Some(session), wt),
+                Some(session),
+            )
+            .unwrap(),
+            operation_id: None,
+            agent_id: None,
+            continuation: cont,
+            state,
+            resumed_from: None,
+            launch_provenance: None,
+        };
+        let rt_reserved_old = mk_rt(reserved_cont, AgentRuntimeInventoryState::Interrupted);
+        let rt_reserved_active = mk_rt(reserved_cont, AgentRuntimeInventoryState::Reserved);
+        let rt_sleeping = mk_rt(sleeping_cont, AgentRuntimeInventoryState::Sleeping);
+        let rt_interrupted = mk_rt(interrupted_cont, AgentRuntimeInventoryState::Interrupted);
+
+        let mk_resumable = |rt: &AgentRuntimeInventoryItem| AgentResumableInventoryItem {
+            runtime_id: rt.runtime.agent_runtime_id,
+            target: Some(AgentResumeTarget {
+                continuation: rt.continuation,
+                source: AgentResumeSourceId::new(),
+                workspace_id: ws,
+                session_id: rt.runtime.session_id,
+                worktree_id: wt,
+                runtime_id: rt.runtime.agent_runtime_id,
+                adapter_revision: 1,
+            }),
+            available: true,
+            reason: ProviderResumeReason::ExplicitResumeAvailable,
+            provider: Some(ProviderKind::Claude),
+            last_known_phase: None,
+        };
+        let inventory = AgentInventory {
+            workspace_id: ws,
+            runtimes: vec![
+                rt_reserved_old,
+                rt_reserved_active,
+                rt_sleeping.clone(),
+                rt_interrupted.clone(),
+            ],
+            resumable: vec![mk_resumable(&rt_sleeping), mk_resumable(&rt_interrupted)],
+        };
+
+        let plan = build_workspace_restore_plan(
+            ws,
+            &inventory,
+            &BTreeMap::new(),
+            &[],
+            &available_sessions,
+        );
+
+        // Reserved continuation is excluded even though it had an older Interrupted record.
+        assert!(
+            !plan
+                .items
+                .iter()
+                .any(|item| item.continuation == RestoreContinuationRef::Agent(reserved_cont))
+        );
+
+        let sleeping_item = plan
+            .items
+            .iter()
+            .find(|item| item.continuation == RestoreContinuationRef::Agent(sleeping_cont))
+            .expect("sleeping item");
+        assert!(sleeping_item.resumable);
+        assert_eq!(
+            sleeping_item.reason.as_deref(),
+            Some("sleeping; ready to resume")
+        );
+
+        let interrupted_item = plan
+            .items
+            .iter()
+            .find(|item| item.continuation == RestoreContinuationRef::Agent(interrupted_cont))
+            .expect("interrupted item");
+        assert!(interrupted_item.resumable);
+        assert_eq!(
+            interrupted_item.reason.as_deref(),
+            Some("interrupted; ready to resume")
+        );
+    }
+
+    #[test]
+    fn restore_plan_distinguishes_missing_metadata_reasons_and_sorts_deterministically() {
+        let ws = WorkspaceId::new();
+        let wt = WorktreeId::new();
+        let mut sessions = [SessionId::new(), SessionId::new()];
+        sessions.sort();
+        let (session_a, session_b) = (sessions[0], sessions[1]);
+        let missing_session = SessionId::new();
+        let available_sessions = BTreeSet::from([session_a, session_b]);
+
+        let mut same_session_conts = [AgentContinuationRef::new(), AgentContinuationRef::new()];
+        same_session_conts.sort();
+        let (no_meta_ok_cont, session_a_later_cont) =
+            (same_session_conts[0], same_session_conts[1]);
+        let no_meta_missing_cont = AgentContinuationRef::new();
+        let mk_rt = |session, cont| AgentRuntimeInventoryItem {
+            runtime: AgentRuntimeRef::new(AgentRuntimeId::new(), term(ws, session, wt), session)
+                .unwrap(),
+            operation_id: None,
+            agent_id: None,
+            continuation: cont,
+            state: AgentRuntimeInventoryState::Interrupted,
+            resumed_from: None,
+            launch_provenance: None,
+        };
+        let inventory = AgentInventory {
+            workspace_id: ws,
+            runtimes: vec![
+                mk_rt(Some(session_b), AgentContinuationRef::new()),
+                mk_rt(Some(session_a), session_a_later_cont),
+                mk_rt(Some(session_a), no_meta_ok_cont),
+                mk_rt(Some(missing_session), no_meta_missing_cont),
+            ],
+            resumable: Vec::new(),
+        };
+        let generic_entries = vec![GenericTerminalRestoreEntry {
+            workspace_id: ws,
+            session_id: Some(session_a),
+            source_terminal: term(ws, Some(session_a), wt),
+            continuation: TerminalContinuationRef::new(),
+            profile_id: TerminalProfileId::new("login-shell").unwrap(),
+            target: None,
+            resumable: false,
+            reason: None,
+            screen_checkpoint: None,
+        }];
+
+        let plan = build_workspace_restore_plan(
+            ws,
+            &inventory,
+            &BTreeMap::new(),
+            &generic_entries,
+            &available_sessions,
+        );
+
+        let no_meta_ok = plan
+            .items
+            .iter()
+            .find(|item| item.continuation == RestoreContinuationRef::Agent(no_meta_ok_cont))
+            .expect("no-meta ok session");
+        assert!(!no_meta_ok.resumable);
+        assert_eq!(
+            no_meta_ok.reason.as_deref(),
+            Some("provider resume metadata is unavailable")
+        );
+
+        let no_meta_missing = plan
+            .items
+            .iter()
+            .find(|item| item.continuation == RestoreContinuationRef::Agent(no_meta_missing_cont))
+            .expect("no-meta missing session");
+        assert!(!no_meta_missing.resumable);
+        assert_eq!(
+            no_meta_missing.reason.as_deref(),
+            Some("session is no longer available")
+        );
+
+        for pair in plan.items.windows(2) {
+            let left = (
+                pair[0].session_id,
+                pair[0].kind,
+                &pair[0].continuation,
+                &pair[0].source_terminal,
+            );
+            let right = (
+                pair[1].session_id,
+                pair[1].kind,
+                &pair[1].continuation,
+                &pair[1].source_terminal,
+            );
+            assert!(
+                left <= right,
+                "items out of canonical order: {left:?} > {right:?}"
+            );
         }
     }
 }

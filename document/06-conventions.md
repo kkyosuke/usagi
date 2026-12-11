@@ -418,7 +418,7 @@ pre-commit は、**リポジトリルートのチェックアウト（`.usagi/se
 
 | ファイル | トリガー | 役割 |
 |---|---|---|
-| `.github/workflows/test.yml` | `main` への push / PR | Rust gate 対象差分では fmt / clippy、Linux full test（`--workspace`）、Intel / Arm macOS の shipping Agent IPC E2E を独立 job で並列実行し、全差分で `test` / `full-test` aggregate を報告 |
+| `.github/workflows/test.yml` | `main` への push / PR | Rust gate 対象差分では fmt / clippy、Linux full test（`--workspace`）、Intel / Arm macOS の shipping Agent IPC E2E・OS sandbox E2E を独立 job で並列実行し、全差分で `test` / `full-test` aggregate を報告 |
 | `.github/workflows/test-metrics.yml` | 毎週 / 手動 | nextest で full suite を retry なしで 3 回実行し、test ごとの JUnit、slow 上位、run-to-run variance を artifact 化（required gate ではない） |
 | `.github/workflows/tui-e2e.yml` | `main` 向け PR / merge queue / 明示的手動実行 | 現行パッケージの実 PTY TUI E2E。PR / merge queue ではルート `Cargo.toml` の `[package].version` が base と異なる場合だけ実行する |
 | `.github/workflows/release-build-check.yml` | ルート `Cargo.toml` / `Cargo.lock`、またはリリース経路の workflow / `rust-toolchain.toml` を変更する PR | リリースと同じ 3 プラットフォーム・同じ `--features production` で `cargo build --release` し、リリースビルドが成功することをマージ前に検証する。host target では installer の version 出力契約も検証する。workflow 自身も trigger に含めるのは、リリース経路を変更する PR では version が動かず、version だけを trigger にすると経路の変更が無検証でマージされるためである |
