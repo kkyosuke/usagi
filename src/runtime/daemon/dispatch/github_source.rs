@@ -1075,6 +1075,17 @@ mod tests {
             Err(SessionRuntimeError::DurableFailure(msg)) if msg.contains("origin remote")
         ));
         assert_eq!(gh_calls.get(), 0);
+        assert!(matches!(
+            lookup_github_metadata_with(
+                root,
+                &pr_url_ref,
+                true,
+                &mut counting_gh,
+                &mut github_origin
+            ),
+            Err(SessionRuntimeError::DurableFailure(_))
+        ));
+        assert_eq!(gh_calls.get(), 1);
     }
 
     #[test]

@@ -1213,9 +1213,11 @@ mod tests {
         let (_, argv) = plan(&request(Platform::Linux, Some("/usr/bin/bwrap")))
             .into_launch()
             .unwrap();
-        assert!(!argv.windows(3).any(|window| window[0] == "--bind-try"
-            && window[1] == "/home/dev"
-            && window[2] == window[1]));
+        assert!(
+            !argv
+                .windows(3)
+                .any(|window| window == ["--bind-try", "/home/dev", "/home/dev"])
+        );
         for protected in ["/home/dev/.ssh", "/home/dev/notes"] {
             assert!(
                 !argv
@@ -1553,7 +1555,7 @@ mod tests {
         ] {
             let pos = profile
                 .find(expected)
-                .unwrap_or_else(|| panic!("missing rule {expected} in {profile}"));
+                .expect("expected deny-read rule in SBPL profile");
             assert!(
                 pos > dev_pos,
                 "deny-read rule must appear at end of SBPL profile: {expected}"
