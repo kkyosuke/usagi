@@ -1865,6 +1865,27 @@ fn a_project_return_focuses_the_stable_session_without_opening_closeup() {
 }
 
 #[test]
+fn new_decision_does_not_steal_focus_from_closeup_but_marks_unread() {
+    let workspace = WorkspaceId::new();
+    let session = SessionId::new();
+    let decision = pending_decision(workspace);
+    let mut state = sized_home(workspace, vec![session], 100, 30);
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert_eq!(state.route(), Route::Home(HomeMode::Closeup));
+
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::Decisions {
+            workspace,
+            decisions: vec![decision.clone()],
+        }),
+    );
+    assert_eq!(state.overlay(), None);
+    assert_eq!(state.decisions(), std::slice::from_ref(&decision));
+    assert_eq!(state.unread_decision_ids().len(), 1);
+}
+
+#[test]
 fn cross_workspace_decisions_send_and_confirm_against_the_question_owner() {
     let workspace = WorkspaceId::new();
     let owner = WorkspaceId::new();

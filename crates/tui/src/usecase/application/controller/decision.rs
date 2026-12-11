@@ -137,11 +137,11 @@ fn observe(
     if open_requested(state) {
         return Vec::new();
     }
-    // A newly created decision is actionable immediately. Open its
-    // answer editor rather than making the user traverse the list.
-    // Reconnect snapshots contain only known rows, so they preserve a
-    // deliberate dismiss and never steal focus.
-    if state.overlay.is_none()
+    // A newly created decision is actionable immediately on Switch. Avoid
+    // hijacking focus while the user is in Closeup (likely typing in a live
+    // PTY); the unread counter and header badge still surface it cleanly.
+    if state.route == super::Route::Home(super::HomeMode::Switch)
+        && state.overlay.is_none()
         && !state.workspace_drawer_open()
         && let Some(decision) = state
             .decisions

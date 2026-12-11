@@ -2182,31 +2182,32 @@ pub(super) fn drive_workspace_controller(
                 }
                 OverlayIntent::Close(path) => {
                     if path == deck.active_path() {
-                        let Some(replacement) = deck
-                            .replacement_path_after_close(&path)
-                            .map(Path::to_path_buf)
-                        else {
-                            deck.close_path(&path);
-                            return Ok(WorkspaceStep::Back);
-                        };
                         if workspace_has_unsaved_surface(&runtime) {
                             deck.set_notice("Save or cancel the current draft before closing.");
-                        } else if let Some(prepared) = prepare_deck_workspace(
-                            term,
-                            &mut loader,
-                            deck,
-                            &replacement,
-                            "Opening replacement workspace…",
-                        ) && prepare_activation_settings(
-                            &mut workspace_config,
-                            &mut loader,
-                            deck,
-                            &root_cwd,
-                            &prepared.workspace.path,
-                        ) {
+                        } else if let Some(replacement) = deck
+                            .replacement_path_after_close(&path)
+                            .map(Path::to_path_buf)
+                        {
+                            if let Some(prepared) = prepare_deck_workspace(
+                                term,
+                                &mut loader,
+                                deck,
+                                &replacement,
+                                "Opening replacement workspace…",
+                            ) && prepare_activation_settings(
+                                &mut workspace_config,
+                                &mut loader,
+                                deck,
+                                &root_cwd,
+                                &prepared.workspace.path,
+                            ) {
+                                deck.close_path(&path);
+                                remember_workspace_controller_state(deck, runtime.state());
+                                return Ok(WorkspaceStep::Activate(Box::new(prepared)));
+                            }
+                        } else {
                             deck.close_path(&path);
-                            remember_workspace_controller_state(deck, runtime.state());
-                            return Ok(WorkspaceStep::Activate(Box::new(prepared)));
+                            return Ok(WorkspaceStep::Back);
                         }
                     } else {
                         deck.close_path(&path);

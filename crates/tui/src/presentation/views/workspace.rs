@@ -1911,7 +1911,7 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     // The badge stays while any decision is pending, so a decision that was
     // seen in the list but not answered is still discoverable. Unread
     // decisions are emphasized in bold.
-    let notice = if home.decisions.is_empty() {
+    let mut notice = if home.decisions.is_empty() {
         (!home.decision_answers.is_empty()).then(|| {
             Style::new()
                 .dim()
@@ -1940,29 +1940,36 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     );
     let mode = mode_toggle(mode, home.icon_mode);
 
-    // Preserve the drawer entry first, then the mode indicator, then the notice.
-    // Whole optional segments are admitted only when they fit. Workspace
-    // identity already lives in the project bar directly above this row, so the
-    // remaining cells are quiet spacing rather than a duplicate breadcrumb.
-    let mut right_segments = vec![(Some(HomeHeaderAction::Director), director)];
-    let mut used = widgets::display_width(&right_segments[0].1);
-    let terminal_width = widgets::display_width(&root_terminal);
-    if used.saturating_add(2).saturating_add(terminal_width) <= width {
-        right_segments.insert(0, (Some(HomeHeaderAction::RootTerminal), root_terminal));
-        used += 2 + terminal_width;
+    // Preserve Director first, then pending `Reply needed (N)` so narrow
+    // terminals never hide actionable prompts behind secondary controls, then
+    // Shell, mode, and finally non-urgent `Saved answers (N)`.
+    let mut used = widgets::display_width(&director);
+    let mut try_admit = |segment: String| -> Option<String> {
+        let segment_width = widgets::display_width(&segment);
+        (used.saturating_add(2).saturating_add(segment_width) <= width).then(|| {
+            used += 2 + segment_width;
+            segment
+        })
+    };
+    let mut admitted_notice = (!home.decisions.is_empty())
+        .then(|| notice.take().and_then(&mut try_admit))
+        .flatten();
+    let admitted_terminal = try_admit(root_terminal);
+    let admitted_mode = try_admit(mode);
+    if admitted_notice.is_none() {
+        admitted_notice = notice.and_then(&mut try_admit);
     }
-    let mode_width = widgets::display_width(&mode);
-    if used.saturating_add(2).saturating_add(mode_width) <= width {
-        right_segments.insert(0, (None, mode));
-        used += 2 + mode_width;
+    let mut right_segments = Vec::with_capacity(4);
+    if let Some(notice) = admitted_notice {
+        right_segments.push((Some(HomeHeaderAction::Decisions), notice));
     }
-    if let Some(notice) = notice {
-        let notice_width = widgets::display_width(&notice);
-        if used.saturating_add(2).saturating_add(notice_width) <= width {
-            right_segments.insert(0, (Some(HomeHeaderAction::Decisions), notice));
-            used += 2 + notice_width;
-        }
+    if let Some(mode) = admitted_mode {
+        right_segments.push((None, mode));
     }
+    if let Some(root_terminal) = admitted_terminal {
+        right_segments.push((Some(HomeHeaderAction::RootTerminal), root_terminal));
+    }
+    right_segments.push((Some(HomeHeaderAction::Director), director));
 
     if used > width {
         let button = widgets::clip_to_width(&right_segments.last().expect("button").1, width);
@@ -5658,6 +5665,18 @@ mod tests {
         assert!(!strip(&layout.line).contains('🔔'));
         assert!(strip(&layout.line).contains(&format!("{ROOT_TERMINAL_ICON} Shell")));
         assert!(strip(&layout.line).contains("Reply needed"));
+
+        // On narrow widths where Director + Reply needed fit but Shell + mode do
+        // not, Reply needed stays visible and clickable instead of disappearing.
+        let narrow = home_header_layout(36, &home);
+        let narrow_plain = strip(&narrow.line);
+        assert_eq!(display_width(&narrow.line), 36);
+        assert!(narrow_plain.contains("Reply needed (1)"), "{narrow_plain}");
+        assert!(narrow_plain.contains("Director"), "{narrow_plain}");
+        assert!(!narrow_plain.contains("Shell"), "{narrow_plain}");
+        assert!(
+            (0..36).any(|column| narrow.action_at(column) == Some(HomeHeaderAction::Decisions))
+        );
         assert!(layout.line.contains("\u{1b}[1;33m"));
         let workspace_columns = (0..100)
             .filter(|column| layout.action_at(*column) == Some(HomeHeaderAction::Director))
@@ -7586,7 +7605,9 @@ mod tests {
                 decisions: vec![decision],
             }),
         );
+        assert_eq!(state.overlay(), None);
         let _ = update(&mut state, AppEvent::Key(AppKey::OpenDecisions));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
         assert_eq!(state.overlay(), Some(Overlay::Decisions));
         let rows = [projected_session(session, "session", "/work/session")];
         assert!(

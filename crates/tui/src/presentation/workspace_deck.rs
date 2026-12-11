@@ -492,6 +492,22 @@ impl WorkspaceDeck {
         self.overlay.is_some()
     }
 
+    /// Frontmost keyboard-help context owned by the active deck overlay, if any.
+    #[must_use]
+    pub(super) fn help_context(&self) -> Option<crate::presentation::views::key_help::Context> {
+        use crate::presentation::views::key_help::Context;
+        match self.overlay.as_ref()? {
+            DeckOverlay::Add(_) => Some(Context::AddWorkspace),
+            DeckOverlay::Switcher(_) => Some(Context::WorkspaceFinder),
+            DeckOverlay::Attention(_) => Some(Context::Attention),
+            DeckOverlay::Palette(_) => Some(Context::CommandPalette),
+            DeckOverlay::Knowledge(_) => Some(Context::KnowledgeSearch),
+            DeckOverlay::Snippets(_) => Some(Context::Snippets),
+            DeckOverlay::Unified(_) => Some(Context::UnifiedSearch),
+            DeckOverlay::OutputSearch(_) => Some(Context::OutputSearch),
+        }
+    }
+
     #[must_use]
     pub(crate) fn overlay_mutation_in_flight(&self) -> bool {
         matches!(&self.overlay, Some(DeckOverlay::Knowledge(search)) if search.is_mutating())
@@ -961,12 +977,18 @@ impl AddWorkspace {
                 self.cursor = 0;
             }
             Key::Enter => {
-                let paths = self
+                let mut paths = self
                     .candidates
                     .iter()
                     .filter(|workspace| self.selected.contains(&workspace.path))
                     .map(|workspace| workspace.path.clone())
                     .collect::<Vec<_>>();
+                if paths.is_empty()
+                    && let Some(workspace) = self.visible().get(self.cursor)
+                    && !self.opened.contains(&workspace.path)
+                {
+                    paths.push(workspace.path.clone());
+                }
                 return OverlayIntent::Add(paths);
             }
             Key::Escape => return OverlayIntent::Cancel,
@@ -1056,7 +1078,7 @@ impl ProjectSwitcher {
                 self.filter.pop();
                 self.selected = 0;
             }
-            Key::Char(digit @ '1'..='9') => {
+            Key::Char(digit @ '1'..='9') if self.filter.is_empty() => {
                 let index = digit.to_digit(10).unwrap_or(1) as usize - 1;
                 if let Some(slot) = slots.get(index) {
                     return OverlayIntent::Activate(slot.path.clone());
@@ -2390,5 +2412,91 @@ mod tests {
         deck.close_overlay();
         assert!(!deck.overlay_open());
         assert_eq!(render_overlay(&deck, 20, 80, &frame), frame);
+    }
+
+    #[test]
+    fn deck_help_context_maps_every_deck_overlay_distinctly() {
+        use crate::presentation::views::key_help::Context as HelpContext;
+
+        let alpha = snapshot("alpha", "/alpha");
+        let mut deck = WorkspaceDeck::new(&alpha);
+        assert_eq!(deck.help_context(), None);
+
+        deck.open_add(std::slice::from_ref(&alpha.workspace));
+        assert_eq!(deck.help_context(), Some(HelpContext::AddWorkspace));
+
+        deck.open_switcher();
+        assert_eq!(deck.help_context(), Some(HelpContext::WorkspaceFinder));
+
+        deck.open_attention();
+        assert_eq!(deck.help_context(), Some(HelpContext::Attention));
+
+        deck.open_command_palette();
+        assert_eq!(deck.help_context(), Some(HelpContext::CommandPalette));
+
+        deck.open_knowledge_search();
+        assert_eq!(deck.help_context(), Some(HelpContext::KnowledgeSearch));
+
+        deck.open_snippets();
+        assert_eq!(deck.help_context(), Some(HelpContext::Snippets));
+
+        deck.open_unified_search(None);
+        assert_eq!(deck.help_context(), Some(HelpContext::UnifiedSearch));
+
+        deck.open_output_search();
+        assert_eq!(deck.help_context(), Some(HelpContext::OutputSearch));
+
+        deck.close_overlay();
+        assert_eq!(deck.help_context(), None);
+    }
+
+    #[test]
+    fn add_overlay_enter_adds_highlighted_unopened_workspace_without_space() {
+        let alpha = snapshot("alpha", "/alpha");
+        let beta = Workspace::new("beta", "/beta");
+        let mut deck = WorkspaceDeck::new(&alpha);
+        deck.open_add(&[alpha.workspace, beta]);
+
+        // Highlighting the already-opened alpha still returns an empty batch.
+        assert_eq!(
+            deck.handle_overlay_key(&Key::Enter),
+            OverlayIntent::Add(Vec::new())
+        );
+
+        // Moving to unopened beta and pressing Enter directly adds beta.
+        assert_eq!(deck.handle_overlay_key(&Key::Down), OverlayIntent::Stay);
+        assert_eq!(
+            deck.handle_overlay_key(&Key::Enter),
+            OverlayIntent::Add(vec![PathBuf::from("/beta")])
+        );
+    }
+
+    #[test]
+    fn switcher_digits_filter_when_query_is_non_empty_and_jump_when_empty() {
+        let first = snapshot("app-v2", "/app-v2");
+        let second = snapshot("other", "/other");
+        let mut deck = WorkspaceDeck::from_snapshots(&[first, second]).unwrap();
+        deck.open_switcher();
+
+        // Empty filter: digit '2' jumps directly to the second project tab.
+        assert_eq!(
+            deck.handle_overlay_key(&Key::Char('2')),
+            OverlayIntent::Activate(PathBuf::from("/other"))
+        );
+
+        // Non-empty filter: typing 'v' then '2' filters for "app-v2" instead of jumping.
+        deck.open_switcher();
+        assert_eq!(
+            deck.handle_overlay_key(&Key::Char('v')),
+            OverlayIntent::Stay
+        );
+        assert_eq!(
+            deck.handle_overlay_key(&Key::Char('2')),
+            OverlayIntent::Stay
+        );
+        assert_eq!(
+            deck.handle_overlay_key(&Key::Enter),
+            OverlayIntent::Activate(PathBuf::from("/app-v2"))
+        );
     }
 }

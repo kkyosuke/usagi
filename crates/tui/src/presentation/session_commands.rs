@@ -779,15 +779,15 @@ fn emit_sessions_completion(
     }
 }
 
-/// Collapse a daemon session-command error into a safe single line for the
-/// create-failure dialog: take the first line only, so multi-line stderr or
-/// internal detail on later lines never leaks onto the screen. The line is kept
-/// in full — the dialog wraps it to the box width and shows all of it, so no
+/// Collapse a daemon session-command error into a safe single line for
+/// failure dialogs and notices: take the first line only, so multi-line stderr
+/// or internal detail on later lines never leaks onto the screen. The line is
+/// kept in full — dialogs wrap it to the box width and show all of it, so no
 /// length cap truncates a legitimate error into an ellipsis.
 pub(super) fn safe_session_error(message: &str) -> String {
     let first = message.lines().next().unwrap_or("").trim();
     if first.is_empty() {
-        "could not create the session".to_owned()
+        "session command failed".to_owned()
     } else {
         first.to_owned()
     }
