@@ -302,7 +302,7 @@ fn git_command_is_read_only(git_tokens: &[String]) -> bool {
             || token.starts_with("--paginate")
             || token.starts_with("--ext-d")
             || token.starts_with("--textc")
-            || token.starts_with("--show-sig")
+            || token.starts_with("--show-si")
     }) || git_args_trigger_gpg_format(subcommand_args);
     let reflog_mutates = subcommand == "reflog"
         && subcommand_args
@@ -350,7 +350,13 @@ fn git_command_is_read_only(git_tokens: &[String]) -> bool {
 }
 
 fn format_value_triggers_gpg(value: &str) -> bool {
-    value.contains("%G") || value.contains("%(contents:signature")
+    value.contains("%G") || value.contains("%(contents:signature") || value.contains("%(signature")
+}
+
+fn is_git_format_flag(flag: &str) -> bool {
+    ["--format", "--pretty", "--tformat"]
+        .iter()
+        .any(|full| flag.len() >= 4 && full.starts_with(flag))
 }
 
 fn git_args_trigger_gpg_format(subcommand_args: &[String]) -> bool {
@@ -359,17 +365,15 @@ fn git_args_trigger_gpg_format(subcommand_args: &[String]) -> bool {
         if token == "--" {
             break;
         }
-        if let Some(value) = token
-            .strip_prefix("--format=")
-            .or_else(|| token.strip_prefix("--pretty="))
-            .or_else(|| token.strip_prefix("--tformat="))
+        if let Some((flag, value)) = token.split_once('=')
+            && is_git_format_flag(flag)
         {
             if format_value_triggers_gpg(value) {
                 return true;
             }
             continue;
         }
-        if matches!(token.as_str(), "--format" | "--pretty" | "--tformat")
+        if is_git_format_flag(token)
             && args
                 .next()
                 .is_some_and(|value| format_value_triggers_gpg(value))
@@ -1146,6 +1150,7 @@ mod tests {
             "git log --raw main",
             "git log --name-only main",
             "git show --no-ext-diff --no-textconv --show-sig HEAD",
+            "git show --no-ext-diff --no-textconv --show-si HEAD",
             "git diff --ext-d HEAD",
             "git diff --no-ext-diff --no-textconv -C /tmp HEAD",
             "git diff --no-ext-diff --no-textconv --git-dir=/tmp HEAD",
@@ -1160,11 +1165,17 @@ mod tests {
             "git diff -DS --no-ext-diff -DS --no-textconv HEAD~1",
             "git blame -nS --no-ext-diff -nL --no-textconv src/main.rs",
             "git log --format=%GG HEAD",
+            "git log --form=%GG HEAD",
             "git log --format %GS HEAD",
+            "git log --form %GS HEAD",
             "git log --pretty=format:%(contents:signature) HEAD",
+            "git log --pret=format:%G? HEAD",
             "git log --pretty %G? HEAD",
             "git log --tformat=%GK HEAD",
+            "git log --tfor=%GK HEAD",
             "git log --tformat %GF HEAD",
+            "git for-each-ref --form=%(signature) refs/heads/main",
+            "git for-each-ref --format=%(signature:grade) refs/heads/main",
             "gh pr view 1 -R other/repo",
             "gh pr view 1 --repo other/repo",
             "gh pr view 1 --repo=other/repo",

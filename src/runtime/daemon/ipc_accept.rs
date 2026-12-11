@@ -165,11 +165,23 @@ pub(super) fn spawn_ipc_server(
     // it once handed off and idle (including a promoted standby sharing a
     // fence with its custody worker). An aliased singleton guard passes `None`.
     initial_fence: Option<Arc<FileWorkspaceFence>>,
+    precreated_client_auth: Option<
+        Arc<usagi_daemon::infrastructure::unix_transport::ClientAuthTokenGuard>,
+    >,
     shutdown: Arc<ShutdownRequest>,
 ) -> std::io::Result<std::thread::JoinHandle<SecureUnixListener>> {
     let owner = daemon_process.clone();
     let daemon_generation = usagi_core::domain::id::DaemonGeneration::parse(&generation.0)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let client_auth = match precreated_client_auth {
+        Some(guard) => guard,
+        None => Arc::new(
+            usagi_daemon::infrastructure::unix_transport::create_client_auth_token(
+                data_dir,
+                &generation.0,
+            )?,
+        ),
+    };
     // The workspaces this daemon holds. The one it was started in is registered
     // with the fence `serve` already took for the process's lifetime; any later
     // one acquires its own before it becomes a tenant.
@@ -201,6 +213,7 @@ pub(super) fn spawn_ipc_server(
         daemon_dir: data_dir.join("daemon"),
         initial: initial.root().to_path_buf(),
         gate: gate.clone(),
+        expected_client_auth: Some(Arc::clone(&client_auth)),
     });
     let workspaces: Workspaces = tenants.clone();
     // The inventory is a whole-snapshot document, so exactly one generation may
@@ -456,12 +469,6 @@ pub(super) fn spawn_ipc_server(
             Arc::clone(&shutdown),
         )?);
     }
-    let client_auth = Arc::new(
-        usagi_daemon::infrastructure::unix_transport::create_client_auth_token(
-            data_dir,
-            &generation.0,
-        )?,
-    );
     start_ipc_accept_loop(
         listener,
         server,
@@ -1339,6 +1346,7 @@ impl DaemonReady for IpcReady<'_> {
                 Some(custody),
                 RuntimeHydration::All,
                 self.initial_fence.clone(),
+                None,
                 Arc::clone(&self.shutdown),
             )
         })?;

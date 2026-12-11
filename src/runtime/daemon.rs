@@ -216,8 +216,8 @@ use usagi_daemon::infrastructure::resource_store::{
 use usagi_daemon::infrastructure::session_worktree::{SystemGit, SystemSessionWorktreeIo};
 use usagi_daemon::infrastructure::unix_transport::{
     EndpointCleanup, EndpointLocator, SecureUnixListener, connect_generation, ensure_private_dir,
-    ensure_private_dir_all, parent_pid, peer_pid, process_group, read_current_client_auth_token,
-    read_generation_client_auth_token, read_locator, retire_stale_current_preserving,
+    ensure_private_dir_all, parent_pid, peer_pid, process_group, read_generation_client_auth_token,
+    read_locator, retire_stale_current_preserving,
 };
 use usagi_daemon::presentation::{
     DaemonCommand as PresentationDaemonCommand, DaemonEnv, ServeRole,
@@ -3508,9 +3508,10 @@ fn connect_deadline_client(
     clock: SystemClock,
     budget_ms: u64,
 ) -> std::io::Result<LaneClient> {
-    let stream = usagi_daemon::infrastructure::unix_transport::connect_current(data_dir)?;
+    let (stream, locator) =
+        usagi_daemon::infrastructure::unix_transport::connect_active_with_locator(data_dir)?;
     let deadline = deadline_transport(clock, stream, budget_ms);
-    let auth = read_current_client_auth_token(data_dir);
+    let auth = read_generation_client_auth_token(data_dir, &locator.generation.0);
     IpcClient::connect_with_auth(
         deadline,
         client_incarnation().to_owned(),
@@ -4395,8 +4396,8 @@ fn connect_client<S: Read + Write>(
     arm: impl FnOnce(std::os::unix::net::UnixStream) -> S,
 ) -> std::io::Result<IpcClient<S>> {
     let daemon = data_dir.join("daemon");
-    let locator = read_locator(&daemon)?;
-    let stream = usagi_daemon::infrastructure::unix_transport::connect_current(data_dir)?;
+    let (stream, locator) =
+        usagi_daemon::infrastructure::unix_transport::connect_active_with_locator(data_dir)?;
     let store = DaemonRecordStore::new(FsRecordFile {
         path: daemon.join("daemon.json"),
     });

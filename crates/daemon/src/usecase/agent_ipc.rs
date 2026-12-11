@@ -1057,6 +1057,17 @@ impl AgentRuntime {
             .map(|_| caller.operation)
     }
 
+    /// Resolves the canonical workspace ID of a live MCP caller's owning Agent runtime.
+    #[must_use]
+    pub fn mcp_caller_workspace(&self, credential: &str) -> Option<WorkspaceId> {
+        let caller = self.mcp_callers.get(credential)?;
+        self.coordinator
+            .record_for(&caller.runtime)
+            .ok()
+            .filter(|record| record.state == super::runtime::RuntimeState::Running)
+            .map(|_| caller.runtime.terminal.workspace_id)
+    }
+
     /// Claims the one MCP child slot whose OS parent is the live Agent process
     /// and whose process group is inherited or self-led. The bearer crosses
     /// only this authenticated IPC response and is thereafter fenced to the

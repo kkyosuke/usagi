@@ -1911,7 +1911,7 @@ pub(super) fn dispatch_mcp_child_claim(
                 "invalid MCP child claim",
             ));
         }
-        let credential = {
+        let (credential, caller_workspace_id) = {
             let mut runtime = agent
                 .lock()
                 .map_err(|_| unavailable("agent owner is unavailable"))?;
@@ -1931,7 +1931,7 @@ pub(super) fn dispatch_mcp_child_claim(
                             "MCP child process identity is unavailable",
                         )
                     })?;
-            runtime.claim_mcp_child_with_ancestors(
+            let credential = runtime.claim_mcp_child_with_ancestors(
                 peer_process.pid,
                 peer_start_identity,
                 &peer_process.ancestors,
@@ -1940,20 +1940,35 @@ pub(super) fn dispatch_mcp_child_claim(
                     Ok(actual_identity) => actual_identity == expected_identity,
                     Err(error) => error.kind() != std::io::ErrorKind::NotFound,
                 },
-            )?
+            )?;
+            let caller_workspace_id = runtime
+                .mcp_caller_workspace(&credential)
+                .ok_or_else(|| unavailable("claimed MCP caller workspace is unavailable"))?;
+            (credential, caller_workspace_id)
         };
-        // Always load MCP policy from the canonical workspace root (read-only
-        // to agents), never from an agent-writable session worktree.
-        let store_root = bound.tenant.root().to_path_buf();
+        if caller_workspace_id != bound.tenant.workspace_id() {
+            return Err(ProtocolError::new(
+                ErrorCode::PermissionDenied,
+                "MCP child workspace does not match claimed Agent runtime",
+            ));
+        }
+        let claimed_tenant = bound
+            .workspaces
+            .workspace(caller_workspace_id)
+            .ok_or_else(|| unavailable("claimed Agent workspace is unavailable"))?;
+        // Always load MCP policy from the claimed Agent's canonical workspace
+        // root (read-only to agents), never from a client-chosen workspace or
+        // an agent-writable session worktree.
+        let store_root = claimed_tenant.root().to_path_buf();
         let memory_enabled =
-            super::agent_provisioning::configured_mcp_tools(data_dir, bound.tenant.root())
+            super::agent_provisioning::configured_mcp_tools(data_dir, claimed_tenant.root())
                 .map_err(|()| unavailable("agent memory settings are unavailable"))?
                 .families
                 .memory;
         let memory_root = if memory_enabled {
             let root = data_dir
                 .join("agent-memory")
-                .join(bound.tenant.workspace_id().to_string())
+                .join(claimed_tenant.workspace_id().to_string())
                 .canonicalize()
                 .map_err(|_| unavailable("agent memory store is unavailable"))?;
             validate_owned_directory(&root)

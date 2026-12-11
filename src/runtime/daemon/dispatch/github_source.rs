@@ -98,6 +98,9 @@ pub(super) struct LookedUpGitHubSource {
     pub(super) default_name: String,
     pub(super) initial_memo: String,
     pub(super) metadata: GitHubSourceMetadata,
+    /// Cross-repository (fork) PRs carry untrusted code, so unsandboxed
+    /// workspace `setup_commands` are skipped automatically.
+    pub(super) skip_setup_commands: bool,
 }
 
 /// Outcome of a GitHub-seeded `SessionAction::Create` (fresh or replayed).
@@ -234,6 +237,7 @@ pub(super) fn build_create_payload(
     } else {
         map.remove("github_source_key");
     }
+    map.remove("skip_setup_commands");
     map.insert(
         "parent_session_id".to_owned(),
         serde_json::json!(caller.parent_session_id),
@@ -383,13 +387,18 @@ fn perform_github_source_create_inner(
         } else {
             None
         };
-        let create_payload = build_create_payload(
+        let mut create_payload = build_create_payload(
             payload,
             &effective_name,
             fetched_base_ref.as_deref(),
             caller,
             Some(&source_key),
         );
+        if looked_up.skip_setup_commands
+            && let Some(map) = create_payload.as_object_mut()
+        {
+            map.insert("skip_setup_commands".to_owned(), serde_json::json!(true));
+        }
         Ok((create_payload, (effective_name, looked_up)))
     };
     let (reply, replayed_name, prepared) = if delegated {
@@ -544,7 +553,7 @@ fn lookup_github_metadata_with(
                 "pr",
                 "view",
                 "--json",
-                "number,title,url,body,headRefName,baseRefName,author",
+                "number,title,url,body,headRefName,baseRefName,author,isCrossRepository",
                 "--",
                 &gh_arg,
             ],
@@ -583,13 +592,14 @@ fn lookup_github_metadata_with(
         }
     };
 
-    let metadata = parse_gh_metadata_json(source, &stdout)?;
+    let (metadata, is_cross_repository) = parse_gh_metadata_json(source, &stdout)?;
     let default_name = derive_session_name(metadata.kind, metadata.number, &metadata.title);
     let initial_memo = build_initial_memo(&metadata);
     Ok(LookedUpGitHubSource {
         default_name,
         initial_memo,
         metadata,
+        skip_setup_commands: source.kind == GitHubSourceKind::PullRequest && is_cross_repository,
     })
 }
 
@@ -630,12 +640,14 @@ struct GhItemPayload {
     head_ref_name: Option<String>,
     #[serde(default, rename = "baseRefName")]
     base_ref_name: Option<String>,
+    #[serde(default, rename = "isCrossRepository")]
+    is_cross_repository: bool,
 }
 
 fn parse_gh_metadata_json(
     source: &GitHubSourceRef,
     raw: &[u8],
-) -> Result<GitHubSourceMetadata, SessionRuntimeError> {
+) -> Result<(GitHubSourceMetadata, bool), SessionRuntimeError> {
     let parsed: GhItemPayload = serde_json::from_slice(raw).map_err(|_| {
         SessionRuntimeError::DurableFailure("gh returned invalid PR/Issue JSON".to_owned())
     })?;
@@ -644,16 +656,19 @@ fn parse_gh_metadata_json(
             "gh returned incomplete or mismatched PR/Issue metadata".to_owned(),
         ));
     }
-    Ok(GitHubSourceMetadata {
-        kind: source.kind,
-        number: parsed.number,
-        title: parsed.title,
-        url: parsed.url,
-        body: parsed.body,
-        author: parsed.author.and_then(|author| author.login),
-        head_ref: parsed.head_ref_name,
-        base_ref: parsed.base_ref_name,
-    })
+    Ok((
+        GitHubSourceMetadata {
+            kind: source.kind,
+            number: parsed.number,
+            title: parsed.title,
+            url: parsed.url,
+            body: parsed.body,
+            author: parsed.author.and_then(|author| author.login),
+            head_ref: parsed.head_ref_name,
+            base_ref: parsed.base_ref_name,
+        },
+        parsed.is_cross_repository,
+    ))
 }
 
 /// Atomically seed the initial session scratchpad memo when the session has not
@@ -824,6 +839,7 @@ mod tests {
                 head_ref: None,
                 base_ref: None,
             },
+            skip_setup_commands: false,
         }
     }
 
@@ -1576,7 +1592,7 @@ mod tests {
             creator_continuation: None,
         };
         let stripped = build_create_payload(
-            &json!({"name": "spoof", "github_source_key": "forged"}),
+            &json!({"name": "spoof", "github_source_key": "forged", "skip_setup_commands": true}),
             "real-name",
             None,
             caller,
@@ -1584,6 +1600,7 @@ mod tests {
         );
         assert_eq!(stripped["name"], "real-name");
         assert!(stripped.get("github_source_key").is_none());
+        assert!(stripped.get("skip_setup_commands").is_none());
 
         let kept = build_create_payload(
             &json!({"name": "spoof"}),
@@ -1623,5 +1640,60 @@ mod tests {
         let mut no_sessions = json!({"revision": 1});
         scope_create_reply_for_caller(&mut no_sessions, None);
         assert_eq!(no_sessions, json!({"revision": 1}));
+    }
+
+    #[test]
+    fn cross_repository_fork_pr_marks_and_applies_skip_setup_commands() {
+        let (_dir, repo, runtime) = temp_git_session_runtime();
+        let pr_ref = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#77").unwrap();
+        let mut fork_gh = |_: &Path, _: &[&str]| {
+            ok_stdout(
+                r#"{"number":77,"title":"Fork PR","url":"https://github.com/kkyosuke/usagi/pull/77","body":"body","isCrossRepository":true}"#,
+            )
+        };
+        let mut github_origin =
+            |_: &Path, _: &[&str]| ok_stdout("git@github.com:kkyosuke/usagi.git\n");
+        let looked_up =
+            lookup_github_metadata_with(&repo, &pr_ref, true, &mut fork_gh, &mut github_origin)
+                .unwrap();
+        assert!(looked_up.skip_setup_commands);
+
+        // Configure a workspace setup command that would create a marker file
+        // if setup ran; fork PR creation must skip it.
+        fs::create_dir_all(repo.join(".usagi")).unwrap();
+        fs::write(
+            repo.join(".usagi/config.toml"),
+            "[session]\nsetup_commands = [\"touch FORK_SETUP_RAN\"]\n",
+        )
+        .unwrap();
+
+        let op_id = OperationId::new().to_string();
+        let payload = json!({"pr": "#77"});
+        let caller = CreateCallerContext::default();
+        let allow_auth = |_: &str| Ok(());
+        let mut run_lookup = |_: &Path, _: &GitHubSourceRef| Ok(looked_up.clone());
+        let mut run_fetch = |_: &Path, _: u64| Ok("refs/remotes/origin/pr/42".to_owned());
+        let outcome = perform_github_source_create_with(
+            &runtime,
+            &super::super::SystemGit,
+            &repo,
+            GitHubCreateRequest {
+                operation_id: &op_id,
+                payload: &payload,
+                explicit_name: Some("fork-pr-77".to_owned()),
+                source: &pr_ref,
+                caller,
+            },
+            &allow_auth,
+            &mut run_lookup,
+            &mut run_fetch,
+        )
+        .unwrap();
+        assert_eq!(outcome.effective_name.as_deref(), Some("fork-pr-77"));
+        assert!(
+            !repo
+                .join(".usagi/sessions/fork-pr-77/FORK_SETUP_RAN")
+                .exists()
+        );
     }
 }

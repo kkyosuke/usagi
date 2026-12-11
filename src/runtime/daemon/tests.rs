@@ -1681,6 +1681,7 @@ fn bound_workspace_root_canonicalizes_and_fails_on_an_unresolvable_root() {
 /// Refusing here is what forced an operator to open every new repository in
 /// the TUI once before their CLI would work in it.
 #[test]
+#[allow(clippy::too_many_lines)] // Full Bound resolution and host-client auth adoption flow in one fixture.
 fn a_bound_client_adopts_the_repository_it_is_running_inside() {
     use usagi_core::infrastructure::ipc::WorkspaceResolver;
 
@@ -1705,21 +1706,25 @@ fn a_bound_client_adopts_the_repository_it_is_running_inside() {
     tenants.adopt_initial(&held_root).unwrap();
     let resolver = TenantWorkspaces {
         tenants: Arc::clone(&tenants),
-        daemon_dir,
+        daemon_dir: daemon_dir.clone(),
         initial: held_root.clone(),
         gate: AdmissionGate::new(
             usagi_core::domain::id::DaemonGeneration::new(),
             GenerationRole::Active,
         ),
+        expected_client_auth: None,
     };
     let wire = |root: &Path| paths::wire_workspace_root(root);
 
     // Standing in a plain directory opens nothing.
     let outside = tempfile::tempdir_in("/tmp").unwrap();
     let refusal = resolver
-        .resolve(Some(&ClientWorkspace::Bound {
-            root: wire(&paths::canonical_workspace_root(outside.path()).unwrap()),
-        }))
+        .resolve(
+            Some(&ClientWorkspace::Bound {
+                root: wire(&paths::canonical_workspace_root(outside.path()).unwrap()),
+            }),
+            None,
+        )
         .unwrap_err();
     assert!(usagi_core::infrastructure::ipc::is_workspace_mismatch(
         &refusal
@@ -1755,7 +1760,7 @@ fn a_bound_client_adopts_the_repository_it_is_running_inside() {
         project_root.join(".usagi/sessions/worker"),
     ] {
         let refusal = resolver
-            .resolve(Some(&ClientWorkspace::Bound { root: wire(&below) }))
+            .resolve(Some(&ClientWorkspace::Bound { root: wire(&below) }), None)
             .unwrap_err();
         assert!(
             usagi_core::infrastructure::ipc::is_workspace_mismatch(&refusal),
@@ -1764,11 +1769,60 @@ fn a_bound_client_adopts_the_repository_it_is_running_inside() {
     }
     assert_eq!(tenants.adopted().len(), 1);
 
-    assert_eq!(
-        resolver
-            .resolve(Some(&ClientWorkspace::Bound {
+    // When host client auth is configured, unauthenticated Bound adoption is
+    // refused while presenting the expected token adopts the repository.
+    let auth_guard = Arc::new(
+        usagi_daemon::infrastructure::unix_transport::create_client_auth_token(
+            daemon_dir.parent().unwrap(),
+            "bound-auth-test",
+        )
+        .unwrap(),
+    );
+    let gated_resolver = TenantWorkspaces {
+        tenants: Arc::clone(&tenants),
+        daemon_dir,
+        initial: held_root,
+        gate: AdmissionGate::new(
+            usagi_core::domain::id::DaemonGeneration::new(),
+            GenerationRole::Active,
+        ),
+        expected_client_auth: Some(Arc::clone(&auth_guard)),
+    };
+    let unauth_bound = gated_resolver
+        .resolve(
+            Some(&ClientWorkspace::Bound {
                 root: wire(&project_root),
-            }))
+            }),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        unauth_bound.code,
+        usagi_core::infrastructure::ipc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(tenants.adopted().len(), 1);
+    let wrong_bound = gated_resolver
+        .resolve(
+            Some(&ClientWorkspace::Bound {
+                root: wire(&project_root),
+            }),
+            Some("wrong-token"),
+        )
+        .unwrap_err();
+    assert_eq!(
+        wrong_bound.code,
+        usagi_core::infrastructure::ipc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(tenants.adopted().len(), 1);
+
+    assert_eq!(
+        gated_resolver
+            .resolve(
+                Some(&ClientWorkspace::Bound {
+                    root: wire(&project_root),
+                }),
+                Some(auth_guard.token()),
+            )
             .unwrap(),
         wire(&project_root)
     );
@@ -1781,8 +1835,8 @@ fn a_bound_client_adopts_the_repository_it_is_running_inside() {
         project_root.join(".usagi/sessions/worker"),
     ] {
         assert_eq!(
-            resolver
-                .resolve(Some(&ClientWorkspace::Bound { root: wire(&below) }))
+            gated_resolver
+                .resolve(Some(&ClientWorkspace::Bound { root: wire(&below) }), None)
                 .unwrap(),
             wire(&project_root),
             "{below:?} did not resolve to the workspace that owns it"
@@ -2227,6 +2281,7 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
         daemon_dir,
         initial: held_root.clone(),
         gate,
+        expected_client_auth: None,
     };
     let wire = |root: &Path| paths::wire_workspace_root(root);
     let inside = ClientWorkspace::Bound {
@@ -2237,8 +2292,14 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
     };
 
     // What it holds still answers, by either declaration.
-    assert_eq!(resolver.resolve(Some(&selected)).unwrap(), wire(&held_root));
-    assert_eq!(resolver.resolve(Some(&inside)).unwrap(), wire(&held_root));
+    assert_eq!(
+        resolver.resolve(Some(&selected), None).unwrap(),
+        wire(&held_root)
+    );
+    assert_eq!(
+        resolver.resolve(Some(&inside), None).unwrap(),
+        wire(&held_root)
+    );
 
     // A workspace it does not hold is refused rather than fenced, whether the
     // client selected it or is merely standing in it.
@@ -2250,7 +2311,7 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
             root: wire(&fresh_root),
         },
     ] {
-        let refusal = resolver.resolve(Some(&declared)).unwrap_err();
+        let refusal = resolver.resolve(Some(&declared), None).unwrap_err();
         assert!(usagi_core::infrastructure::ipc::is_workspace_mismatch(
             &refusal
         ));
@@ -2267,8 +2328,14 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
     // handle it retained, never by taking the fence again.
     assert!(tenants.retire(&held_root));
     assert!(tenants.adopted().is_empty());
-    assert_eq!(resolver.resolve(Some(&selected)).unwrap(), wire(&held_root));
-    assert_eq!(resolver.resolve(Some(&inside)).unwrap(), wire(&held_root));
+    assert_eq!(
+        resolver.resolve(Some(&selected), None).unwrap(),
+        wire(&held_root)
+    );
+    assert_eq!(
+        resolver.resolve(Some(&inside), None).unwrap(),
+        wire(&held_root)
+    );
     assert!(tenants.adopted().is_empty());
     for declared in [Some(inside), Some(selected)] {
         let bound = connection_workspace(&workspaces, &initial, declared.as_ref())
@@ -2350,6 +2417,7 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
         daemon_dir,
         initial: first_root.clone(),
         gate: AdmissionGate::new(generation, GenerationRole::Active),
+        expected_client_auth: None,
     };
     let wire = |root: &Path| paths::wire_workspace_root(root);
 
@@ -2357,7 +2425,7 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
     // started in: it reads no workspace state either way.
     for declared in [None, Some(ClientWorkspace::Unbound)] {
         assert_eq!(
-            resolver.resolve(declared.as_ref()).unwrap(),
+            resolver.resolve(declared.as_ref(), None).unwrap(),
             wire(&first_root)
         );
     }
@@ -2368,11 +2436,11 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
         root: wire(&second_root),
     };
     assert_eq!(
-        resolver.resolve(Some(&selected)).unwrap(),
+        resolver.resolve(Some(&selected), None).unwrap(),
         wire(&second_root)
     );
     assert_eq!(
-        resolver.resolve(Some(&selected)).unwrap(),
+        resolver.resolve(Some(&selected), None).unwrap(),
         wire(&second_root)
     );
     assert_eq!(tenants.adopted().len(), 2);
@@ -2386,15 +2454,21 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
         let bound = ClientWorkspace::Bound {
             root: wire(&candidate),
         };
-        assert_eq!(resolver.resolve(Some(&bound)).unwrap(), wire(&second_root));
+        assert_eq!(
+            resolver.resolve(Some(&bound), None).unwrap(),
+            wire(&second_root)
+        );
     }
 
     // A selected root that does not resolve on this machine is refused, and
     // nothing is adopted for it.
     let refusal = resolver
-        .resolve(Some(&ClientWorkspace::Selected {
-            root: wire(&temporary.path().join("absent")),
-        }))
+        .resolve(
+            Some(&ClientWorkspace::Selected {
+                root: wire(&temporary.path().join("absent")),
+            }),
+            None,
+        )
         .unwrap_err();
     assert!(usagi_core::infrastructure::ipc::is_workspace_mismatch(
         &refusal
@@ -2410,7 +2484,10 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
     let inside = ClientWorkspace::Bound {
         root: wire(&second_root.join("nested")),
     };
-    assert_eq!(resolver.resolve(Some(&inside)).unwrap(), wire(&second_root));
+    assert_eq!(
+        resolver.resolve(Some(&inside), None).unwrap(),
+        wire(&second_root)
+    );
     assert!(
         tenants.tenant(&second_root).is_some(),
         "resolving a known workspace adopts it again"
@@ -8840,16 +8917,29 @@ fn root_git_environment_overrides_untrusted_process_launch_configuration() {
         ("GIT_PAGER".to_owned(), "touch PWNED".to_owned()),
         ("GIT_EXTERNAL_DIFF".to_owned(), "touch".to_owned()),
     ]));
-    assert_eq!(environment["GIT_CONFIG_COUNT"], "6");
+    assert_eq!(environment["GIT_CONFIG_COUNT"], "10");
     assert_eq!(environment["GIT_CONFIG_KEY_0"], "core.fsmonitor");
     assert_eq!(environment["GIT_CONFIG_VALUE_0"], "false");
     assert_eq!(environment["GIT_CONFIG_KEY_1"], "core.hooksPath");
     assert_eq!(environment["GIT_CONFIG_VALUE_1"], "/dev/null");
     assert_eq!(environment["GIT_CONFIG_KEY_5"], "extensions.worktreeConfig");
     assert_eq!(environment["GIT_CONFIG_VALUE_5"], "false");
+    assert_eq!(environment["GIT_CONFIG_KEY_6"], "gpg.program");
+    assert_eq!(environment["GIT_CONFIG_VALUE_6"], "/dev/null");
+    assert_eq!(environment["GIT_CONFIG_KEY_7"], "gpg.ssh.program");
+    assert_eq!(environment["GIT_CONFIG_VALUE_7"], "/dev/null");
+    assert_eq!(environment["GIT_CONFIG_KEY_8"], "gpg.x509.program");
+    assert_eq!(environment["GIT_CONFIG_VALUE_8"], "/dev/null");
+    assert_eq!(environment["GIT_CONFIG_KEY_9"], "gpg.openpgp.program");
+    assert_eq!(environment["GIT_CONFIG_VALUE_9"], "/dev/null");
     assert_eq!(environment["GIT_PAGER"], "");
     assert_eq!(environment["GIT_EXTERNAL_DIFF"], "");
     assert_eq!(environment["GIT_OPTIONAL_LOCKS"], "0");
+    assert_eq!(environment["GH_PAGER"], "");
+    assert_eq!(environment["PAGER"], "");
+    assert_eq!(environment["GH_BROWSER"], "");
+    assert_eq!(environment["BROWSER"], "");
+    assert_eq!(environment["GH_PROMPT_DISABLED"], "1");
 }
 
 #[test]

@@ -548,17 +548,26 @@ fn macos_profile(
                 );
                 acc
             });
-    let deny_read_rules =
-        macos_deny_roots(deny_read_roots)
+    let deny_roots = macos_deny_roots(deny_read_roots);
+    let deny_read_rules = deny_roots.iter().fold(String::new(), |mut acc, root| {
+        let literal = sandbox_string_literal(root);
+        let _ = writeln!(acc, "(deny file-read* (subpath {literal}))");
+        let _ = writeln!(acc, "(deny file-write* (subpath {literal}))");
+        acc
+    });
+    // Prevent renaming an ancestor directory (e.g. `<tmp>/daemon` -> `<tmp>/daemon-moved`)
+    // to move a `deny_read_root` out from under its `(deny file-read* (subpath ...))` rule
+    // when `data_dir` resides under a writable root such as `/tmp` or `$TMPDIR`.
+    let deny_ancestor_rules =
+        macos_deny_ancestors(&deny_roots)
             .iter()
-            .fold(String::new(), |mut acc, root| {
-                let literal = sandbox_string_literal(root);
-                let _ = writeln!(acc, "(deny file-read* (subpath {literal}))");
-                let _ = writeln!(acc, "(deny file-write* (subpath {literal}))");
+            .fold(String::new(), |mut acc, ancestor| {
+                let literal = sandbox_string_literal(ancestor);
+                let _ = writeln!(acc, "(deny file-write* (literal {literal}))");
                 acc
             });
     format!(
-        "(version 1)\n;; usagi claude-sandbox mode={}\n(allow default)\n(deny file-write*)\n(allow file-write*\n{subpaths})\n{prefix_rules}{read_only_rules}(allow file-write-data (subpath \"/dev\"))\n{deny_read_rules}",
+        "(version 1)\n;; usagi claude-sandbox mode={}\n(allow default)\n(deny file-write*)\n(allow file-write*\n{subpaths})\n{prefix_rules}{read_only_rules}(allow file-write-data (subpath \"/dev\"))\n{deny_read_rules}{deny_ancestor_rules}",
         mode.as_str()
     )
 }
@@ -589,6 +598,24 @@ fn macos_deny_roots(roots: &[PathBuf]) -> BTreeSet<PathBuf> {
         }
     }
     normalized
+}
+
+/// `deny_read_roots` の全 ancestor directory（`/` 除く）を返す。各 ancestor を
+/// `(deny file-write* (literal ...))` にすることで、`/tmp` 配下等に配置された場合でも
+/// 親 directory の rename による path-based SBPL deny の迂回を封鎖する。
+fn macos_deny_ancestors(deny_roots: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let mut ancestors = BTreeSet::new();
+    for root in deny_roots {
+        let mut current = root.parent();
+        while let Some(parent) = current {
+            if parent == Path::new("/") {
+                break;
+            }
+            ancestors.insert(parent.to_path_buf());
+            current = parent.parent();
+        }
+    }
+    ancestors
 }
 
 /// 末尾スラッシュを除いた path（SBPL subpath は末尾スラッシュ付きだとマッチしない）。
@@ -657,11 +684,13 @@ fn sandbox_regex_prefix_literal(path: &Path) -> String {
 
 /// Linux: `bwrap --ro-bind / / … --bind-try <root> <root> … [--tmpfs <deny>]… <program> <args…>`。
 ///
-/// root 全体を read-only で束ね、writable root だけを read-write で再 bind する。global config の
-/// prefix がある場合は `$HOME` を read-write にし、起動直前に観測した直下 entry のうち prefix family
-/// 以外を read-only に戻す。最後に state / launch root を再 bind し、read-only carve-out と
-/// `deny_read_roots`（空の `--tmpfs`）を重ねることで host 秘匿 directory を不可視にする。
-#[allow(clippy::too_many_arguments)]
+/// root 全体を read-only で束ね、writable root だけを read-write で再 bind する。`$HOME`
+/// 自体は決して read-write にしない（未作成の `~/.zshenv` / `~/.bashrc` / `~/.gitconfig`
+/// 等の新規作成や dangling symlink 置換による脱出を防ぐため）。global config の prefix が
+/// ある場合は、起動直前に観測した直下 non-symlink entry のうち prefix family に一致する既存
+/// entry だけを read-write で bind し、最後に state / launch root・read-only carve-out・
+/// `deny_read_roots`（空の `--tmpfs`）を重ねる。
+#[allow(clippy::too_many_arguments)] // Pure bwrap argv builder takes explicit validated policy slices without hidden IO.
 fn linux_argv(
     roots: &[PathBuf],
     prefixes: &[PathBuf],
@@ -683,12 +712,11 @@ fn linux_argv(
         "--die-with-parent".to_owned(),
     ];
     if !prefixes.is_empty()
-        && let (Some(home), Some(home_entries)) = (home, home_entries)
+        && let (Some(_home), Some(home_entries)) = (home, home_entries)
     {
-        push_linux_bind(&mut argv, "--bind-try", home);
         for entry in home_entries {
-            if !prefixes.iter().any(|prefix| path_has_prefix(entry, prefix)) {
-                push_linux_bind(&mut argv, "--ro-bind-try", entry);
+            if prefixes.iter().any(|prefix| path_has_prefix(entry, prefix)) {
+                push_linux_bind(&mut argv, "--bind-try", entry);
             }
         }
     }
@@ -1156,20 +1184,23 @@ mod tests {
     }
 
     #[test]
-    fn linux_rebinds_home_then_protects_every_non_config_entry() {
+    fn linux_keeps_home_read_only_and_binds_only_config_prefix_entries() {
         let (_, argv) = plan(&request(Platform::Linux, Some("/usr/bin/bwrap")))
             .into_launch()
             .unwrap();
-        assert!(argv.windows(3).any(|window| window[0] == "--bind-try"
+        assert!(!argv.windows(3).any(|window| window[0] == "--bind-try"
             && window[1] == "/home/dev"
             && window[2] == window[1]));
         for protected in ["/home/dev/.ssh", "/home/dev/notes"] {
-            assert!(argv.windows(3).any(|window| window[0] == "--ro-bind-try"
-                && window[1] == protected
-                && window[2] == window[1]));
+            assert!(
+                !argv
+                    .windows(3)
+                    .any(|window| window[0] == "--bind-try" && window[1] == protected)
+            );
         }
-        assert!(!argv.windows(3).any(|window| window[0] == "--ro-bind-try"
-            && window[1] == "/home/dev/.claude.json"));
+        assert!(argv.windows(3).any(|window| window[0] == "--bind-try"
+            && window[1] == "/home/dev/.claude.json"
+            && window[2] == window[1]));
         assert!(argv.windows(3).any(|window| window[0] == "--bind-try"
             && window[1] == "/home/dev/.claude"
             && window[2] == window[1]));
@@ -1491,6 +1522,9 @@ mod tests {
             "(deny file-read* (subpath \"/private/var/usagi/daemon/client-auth\"))",
             "(deny file-read* (subpath \"/private/other/client-auth\"))",
             "(deny file-read* (subpath \"/home/dev/.usagi/daemon/client-auth\"))",
+            "(deny file-write* (literal \"/tmp/usagi/daemon\"))",
+            "(deny file-write* (literal \"/private/tmp/usagi/daemon\"))",
+            "(deny file-write* (literal \"/private/tmp/usagi\"))",
         ] {
             let pos = profile
                 .find(expected)

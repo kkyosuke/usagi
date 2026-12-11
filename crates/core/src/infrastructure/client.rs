@@ -186,7 +186,7 @@ impl<S: Read + Write> IpcClient<S> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // Shared internal handshake builder keeps connect/connect_with_auth/connect_expected_owner DRY.
     fn connect_with(
         mut stream: S,
         client_id: String,

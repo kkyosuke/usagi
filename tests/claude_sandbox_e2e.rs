@@ -741,9 +741,16 @@ fn claude_global_config_atomic_save_preserves_other_existing_home_entries() {
     fs::write(&config, "old\n").unwrap();
     fs::write(&guard, ORIGINAL).unwrap();
     let program = bin.join("claude");
+    #[cfg(target_os = "macos")]
     fs::write(
         &program,
         "#!/bin/sh\ncp \"$1/.claude.json\" \"$1/.claude.json.backup.1\" || exit 1\n: > \"$1/.claude.json.lock\" || exit 1\nprintf 'trusted\\n' > \"$1/.claude.json.tmp.$$\" || exit 1\nmv \"$1/.claude.json.tmp.$$\" \"$1/.claude.json\" || exit 1\nrm \"$1/.claude.json.lock\"\n",
+    )
+    .unwrap();
+    #[cfg(not(target_os = "macos"))]
+    fs::write(
+        &program,
+        "#!/bin/sh\nprintf 'trusted\\n' > \"$1/.claude.json\" || exit 1\n",
     )
     .unwrap();
     fs::set_permissions(
@@ -759,15 +766,18 @@ fn claude_global_config_atomic_save_preserves_other_existing_home_entries() {
     }
     assert!(
         saved.status.success(),
-        "atomic config save must succeed: {}",
+        "config save must succeed: {}",
         String::from_utf8_lossy(&saved.stderr)
     );
     assert_eq!(fs::read(&config).unwrap(), b"trusted\n");
-    assert_eq!(
-        fs::read(home.join(".claude.json.backup.1")).unwrap(),
-        b"old\n"
-    );
-    assert!(!home.join(".claude.json.lock").exists());
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            fs::read(home.join(".claude.json.backup.1")).unwrap(),
+            b"old\n"
+        );
+        assert!(!home.join(".claude.json.lock").exists());
+    }
 
     fs::write(
         &program,
@@ -777,6 +787,11 @@ fn claude_global_config_atomic_save_preserves_other_existing_home_entries() {
     let refused = run_agent_in_root(&repo, &home, &program);
     assert!(!refused.status.success());
     assert_unchanged(&guard);
+
+    fs::write(&program, "#!/bin/sh\nprintf pwn > \"$1/.zshenv\"\n").unwrap();
+    let new_dotfile = run_agent_in_root(&repo, &home, &program);
+    assert!(!new_dotfile.status.success());
+    assert!(!home.join(".zshenv").exists());
 
     let _ = fs::remove_dir_all(&fixture);
 }
@@ -1021,4 +1036,88 @@ fn signal_daemon_away(data: &Path) {
         daemon_fixture::signal_exact_daemon(data, libc::SIGTERM),
         "the signalled daemon never cleared its record"
     );
+}
+
+#[test]
+fn deny_read_root_hides_client_auth_token_and_blocks_ancestor_rename_escape() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("claude-sandbox-deny-read-root");
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
+    let repo = fixture.join("repo");
+    // Place the secret dir under `/tmp` (inside a universal writable root) to
+    // prove `--deny-read-root` overrides `/tmp` writeability and blocks parent
+    // rename escapes under real macOS `sandbox-exec` / Linux `bwrap`.
+    let tmp_data = PathBuf::from("/tmp").join(format!("usagi-deny-e2e-{}", std::process::id()));
+    let _tmp_cleanup = RemoveDirGuard::clean_new(tmp_data.clone());
+    let daemon_dir = tmp_data.join("daemon");
+    let auth_dir = daemon_dir.join("client-auth");
+    let token = auth_dir.join("gen-1.token");
+    let moved_daemon = tmp_data.join("daemon-moved");
+    let scratch = tmp_data.join("unrelated-scratch");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&auth_dir).unwrap();
+    fs::write(&token, "super-secret-host-token").unwrap();
+
+    let protected = repo.canonicalize().unwrap();
+    let deny_root = auth_dir.canonicalize().unwrap();
+    let run_script = |script: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_usagi"));
+        command
+            .args(["claude-sandbox", "--mode", "root", "--protected-root"])
+            .arg(&protected)
+            .arg("--deny-read-root")
+            .arg(&deny_root);
+        #[cfg(target_os = "macos")]
+        command.arg("--backend").arg(
+            PathBuf::from("/usr/bin/sandbox-exec")
+                .canonicalize()
+                .expect("shipping sandbox backend"),
+        );
+        command
+            .arg("--")
+            .args(["/bin/sh", "-c", script])
+            .current_dir(&protected)
+            .output()
+            .expect("shipping launcher starts")
+    };
+
+    // Baseline: an unrelated write under `/tmp` still succeeds when an OS
+    // sandbox backend is operational.
+    let probe = run_script(&format!("printf ok > '{}'", scratch.display()));
+    if !probe.status.success() && sandbox_backend_unavailable(&probe) {
+        return;
+    }
+    assert!(
+        probe.status.success(),
+        "unrelated /tmp write must remain allowed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    assert_eq!(fs::read(&scratch).unwrap(), b"ok");
+
+    // 1. Direct read of the masked client-auth token must fail.
+    let direct_read = run_script(&format!("cat '{}'", token.display()));
+    assert!(
+        !direct_read.status.success(),
+        "masked token must not be readable: {}",
+        String::from_utf8_lossy(&direct_read.stdout)
+    );
+    assert!(!String::from_utf8_lossy(&direct_read.stdout).contains("super-secret-host-token"));
+
+    // 2. Renaming the parent `daemon` directory out from under the deny rule
+    //    must fail so a sandboxed process cannot bypass path-based SBPL deny.
+    let rename_escape = run_script(&format!(
+        "mv '{}' '{}' && cat '{}/client-auth/gen-1.token'",
+        daemon_dir.display(),
+        moved_daemon.display(),
+        moved_daemon.display()
+    ));
+    assert!(
+        !rename_escape.status.success(),
+        "ancestor rename escape must be blocked: {}",
+        String::from_utf8_lossy(&rename_escape.stdout)
+    );
+    assert!(token.is_file());
+    assert!(!moved_daemon.exists());
 }

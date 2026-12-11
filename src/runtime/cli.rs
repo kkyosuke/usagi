@@ -529,7 +529,12 @@ fn claude_sandbox(
 fn linux_home_entry_inventory(home: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(home)? {
-        entries.push(entry?.path());
+        let entry = entry?;
+        // Never bind-mount through a symlink (including dangling symlinks) in `$HOME`.
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
+        entries.push(entry.path());
     }
     entries.sort();
     Ok(entries)
@@ -956,6 +961,16 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("z"), "z").unwrap();
         std::fs::create_dir(home.path().join("a")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.path().join("z"), home.path().join(".claude.json"))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                home.path().join("nonexistent"),
+                home.path().join(".gitconfig"),
+            )
+            .unwrap();
+        }
         assert_eq!(
             linux_home_entry_inventory(home.path()).unwrap(),
             [home.path().join("a"), home.path().join("z")]

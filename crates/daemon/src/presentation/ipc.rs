@@ -1033,6 +1033,7 @@ mod tests {
             fn resolve(
                 &self,
                 _: Option<&ClientWorkspace>,
+                _: Option<&str>,
             ) -> Result<String, usagi_core::infrastructure::ipc::ProtocolError> {
                 Ok(self.0.to_owned())
             }

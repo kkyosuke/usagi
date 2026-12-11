@@ -654,7 +654,7 @@ pub(super) fn insert_root_git_environment(spawn: &mut SpawnProvision) {
     for (name, value) in [
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
-        ("GIT_CONFIG_COUNT", "9"),
+        ("GIT_CONFIG_COUNT", "10"),
         ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
         ("GIT_CONFIG_VALUE_0", "false"),
         ("GIT_CONFIG_KEY_1", "core.hooksPath"),
@@ -673,12 +673,15 @@ pub(super) fn insert_root_git_environment(spawn: &mut SpawnProvision) {
         ("GIT_CONFIG_VALUE_7", "/dev/null"),
         ("GIT_CONFIG_KEY_8", "gpg.x509.program"),
         ("GIT_CONFIG_VALUE_8", "/dev/null"),
+        ("GIT_CONFIG_KEY_9", "gpg.openpgp.program"),
+        ("GIT_CONFIG_VALUE_9", "/dev/null"),
         ("GIT_OPTIONAL_LOCKS", "0"),
         ("GIT_PAGER", ""),
         ("GIT_EXTERNAL_DIFF", ""),
         ("GH_PAGER", ""),
         ("PAGER", ""),
         ("GH_BROWSER", ""),
+        ("BROWSER", ""),
         ("GH_PROMPT_DISABLED", "1"),
     ] {
         spawn.insert_daemon_environment(

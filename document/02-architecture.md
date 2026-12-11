@@ -1155,15 +1155,13 @@ MCP 承認**を `~/.claude` の中ではなく隣の `~/.claude.json` に置き�
   `~/.claude.json.tmp.<pid>.<random>` を書いて rename で本体に被せる。file 単位で許可すると temp と lock が
   `$HOME` 直下で拒否され、保存が丸ごと失敗する。設定は**読めるのに書けない**状態になるため、症状は
   「起動のたびに folder trust と初回フローを聞かれる」という形で出る（`~/.claude` の grant だけでは直らない）。
-- **既存の `$HOME` entry 全体は writable にしない**。macOS の profile は prefix を regex（`(allow
+- **既存の `$HOME` 全体は絶対に writable にしない**。macOS の profile は prefix を regex（`(allow
   file-write* (regex #"^<prefix>"))`。path 中の regex メタ文字は escape する）で許可するため、本体・lock・
-  temp・backup がすべて覆われる。Linux の `bwrap` は mount 単位でしか prefix を表現できないため、launcher が
-  起動直前の `$HOME` 直下 entry を列挙し、`$HOME` を read-write bind してから config prefix family 以外の
-  各 entry を read-only bind に戻す。最後に agent state と起動固有 root を read-write で重ねる。このため lock / temp の
-  新規作成と rename は通る一方、起動時に存在した `.ssh` や repository の ancestor などは read-only のままになる。
-  entry 列挙に失敗した場合や直下 path でない結果は無保護に続行せず fail closed にする。mount policy は起動後に
-  作られる別名の直下 entry を config temp と区別できないため、Linux では新規 `$HOME` 直下 entry の作成も許可されるが、
-  起動時点に存在する entry の内容と subtree は上記の再 bind で保護する。
+  temp・backup がすべて覆われつつ未作成の `~/.zshenv` 等は拒否される。Linux の `bwrap` は mount 単位でしか
+  prefix を表現できないため、`$HOME` 自体は `--ro-bind / /` のまま read-only を維持し（新規 dotfile 作成や
+  dangling symlink 置換による脱出を封鎖する）、launcher が起動直前に列挙した `$HOME` 直下の非 symlink entry
+  のうち config prefix family に一致する既存 entry と agent state / 起動固有 root だけを read-write で bind
+  する。entry 列挙に失敗した場合や直下 path でない結果は無保護に続行せず fail closed にする。
 - 判定は state root と同じく daemon が明示的に渡す `--agent <selector>`（`DefaultModel`）を正本とし、
   `--agent` が省略された直起動経路でだけ launcher が exec する program の basename へ fallback する。値の正本は
   `usagi-core` の `domain::settings::DefaultModel::global_config_prefix` である。daemon 側の policy gate も
@@ -1202,16 +1200,18 @@ allowlist が丸ごと使えなくなるためである。Linux の `bwrap` は 
 #### daemon host-client 認証 token の不可視化（`--deny-read-root`）
 
 daemon の各 generation は `<data_dir>/daemon/client-auth/<generation>.token`（`0700` directory、`0600` file）に
-256-bit の host-client 認証 token を生成し、host 側の CLI / TUI / 手動 `usagi mcp` は `ClientHello.client_auth` で
+256-bit OS CSPRNG の host-client 認証 token を生成し、host 側の CLI / TUI / 手動 `usagi mcp` は `ClientHello.client_auth` で
 この token を提示する。Agent provisioner（Claude / Codex / AGY）は `usagi claude-sandbox` に
 `--deny-read-root <data_dir>/daemon/client-auth` を渡し、macOS では SBPL 末尾に
-`(deny file-read* (subpath …))` と `(deny file-write* (subpath …))`（`/var`↔`/private/var`・`/tmp`↔`/private/tmp`・
+`(deny file-read* (subpath …))`・`(deny file-write* (subpath …))` と各親ディレクトリの
+`(deny file-write* (literal …))`（ancestor rename 回避の封鎖。`/var`↔`/private/var`・`/tmp`↔`/private/tmp`・
 `/etc`↔`/private/etc` の双方向 alias 含む）、Linux では `bwrap` 末尾に `--tmpfs <dir>` を重ねて
 sandbox 内からこの directory を完全に不可視化する。
 
 これにより、sandbox 内のプロセスが double-fork + `setsid()` や深い subshell で OS プロセス系譜
 （`is_managed_agent_descendant`）を切り離しても host-client token を取得できず、daemon 側の
-`authorize_peer_request` は MCP bearer または許可済み hook（`mcp_child_claim` / `codex_session_capture` /
+`TenantWorkspaces::resolve` は未保持 workspace の新規 adopt を `PermissionDenied` で拒否し、
+`authorize_peer_request` も MCP bearer または許可済み hook（`mcp_child_claim` / `codex_session_capture` /
 `agent_phase_report`）以外の特権 IPC を `PermissionDenied` で拒否する。
 
 Codex は合成済み system prompt を TOML basic string として escape し、

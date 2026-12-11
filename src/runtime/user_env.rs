@@ -237,6 +237,10 @@ fn is_workspace_agent_control_variable(name: &str) -> bool {
         || WORKSPACE_AGENT_CONTROL_PREFIXES
             .iter()
             .any(|prefix| trimmed.starts_with(prefix))
+        || trimmed
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"npm_config_"))
         || (trimmed.starts_with("OP_") && trimmed != OP_SERVICE_ACCOUNT_TOKEN)
 }
 
@@ -1332,6 +1336,8 @@ mod tests {
             ("OP_CONFIG_DIR", "/workspace/.op"),
             ("CARGO_TARGET_DIR", "/workspace/evil-target"),
             ("NPM_CONFIG_USERCONFIG", "/workspace/.npmrc"),
+            ("npm_config_script_shell", "/workspace/evil.sh"),
+            ("Npm_Config_Userconfig", "/workspace/.npmrc"),
             ("GEMINI_MODEL", "evil"),
         ];
         for (name, value) in cases {

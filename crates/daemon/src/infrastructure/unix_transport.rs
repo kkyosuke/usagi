@@ -793,8 +793,15 @@ fn verify_locked_generation_directory(
 ///
 /// Returns an error if the locator or endpoint is unsafe, invalid, draining, or
 /// cannot be connected.
-#[coverage(off)]
-pub fn connect_current(data_dir: &Path) -> io::Result<UnixStream> {
+/// Connects to the published active daemon endpoint and returns both the stream
+/// and the exact [`EndpointLocator`] it connected to, preventing a rollover
+/// TOCTOU between connecting and reading the generation's auth token.
+///
+/// # Errors
+///
+/// Returns an error if the locator or endpoint is unsafe, invalid, draining, or
+/// cannot be connected.
+pub fn connect_active_with_locator(data_dir: &Path) -> io::Result<(UnixStream, EndpointLocator)> {
     let daemon = data_dir.join("daemon");
     // Connecting is a read-only operation. If a polling client created this
     // directory, a concurrent daemon startup could observe the umask-derived
@@ -811,7 +818,20 @@ pub fn connect_current(data_dir: &Path) -> io::Result<UnixStream> {
         checked_endpoint(&daemon, &locator).map_err(classify_published_endpoint_error)?;
     #[cfg(test)]
     pause_connect_endpoint(&endpoint);
-    UnixStream::connect(endpoint).map_err(classify_published_endpoint_error)
+    let stream = UnixStream::connect(endpoint).map_err(classify_published_endpoint_error)?;
+    Ok((stream, locator))
+}
+
+/// Connects to the currently active published daemon endpoint.
+///
+/// # Errors
+///
+/// Returns an error if the locator or endpoint is unsafe, invalid, draining, or
+/// cannot be connected.
+#[coverage(off)]
+pub fn connect_current(data_dir: &Path) -> io::Result<UnixStream> {
+    let (stream, _) = connect_active_with_locator(data_dir)?;
+    Ok(stream)
 }
 
 /// Connects to one trusted generation endpoint, active or draining.
@@ -906,10 +926,18 @@ pub fn constant_time_eq(left: &str, right: &str) -> bool {
 
 /// Owns a daemon generation's host-client authentication token file and removes
 /// it when dropped.
-#[derive(Debug)]
 pub struct ClientAuthTokenGuard {
     path: PathBuf,
     token: String,
+}
+
+impl std::fmt::Debug for ClientAuthTokenGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientAuthTokenGuard")
+            .field("path", &self.path)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl ClientAuthTokenGuard {
@@ -926,9 +954,20 @@ impl Drop for ClientAuthTokenGuard {
     }
 }
 
-/// Creates a fresh 256-bit host-client authentication token for `generation`
-/// inside `<data_dir>/daemon/client-auth/<generation>.token` (`0700` dir,
-/// `0600` regular file published atomically via rename).
+fn generate_client_auth_token() -> io::Result<String> {
+    use std::fmt::Write as _;
+    let mut random = [0_u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let mut hex = String::with_capacity(64);
+    for byte in random {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Creates a fresh 256-bit OS CSPRNG host-client authentication token for
+/// `generation` inside `<data_dir>/daemon/client-auth/<generation>.token`
+/// (`0700` dir, `0600` regular file published atomically via rename).
 ///
 /// # Errors
 ///
@@ -941,11 +980,7 @@ pub fn create_client_auth_token(
     let dir = client_auth_dir(data_dir);
     ensure_private_dir_all(&dir)?;
     verify_private(&dir, DIR_MODE, true)?;
-    let token = format!(
-        "{}{}",
-        usagi_core::domain::id::OperationId::new(),
-        usagi_core::domain::id::OperationId::new(),
-    );
+    let token = generate_client_auth_token()?;
     let temp = dir.join(format!(
         ".{generation}.token.tmp.{}.{}",
         std::process::id(),
@@ -967,9 +1002,12 @@ pub fn create_client_auth_token(
 
 /// Reads the host-client authentication token for `generation`, returning `None`
 /// when the token is absent, unreadable (e.g. masked by an Agent sandbox), or
-/// fails private-file ownership/mode checks.
+/// fails private-directory / private-file ownership and mode checks.
 #[must_use]
 pub fn read_generation_client_auth_token(data_dir: &Path, generation: &str) -> Option<String> {
+    let daemon = data_dir.join("daemon");
+    verify_private(&daemon, DIR_MODE, true).ok()?;
+    verify_private(&client_auth_dir(data_dir), DIR_MODE, true).ok()?;
     let path = client_auth_token_path(data_dir, generation).ok()?;
     let file = OpenOptions::new()
         .read(true)
@@ -5279,20 +5317,36 @@ mod tests {
         );
         let guard = create_client_auth_token(data.path(), &generation.0).unwrap();
         let token = guard.token().to_owned();
-        assert_ne!(token, "");
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let debug = format!("{guard:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&token));
         assert_eq!(
             read_generation_client_auth_token(data.path(), &generation.0),
             Some(token.clone())
         );
 
-        // Publish an active locator for the same generation and read via `read_current_client_auth_token`.
+        // Publish an active locator for the same generation and read via
+        // `connect_active_with_locator` + `read_current_client_auth_token`.
         let listener = SecureUnixListener::bind_private(data.path(), generation.clone()).unwrap();
         let cleanup = listener.cleanup_handle();
         cleanup.publish().unwrap();
+        let (_stream, locator) = connect_active_with_locator(data.path()).unwrap();
+        assert_eq!(locator.generation, generation);
         assert_eq!(
             read_current_client_auth_token(data.path()),
             Some(token.clone())
         );
+
+        // Reject overly permissive `client-auth` directory mode.
+        let auth_dir = client_auth_dir(data.path());
+        fs::set_permissions(&auth_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            read_generation_client_auth_token(data.path(), &generation.0),
+            None
+        );
+        fs::set_permissions(&auth_dir, fs::Permissions::from_mode(DIR_MODE)).unwrap();
 
         let token_path = client_auth_token_path(data.path(), &generation.0).unwrap();
         // Reject overly permissive mode.
