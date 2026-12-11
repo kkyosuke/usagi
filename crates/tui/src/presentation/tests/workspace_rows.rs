@@ -3726,6 +3726,108 @@ mod snippets_frame {
         assert_eq!(calls.lock().unwrap().inputs, vec![b"Check diff".to_vec()]);
     }
 
+    struct MultiLineSnippetsPort;
+    impl PromptSnippetPort for MultiLineSnippetsPort {
+        fn load(&mut self) -> Result<EffectiveSnippetCatalog, String> {
+            Ok(EffectiveSnippetCatalog {
+                snippets: vec![EffectiveSnippet {
+                    id: SnippetId::new("multi").expect("id"),
+                    title: "Multi Line".into(),
+                    body: "line 1\nline 2".into(),
+                    scope: SnippetScope::Workspace,
+                    shadows_global: false,
+                }],
+            })
+        }
+        fn save(
+            &mut self,
+            _: SnippetScope,
+            _: &SnippetId,
+            _: &SnippetDefinition,
+            _: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete(&mut self, _: SnippetScope, _: &SnippetId) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    struct MultiLineSnippetsFactory(PaletteStreamFactory);
+    impl ControllerBackendFactory for MultiLineSnippetsFactory {
+        fn prompt_snippets(&self, _: &std::path::Path) -> Box<dyn PromptSnippetPort> {
+            Box::new(MultiLineSnippetsPort)
+        }
+        fn create(
+            &mut self,
+            snapshot: &WorkspaceSnapshot,
+            host: ControllerHost,
+        ) -> ControllerBackendComposition {
+            self.0.create(snapshot, host)
+        }
+    }
+
+    #[test]
+    fn snippets_frame_refuses_multiline_snippet_in_non_bracketed_terminal() {
+        let snap = snapshot("snippets-multiline");
+        let terminal = scoped_terminal_ref(snap.workspace_id, None);
+        let calls = Arc::new(Mutex::new(StreamCalls::default()));
+        let mut deck = WorkspaceDeck::new(&snap);
+        deck.schedule_palette_visit(
+            snap.workspace.path.clone(),
+            snap.workspace_id,
+            Action::Tab {
+                target: Target::Root(snap.workspace_id),
+                selection: TabSelection::Live(terminal.clone()),
+                kind: PaneKind::Terminal,
+            },
+        );
+        let mut factory = MultiLineSnippetsFactory(PaletteStreamFactory {
+            inner: CountingBackendFactory::new(),
+            terminal,
+            calls: Arc::clone(&calls),
+        });
+        let mut inner = FakeTerminal::with_keys(&[
+            Key::Other,
+            Key::Live(LiveTerminalAction::OpenSnippets),
+            Key::Other,
+            Key::Enter,
+            Key::Escape,
+            Key::Live(LiveTerminalAction::RootTerminal),
+            Key::CtrlQ,
+            Key::Char('y'),
+        ]);
+        inner.size = Some((28, 120));
+        let mut term = MilestoneTerminal {
+            inner,
+            wait_for: ["Workspace Terminal", "Multi Line"].into(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        };
+        let step = crate::presentation::frame_loop::drive_workspace_controller(
+            &mut term,
+            snap,
+            &mut deck,
+            &mut SessionCommandLane::new(),
+            &[],
+            None,
+            &mut factory,
+            usagi_core::domain::settings::ModalSelectionMode::Action,
+            usagi_core::domain::settings::PrAutoOpen::default(),
+            WorkspaceEntryPolicy::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(step, WorkspaceStep::Quit));
+        assert_eq!(calls.lock().unwrap().inputs, Vec::<Vec<u8>>::new());
+        assert!(
+            term.inner
+                .frames
+                .iter()
+                .any(|frame| frame.join("\n").contains("bracketed paste enabled")),
+            "expected multi-line bracketed paste guidance"
+        );
+    }
+
     #[test]
     fn snippets_draft_blocks_other_overlays_and_workspace_switch_until_saved() {
         let first = snapshot("snippets-guard-a");

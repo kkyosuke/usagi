@@ -7629,12 +7629,65 @@ fn agy_workspace_documents_are_scoped_and_shell_safe() {
         Some(&sandbox_home),
         DefaultModel::Agy,
         &data_home,
-        workspace,
+        Some(workspace),
     )
     .unwrap();
     assert!(writable.iter().all(|root| {
         !plugin_workspace.starts_with(root) && !root.starts_with(&plugin_workspace)
     }));
+}
+
+#[test]
+fn agent_writable_roots_gates_memory_store_on_enabled_workspace() {
+    let fixture = tempfile::tempdir().unwrap();
+    let data_home = paths::DataHome::new(fixture.path(), paths::RuntimeMode::Production);
+    let workspace = WorkspaceId::new();
+    let sandbox_home = fixture.path().join("home");
+    std::fs::create_dir(&sandbox_home).unwrap();
+    let memory_root = root_memory_store_root(&data_home, workspace).unwrap();
+
+    let enabled = super::agent_provisioning::ConfiguredMcpTools {
+        families: usagi_core::domain::agent::mcp_tools::McpToolFamilies { memory: true },
+    };
+    let disabled = super::agent_provisioning::ConfiguredMcpTools {
+        families: usagi_core::domain::agent::mcp_tools::McpToolFamilies { memory: false },
+    };
+    assert_eq!(
+        super::agent_provisioning::memory_workspace_for_tools(Some(&enabled), workspace),
+        Some(workspace)
+    );
+    assert_eq!(
+        super::agent_provisioning::memory_workspace_for_tools(Some(&disabled), workspace),
+        None
+    );
+    assert_eq!(
+        super::agent_provisioning::memory_workspace_for_tools(None, workspace),
+        None
+    );
+
+    let with_memory = agent_writable_roots(
+        SandboxMode::Root,
+        Path::new("/workspace"),
+        None,
+        Some(&sandbox_home),
+        DefaultModel::Agy,
+        &data_home,
+        Some(workspace),
+    )
+    .unwrap();
+    assert!(with_memory.contains(&memory_root));
+
+    let without_memory = agent_writable_roots(
+        SandboxMode::Root,
+        Path::new("/workspace"),
+        None,
+        Some(&sandbox_home),
+        DefaultModel::Agy,
+        &data_home,
+        None,
+    )
+    .unwrap();
+    assert!(!without_memory.contains(&memory_root));
 }
 
 #[test]

@@ -81,7 +81,7 @@ impl AgyProvisioner for RootAgyProvisioner {
             self.sandbox_home.as_deref(),
             DefaultModel::Agy,
             &self.data_home,
-            context.scope.workspace_id,
+            super::memory_workspace_for_tools(tools.as_ref(), context.scope.workspace_id),
         )
         .map_err(|_| AgyProvisionFailure::MaterializationFailed)?;
         sandbox_roots.extend(prepare_agy_writable_paths(self.sandbox_home.as_deref())?);

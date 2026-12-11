@@ -2033,16 +2033,24 @@ pub(super) fn drive_workspace_controller(
                 OverlayIntent::Stay => {}
                 OverlayIntent::Cancel => deck.close_overlay(),
                 OverlayIntent::InsertSnippet(body) => {
-                    if super::forward_live_terminal_input(
+                    match super::insert_snippet_into_live_terminal(
                         &mut ui,
                         &runtime,
                         &mut controls,
                         term,
-                        &Key::Paste(body),
+                        body,
                     ) {
-                        deck.close_overlay();
-                    } else {
-                        deck.set_notice("Focus a live Agent or terminal pane to insert a snippet.");
+                        super::SnippetInsertOutcome::Sent => deck.close_overlay(),
+                        super::SnippetInsertOutcome::NoFocusedTerminal => {
+                            deck.set_notice(
+                                "Focus a live Agent or terminal pane to insert a snippet.",
+                            );
+                        }
+                        super::SnippetInsertOutcome::MultiLineRequiresBracketedPaste => {
+                            deck.set_notice(
+                                "Multi-line snippets require a terminal with bracketed paste enabled.",
+                            );
+                        }
                     }
                 }
                 OverlayIntent::Activate(path) => {
