@@ -726,6 +726,9 @@ fn linux_argv(
     for root in read_only_roots {
         push_linux_bind(&mut argv, "--ro-bind", root);
     }
+    for ancestor in linux_deny_read_ancestors(deny_read_roots, roots) {
+        push_linux_bind(&mut argv, "--ro-bind-try", &ancestor);
+    }
     for root in deny_read_roots {
         argv.push("--tmpfs".to_owned());
         argv.push(strip_trailing_slash(root).to_string_lossy().into_owned());
@@ -733,6 +736,28 @@ fn linux_argv(
     argv.push(program.to_owned());
     argv.extend(program_args.iter().cloned());
     argv
+}
+
+/// Returns ancestors of `deny_read_roots` that reside strictly beneath a
+/// writable root (e.g. `<tmp>/<data_dir>` and `<tmp>/<data_dir>/daemon`) and do
+/// not shadow any writable root. Mounting these read-only before `--tmpfs`
+/// turns them into mountpoints inside `bwrap`, blocking `rename(2)` escapes and
+/// daemon directory tampering on `/tmp`-resident daemons.
+fn linux_deny_read_ancestors(deny_read_roots: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut ancestors = BTreeSet::new();
+    for deny_root in deny_read_roots {
+        let normalized = strip_trailing_slash(deny_root);
+        for ancestor in normalized.ancestors().skip(1) {
+            let inside_writable = roots
+                .iter()
+                .any(|root| ancestor != root && ancestor.starts_with(root));
+            let shadows_writable = roots.iter().any(|root| root.starts_with(ancestor));
+            if inside_writable && !shadows_writable {
+                ancestors.insert(ancestor.to_path_buf());
+            }
+        }
+    }
+    ancestors.into_iter().collect()
 }
 
 fn path_has_prefix(path: &Path, prefix: &Path) -> bool {
@@ -1537,15 +1562,39 @@ mod tests {
 
         let mut linux = request(Platform::Linux, Some("/usr/bin/bwrap"));
         linux.read_only_roots = vec![PathBuf::from("/home/dev/.gemini/config")];
-        linux.deny_read_roots = vec![PathBuf::from("/tmp/usagi/daemon/client-auth/")];
+        linux.deny_read_roots = vec![
+            PathBuf::from("/tmp/usagi/daemon/client-auth/"),
+            PathBuf::from("/home/dev/.usagi/daemon/client-auth"),
+        ];
         let (_, linux_argv) = plan(&linux).into_launch().unwrap();
         let ro_pos = linux_argv
             .iter()
             .position(|arg| arg == "--ro-bind")
             .unwrap();
+        let tmp_bind_pos = linux_argv
+            .windows(3)
+            .position(|window| window == ["--bind-try", "/tmp", "/tmp"])
+            .unwrap();
+        let data_ro_pos = linux_argv
+            .windows(3)
+            .position(|window| window == ["--ro-bind-try", "/tmp/usagi", "/tmp/usagi"])
+            .unwrap();
+        let daemon_ro_pos = linux_argv
+            .windows(3)
+            .position(|window| {
+                window == ["--ro-bind-try", "/tmp/usagi/daemon", "/tmp/usagi/daemon"]
+            })
+            .unwrap();
         let tmpfs_pos = linux_argv.iter().position(|arg| arg == "--tmpfs").unwrap();
         let cmd_pos = linux_argv.iter().position(|arg| arg == "claude").unwrap();
-        assert!(tmpfs_pos > ro_pos && tmpfs_pos + 1 < cmd_pos);
+        assert!(tmp_bind_pos < data_ro_pos && data_ro_pos < daemon_ro_pos);
+        assert!(daemon_ro_pos < tmpfs_pos && tmpfs_pos > ro_pos && tmpfs_pos + 1 < cmd_pos);
+        assert!(
+            !linux_argv
+                .windows(2)
+                .any(|window| window == ["--ro-bind-try", "/home/dev/.usagi/daemon"]),
+            "paths already read-only under / must not emit redundant --ro-bind-try mounts"
+        );
         assert_eq!(linux_argv[tmpfs_pos + 1], "/tmp/usagi/daemon/client-auth");
 
         for invalid in ["/", "relative/path", "/tmp/../secret", "/tmp/bad\npath"] {

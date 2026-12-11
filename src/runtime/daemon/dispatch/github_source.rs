@@ -599,7 +599,10 @@ fn lookup_github_metadata_with(
         default_name,
         initial_memo,
         metadata,
-        skip_setup_commands: source.kind == GitHubSourceKind::PullRequest && is_cross_repository,
+        // Fail closed on PRs: only run unsandboxed workspace setup_commands when
+        // `gh` explicitly confirms the PR is same-repository (`isCrossRepository: false`).
+        skip_setup_commands: source.kind == GitHubSourceKind::PullRequest
+            && is_cross_repository != Some(false),
     })
 }
 
@@ -641,13 +644,13 @@ struct GhItemPayload {
     #[serde(default, rename = "baseRefName")]
     base_ref_name: Option<String>,
     #[serde(default, rename = "isCrossRepository")]
-    is_cross_repository: bool,
+    is_cross_repository: Option<bool>,
 }
 
 fn parse_gh_metadata_json(
     source: &GitHubSourceRef,
     raw: &[u8],
-) -> Result<(GitHubSourceMetadata, bool), SessionRuntimeError> {
+) -> Result<(GitHubSourceMetadata, Option<bool>), SessionRuntimeError> {
     let parsed: GhItemPayload = serde_json::from_slice(raw).map_err(|_| {
         SessionRuntimeError::DurableFailure("gh returned invalid PR/Issue JSON".to_owned())
     })?;
@@ -1646,13 +1649,41 @@ mod tests {
     fn cross_repository_fork_pr_marks_and_applies_skip_setup_commands() {
         let (_dir, repo, runtime) = temp_git_session_runtime();
         let pr_ref = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#77").unwrap();
+        let mut github_origin =
+            |_: &Path, _: &[&str]| ok_stdout("git@github.com:kkyosuke/usagi.git\n");
+
+        // Same-repository PR explicitly confirmed by `isCrossRepository: false` keeps setup_commands.
+        let mut same_repo_gh = |_: &Path, _: &[&str]| {
+            ok_stdout(
+                r#"{"number":77,"title":"Same repo PR","url":"https://github.com/kkyosuke/usagi/pull/77","body":"body","isCrossRepository":false}"#,
+            )
+        };
+        let same_repo = lookup_github_metadata_with(
+            &repo,
+            &pr_ref,
+            true,
+            &mut same_repo_gh,
+            &mut github_origin,
+        )
+        .unwrap();
+        assert!(!same_repo.skip_setup_commands);
+
+        // Omitted `isCrossRepository` fails closed and skips setup_commands.
+        let mut omitted_gh = |_: &Path, _: &[&str]| {
+            ok_stdout(
+                r#"{"number":77,"title":"Unknown PR","url":"https://github.com/kkyosuke/usagi/pull/77","body":"body"}"#,
+            )
+        };
+        let omitted =
+            lookup_github_metadata_with(&repo, &pr_ref, true, &mut omitted_gh, &mut github_origin)
+                .unwrap();
+        assert!(omitted.skip_setup_commands);
+
         let mut fork_gh = |_: &Path, _: &[&str]| {
             ok_stdout(
                 r#"{"number":77,"title":"Fork PR","url":"https://github.com/kkyosuke/usagi/pull/77","body":"body","isCrossRepository":true}"#,
             )
         };
-        let mut github_origin =
-            |_: &Path, _: &[&str]| ok_stdout("git@github.com:kkyosuke/usagi.git\n");
         let looked_up =
             lookup_github_metadata_with(&repo, &pr_ref, true, &mut fork_gh, &mut github_origin)
                 .unwrap();

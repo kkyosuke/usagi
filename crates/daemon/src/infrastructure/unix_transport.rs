@@ -785,17 +785,13 @@ fn verify_locked_generation_directory(
     verify_open_directory(generation_dir, generation_directory, true)
 }
 
-/// Looks up and verifies the current locator before connecting.  A caller that
-/// holds an older generation can inspect its record separately; this function
-/// is intentionally restricted to the active locator.
+/// Looks up and verifies the published active daemon endpoint, returning both
+/// the connected stream and the exact [`EndpointLocator`] it connected to.
 ///
-/// # Errors
-///
-/// Returns an error if the locator or endpoint is unsafe, invalid, draining, or
-/// cannot be connected.
-/// Connects to the published active daemon endpoint and returns both the stream
-/// and the exact [`EndpointLocator`] it connected to, preventing a rollover
-/// TOCTOU between connecting and reading the generation's auth token.
+/// Pairing the stream with its locator prevents a rollover TOCTOU between
+/// connecting and reading that generation's host-client auth token. A caller
+/// holding an older generation inspects its record separately; this function is
+/// intentionally restricted to the active locator.
 ///
 /// # Errors
 ///
@@ -5376,6 +5372,21 @@ mod tests {
         assert_eq!(
             read_generation_client_auth_token(data.path(), &generation.0),
             None
+        );
+
+        // Reject a draining locator with ConnectionRefused.
+        write_locator_unverified(
+            &data.path().join("daemon"),
+            &EndpointLocator {
+                generation: generation.clone(),
+                endpoint: "sock".into(),
+                state: EndpointState::Draining,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            connect_active_with_locator(data.path()).unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
         );
         cleanup.retire().unwrap();
     }

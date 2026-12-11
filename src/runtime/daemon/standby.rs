@@ -541,6 +541,7 @@ impl StandbyEndpoint for StandbyIpc<'_> {
         if cleanup.is_ok() {
             if let Ok(mut state) = self.worker_state.lock() {
                 state.listener.take();
+                state.client_auth.take();
             }
             self.cleanup.borrow_mut().take();
         }

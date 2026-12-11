@@ -1205,8 +1205,8 @@ daemon の各 generation は `<data_dir>/daemon/client-auth/<generation>.token`�
 `--deny-read-root <data_dir>/daemon/client-auth` を渡し、macOS では SBPL 末尾に
 `(deny file-read* (subpath …))`・`(deny file-write* (subpath …))` と各親ディレクトリの
 `(deny file-write* (literal …))`（ancestor rename 回避の封鎖。`/var`↔`/private/var`・`/tmp`↔`/private/tmp`・
-`/etc`↔`/private/etc` の双方向 alias 含む）、Linux では `bwrap` 末尾に `--tmpfs <dir>` を重ねて
-sandbox 内からこの directory を完全に不可視化する。
+`/etc`↔`/private/etc` の双方向 alias 含む）、Linux では `bwrap` 末尾に writable root 配下の親ディレクトリへ
+`--ro-bind-try` を重ねた上で `--tmpfs <dir>` を重ねて、rename 回避を含め sandbox 内からこの directory を完全に不可視化する。
 
 これにより、sandbox 内のプロセスが double-fork + `setsid()` や深い subshell で OS プロセス系譜
 （`is_managed_agent_descendant`）を切り離しても host-client token を取得できず、daemon 側の

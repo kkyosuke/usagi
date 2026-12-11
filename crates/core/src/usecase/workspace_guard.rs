@@ -356,7 +356,7 @@ fn format_value_triggers_gpg(value: &str) -> bool {
 fn is_git_format_flag(flag: &str) -> bool {
     ["--format", "--pretty", "--tformat"]
         .iter()
-        .any(|full| flag.len() >= 4 && full.starts_with(flag))
+        .any(|full| flag.len() >= 3 && full.starts_with(flag))
 }
 
 fn git_args_trigger_gpg_format(subcommand_args: &[String]) -> bool {
@@ -1174,6 +1174,7 @@ mod tests {
             "git log --tformat=%GK HEAD",
             "git log --tfor=%GK HEAD",
             "git log --tformat %GF HEAD",
+            "git for-each-ref --f=%(signature) refs/heads/main",
             "git for-each-ref --form=%(signature) refs/heads/main",
             "git for-each-ref --format=%(signature:grade) refs/heads/main",
             "gh pr view 1 -R other/repo",
