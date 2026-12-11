@@ -75,14 +75,33 @@ pub fn save(store: &impl MemoryRepository, spec: NewMemory, now: DateTime<Utc>) 
     })
 }
 
-/// Fetch one memory by name, or `None` when it does not exist.
+fn fallback_slug(name: &str) -> Option<String> {
+    if !name.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let slug = slugify(name);
+    if slug == name || slug.eq_ignore_ascii_case("memory") {
+        return None;
+    }
+    Some(slug)
+}
+
+/// Fetch one memory by name (exact match first, then normalized slug when the
+/// input contains alphanumerics and does not normalize to the reserved
+/// `MEMORY` filename), or `None` when it does not exist.
 ///
 /// # Errors
 ///
 /// Returns an error when the name is unsafe or the backing file cannot be read
 /// or parsed.
 pub fn get(store: &impl MemoryRepository, name: &str) -> Result<Option<Memory>> {
-    store.get(name)
+    if let Some(found) = store.get(name)? {
+        return Ok(Some(found));
+    }
+    match fallback_slug(name) {
+        Some(slug) => store.get(&slug),
+        None => Ok(None),
+    }
 }
 
 /// Metadata summaries for every memory, in name order.
@@ -173,7 +192,9 @@ pub fn search(
     Ok(summaries)
 }
 
-/// Delete the memory named `name`, returning whether one was removed.
+/// Delete the memory named `name` by exact source key, returning whether one
+/// was removed. Exact-key addressing keeps retries idempotent when a
+/// hand-authored file and a slugified sibling coexist.
 ///
 /// # Errors
 ///
@@ -361,6 +382,66 @@ mod tests {
         assert_eq!(
             search(&store, "absent", &MemoryFilter::default()).unwrap(),
             [] as [super::MemorySummary; 0]
+        );
+    }
+
+    #[test]
+    fn japanese_and_unslugified_names_do_not_collide_and_preserve_delete_idempotency() {
+        let (_tmp, store) = store();
+        let first = save(&store, spec("認証方針", "Auth policy"), ts(20)).unwrap();
+        let second = save(&store, spec("設計メモ", "Design note"), ts(21)).unwrap();
+        assert_ne!(first.name, second.name);
+        assert_eq!(list(&store).unwrap().len(), 2);
+
+        // Lookup by original Japanese or unslugified name resolves via slug fallback.
+        assert_eq!(
+            get(&store, "認証方針").unwrap().unwrap().title,
+            "Auth policy"
+        );
+        assert_eq!(
+            get(&store, "設計メモ").unwrap().unwrap().title,
+            "Design note"
+        );
+        let ascii = save(&store, spec("My Fact!", "ASCII fact"), ts(22)).unwrap();
+        assert_eq!(ascii.name, "my-fact");
+        assert_eq!(
+            get(&store, "My Fact!").unwrap().unwrap().title,
+            "ASCII fact"
+        );
+
+        // Punctuation-only inputs must not alias onto unrelated `note.md`, and
+        // names whose slug is reserved `memory` must not hit `MEMORY.md`.
+        let fallback_note = save(&store, spec("note", "Explicit note"), ts(22)).unwrap();
+        assert_eq!(fallback_note.name, "note");
+        assert!(get(&store, "---").unwrap().is_none());
+        assert!(get(&store, "MEMORY!").unwrap().is_none());
+        assert!(!delete(&store, "---").unwrap());
+        assert!(get(&store, "note").unwrap().is_some());
+
+        // Unsafe traversal and reserved names still fail closed before fallback.
+        assert!(get(&store, "../escape").is_err());
+        assert!(delete(&store, "../escape").is_err());
+        assert!(get(&store, "MEMORY").is_err());
+        assert!(delete(&store, "MEMORY").is_err());
+
+        // Deleting by canonical key succeeds once and is idempotent on retry.
+        assert!(delete(&store, &first.name).unwrap());
+        assert!(get(&store, "認証方針").unwrap().is_none());
+        assert!(!delete(&store, &first.name).unwrap());
+        assert!(get(&store, "設計メモ").unwrap().is_some());
+
+        // Retrying delete on a hand-authored mixed-case file never cascades into
+        // a distinct slugified sibling (`my-note.md`).
+        let slug_sibling = save(&store, spec("my-note", "Slug sibling"), ts(23)).unwrap();
+        let mut mixed = slug_sibling.clone();
+        mixed.name = "My_Note".into();
+        mixed.title = "Mixed case".into();
+        store.write(&mixed).unwrap();
+        assert!(delete(&store, "My_Note").unwrap());
+        assert!(!delete(&store, "My_Note").unwrap());
+        assert_eq!(
+            get(&store, "my-note").unwrap().unwrap().title,
+            "Slug sibling"
         );
     }
 }

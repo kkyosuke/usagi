@@ -81,8 +81,11 @@ pub struct MemorySummary {
 pub use crate::domain::frontmatter::ParseError as ParseMemoryError;
 
 /// Turn an arbitrary string into a filename-safe slug: lowercase, with every run
-/// of non-alphanumeric characters collapsed to a single hyphen. Falls back to
-/// `"note"` when the input has no usable characters so it never collides with
+/// of non-alphanumeric characters collapsed to a single hyphen. When the ASCII
+/// slug is empty but the input contains Unicode alphanumerics (such as Japanese
+/// titles), appends a deterministic FNV-1a hash suffix (`note-<8hex>`) so
+/// distinct non-ASCII names do not overwrite one another. Falls back to `"note"`
+/// when the input has no alphanumeric characters so it never collides with
 /// `MEMORY.md` on case-insensitive filesystems.
 #[must_use]
 pub fn slugify(text: &str) -> String {

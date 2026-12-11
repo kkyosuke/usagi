@@ -661,4 +661,55 @@ fn knowledge_search_mutations_and_fallback_refuse_symlinked_usagi_directories() 
         with_sym_mem_fallback.search("precious", Arc::default()),
         Results::default()
     );
+
+    // 4. `search()` itself must reject symlinked `.usagi` and `.usagi/memory`.
+    let sym_search = sym_port.search("precious", Arc::default());
+    assert_eq!(sym_search.documents, Vec::new());
+    assert_eq!(sym_search.errors.len(), 1);
+    let sym_mem_search = sym_mem_port.search("precious", Arc::default());
+    assert_eq!(sym_mem_search.documents, Vec::new());
+    assert_eq!(sym_mem_search.errors.len(), 1);
+
+    // 5. A primary store with a symlinked `.usagi`, dangling `.usagi/memory`
+    // symlink, or non-directory `.usagi` file must stay on primary and fail
+    // closed rather than silently falling back to `fallback`.
+    let valid_fallback = tempfile::tempdir().unwrap();
+    memory(valid_fallback.path(), "fb.md", "fb", "fallback-content");
+
+    let mut sym_with_fallback =
+        KnowledgeSearch::with_fallback(sym_root.path(), valid_fallback.path());
+    let sym_fb_search = sym_with_fallback.search("fallback-content", Arc::default());
+    assert_eq!(sym_fb_search.documents, Vec::new());
+    assert_eq!(sym_fb_search.errors.len(), 1);
+
+    let dangling_primary = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dangling_primary.path().join(".usagi")).unwrap();
+    std::os::unix::fs::symlink(
+        dangling_primary.path().join("does-not-exist"),
+        dangling_primary.path().join(".usagi/memory"),
+    )
+    .unwrap();
+    let mut dangling_port =
+        KnowledgeSearch::with_fallback(dangling_primary.path(), valid_fallback.path());
+    let dangling_search = dangling_port.search("fallback-content", Arc::default());
+    assert_eq!(dangling_search.documents, Vec::new());
+    assert_eq!(dangling_search.errors.len(), 1);
+
+    let file_primary = tempfile::tempdir().unwrap();
+    fs::write(file_primary.path().join(".usagi"), "not a directory").unwrap();
+    let mut file_primary_port =
+        KnowledgeSearch::with_fallback(file_primary.path(), valid_fallback.path());
+    let file_primary_search = file_primary_port.search("fallback-content", Arc::default());
+    assert_eq!(file_primary_search.documents, Vec::new());
+    assert_eq!(file_primary_search.errors.len(), 1);
+}
+
+#[test]
+fn delete_memory_only_removes_the_exact_file_stem() {
+    let tmp = tempfile::tempdir().unwrap();
+    memory(tmp.path(), "my-note.md", "my-note", "keep me");
+
+    let mut port = KnowledgeSearch::new(tmp.path());
+    assert!(!port.delete_memory(".usagi/memory/My_Note.md").unwrap());
+    assert!(tmp.path().join(".usagi/memory/my-note.md").exists());
 }
