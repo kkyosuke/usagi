@@ -10,7 +10,7 @@
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = 'binary(agent_ipc_e2e) + binary(cli_tui_pty)'
+filter = 'binary(agent_ipc_e2e) + binary(claude_sandbox_e2e) + binary(cli_tui) + binary(cli_tui_pty) + binary(mcp_e2e)'
 test-group = 'heavy-e2e'
 
 [profile.metrics]

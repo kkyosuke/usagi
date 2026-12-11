@@ -763,4 +763,49 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn save_cache_cleanup_preserves_section_when_only_limits_are_set() {
+        use crate::domain::session_cache::SessionCachePolicy;
+
+        let workspace = tempdir().unwrap();
+        let bytes_only = SessionCachePolicy {
+            paths: Vec::new(),
+            max_age_hours: None,
+            max_bytes: Some(4096),
+        };
+        WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &bytes_only).unwrap();
+        let saved = WorkspaceSessionConfig::read(workspace.path());
+        assert_eq!(saved.cache_cleanup(), &bytes_only);
+        assert!(
+            std::fs::read_to_string(workspace.path().join(".usagi/config.toml"))
+                .unwrap()
+                .contains("max_bytes = 4096")
+        );
+
+        let age_only = SessionCachePolicy {
+            paths: Vec::new(),
+            max_age_hours: Some(12),
+            max_bytes: None,
+        };
+        WorkspaceSessionConfig::save_cache_cleanup(workspace.path(), &age_only).unwrap();
+        let saved = WorkspaceSessionConfig::read(workspace.path());
+        assert_eq!(saved.cache_cleanup(), &age_only);
+        assert!(
+            std::fs::read_to_string(workspace.path().join(".usagi/config.toml"))
+                .unwrap()
+                .contains("max_age_hours = 12")
+        );
+
+        WorkspaceSessionConfig::save_cache_cleanup(
+            workspace.path(),
+            &SessionCachePolicy::default(),
+        )
+        .unwrap();
+        assert!(
+            !std::fs::read_to_string(workspace.path().join(".usagi/config.toml"))
+                .unwrap()
+                .contains("cache_cleanup")
+        );
+    }
 }

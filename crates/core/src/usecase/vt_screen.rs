@@ -3513,4 +3513,35 @@ mod tests {
         assert_eq!(restored.grid()[0][2].ch(), '\0');
         assert!(restored.grid()[0][5].wrapped());
     }
+
+    #[test]
+    fn checkpoint_preserves_four_byte_utf8_at_max_bounds_and_drops_malformed_pending() {
+        // Exact UTF8_PENDING_MAX (3) and UTF8_NEEDED_MAX (4): partial 4-byte
+        // emoji `😀` (F0 9F 98 80) split after 3 bytes must restore and emit `😀`.
+        let mut screen = VtScreen::new(1, 6);
+        screen.advance(&[0xF0, 0x9F, 0x98]);
+        let cp = screen.checkpoint();
+        assert_eq!(cp.decoder.utf8_pending, vec![0xF0, 0x9F, 0x98]);
+        assert_eq!(cp.decoder.utf8_needed, 4);
+
+        let mut restored = VtScreen::from_checkpoint(&cp).expect("exact max UTF-8 bounds accepted");
+        restored.advance(&[0x80]);
+        assert_eq!(rows(&restored), vec!["😀"]);
+
+        // Lead byte whose length disagrees with `utf8_needed` must be dropped.
+        let mut mismatched_lead = cp.clone();
+        mismatched_lead.decoder.utf8_pending = vec![0xC2];
+        mismatched_lead.decoder.utf8_needed = 3;
+        let mut restored = VtScreen::from_checkpoint(&mismatched_lead).unwrap();
+        restored.advance(b"A");
+        assert_eq!(rows(&restored), vec!["A"]);
+
+        // Non-continuation byte in `utf8_pending[1..]` must also be dropped.
+        let mut bad_continuation = cp;
+        bad_continuation.decoder.utf8_pending = vec![0xE2, 0x20];
+        bad_continuation.decoder.utf8_needed = 3;
+        let mut restored = VtScreen::from_checkpoint(&bad_continuation).unwrap();
+        restored.advance(b"B");
+        assert_eq!(rows(&restored), vec!["B"]);
+    }
 }

@@ -3601,17 +3601,6 @@ mod tests {
         let first_agent = terminal(target);
         let shell = terminal(target);
         let second_agent = terminal(target);
-        let pending_agent = OperationId::new();
-        let ready_diff = OperationId::new();
-        let interrupted_shell = InterruptedTerminalTab {
-            session_id: None,
-            continuation: TerminalContinuationRef::new(),
-            last_terminal: terminal(target),
-            profile_id: usagi_core::domain::terminal_launch::TerminalProfileId::new("login-shell")
-                .unwrap(),
-            target: None,
-            reason: None,
-        };
 
         let mut registry = PaneRegistry::new(target);
         for event in [
@@ -3627,25 +3616,6 @@ mod tests {
                 terminal: second_agent.clone(),
                 kind: PaneKind::Agent,
             }),
-            PaneEvent::Request {
-                operation: pending_agent,
-                target,
-                kind: PaneKind::Agent,
-            },
-            PaneEvent::Request {
-                operation: ready_diff,
-                target,
-                kind: PaneKind::Diff,
-            },
-            PaneEvent::Resolved {
-                operation: ready_diff,
-            },
-            PaneEvent::RestoreInterrupted {
-                tabs: vec![interrupted(target, true)],
-            },
-            PaneEvent::RestoreInterruptedTerminals {
-                tabs: vec![interrupted_shell],
-            },
         ] {
             let _ = reduce_registry(&mut registry, PaneRegistryEvent::Pane { target, event });
         }
@@ -3688,8 +3658,7 @@ mod tests {
             TabSelection::Live(second_agent)
         );
 
-        // Reordering a kind with fewer than 2 tabs (Diff) or a kind that does
-        // not match the currently selected tab is a safe no-op.
+        // Reordering a kind with fewer than 2 tabs or a non-matching selected tab is a no-op.
         let before = registry.active_pane().tabs().to_vec();
         for kind in [PaneKind::Diff, PaneKind::Terminal] {
             let _ = route_tab_command(
@@ -3701,5 +3670,111 @@ mod tests {
             );
         }
         assert_eq!(registry.active_pane().tabs(), before.as_slice());
+    }
+
+    #[test]
+    fn reorder_of_kind_classifies_pending_ready_and_interrupted_variants() {
+        let target = Target::Root(WorkspaceId::new());
+        let shell = terminal(target);
+        let pending_agent = OperationId::new();
+        let ready_diff = OperationId::new();
+        let second_diff = OperationId::new();
+        let interrupted_shell = InterruptedTerminalTab {
+            session_id: None,
+            continuation: TerminalContinuationRef::new(),
+            last_terminal: terminal(target),
+            profile_id: usagi_core::domain::terminal_launch::TerminalProfileId::new("login-shell")
+                .unwrap(),
+            target: None,
+            reason: None,
+        };
+
+        let mut registry = PaneRegistry::new(target);
+        for event in [
+            PaneEvent::Restore(LivePane {
+                terminal: shell,
+                kind: PaneKind::Terminal,
+            }),
+            PaneEvent::Request {
+                operation: pending_agent,
+                target,
+                kind: PaneKind::Agent,
+            },
+            PaneEvent::Request {
+                operation: ready_diff,
+                target,
+                kind: PaneKind::Diff,
+            },
+            PaneEvent::Resolved {
+                operation: ready_diff,
+            },
+            PaneEvent::RestoreInterrupted {
+                tabs: vec![interrupted(target, true)],
+            },
+            PaneEvent::RestoreInterruptedTerminals {
+                tabs: vec![interrupted_shell],
+            },
+            PaneEvent::Request {
+                operation: second_diff,
+                target,
+                kind: PaneKind::Diff,
+            },
+            PaneEvent::Resolved {
+                operation: second_diff,
+            },
+        ] {
+            let _ = reduce_registry(&mut registry, PaneRegistryEvent::Pane { target, event });
+        }
+
+        // Pending(Agent) <-> Interrupted(Agent)
+        let interrupted_agent_sel = registry.active_pane().tabs()[3].selection();
+        let _ = route_tab_command(
+            &mut registry,
+            PaneTabCommand::Select(interrupted_agent_sel.clone()),
+        );
+        let _ = route_tab_command(
+            &mut registry,
+            PaneTabCommand::ReorderOfKind {
+                direction: TabDirection::Previous,
+                kind: PaneKind::Agent,
+            },
+        );
+        let tabs = registry.active_pane().tabs();
+        assert_eq!(tabs[1].selection(), interrupted_agent_sel);
+        assert_eq!(tabs[3].selection(), TabSelection::Pending(pending_agent));
+
+        // Live(Terminal) <-> InterruptedTerminal
+        let interrupted_shell_sel = registry.active_pane().tabs()[4].selection();
+        let _ = route_tab_command(
+            &mut registry,
+            PaneTabCommand::Select(interrupted_shell_sel.clone()),
+        );
+        let _ = route_tab_command(
+            &mut registry,
+            PaneTabCommand::ReorderOfKind {
+                direction: TabDirection::Previous,
+                kind: PaneKind::Terminal,
+            },
+        );
+        assert_eq!(
+            registry.active_pane().tabs()[0].selection(),
+            interrupted_shell_sel
+        );
+
+        // Ready(Diff) <-> Ready(Diff)
+        let _ = route_tab_command(
+            &mut registry,
+            PaneTabCommand::Select(TabSelection::Ready(second_diff)),
+        );
+        let _ = route_tab_command(
+            &mut registry,
+            PaneTabCommand::ReorderOfKind {
+                direction: TabDirection::Previous,
+                kind: PaneKind::Diff,
+            },
+        );
+        let tabs = registry.active_pane().tabs();
+        assert_eq!(tabs[2].selection(), TabSelection::Ready(second_diff));
+        assert_eq!(tabs[5].selection(), TabSelection::Ready(ready_diff));
     }
 }

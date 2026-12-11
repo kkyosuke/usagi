@@ -3594,8 +3594,8 @@ fn real_pty_director_drawer_holds_scrolled_rows_while_the_root_agent_writes() {
 #[test]
 fn real_pty_git_diff_modal_opens_switches_mode_and_closes() {
     let _serial = serial();
-    let home = short_home();
     let roots = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = roots.path().join("diff-modal-workspace");
     fs::create_dir(&workspace).unwrap();
 
@@ -3759,8 +3759,8 @@ fn real_pty_switch_keep_alive_badge_and_workspace_cache_cleanup_config() {
 #[test]
 fn real_pty_memory_create_edit_and_delete() {
     let _serial = serial();
-    let home = short_home();
     let roots = tempfile::tempdir().unwrap();
+    let home = short_home();
     let workspace = roots.path().join("memory-editor-workspace");
     fs::create_dir(&workspace).unwrap();
 

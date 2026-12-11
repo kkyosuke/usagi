@@ -1962,7 +1962,6 @@ pub(super) fn dispatch_mcp_child_claim(
     }
 }
 
-#[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_session_create_reaches_daemon_and_durable_lifecycle
 pub(super) fn session_response_envelope(
     action: usagi_core::infrastructure::ipc::SessionAction,
     result: Result<usagi_daemon::usecase::session_runtime::SessionReply, SessionRuntimeError>,

@@ -6379,6 +6379,147 @@ fn failed_create_and_remove_replay_as_error_envelopes_without_success_hooks() {
 }
 
 #[test]
+fn session_response_envelope_covers_every_outcome_and_error_variant() {
+    use usagi_core::infrastructure::ipc::{
+        EnvelopeKind, RequestId, ResponseOutcome, SessionAction,
+    };
+    use usagi_daemon::usecase::session_runtime::SessionReply;
+
+    let hello = session_test_hello();
+    let req = || RequestId("req".into());
+
+    // Create / Remove attach Accepted + lifecycle hook when body is an object.
+    for (action, expected_kind) in [
+        (SessionAction::Create, "session.created"),
+        (SessionAction::Remove, "session.removed"),
+    ] {
+        let reply = SessionReply {
+            operation_id: "op-1".into(),
+            revision: 7,
+            body: serde_json::json!({"ok": true}),
+        };
+        let EnvelopeKind::Response { outcome, body, .. } =
+            session_response_envelope(action, Ok(reply), req(), &hello).kind
+        else {
+            panic!("expected Response");
+        };
+        assert!(matches!(
+            outcome,
+            ResponseOutcome::Accepted {
+                operation_revision: 7,
+                ..
+            }
+        ));
+        assert_eq!(body["hook"]["kind"], expected_kind);
+    }
+
+    // Non-object Create body skips hook insertion cleanly; non-mutating List returns Ok.
+    let non_obj = SessionReply {
+        operation_id: "op-2".into(),
+        revision: 2,
+        body: serde_json::json!(null),
+    };
+    let EnvelopeKind::Response { body, .. } =
+        session_response_envelope(SessionAction::Create, Ok(non_obj), req(), &hello).kind
+    else {
+        panic!("expected Response");
+    };
+    assert_eq!(body, serde_json::Value::Null);
+
+    let list_reply = SessionReply {
+        operation_id: "op-3".into(),
+        revision: 3,
+        body: serde_json::json!({"sessions": []}),
+    };
+    let EnvelopeKind::Response { outcome, body, .. } =
+        session_response_envelope(SessionAction::List, Ok(list_reply), req(), &hello).kind
+    else {
+        panic!("expected Response");
+    };
+    assert_eq!(outcome, ResponseOutcome::Ok);
+    assert!(body.get("hook").is_none());
+}
+
+#[test]
+fn session_response_envelope_covers_every_error_variant() {
+    use usagi_core::infrastructure::ipc::{
+        EnvelopeKind, ErrorCode, RequestId, ResponseOutcome, SessionAction, SideEffect,
+    };
+    use usagi_daemon::usecase::session_runtime::{DelegationFailure, DelegationReconcile};
+
+    let hello = session_test_hello();
+    let req = || RequestId("req".into());
+
+    // Delegation failure maps both left_side_effect() branches.
+    for (reconcile, expected_side_effect) in [
+        (DelegationReconcile::Compensated, SideEffect::None),
+        (
+            DelegationReconcile::CompensationFailed,
+            SideEffect::PartialOrUnknown,
+        ),
+    ] {
+        let EnvelopeKind::Response { outcome, .. } = session_response_envelope(
+            SessionAction::DelegateBrief,
+            Err(SessionRuntimeError::Delegation(DelegationFailure {
+                code: ErrorCode::Unavailable,
+                message: "delegation failed".into(),
+                session_id: SessionId::new(),
+                run_operation_id: "run-1".into(),
+                reconcile,
+            })),
+            req(),
+            &hello,
+        )
+        .kind
+        else {
+            panic!("expected Response");
+        };
+        let ResponseOutcome::Error(error) = outcome else {
+            panic!("expected Error");
+        };
+        assert_eq!(error.side_effect, expected_side_effect);
+        assert!(error.details.is_some());
+    }
+
+    // Non-delegation error variants map to their protocol error codes.
+    for (error, expected_code) in [
+        (
+            SessionRuntimeError::IdempotencyConflict,
+            ErrorCode::IdempotencyConflict,
+        ),
+        (
+            SessionRuntimeError::AgentFailure {
+                code: ErrorCode::StaleTarget,
+                message: "busy".into(),
+            },
+            ErrorCode::StaleTarget,
+        ),
+        (
+            SessionRuntimeError::Delivery("offline".into()),
+            ErrorCode::Unavailable,
+        ),
+        (
+            SessionRuntimeError::PermissionDenied,
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            SessionRuntimeError::UnknownSession,
+            ErrorCode::InvalidArgument,
+        ),
+    ] {
+        let EnvelopeKind::Response { outcome, .. } =
+            session_response_envelope(SessionAction::List, Err(error), req(), &hello).kind
+        else {
+            panic!("expected Response");
+        };
+        let ResponseOutcome::Error(proto_error) = outcome else {
+            panic!("expected Error");
+        };
+        assert_eq!(proto_error.code, expected_code);
+    }
+}
+
+#[test]
 fn only_an_exact_merged_pr_head_authorizes_squash_branch_deletion() {
     use usagi_core::domain::pr_inventory::{PrInventory, PrState, canonicalize};
 

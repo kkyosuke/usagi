@@ -683,4 +683,40 @@ mod tests {
         throttle.retain_live(&BTreeSet::from([id]));
         assert!(throttle.should_persist(other, 1, Duration::from_secs(9)));
     }
+
+    #[test]
+    fn save_checkpoint_scopes_dedup_by_terminal_and_enforces_cumulative_budget() {
+        let mut screen = VtScreen::new(2, 8);
+        screen.advance(b"same");
+        let cp = screen.checkpoint();
+        let ts = Utc.with_ymd_and_hms(2026, 4, 21, 12, 0, 0).unwrap();
+        let first = TerminalId::new();
+        let second = TerminalId::new();
+
+        // Identical checkpoint bytes for a second terminal must still be written
+        // under `second`, not skipped because `first` already has the digest.
+        let mut service =
+            ScreenCheckpointService::new(MemoryCheckpointStore::default(), 1024 * 1024);
+        let (ref1, bytes1) = service.save_checkpoint(first, 1, ts, &cp).unwrap();
+        let (ref2, bytes2) = service.save_checkpoint(second, 1, ts, &cp).unwrap();
+        assert_eq!(ref1.digest, ref2.digest);
+        assert_eq!(bytes1, bytes2);
+        assert!(service.load_verified(first, &ref1).is_ok());
+        assert!(service.load_verified(second, &ref2).is_ok());
+
+        // Cumulative total budget must reject when `existing + candidate > max_total_bytes`
+        // even though `candidate <= max_total_bytes`, and accept at exact equality.
+        let mut tight =
+            ScreenCheckpointService::new(MemoryCheckpointStore::default(), bytes1 * 2 - 1);
+        let (_, _) = tight.save_checkpoint(first, 1, ts, &cp).unwrap();
+        assert_eq!(
+            tight.save_checkpoint(second, 1, ts, &cp),
+            Err(ScreenCheckpointError::BudgetExhausted)
+        );
+
+        let mut exact = ScreenCheckpointService::new(MemoryCheckpointStore::default(), bytes1 * 2);
+        let (_, _) = exact.save_checkpoint(first, 1, ts, &cp).unwrap();
+        let (exact_ref, _) = exact.save_checkpoint(second, 1, ts, &cp).unwrap();
+        assert!(exact.load_verified(second, &exact_ref).is_ok());
+    }
 }

@@ -222,9 +222,14 @@ fn assert_unchanged(path: &Path) {
 
 fn sandbox_backend_unavailable(output: &Output) -> bool {
     let diagnostic = String::from_utf8_lossy(&output.stderr);
-    diagnostic.contains("sandbox_apply: Operation not permitted")
+    let unavailable = diagnostic.contains("sandbox_apply: Operation not permitted")
         || diagnostic.contains("sandbox backend")
-        || diagnostic.contains("OS sandbox backend")
+        || diagnostic.contains("OS sandbox backend");
+    assert!(
+        !(unavailable && std::env::var_os("USAGI_REQUIRE_OS_SANDBOX").is_some_and(|v| v == "1")),
+        "USAGI_REQUIRE_OS_SANDBOX=1 is set, but OS sandbox backend was unavailable: {diagnostic}"
+    );
+    unavailable
 }
 
 fn bootstrap_broker_sockets(data: &Path) -> Vec<PathBuf> {
@@ -863,19 +868,35 @@ fn root_scope_keeps_checkout_and_git_common_dir_byte_identical() {
     let _ = fs::remove_dir_all(&fixture);
 }
 
+struct RemoveDirGuard(PathBuf);
+
+impl RemoveDirGuard {
+    fn clean_new(path: PathBuf) -> Self {
+        let _ = fs::remove_dir_all(&path);
+        Self(path)
+    }
+}
+
+impl Drop for RemoveDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn root_scope_cold_starts_through_the_out_of_sandbox_broker() {
     let _guard = daemon_fixture::heavy_e2e_lock();
     // Keep the Unix socket path below `SUN_LEN`. The sandbox always grants
     // `/tmp` and `/var/tmp`, so putting the protected repository below either
-    // directory would make a universal writable root its ancestor.
-    let codex_dir = PathBuf::from(std::env::var_os("HOME").expect("test HOME")).join(".codex");
-    let fixture = codex_dir.join(format!("ub{}", std::process::id()));
-    let _ = fs::remove_dir_all(&fixture);
-    let repo = fixture.join("repo");
-    let data = fixture.join("data");
+    // directory would make a universal writable root its ancestor. Use a
+    // dedicated test-owned directory under `$HOME` instead of mutating
+    // `$HOME/.codex` permissions.
+    let fixture = PathBuf::from(std::env::var_os("HOME").expect("test HOME"))
+        .join(format!(".usagi-t{}", std::process::id()));
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
+    let (repo, data) = (fixture.join("r"), fixture.join("d"));
     fs::create_dir_all(&repo).unwrap();
-    for dir in [&codex_dir, &fixture, &repo] {
+    for dir in [&fixture, &repo] {
         fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     }
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_usagi"));

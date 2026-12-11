@@ -2717,6 +2717,94 @@ fn full_height_shell_occludes_covered_drawer_header_buttons_only() {
 }
 
 #[test]
+fn full_height_shell_breakpoint_and_drawer_focus_boundary_match_geometry() {
+    let workspace = WorkspaceId::new();
+    let mut runtime = WorkspaceRuntime::new(workspace, Vec::new());
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::RootTerminal));
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleRootTerminalFullHeight));
+
+    // Width 79 is the widest full-width breakpoint (56 + 24 - 1): full-height Shell
+    // covers all 79 columns, so [ Director ] is occluded.
+    let home_79 = HomeProjection::from_state(runtime.state(), "demo", &[]);
+    let dir_col_79 = (0..79)
+        .find(|col| {
+            crate::presentation::home_header_action_at(79, &home_79, *col, 0)
+                == Some(crate::presentation::HomeHeaderAction::Director)
+        })
+        .expect("width 79 exposes Director");
+    assert_eq!(
+        apply_drawer_header_while_director_open(
+            &mut runtime,
+            &Key::Click {
+                column: dir_col_79,
+                row: 0,
+            },
+            24,
+            79,
+            &home_79,
+        ),
+        None
+    );
+
+    // Width 80 crosses into side-by-side layout (Shell occupies 0..24, Director 24..80):
+    // pointer hit-testing splits cleanly at the 1-cell boundary (col 23 vs col 24),
+    // and [ Director ] header clicks succeed on both Click and Pointer::Down.
+    let boundary = u16::try_from(
+        crate::presentation::views::workspace::root_terminal_available_width(24, 80, true),
+    )
+    .expect("fits in u16");
+    assert_eq!(boundary, 24);
+    assert_eq!(
+        focus_workspace_drawer_from_pointer(
+            &mut runtime,
+            &Key::Click {
+                column: boundary - 1,
+                row: 5,
+            },
+            24,
+            80,
+        ),
+        Some(WorkspaceDrawerFocus::Terminal)
+    );
+    assert_eq!(
+        focus_workspace_drawer_from_pointer(
+            &mut runtime,
+            &Key::Click {
+                column: boundary,
+                row: 5,
+            },
+            24,
+            80,
+        ),
+        Some(WorkspaceDrawerFocus::Director)
+    );
+
+    let home_80 = HomeProjection::from_state(runtime.state(), "demo", &[]);
+    let dir_col_80 = (0..80)
+        .find(|col| {
+            crate::presentation::home_header_action_at(80, &home_80, *col, 0)
+                == Some(crate::presentation::HomeHeaderAction::Director)
+        })
+        .expect("width 80 exposes Director");
+    assert_eq!(
+        apply_drawer_header_while_director_open(
+            &mut runtime,
+            &Key::Pointer(PointerEvent {
+                kind: PointerKind::Down,
+                column: dir_col_80,
+                row: 0,
+            }),
+            24,
+            80,
+            &home_80,
+        ),
+        Some(Vec::new())
+    );
+    assert!(!runtime.state().director_drawer_open());
+}
+
+#[test]
 fn director_tab_activation_resumes_interrupted_only_on_console_selection() {
     let workspace = WorkspaceId::new();
     let first = interrupted_history(workspace, None, true);
