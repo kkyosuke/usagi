@@ -1167,6 +1167,7 @@ impl GenericTerminalCoordinator {
                 .session_id
                 .is_some_and(|session_id| excluded_sessions.contains(&session_id))
             {
+                self.note_activity(&terminal);
                 continue;
             }
             if idle_ms < threshold_ms {

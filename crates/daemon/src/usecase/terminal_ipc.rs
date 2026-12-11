@@ -442,7 +442,11 @@ impl<R, S, P, Q> GenericTerminalRuntime<R, S, P, Q> {
             .map_err(map_error)
     }
 
-    pub fn output(&mut self, terminal: &TerminalRef, bytes: Vec<u8>) -> Result<Value, ProtocolError>
+    fn commit_output(
+        &mut self,
+        terminal: &TerminalRef,
+        bytes: Vec<u8>,
+    ) -> Result<super::terminal::Output, ProtocolError>
     where
         P: PtyWriter,
     {
@@ -456,6 +460,26 @@ impl<R, S, P, Q> GenericTerminalRuntime<R, S, P, Q> {
             // turn the committed observer event into an apparent output loss.
             let _ = self.pty.write_all(&replies);
         }
+        Ok(output)
+    }
+
+    pub fn record_output(
+        &mut self,
+        terminal: &TerminalRef,
+        bytes: Vec<u8>,
+    ) -> Result<(), ProtocolError>
+    where
+        P: PtyWriter,
+    {
+        let _ = self.commit_output(terminal, bytes)?;
+        Ok(())
+    }
+
+    pub fn output(&mut self, terminal: &TerminalRef, bytes: Vec<u8>) -> Result<Value, ProtocolError>
+    where
+        P: PtyWriter,
+    {
+        let output = self.commit_output(terminal, bytes)?;
         Ok(json!({"event":"output", "output": output}))
     }
     pub fn exit(&mut self, terminal: &TerminalRef, status: i32) -> Result<(), ProtocolError>
@@ -1212,6 +1236,23 @@ mod tests {
         )
         .unwrap();
         (runtime, terminal)
+    }
+
+    #[test]
+    fn record_output_commits_output_and_replies_without_building_event_json() {
+        let (mut runtime, terminal) = launched_runtime();
+        runtime
+            .record_output(&terminal, b"hello\r\n\x1b[6n".to_vec())
+            .unwrap();
+        assert_eq!(runtime.pty.writes, b"\x1b[2;1R".to_vec());
+        let snapshot = runtime.inspect(&terminal).unwrap();
+        assert_eq!(snapshot.replay, b"hello\r\n\x1b[6n");
+
+        let unknown = TerminalRef {
+            terminal_id: TerminalId::new(),
+            ..terminal
+        };
+        assert!(runtime.record_output(&unknown, b"x".to_vec()).is_err());
     }
 
     #[test]

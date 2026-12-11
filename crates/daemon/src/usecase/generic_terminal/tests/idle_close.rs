@@ -799,4 +799,19 @@ fn close_idle_terminals_excluding_skips_kept_alive_session() {
         Some(TerminalRuntimeState::Running)
     );
     assert_eq!(fixture.state(&other_terminal), None);
+
+    // Turning off keep-alive after a long protected stretch must grant a fresh
+    // idle window rather than closing the terminal immediately on the next pass.
+    fixture.advance_minutes(STEP_MINUTES);
+    let after_release = fixture.coordinator.close_idle_terminals_excluding(
+        Some(DAY),
+        &BTreeSet::new(),
+        &mut fixture.store,
+        &mut fixture.pty,
+    );
+    assert_eq!(after_release.closed, Vec::new());
+    assert_eq!(
+        fixture.state(&kept_terminal),
+        Some(TerminalRuntimeState::Running)
+    );
 }

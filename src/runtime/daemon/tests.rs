@@ -5417,6 +5417,127 @@ fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
 }
 
 #[test]
+fn workspace_idle_reapers_honor_keep_alive_and_fail_closed_safely() {
+    use usagi_core::domain::settings::{AgentIdleSleepHours, Settings, TerminalIdleCloseHours};
+
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let data = temporary.path().join("data");
+    let repo = temporary.path().join("repo");
+    let daemon_dir = data.join("daemon");
+    std::fs::create_dir_all(&repo).unwrap();
+    ensure_private_dir_all(&daemon_dir).unwrap();
+    let generation = DaemonGeneration::new();
+    let tenants = Arc::new(TenantRegistry::new(
+        daemon_dir,
+        FileWorkspaceFences {
+            pid: std::process::id(),
+        },
+        SystemTenantOpener {
+            data_home: data.clone(),
+            generation,
+        },
+        DEFAULT_TENANT_LIMIT,
+    ));
+    let root = paths::canonical_workspace_root(&repo).unwrap();
+    let tenant = tenants.adopt_initial(&root).unwrap();
+    let workspaces: Workspaces = tenants;
+
+    let agent = empty_agent_runtime(DispatchStore::new(&data));
+    let children = Arc::new(SpawnedChildren::default());
+    let terminal = new_terminal_runtime(
+        &data,
+        generation,
+        root,
+        DaemonPty::new(
+            Arc::new(TerminalPipelineMetrics::default()),
+            Arc::clone(&children),
+            Arc::new(ShutdownRequest::new()),
+        )
+        .0,
+        Arc::clone(&workspaces),
+        Arc::new(UserEnvironment::new(data.clone(), OpCli)),
+        usagi_daemon::usecase::terminal_retention_ipc::SharedTerminalRetention::new(),
+        &children,
+        false,
+        GENERIC_TERMINAL_LIMIT,
+    )
+    .unwrap();
+
+    // Valid settings + valid workspace keep-alive read.
+    assert_eq!(
+        workers::sleep_idle_agents_for_workspaces(&data, &agent, &workspaces),
+        None
+    );
+    assert_eq!(
+        workers::close_idle_terminals_for_workspaces(&data, &terminal, &workspaces),
+        Some(Vec::new())
+    );
+
+    // Corrupting sessions.json makes kept_alive_sessions return None:
+    // agent idle sleep fails closed (None), while terminal pass still reaches
+    // the owner with threshold=None so finish_unsaved_closes is not starved.
+    std::fs::write(tenant.state_dir().join("sessions.json"), "{invalid json").unwrap();
+    assert_eq!(
+        workers::sleep_idle_agents_for_workspaces(&data, &agent, &workspaces),
+        None
+    );
+    assert_eq!(
+        workers::close_idle_terminals_for_workspaces(&data, &terminal, &workspaces),
+        Some(Vec::new())
+    );
+
+    // Disabled thresholds and unreadable settings fail closed cleanly.
+    Storage::new(&data)
+        .save_settings(&Settings {
+            agent_idle_sleep_hours: AgentIdleSleepHours::new(0).unwrap(),
+            terminal_idle_close_hours: TerminalIdleCloseHours::new(0).unwrap(),
+            ..Settings::default()
+        })
+        .unwrap();
+    assert_eq!(
+        workers::sleep_idle_agents_for_workspaces(&data, &agent, &workspaces),
+        None
+    );
+    assert_eq!(
+        workers::close_idle_terminals_for_workspaces(&data, &terminal, &workspaces),
+        Some(Vec::new())
+    );
+
+    std::fs::write(data.join("settings.json"), b"{").unwrap();
+    assert_eq!(
+        workers::sleep_idle_agents_for_workspaces(&data, &agent, &workspaces),
+        None
+    );
+    assert_eq!(
+        workers::close_idle_terminals_for_workspaces(&data, &terminal, &workspaces),
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn resolve_wait_exit_status_returns_code_or_logs_error() {
+    let sample_ref = usagi_core::domain::id::TerminalRef {
+        daemon_generation: DaemonGeneration::new(),
+        terminal_id: usagi_core::domain::id::TerminalId::new(),
+        workspace_id: WorkspaceId::new(),
+        session_id: None,
+        worktree_id: usagi_core::domain::id::WorktreeId::new(),
+    };
+    assert_eq!(
+        super::pty::resolve_wait_exit_status("Agent", &sample_ref, Ok(0)),
+        Some(0)
+    );
+    assert_eq!(
+        super::pty::resolve_wait_exit_status(
+            "terminal",
+            &sample_ref,
+            Err(std::io::Error::other("waitpid failed")),
+        ),
+        None
+    );
+}
+
+#[test]
 fn sleep_and_keep_alive_parsers_trim_and_reject_blank_names() {
     use usagi_daemon::usecase::session_runtime::SessionRuntimeError;
 

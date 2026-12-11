@@ -276,6 +276,25 @@ impl AgentPty {
     }
 }
 
+pub(super) fn resolve_wait_exit_status(
+    kind: &str,
+    terminal: &TerminalRef,
+    result: std::io::Result<i32>,
+) -> Option<i32> {
+    match result {
+        Ok(status) => Some(status),
+        Err(error) => {
+            ErrorLog::record(&daemon_pty_failure_entry(
+                kind,
+                "wait-exit",
+                terminal,
+                &error.to_string(),
+            ));
+            None
+        }
+    }
+}
+
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=root_restart_rolls_over_two_real_pty_children_without_provider_resume
 impl PtySpawner for AgentPty {
     fn spawn(
@@ -372,10 +391,15 @@ impl PtySpawner for AgentPty {
             // The terminal lock is held only to check: input, resize and close
             // of this terminal run under daemon-wide locks and must not wait for
             // a child whose output ended before it exited.
-            let Ok(status) = usagi_daemon::infrastructure::pty::wait_for_exit(
-                &exit_pty,
-                usagi_daemon::infrastructure::pty::PTY_EXIT_POLL,
+            let Some(status) = resolve_wait_exit_status(
+                "Agent",
+                &output_terminal,
+                usagi_daemon::infrastructure::pty::wait_for_exit(
+                    &exit_pty,
+                    usagi_daemon::infrastructure::pty::PTY_EXIT_POLL,
+                ),
             ) else {
+                lifecycle.finish();
                 return;
             };
             if observations
@@ -595,10 +619,15 @@ impl GenericPtySpawner for DaemonPty {
             // The terminal lock is held only to check: input, resize and close
             // of this terminal run under daemon-wide locks and must not wait for
             // a child whose output ended before it exited.
-            let Ok(status) = usagi_daemon::infrastructure::pty::wait_for_exit(
-                &exit_pty,
-                usagi_daemon::infrastructure::pty::PTY_EXIT_POLL,
+            let Some(status) = resolve_wait_exit_status(
+                "terminal",
+                &output_terminal,
+                usagi_daemon::infrastructure::pty::wait_for_exit(
+                    &exit_pty,
+                    usagi_daemon::infrastructure::pty::PTY_EXIT_POLL,
+                ),
             ) else {
+                lifecycle.finish();
                 return;
             };
             if output_sender

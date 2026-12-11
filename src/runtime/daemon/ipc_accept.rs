@@ -587,7 +587,7 @@ where
                             let Ok(mut terminal) = terminal.lock() else {
                                 break;
                             };
-                            terminal.output(&reference, bytes.clone()).is_ok()
+                            terminal.record_output(&reference, bytes.clone()).is_ok()
                         };
                         if committed {
                             projection.submit_output(

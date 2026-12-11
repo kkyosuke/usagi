@@ -669,19 +669,17 @@ impl OrphanCleanupPass for AutomaticOrphanCleanup {
         if !self.schedule.due(self.clock.now_ms()) {
             return;
         }
-        if let Some(kept_alive) = kept_alive_sessions(&self.workspaces) {
-            if let Some(report) =
-                sleep_idle_agents_with_exclusions(&self.data_dir, &self.agent, &kept_alive)
-            {
-                ErrorLog::record(&report);
-            }
-            for line in
-                close_idle_terminals_with_exclusions(&self.data_dir, &self.terminal, &kept_alive)
-                    .into_iter()
-                    .flatten()
-            {
-                ErrorLog::record(&line);
-            }
+        if let Some(report) =
+            sleep_idle_agents_for_workspaces(&self.data_dir, &self.agent, &self.workspaces)
+        {
+            ErrorLog::record(&report);
+        }
+        for line in
+            close_idle_terminals_for_workspaces(&self.data_dir, &self.terminal, &self.workspaces)
+                .into_iter()
+                .flatten()
+        {
+            ErrorLog::record(&line);
         }
         let tenants = self.workspaces.all();
         let active_workspaces = tenants
@@ -762,24 +760,30 @@ pub(super) fn sleep_idle_agents(
     data_dir: &std::path::Path,
     agent: &SharedAgentRuntime,
 ) -> Option<String> {
-    sleep_idle_agents_with_exclusions(data_dir, agent, &BTreeSet::new())
+    let hours = super::Storage::new(data_dir)
+        .load_settings()
+        .ok()?
+        .agent_idle_sleep_hours;
+    let threshold = hours.threshold()?;
+    let result = agent.lock().ok()?.sleep_idle_agents(threshold);
+    idle_sleep_report(hours.get(), result)
 }
 
-/// Like `sleep_idle_agents`, while exempting every session in `excluded`.
-pub(super) fn sleep_idle_agents_with_exclusions(
+/// Like `sleep_idle_agents`, acquiring the `agent` lock before consulting
+/// workspace `keep_alive` flags (canonical `Agent -> session scope` order).
+pub(super) fn sleep_idle_agents_for_workspaces(
     data_dir: &std::path::Path,
     agent: &SharedAgentRuntime,
-    excluded: &BTreeSet<usagi_core::domain::id::SessionId>,
+    workspaces: &Workspaces,
 ) -> Option<String> {
     let hours = super::Storage::new(data_dir)
         .load_settings()
         .ok()?
         .agent_idle_sleep_hours;
     let threshold = hours.threshold()?;
-    let result = agent
-        .lock()
-        .ok()?
-        .sleep_idle_agents_excluding(threshold, excluded);
+    let mut guard = agent.lock().ok()?;
+    let excluded = kept_alive_sessions(workspaces)?;
+    let result = guard.sleep_idle_agents_excluding(threshold, &excluded);
     idle_sleep_report(hours.get(), result)
 }
 
@@ -813,24 +817,40 @@ pub(super) fn close_idle_terminals(
     data_dir: &std::path::Path,
     terminal: &SharedTerminalRuntime,
 ) -> Option<Vec<String>> {
-    close_idle_terminals_with_exclusions(data_dir, terminal, &BTreeSet::new())
-}
-
-/// Like `close_idle_terminals`, while exempting every session in `excluded`.
-pub(super) fn close_idle_terminals_with_exclusions(
-    data_dir: &std::path::Path,
-    terminal: &SharedTerminalRuntime,
-    excluded: &BTreeSet<usagi_core::domain::id::SessionId>,
-) -> Option<Vec<String>> {
     let hours = super::Storage::new(data_dir)
         .load_settings()
         .map(|settings| settings.terminal_idle_close_hours)
         .ok();
     let threshold = hours.and_then(usagi_core::domain::settings::TerminalIdleCloseHours::threshold);
-    let report = terminal
-        .lock()
-        .ok()?
-        .close_idle_terminals_excluding(threshold, excluded);
+    let report = terminal.lock().ok()?.close_idle_terminals(threshold);
+    Some(idle_close_report(
+        hours.map_or(0, usagi_core::domain::settings::TerminalIdleCloseHours::get),
+        &report,
+    ))
+}
+
+/// Like `close_idle_terminals`, acquiring the `terminal` lock before consulting
+/// workspace `keep_alive` flags (`terminal -> session scope` order). When
+/// `kept_alive_sessions` fails closed (`None`), automatic idle close is
+/// suppressed (`threshold = None`) so `finish_unsaved_closes` still runs.
+pub(super) fn close_idle_terminals_for_workspaces(
+    data_dir: &std::path::Path,
+    terminal: &SharedTerminalRuntime,
+    workspaces: &Workspaces,
+) -> Option<Vec<String>> {
+    let hours = super::Storage::new(data_dir)
+        .load_settings()
+        .map(|settings| settings.terminal_idle_close_hours)
+        .ok();
+    let mut guard = terminal.lock().ok()?;
+    let (threshold, excluded) = match kept_alive_sessions(workspaces) {
+        Some(excluded) => (
+            hours.and_then(usagi_core::domain::settings::TerminalIdleCloseHours::threshold),
+            excluded,
+        ),
+        None => (None, BTreeSet::new()),
+    };
+    let report = guard.close_idle_terminals_excluding(threshold, &excluded);
     Some(idle_close_report(
         hours.map_or(0, usagi_core::domain::settings::TerminalIdleCloseHours::get),
         &report,
