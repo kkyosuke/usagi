@@ -235,45 +235,26 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     /// Scan every markdown entry once, computing parsed entries and the
     /// fingerprint from the exact same bytes so `index.json` can never stamp a
     /// newer file's digest over older parsed metadata.
+    ///
+    /// Processes one file at a time so raw file bytes are hashed, parsed, and
+    /// immediately dropped rather than buffered simultaneously alongside every
+    /// parsed entry body.
     fn scan_sources_with_fingerprint(&self) -> Result<(Vec<MarkdownSource<E::Entry>>, String)> {
-        use rayon::prelude::*;
-
-        struct ScannedEntry<T> {
-            file: String,
-            bytes: Vec<u8>,
-            parsed: Result<T>,
-        }
-
         let mut files = self.entry_files()?;
         files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
-        let scanned: Vec<Result<ScannedEntry<E::Entry>>> = files
-            .into_par_iter()
-            .map(|path| {
-                ensure_not_symlink(&path)?;
-                let file = source_file_name(&path)?;
-                let bytes =
-                    fs::read(&path).context(format!("failed to read {}", path.display()))?;
-                let parsed = std::str::from_utf8(&bytes)
-                    .map_err(anyhow::Error::new)
-                    .and_then(|text| E::Entry::from_markdown(text).map_err(anyhow::Error::new))
-                    .with_context(|| format!("failed to parse {}", path.display()));
-                Ok(ScannedEntry {
-                    file,
-                    bytes,
-                    parsed,
-                })
-            })
-            .collect();
 
         let mut hasher = Sha256::new();
-        let mut sources = Vec::with_capacity(scanned.len());
-        for item in scanned {
-            let ScannedEntry {
-                file,
-                bytes,
-                parsed,
-            } = item?;
+        let mut sources = Vec::with_capacity(files.len());
+        for path in files {
+            ensure_not_symlink(&path)?;
+            let file = source_file_name(&path)?;
+            let bytes = fs::read(&path).context(format!("failed to read {}", path.display()))?;
             hash_entry_bytes(&mut hasher, &file, &bytes);
+            let parsed = std::str::from_utf8(&bytes)
+                .map_err(anyhow::Error::new)
+                .and_then(|text| E::Entry::from_markdown(text).map_err(anyhow::Error::new))
+                .with_context(|| format!("failed to parse {}", path.display()));
+            drop(bytes);
             match parsed {
                 Ok(entry) => sources.push(MarkdownSource { entry, file }),
                 Err(error) => ErrorLog::record(&format!(
@@ -444,6 +425,14 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
         Ok(summaries)
     }
 
+    pub(crate) fn fingerprint_or_stale(files: Vec<PathBuf>) -> Result<Option<String>> {
+        match Self::source_fingerprint(files) {
+            Ok(fingerprint) => Ok(Some(fingerprint)),
+            Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Load `index.json` only when it is fresh relative to the markdown files.
     /// A missing, unreadable, corrupt, legacy, unknown-version, or identity-
     /// mismatched cache returns `None` so callers rebuild from markdown.
@@ -454,7 +443,8 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
         let files = self.entry_files()?;
         if index.version != INDEX_FORMAT_VERSION
             || !valid_fingerprint(&index.source_fingerprint)
-            || Self::source_fingerprint(files)? != index.source_fingerprint
+            || Self::fingerprint_or_stale(files)?.as_deref()
+                != Some(index.source_fingerprint.as_str())
         {
             return Ok(None);
         }
@@ -561,6 +551,13 @@ fn valid_fingerprint(fingerprint: &str) -> bool {
     fingerprint.strip_prefix("sha256:").is_some_and(|digest| {
         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
+}
+
+pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
 }
 
 #[cfg(test)]

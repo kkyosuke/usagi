@@ -3273,6 +3273,15 @@ fn open_key_classifier_covers_edit_selection_and_confirmation_paths() {
         let result = step_open(&mut open, key.clone());
         assert!(matches!(result, OpenStep::Stay | OpenStep::Quit));
     }
+    let mut open = Open::new(vec![ws("fresh"), ws("myCore")]);
+    let _ = step_open(&mut open, Key::Char('m'));
+    assert!(matches!(
+        step_open(&mut open, Key::Char('C')),
+        OpenStep::Stay
+    ));
+    assert_eq!(open.filter(), "mC");
+    assert!(!open.cleanup_confirming());
+
     let mut open = Open::new(vec![ws("fresh")]);
     let _ = step_open(&mut open, Key::Char('C'));
     assert!(matches!(step_open(&mut open, Key::CtrlQ), OpenStep::Quit));
@@ -3823,6 +3832,56 @@ fn project_add_preserves_an_open_workspace_draft() {
             contains_wrapped(
                 &frame.join("\n"),
                 "Save or cancel the current draft before switching.",
+            )
+        }),
+        "{:#?}",
+        term.frames
+    );
+    assert!(
+        term.frames
+            .iter()
+            .any(|frame| frame.join("\n").contains("keep-me"))
+    );
+}
+
+#[test]
+fn closing_the_last_workspace_preserves_an_open_workspace_draft() {
+    let mut term = FakeTerminal::with_keys(&[
+        Key::Char('o'),
+        Key::Enter,
+        Key::Live(LiveTerminalAction::Agent),
+        Key::Paste("keep-me".to_owned()),
+        Key::Live(LiveTerminalAction::OpenWorkspace),
+        Key::CtrlX,
+        Key::Escape,
+        Key::Escape,
+        Key::CtrlQ,
+        Key::Char('q'),
+    ]);
+    term.size = Some((24, 80));
+    let mut loader = FakeLoader::default();
+    let mut settings = WorkspaceBindingSettingsPort::default();
+    let mut factory = CountingBackendFactory::new();
+
+    run_screen_graph_with_backend(
+        &mut term,
+        vec![ws("alpha")],
+        Vec::new(),
+        now(),
+        Start::Welcome,
+        &mut loader,
+        &mut settings,
+        &mut factory,
+        AvailableAgentModels::all(),
+    )
+    .unwrap();
+
+    assert_eq!(loader.opened, vec![PathBuf::from("/tmp/alpha")]);
+    assert!(
+        term.frames.iter().any(|frame| {
+            contains_wrapped(
+                &frame.join("\n"),
+                "Save or cancel the current draft before closing.",
             )
         }),
         "{:#?}",

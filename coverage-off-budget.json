@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "total": 548,
+  "total": 546,
   "owners": {
     "core": 16,
-    "daemon": 369,
+    "daemon": 368,
     "root-cli": 39,
-    "tui": 124
+    "tui": 123
   },
   "paths": {
     "crates/cli/src/mcp/serve.rs": 5,
@@ -77,7 +77,7 @@
     "src/runtime/daemon/agent_provisioning/agy/alias.rs": 1,
     "src/runtime/daemon/agent_provisioning/agy/security.rs": 2,
     "src/runtime/daemon/broker.rs": 12,
-    "src/runtime/daemon/dispatch.rs": 20,
+    "src/runtime/daemon/dispatch.rs": 19,
     "src/runtime/daemon/dispatch/session.rs": 8,
     "src/runtime/daemon/instance_lock.rs": 13,
     "src/runtime/daemon/ipc_accept.rs": 19,
@@ -96,7 +96,7 @@
     "src/runtime/platform_child_reaper.rs": 3,
     "src/runtime/systemd.rs": 1,
     "src/runtime/terminal_pump.rs": 1,
-    "src/runtime/tui.rs": 62,
+    "src/runtime/tui.rs": 61,
     "src/runtime/tui/artifact_tests.rs": 1,
     "src/runtime/tui/preview_access.rs": 1,
     "src/tui_input.rs": 4,

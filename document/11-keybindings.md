@@ -127,7 +127,7 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | Open | `Space` | Projects で複数 project を mark |
 | Open | `Enter` | project を開く。Projects の `⚠ Folder missing` 行では、その project の登録と履歴を削除 |
 | Open | `Ctrl-X` | 選択workspaceの登録解除確認 |
-| Open | `C` | 存在しない登録のcleanup確認 |
+| Open | `C`（空フィルタ時） | 存在しない登録のcleanup確認 |
 | Open | `Esc` | Welcomeへ戻る |
 | 登録解除確認 | `←` / `→` / `Tab` | Confirm / Cancel |
 | 登録解除確認 | `y` / `Y` / `Enter` | confirm |
@@ -197,10 +197,10 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Add workspace | 文字 / paste / `Backspace` | filterまたはpath編集 |
 | Add workspace | `Space` | 追加対象をmark |
 | Add workspace | `Ctrl-X` | 開いているprojectをdetach |
-| Add workspace | `Enter` / `Esc` | add / cancel |
+| Add workspace | `Enter` / `Esc` | mark済み（無ければカーソル行の未オープン候補）をadd / cancel |
 | project / session finder | `↑` / `↓` | row選択 |
 | project / session finder | 文字 / paste / `Backspace` | fuzzy filter |
-| project / session finder | `1` … `9` | projectへ直接移動 |
+| project / session finder | `1` … `9`（空フィルタ時） | projectへ直接移動 |
 | project / session finder | `Ctrl-X` | project rowをdetach。session rowではno-op |
 | project / session finder | `Enter` / `Esc` | open / cancel |
 | tabのないCloseup | `a` / `t` | Agent / Terminal |

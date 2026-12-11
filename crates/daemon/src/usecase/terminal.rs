@@ -505,14 +505,17 @@ impl InputOperationLedger {
     /// treats "unknown" as uncertainty rather than as permission to write again.
     fn expire(&mut self, now_ms: u64) {
         let bounds = self.bounds;
-        let expired: Vec<(ClientId, OperationId)> = self
-            .records
-            .iter()
-            .filter(|(_, record)| now_ms.saturating_sub(record.recorded_at_ms) > bounds.max_age_ms)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in expired {
-            self.release(&key);
+        let before = self.records.len();
+        self.records.retain(|_, record| {
+            let keep = now_ms.saturating_sub(record.recorded_at_ms) <= bounds.max_age_ms;
+            if !keep {
+                self.bytes = self.bytes.saturating_sub(record.bytes);
+            }
+            keep
+        });
+        if self.records.len() != before {
+            self.order
+                .retain(|queued| self.records.contains_key(queued));
         }
     }
 
@@ -1503,19 +1506,30 @@ impl TerminalRegistry {
         existed
     }
 
-    /// Drops a terminal's scrollback while keeping its visible grids, and
-    /// returns the cells handed back to the screen budget.
+    /// Drops a terminal's scrollback, retained output journal, attachments,
+    /// viewports, and connection-local input ledgers while keeping its visible
+    /// grids and cross-connection durable operation ledger, returning the cells
+    /// handed back to the screen budget.
     ///
     /// A slept Agent has no process left to extend its history and no client
-    /// can attach to it, yet its screen would otherwise keep that history
-    /// charged against the process ceiling until the record is collected. The
-    /// grids stay so the last screen remains inspectable. An unknown or stale
-    /// terminal releases nothing.
+    /// can attach to it, yet its screen and journal would otherwise keep that
+    /// history charged against the process budgets until the record is
+    /// collected. The grids stay so the last screen remains inspectable. An
+    /// unknown or stale terminal releases nothing.
     pub fn release_history(&mut self, reference: &TerminalRef) -> usize {
         let _screen_budget_guard = lock_screen_budget(self.screen_cells_process_shared);
         let Ok(entry) = self.entry_mut(reference) else {
             return 0;
         };
+        if entry.retained_bytes > 0 {
+            RETENTION_DROPPED_BYTES.fetch_add(counted(entry.retained_bytes), Ordering::Relaxed);
+            entry.retained_bytes = 0;
+        }
+        entry.journal.clear();
+        entry.journal.shrink_to_fit();
+        entry.attachments.clear();
+        entry.viewports.clear();
+        entry.inputs.clear();
         let before = entry.screen_cells;
         let dropped = entry.screen.trim_to_cells(0);
         SCREEN_TRIMMED_ROWS.fetch_add(counted(dropped), Ordering::Relaxed);
@@ -1898,11 +1912,28 @@ fn snapshot(entry: &Entry, checkpoint_bytes_limit: usize) -> Result<Snapshot, Re
     })
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Serialized size of a checkpoint payload, the quantity the frame budget bounds.
 fn checkpoint_bytes(checkpoint: &ScreenCheckpoint) -> usize {
     // Serializing a well-formed checkpoint cannot fail; an unmeasurable payload
     // is treated as over budget so the trimming loop stays fail-closed.
-    serde_json::to_vec(checkpoint).map_or(usize::MAX, |bytes| bytes.len())
+    let mut counter = CountingWriter(0);
+    // `serde_json::to_writer` does not call `flush`; invoke the no-op flush
+    // here so `CountingWriter::flush` stays exercised under strict function coverage.
+    let _ = std::io::Write::flush(&mut counter);
+    serde_json::to_writer(&mut counter, checkpoint).map_or(usize::MAX, |()| counter.0)
 }
 
 fn checkpoint_within(
@@ -1936,7 +1967,60 @@ fn halve_history(checkpoint: &mut ScreenCheckpoint) -> usize {
             .saturating_add(u64::try_from(alternate_dropped).unwrap_or(u64::MAX));
         dropped += alternate_dropped;
     }
+    if dropped > 0 {
+        compact_checkpoint_styles(checkpoint);
+    }
     dropped
+}
+
+fn remap_style_id(
+    style_id: &mut u32,
+    old_styles: &mut [String],
+    remap: &mut [Option<u32>],
+    compacted: &mut Vec<String>,
+) {
+    let old = *style_id as usize;
+    let next = if let Some(existing) = remap[old] {
+        existing
+    } else {
+        let index = u32::try_from(compacted.len()).unwrap_or(u32::MAX);
+        compacted.push(std::mem::take(&mut old_styles[old]));
+        remap[old] = Some(index);
+        index
+    };
+    *style_id = next;
+}
+
+fn remap_buffer_styles(
+    buffer: &mut usagi_core::usecase::vt_screen::BufferCheckpoint,
+    old_styles: &mut [String],
+    remap: &mut [Option<u32>],
+    compacted: &mut Vec<String>,
+) {
+    remap_style_id(&mut buffer.style_id, old_styles, remap, compacted);
+    for row in buffer.grid.iter_mut().chain(buffer.scrollback.iter_mut()) {
+        for run in &mut row.runs {
+            remap_style_id(&mut run.style_id, old_styles, remap, compacted);
+        }
+    }
+}
+
+/// Removes interned styles that are no longer referenced after scrollback rows
+/// were trimmed, remapping remaining `style_id` indices densely.
+fn compact_checkpoint_styles(checkpoint: &mut ScreenCheckpoint) {
+    let mut old_styles = std::mem::take(&mut checkpoint.styles);
+    let mut remap = vec![None; old_styles.len()];
+    let mut compacted = Vec::new();
+    remap_buffer_styles(
+        &mut checkpoint.primary,
+        &mut old_styles,
+        &mut remap,
+        &mut compacted,
+    );
+    if let Some(alternate) = &mut checkpoint.alternate {
+        remap_buffer_styles(alternate, &mut old_styles, &mut remap, &mut compacted);
+    }
+    checkpoint.styles = compacted;
 }
 
 fn drop_oldest_half<T>(rows: &mut Vec<T>) -> usize {

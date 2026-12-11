@@ -150,6 +150,11 @@ jobs:
     - name: Run shipping Agent IPC E2E
       run: cargo test -p usagi --test agent_ipc_e2e --quiet
 
+    - name: Run shipping OS sandbox E2E
+      env:
+        USAGI_REQUIRE_OS_SANDBOX: "1"
+      run: cargo test -p usagi --test claude_sandbox_e2e --quiet
+
   policy-checks:
     name: Lightweight repository policy checks
     runs-on: ubuntu-latest

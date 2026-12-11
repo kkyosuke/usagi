@@ -833,6 +833,14 @@ mod tests {
             "git log -Gneedle main",
             "git log -L1,5:src/main.rs",
             "echo $(git status)",
+            "ls\nrm -rf /",
+            "ls\rrm -rf /",
+            "ls <(rm -rf /)",
+            "ls `touch /tmp/pwn`",
+            "/tmp/ls",
+            "/bin/cat README.md",
+            "/tmp/gh pr view 1",
+            "./sleep 1",
         ] {
             assert!(!root_command_is_read_only(command), "allowed {command}");
         }
@@ -853,6 +861,9 @@ mod tests {
             "gh pr list --limit 10",
             "sleep 1",
             "sleep 1s",
+            "sleep 300",
+            "sleep 300s",
+            "sleep 5m",
             "ls -la",
         ] {
             assert!(root_command_is_read_only(command), "denied {command}");
@@ -865,6 +876,7 @@ mod tests {
             "git log --stat main",
             "sleep 1 2",
             "sleep forever",
+            "sleep 301",
             "sleep 6m",
         ] {
             assert!(!root_command_is_read_only(command), "allowed {command}");

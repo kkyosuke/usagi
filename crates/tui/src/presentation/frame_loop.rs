@@ -2034,16 +2034,24 @@ pub(super) fn drive_workspace_controller(
                 OverlayIntent::Stay => {}
                 OverlayIntent::Cancel => deck.close_overlay(),
                 OverlayIntent::InsertSnippet(body) => {
-                    if super::forward_live_terminal_input(
+                    match super::insert_snippet_into_live_terminal(
                         &mut ui,
                         &runtime,
                         &mut controls,
                         term,
-                        &Key::Paste(body),
+                        body,
                     ) {
-                        deck.close_overlay();
-                    } else {
-                        deck.set_notice("Focus a live Agent or terminal pane to insert a snippet.");
+                        super::SnippetInsertOutcome::Sent => deck.close_overlay(),
+                        super::SnippetInsertOutcome::NoFocusedTerminal => {
+                            deck.set_notice(
+                                "Focus a live Agent or terminal pane to insert a snippet.",
+                            );
+                        }
+                        super::SnippetInsertOutcome::MultiLineRequiresBracketedPaste => {
+                            deck.set_notice(
+                                "Multi-line snippets require a terminal with bracketed paste enabled.",
+                            );
+                        }
                     }
                 }
                 OverlayIntent::Activate(path) => {
@@ -2175,31 +2183,32 @@ pub(super) fn drive_workspace_controller(
                 }
                 OverlayIntent::Close(path) => {
                     if path == deck.active_path() {
-                        let Some(replacement) = deck
-                            .replacement_path_after_close(&path)
-                            .map(Path::to_path_buf)
-                        else {
-                            deck.close_path(&path);
-                            return Ok(WorkspaceStep::Back);
-                        };
                         if workspace_has_unsaved_surface(&runtime) {
                             deck.set_notice("Save or cancel the current draft before closing.");
-                        } else if let Some(prepared) = prepare_deck_workspace(
-                            term,
-                            &mut loader,
-                            deck,
-                            &replacement,
-                            "Opening replacement workspace…",
-                        ) && prepare_activation_settings(
-                            &mut workspace_config,
-                            &mut loader,
-                            deck,
-                            &root_cwd,
-                            &prepared.workspace.path,
-                        ) {
+                        } else if let Some(replacement) = deck
+                            .replacement_path_after_close(&path)
+                            .map(Path::to_path_buf)
+                        {
+                            if let Some(prepared) = prepare_deck_workspace(
+                                term,
+                                &mut loader,
+                                deck,
+                                &replacement,
+                                "Opening replacement workspace…",
+                            ) && prepare_activation_settings(
+                                &mut workspace_config,
+                                &mut loader,
+                                deck,
+                                &root_cwd,
+                                &prepared.workspace.path,
+                            ) {
+                                deck.close_path(&path);
+                                remember_workspace_controller_state(deck, runtime.state());
+                                return Ok(WorkspaceStep::Activate(Box::new(prepared)));
+                            }
+                        } else {
                             deck.close_path(&path);
-                            remember_workspace_controller_state(deck, runtime.state());
-                            return Ok(WorkspaceStep::Activate(Box::new(prepared)));
+                            return Ok(WorkspaceStep::Back);
                         }
                     } else {
                         deck.close_path(&path);

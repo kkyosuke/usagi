@@ -202,7 +202,9 @@ impl MemoryStore {
         let path = self.dir().join(memory_file_name(name)?);
         match self.inner.read_existing_path(&path) {
             Ok(memory) => Ok(Some(memory)),
-            Err(e) if path_missing(&e) => Ok(None),
+            Err(e) if crate::infrastructure::persistence::markdown_store::is_not_found(&e) => {
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }
@@ -351,11 +353,33 @@ impl MemoryRepository for MemoryStore {
     }
 }
 
-fn path_missing(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+fn escape_toc_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\r' | '\n' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn escape_toc_destination(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch.is_ascii_control()
+            || matches!(ch, ' ' | '(' | ')' | '<' | '>' | '%' | '#' | '?' | '\\')
+        {
+            let _ = write!(out, "%{:02X}", u32::from(ch));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Render the `MEMORY.md` table of contents: a heading and one bullet per memory
@@ -371,7 +395,13 @@ fn render_toc(summaries: &[MemorySummary]) -> String {
     }
     for s in sorted {
         // Writing into a `String` is infallible, so the result is discarded.
-        let _ = writeln!(out, "- [{}]({}) — {}", s.title, s.file, s.kind.as_str());
+        let _ = writeln!(
+            out,
+            "- [{}]({}) — {}",
+            escape_toc_label(&s.title),
+            escape_toc_destination(&s.file),
+            s.kind.as_str()
+        );
     }
     out
 }
@@ -1359,5 +1389,49 @@ mod tests {
         fs::create_dir_all(linked_store.dir().parent().unwrap()).unwrap();
         symlink(store.dir(), linked_store.dir()).unwrap();
         assert!(linked_store.lock().is_err());
+    }
+
+    #[test]
+    fn render_toc_escapes_markdown_brackets_backslashes_newlines_and_link_destinations() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let summary = MemorySummary {
+            name: "note-a".into(),
+            title: "Use [tags]\\here\nline2\rline3".into(),
+            kind: MemoryType::Project,
+            related: Vec::new(),
+            file: "my (note) <1>%#?\\\t\r\n.md".into(),
+            created_at: now,
+            updated_at: now,
+        };
+        let toc = render_toc(&[summary]);
+        assert!(
+            toc.contains(
+                "- [Use \\[tags\\]\\\\here line2 line3](my%20%28note%29%20%3C1%3E%25%23%3F%5C%09%0D%0A.md) — project\n"
+            ),
+            "{toc}"
+        );
+    }
+
+    #[test]
+    fn load_fresh_index_treats_concurrent_delete_as_stale_and_surfaces_read_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(tmp.path());
+        store.write(&memory("one", "One")).unwrap();
+
+        // Missing file in fingerprint_or_stale (simulating delete between entry_files and open)
+        // returns Ok(None) so callers fall back to locked rebuild instead of failing.
+        let missing = store.dir().join("vanished.md");
+        assert!(
+            MarkdownStore::<MemoryEntry>::fingerprint_or_stale(vec![missing])
+                .unwrap()
+                .is_none()
+        );
+
+        // A non-NotFound I/O error (e.g. a directory masquerading as a .md file)
+        // must still surface as Err rather than being masked as stale.
+        let bogus_dir = store.dir().join("bogus.md");
+        fs::create_dir(&bogus_dir).unwrap();
+        assert!(MarkdownStore::<MemoryEntry>::fingerprint_or_stale(vec![bogus_dir]).is_err());
+        assert!(store.inner.load_fresh_index().is_err());
     }
 }

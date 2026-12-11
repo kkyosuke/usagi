@@ -2092,11 +2092,8 @@ fn workspace_config_dispatches_background_session_setup_save() {
 #[test]
 fn safe_session_error_collapses_daemon_output_to_one_safe_line() {
     // 空メッセージは汎用の一行へフォールバックする。
-    assert_eq!(safe_session_error(""), "could not create the session");
-    assert_eq!(
-        safe_session_error("   \n  "),
-        "could not create the session"
-    );
+    assert_eq!(safe_session_error(""), "session command failed");
+    assert_eq!(safe_session_error("   \n  "), "session command failed");
     // 複数行の出力は先頭行だけを trim して残す（後続の内部詳細を漏らさない）。
     let multi = "session name already exists\n  at daemon::lifecycle::create (secret path)";
     assert_eq!(safe_session_error(multi), "session name already exists");

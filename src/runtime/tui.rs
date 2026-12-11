@@ -927,10 +927,20 @@ impl BackendOverlayPort for ProductionOverlayPort {
     }
 
     fn dismiss_pull_request(&mut self, session: SessionId, url: String, completions: Completions) {
-        let _ = std::thread::Builder::new()
+        let root = self.root.clone();
+        let error_event = move || BackendEvent::PullRequestsError {
+            target: Target::Session(session),
+            error: SafeError {
+                message: SafeMessage::new("Could not dismiss the Pull Request."),
+                error_id: "pr-dismiss".to_owned(),
+            },
+        };
+        let completions = std::sync::Arc::new(std::sync::Mutex::new(Some(completions)));
+        let worker_completions = std::sync::Arc::clone(&completions);
+        if std::thread::Builder::new()
             .name("usagi-pr-dismiss".to_owned())
             .spawn(move || {
-                let mut lane = LaneConnection::observing();
+                let mut lane = LaneConnection::observing_for(root);
                 let event = lane
                     .request(DaemonRequest::PrDismiss {
                         payload: PrDismissRequest {
@@ -948,21 +958,25 @@ impl BackendOverlayPort for ProductionOverlayPort {
                         }
                     })
                     .map_or_else(
-                        |_| BackendEvent::PullRequestsError {
-                            target: Target::Session(session),
-                            error: SafeError {
-                                message: SafeMessage::new("Could not dismiss the Pull Request."),
-                                error_id: "pr-dismiss".to_owned(),
-                            },
-                        },
+                        |_| error_event(),
                         |snapshot| BackendEvent::PullRequestsLoaded {
                             target: Target::Session(session),
                             revision: snapshot.revision,
                             prs: snapshot.entries,
                         },
                     );
-                completions.emit(AppEvent::Backend(event));
-            });
+                if let Ok(mut guard) = worker_completions.lock()
+                    && let Some(completions) = guard.take()
+                {
+                    completions.emit(AppEvent::Backend(event));
+                }
+            })
+            .is_err()
+            && let Ok(mut guard) = completions.lock()
+            && let Some(completions) = guard.take()
+        {
+            completions.emit(AppEvent::Backend(error_event()));
+        }
     }
 }
 
@@ -3730,7 +3744,6 @@ impl LifecycleSnapshot {
     }
 }
 
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=lifecycle_parser_projection_and_safe_error_mapping_cover_every_branch
 fn lifecycle_snapshot(value: &serde_json::Value) -> Result<LifecycleSnapshot, String> {
     let result = (|| {
         let snapshot = <SessionListSnapshot as serde::Deserialize>::deserialize(value)
@@ -5296,12 +5309,11 @@ pub(super) fn platform_open_command(url: &str) -> Result<Command, String> {
         command.arg(url);
         command
     } else if cfg!(target_os = "windows") {
-        // `start` is a `cmd` builtin, so it is launched through `cmd /C`. Its
-        // first quoted argument is the (empty) window title `start` consumes,
-        // so a URL beginning with `"` is never mistaken for the title. The URL
-        // stays a distinct argv item — `cmd` does not re-parse it as a command.
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", url]);
+        // Launch via `rundll32` instead of `cmd /C start` so shell
+        // metacharacters valid in HTTP(S) URLs (`&`, `|`, `%`, `^`) are never
+        // re-parsed by `cmd.exe`.
+        let mut command = Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
         command
     } else {
         return Err("browser opening is unsupported on this platform".to_owned());

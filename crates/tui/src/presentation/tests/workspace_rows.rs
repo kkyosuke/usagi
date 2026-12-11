@@ -1088,11 +1088,11 @@ fn quitting_from_a_recent_workspace_exits_the_runtime() {
 fn workspace_help_resolver_covers_every_frontmost_surface() {
     use crate::presentation::views::key_help::Context as HelpContext;
     use crate::presentation::{
-        WorkspaceBaseHelp, WorkspaceDeckHelp, WorkspaceHelpState, resolve_workspace_help_context,
+        WorkspaceBaseHelp, WorkspaceHelpState, resolve_workspace_help_context,
     };
 
     let base = WorkspaceHelpState {
-        deck: WorkspaceDeckHelp::None,
+        deck: None,
         overlay: None,
         decision_answer_open: false,
         artifacts_open: false,
@@ -1101,18 +1101,6 @@ fn workspace_help_resolver_covers_every_frontmost_surface() {
         drawer_focus: None,
         base: WorkspaceBaseHelp::Switch,
     };
-    assert_eq!(
-        WorkspaceDeckHelp::new(false, false),
-        WorkspaceDeckHelp::None
-    );
-    assert_eq!(
-        WorkspaceDeckHelp::new(true, true),
-        WorkspaceDeckHelp::AddWorkspace
-    );
-    assert_eq!(
-        WorkspaceDeckHelp::new(false, true),
-        WorkspaceDeckHelp::WorkspaceFinder
-    );
     assert_eq!(
         WorkspaceBaseHelp::new(Route::Home(HomeMode::Switch), false),
         WorkspaceBaseHelp::Switch
@@ -1126,20 +1114,25 @@ fn workspace_help_resolver_covers_every_frontmost_surface() {
         WorkspaceBaseHelp::LiveTerminal
     );
     assert_eq!(resolve_workspace_help_context(base), HelpContext::Switch);
-    assert_eq!(
-        resolve_workspace_help_context(WorkspaceHelpState {
-            deck: WorkspaceDeckHelp::AddWorkspace,
-            ..base
-        }),
-        HelpContext::AddWorkspace
-    );
-    assert_eq!(
-        resolve_workspace_help_context(WorkspaceHelpState {
-            deck: WorkspaceDeckHelp::WorkspaceFinder,
-            ..base
-        }),
-        HelpContext::WorkspaceFinder
-    );
+    for deck_help in [
+        HelpContext::AddWorkspace,
+        HelpContext::WorkspaceFinder,
+        HelpContext::Attention,
+        HelpContext::CommandPalette,
+        HelpContext::KnowledgeSearch,
+        HelpContext::Snippets,
+        HelpContext::UnifiedSearch,
+        HelpContext::OutputSearch,
+    ] {
+        assert_eq!(
+            resolve_workspace_help_context(WorkspaceHelpState {
+                deck: Some(deck_help),
+                ..base
+            }),
+            deck_help,
+            "{deck_help:?}"
+        );
+    }
 
     for (overlay, expected) in [
         (Overlay::Overview, HelpContext::Overview),
@@ -3724,6 +3717,174 @@ mod snippets_frame {
         .unwrap();
         assert!(matches!(step, WorkspaceStep::Quit));
         assert_eq!(calls.lock().unwrap().inputs, vec![b"Check diff".to_vec()]);
+    }
+
+    struct MultiLineSnippetsPort;
+    impl PromptSnippetPort for MultiLineSnippetsPort {
+        fn load(&mut self) -> Result<EffectiveSnippetCatalog, String> {
+            Ok(EffectiveSnippetCatalog {
+                snippets: vec![EffectiveSnippet {
+                    id: SnippetId::new("multi").expect("id"),
+                    title: "Multi Line".into(),
+                    body: "line 1\nline 2".into(),
+                    scope: SnippetScope::Workspace,
+                    shadows_global: false,
+                }],
+            })
+        }
+        fn save(
+            &mut self,
+            _: SnippetScope,
+            _: &SnippetId,
+            _: &SnippetDefinition,
+            _: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete(&mut self, _: SnippetScope, _: &SnippetId) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    struct MultiLineSnippetsFactory(PaletteStreamFactory);
+    impl ControllerBackendFactory for MultiLineSnippetsFactory {
+        fn prompt_snippets(&self, _: &std::path::Path) -> Box<dyn PromptSnippetPort> {
+            Box::new(MultiLineSnippetsPort)
+        }
+        fn create(
+            &mut self,
+            snapshot: &WorkspaceSnapshot,
+            host: ControllerHost,
+        ) -> ControllerBackendComposition {
+            self.0.create(snapshot, host)
+        }
+    }
+
+    #[test]
+    fn snippets_frame_refuses_multiline_snippet_in_non_bracketed_terminal() {
+        let snap = snapshot("snippets-multiline");
+        let terminal = scoped_terminal_ref(snap.workspace_id, None);
+        let calls = Arc::new(Mutex::new(StreamCalls::default()));
+        let mut deck = WorkspaceDeck::new(&snap);
+        deck.schedule_palette_visit(
+            snap.workspace.path.clone(),
+            snap.workspace_id,
+            Action::Tab {
+                target: Target::Root(snap.workspace_id),
+                selection: TabSelection::Live(terminal.clone()),
+                kind: PaneKind::Terminal,
+            },
+        );
+        let mut factory = MultiLineSnippetsFactory(PaletteStreamFactory {
+            inner: CountingBackendFactory::new(),
+            terminal,
+            calls: Arc::clone(&calls),
+        });
+        let mut inner = FakeTerminal::with_keys(&[
+            Key::Other,
+            Key::Live(LiveTerminalAction::OpenSnippets),
+            Key::Other,
+            Key::Enter,
+            Key::Escape,
+            Key::Live(LiveTerminalAction::RootTerminal),
+            Key::CtrlQ,
+            Key::Char('y'),
+        ]);
+        inner.size = Some((28, 120));
+        let mut term = MilestoneTerminal {
+            inner,
+            wait_for: ["Workspace Terminal", "Multi Line"].into(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        };
+        let step = crate::presentation::frame_loop::drive_workspace_controller(
+            &mut term,
+            snap,
+            &mut deck,
+            &mut SessionCommandLane::new(),
+            &[],
+            None,
+            &mut factory,
+            usagi_core::domain::settings::ModalSelectionMode::Action,
+            usagi_core::domain::settings::PrAutoOpen::default(),
+            WorkspaceEntryPolicy::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(step, WorkspaceStep::Quit));
+        assert_eq!(calls.lock().unwrap().inputs, Vec::<Vec<u8>>::new());
+        assert!(
+            term.inner
+                .frames
+                .iter()
+                .any(|frame| frame.join("\n").contains("bracketed paste enabled")),
+            "expected multi-line bracketed paste guidance"
+        );
+    }
+
+    #[test]
+    fn snippets_frame_inserts_multiline_snippet_when_bracketed_paste_is_enabled() {
+        let snap = snapshot("snippets-multiline-bracketed");
+        let terminal = scoped_terminal_ref(snap.workspace_id, None);
+        let calls = Arc::new(Mutex::new(StreamCalls::default()));
+        let start = b"one\r\ntwo\r\nthree".len() as u64;
+        let data = b"\x1b[?2004hready".to_vec();
+        calls.lock().unwrap().scripted_polls.push((
+            terminal.clone(),
+            vec![TerminalChunk {
+                start_offset: start,
+                end_offset: start + data.len() as u64,
+                data,
+            }],
+        ));
+        let mut deck = WorkspaceDeck::new(&snap);
+        deck.schedule_palette_visit(
+            snap.workspace.path.clone(),
+            snap.workspace_id,
+            Action::Tab {
+                target: Target::Root(snap.workspace_id),
+                selection: TabSelection::Live(terminal.clone()),
+                kind: PaneKind::Terminal,
+            },
+        );
+        let mut factory = MultiLineSnippetsFactory(PaletteStreamFactory {
+            inner: CountingBackendFactory::new(),
+            terminal,
+            calls: Arc::clone(&calls),
+        });
+        let mut inner = FakeTerminal::with_keys(&[
+            Key::Other,
+            Key::Live(LiveTerminalAction::OpenSnippets),
+            Key::Other,
+            Key::Enter,
+            Key::Live(LiveTerminalAction::RootTerminal),
+            Key::CtrlQ,
+            Key::Char('y'),
+        ]);
+        inner.size = Some((28, 120));
+        let mut term = MilestoneTerminal {
+            inner,
+            wait_for: ["ready", "Multi Line"].into(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        };
+        let step = crate::presentation::frame_loop::drive_workspace_controller(
+            &mut term,
+            snap,
+            &mut deck,
+            &mut SessionCommandLane::new(),
+            &[],
+            None,
+            &mut factory,
+            usagi_core::domain::settings::ModalSelectionMode::Action,
+            usagi_core::domain::settings::PrAutoOpen::default(),
+            WorkspaceEntryPolicy::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(step, WorkspaceStep::Quit));
+        assert_eq!(
+            calls.lock().unwrap().inputs,
+            vec![b"\x1b[200~line 1\nline 2\x1b[201~".to_vec()]
+        );
     }
 
     #[test]

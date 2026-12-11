@@ -445,6 +445,17 @@ fn sleep_idle_agents_excluding_exempts_kept_alive_sessions() {
     );
     assert_eq!(fixture.state(&kept_terminal), RuntimeState::Running);
     assert_eq!(fixture.state(&other_terminal), RuntimeState::Sleeping);
+
+    // Removing keep-alive after a protected pass starts a fresh idle window
+    // instead of sleeping immediately on the next pass.
+    fixture.advance_hours(1);
+    assert_eq!(
+        fixture
+            .agent
+            .sleep_idle_agents_excluding(DAY, &BTreeSet::new()),
+        Ok(0)
+    );
+    assert_eq!(fixture.state(&kept_terminal), RuntimeState::Running);
 }
 
 #[test]

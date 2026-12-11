@@ -981,26 +981,39 @@ pub fn encode_wheel_arrows(up: bool, application_cursor: bool) -> Vec<u8> {
 const PASTE_START: &str = "\x1b[200~";
 /// Bracketed-paste end marker (DECSET 2004).
 const PASTE_END: &str = "\x1b[201~";
+/// 8-bit C1 CSI equivalent of [`PASTE_END`].
+const C1_PASTE_END: &str = "\u{9b}201~";
 
 /// Encode a paste payload for the input mode requested by the focused program.
 /// A bracketed-paste consumer (agent CLIs such as `claude` / `codex`) receives
 /// one marked block; a program that did not opt in receives the original bytes,
 /// without visible `ESC[200~` / `ESC[201~` text being added.
 ///
-/// In bracketed mode, any [`PASTE_END`] marker inside `text` is removed first:
-/// leaving it in would let pasted content close the paste early and have its
-/// tail run as live keystrokes (paste injection), so — like real terminals —
-/// the embedded terminator is neutralised.
+/// In bracketed mode, any [`PASTE_END`] or 8-bit C1 [`C1_PASTE_END`] marker
+/// inside `text` is stripped to a fixed point first: leaving one in — or
+/// stripping in a single pass where nested sequences recombine into a terminator
+/// — would let pasted content close the paste early and have its tail run as
+/// live keystrokes (paste injection).
 #[must_use]
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     if !bracketed {
         return text.as_bytes().to_vec();
     }
-    let body = text.replace(PASTE_END, "");
-    let mut out = Vec::with_capacity(PASTE_START.len() + body.len() + PASTE_END.len());
+    let paste_end = PASTE_END.as_bytes();
+    let c1_paste_end = C1_PASTE_END.as_bytes();
+    let mut out = Vec::with_capacity(PASTE_START.len() + text.len() + paste_end.len());
     out.extend_from_slice(PASTE_START.as_bytes());
-    out.extend_from_slice(body.as_bytes());
-    out.extend_from_slice(PASTE_END.as_bytes());
+    let prefix_len = out.len();
+    for &byte in text.as_bytes() {
+        out.push(byte);
+        let body = &out[prefix_len..];
+        if body.ends_with(paste_end) {
+            out.truncate(out.len() - paste_end.len());
+        } else if body.ends_with(c1_paste_end) {
+            out.truncate(out.len() - c1_paste_end.len());
+        }
+    }
+    out.extend_from_slice(paste_end);
     out
 }
 
@@ -1031,6 +1044,20 @@ mod tests {
         assert_eq!(
             encode_paste("safe\x1b[201~rm -rf /\r", true),
             b"\x1b[200~saferm -rf /\r\x1b[201~".to_vec()
+        );
+        // Nested terminators that would recombine after a single pass and
+        // 8-bit C1 CSI terminators must also be stripped completely.
+        assert_eq!(
+            encode_paste("safe\x1b[2\x1b[201~01~rm -rf /\r", true),
+            b"\x1b[200~saferm -rf /\r\x1b[201~".to_vec()
+        );
+        assert_eq!(
+            encode_paste("safe\u{9b}201~cmd\r", true),
+            b"\x1b[200~safecmd\r\x1b[201~".to_vec()
+        );
+        assert_eq!(
+            encode_paste("safe\x1b[2\u{9b}201~01~cmd", true),
+            b"\x1b[200~safecmd\x1b[201~".to_vec()
         );
     }
 

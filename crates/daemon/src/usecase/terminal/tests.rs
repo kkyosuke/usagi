@@ -2361,3 +2361,145 @@ fn clear_primary_for_user_clears_journal_and_rejects_stale_target() {
         Err(RegistryError::StaleTarget)
     );
 }
+
+#[test]
+fn release_history_also_frees_journal_attachments_viewports_and_input_ledgers() {
+    let terminal = reference();
+    let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)
+        .with_screen_cell_budgets(usize::MAX, usize::MAX);
+    registry
+        .register(terminal.clone(), Geometry { cols: 8, rows: 2 })
+        .unwrap();
+    let conn = ConnectionId::new();
+    let client = ClientId::new();
+    let mut writer = Writer::default();
+    let attached = registry
+        .attach_for_client(
+            &terminal,
+            conn,
+            client,
+            Some(Geometry { cols: 8, rows: 2 }),
+            &mut writer,
+        )
+        .unwrap();
+    let _ = registry
+        .write_input(
+            &terminal,
+            input(attached.subscription, conn, client, RequestId::new(), 0),
+            b"echo hi\n",
+            100,
+            &mut writer,
+        )
+        .unwrap();
+    registry
+        .append_output(&terminal, b"one\r\ntwo\r\nthree\r\nfour\r\nlast".to_vec())
+        .unwrap();
+    assert!(registry.retained_bytes(&terminal) > 0);
+    assert!(!registry.entries[&key(&terminal)].attachments.is_empty());
+    assert!(!registry.entries[&key(&terminal)].viewports.is_empty());
+    assert!(!registry.entries[&key(&terminal)].inputs.is_empty());
+
+    let released = registry.release_history(&terminal);
+    assert!(released > 0);
+    assert_eq!(registry.retained_bytes(&terminal), 0);
+    let entry = &registry.entries[&key(&terminal)];
+    assert!(entry.journal.is_empty());
+    assert!(entry.attachments.is_empty());
+    assert!(entry.viewports.is_empty());
+    assert!(entry.inputs.is_empty());
+    // Visible grid survives for inspection.
+    let screen = restored(
+        &registry
+            .snapshot(&terminal)
+            .unwrap()
+            .into_frame(SnapshotWire::ScreenCheckpoint),
+    );
+    assert!(screen.cells().iter().any(|row| row.contains("last")));
+}
+
+#[test]
+fn checkpoint_halving_compacts_orphaned_styles_and_matches_json_length() {
+    // Primary-only buffer: fill scrollback with many distinct 24-bit RGB styles,
+    // leaving a styled visible grid at the bottom so style preservation is verified.
+    let mut screen = VtScreen::new(2, 16);
+    for i in 0..80_u8 {
+        let green = 255 - i;
+        let line = format!("\x1b[38;2;{i};{green};10mline-{i:02}\x1b[0m\r\n");
+        screen.advance(line.as_bytes());
+    }
+    screen.advance(b"\x1b[38;2;200;100;50mvisible-top\r\nvisible-bot");
+
+    let full = screen.checkpoint();
+    let full_bytes = checkpoint_bytes(&full);
+    assert_eq!(full_bytes, serde_json::to_vec(&full).unwrap().len());
+    assert!(full.styles.len() > 60);
+
+    // Pick a tight limit below the uncompacted style table size (so trimming
+    // without style compaction would fail with CheckpointUnavailable), yet above
+    // the compacted visible-grid checkpoint size.
+    let mut grid_only = full.clone();
+    grid_only.primary.scrollback.clear();
+    compact_checkpoint_styles(&mut grid_only);
+    let min_compacted_bytes = checkpoint_bytes(&grid_only);
+    assert!(min_compacted_bytes < full_bytes);
+
+    let trimmed = checkpoint_within(&screen, min_compacted_bytes + 64).unwrap();
+    assert!(trimmed.styles.len() < full.styles.len());
+    assert!(checkpoint_bytes(&trimmed) <= min_compacted_bytes + 64);
+    assert!(trimmed.styles.iter().any(|s| s == "\x1b[38;2;200;100;50m"));
+    let restored_screen = VtScreen::from_checkpoint(&trimmed).unwrap();
+    assert!(restored_screen.cells()[0].starts_with("visible-top"));
+    assert!(restored_screen.cells()[1].starts_with("visible-bot"));
+    assert_eq!(
+        restored_screen.grid()[0][0].style(),
+        "\x1b[38;2;200;100;50m"
+    );
+
+    // Alternate-active screen: verify alternate buffer styles remap cleanly too.
+    screen.advance(b"\x1b[?1049h\x1b[38;2;1;2;3malt-line");
+    let alt_full = screen.checkpoint();
+    let mut alt_grid_only = alt_full.clone();
+    alt_grid_only.primary.scrollback.clear();
+    compact_checkpoint_styles(&mut alt_grid_only);
+    let alt_limit = checkpoint_bytes(&alt_grid_only) + 64;
+    let alt_trimmed = checkpoint_within(&screen, alt_limit).unwrap();
+    assert!(alt_trimmed.alternate.is_some());
+    assert!(alt_trimmed.styles.len() < alt_full.styles.len());
+    let alt_restored = VtScreen::from_checkpoint(&alt_trimmed).unwrap();
+    assert!(alt_restored.cells()[0].starts_with("alt-line"));
+    assert_eq!(alt_restored.grid()[0][0].style(), "\x1b[38;2;1;2;3m");
+}
+
+#[test]
+fn input_operation_ledger_expire_removes_multiple_aged_entries_and_preserves_fresh() {
+    let mut ledger = InputOperationLedger::new(InputOperationBounds {
+        max_operations: 16,
+        max_operations_per_client: 16,
+        max_bytes: 1024,
+        max_age_ms: 100,
+    });
+    let client = ClientId::new();
+    let op1 = OperationId::new();
+    let op2 = OperationId::new();
+    let op3 = OperationId::new();
+    let make_record = |recorded_at_ms: u64| InputOperationRecord {
+        terminal: "term-1".into(),
+        digest: "d".into(),
+        ack: InputAck::Written,
+        recorded_at_ms,
+        bytes: 10,
+    };
+    ledger.record(client, op1, make_record(10), 10);
+    ledger.record(client, op2, make_record(20), 20);
+    ledger.record(client, op3, make_record(110), 110);
+    assert_eq!(ledger.records.len(), 3);
+    assert_eq!(ledger.order.len(), 3);
+    assert_eq!(ledger.bytes, 30);
+
+    // Expire at t=150: op1 (age 140) and op2 (age 130) expire; op3 (age 40) stays.
+    ledger.expire(150);
+    assert_eq!(ledger.records.len(), 1);
+    assert_eq!(ledger.order.len(), 1);
+    assert_eq!(ledger.bytes, 10);
+    assert_eq!(ledger.order.front(), Some(&(client, op3)));
+}

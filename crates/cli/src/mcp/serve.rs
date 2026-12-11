@@ -2186,14 +2186,35 @@ mod tests {
 
     #[test]
     fn session_create_validates_pr_issue_and_name_at_mcp_boundary() {
-        for invalid_args in [
-            serde_json::json!({}),
-            serde_json::json!({"name": "   "}),
-            serde_json::json!({"name": "bad/name"}),
-            serde_json::json!({"pr": "1", "issue": "2"}),
-            serde_json::json!({"pr": "1", "base_ref": "refs/heads/main"}),
-            serde_json::json!({"pr": "not-a-pr"}),
-            serde_json::json!({"issue": "https://github.com/o/r/pull/1"}),
+        for (invalid_args, expected_message) in [
+            (
+                serde_json::json!({}),
+                "one of name, pr, or issue is required",
+            ),
+            (
+                serde_json::json!({"name": "   "}),
+                "one of name, pr, or issue is required",
+            ),
+            (
+                serde_json::json!({"name": "bad/name"}),
+                "name must be a valid session name",
+            ),
+            (
+                serde_json::json!({"pr": "1", "issue": "2"}),
+                "pr and issue cannot both be specified",
+            ),
+            (
+                serde_json::json!({"pr": "1", "base_ref": "refs/heads/main"}),
+                "base_ref cannot be combined with pr",
+            ),
+            (
+                serde_json::json!({"pr": "not-a-pr"}),
+                "pr must be a valid GitHub PR number or URL",
+            ),
+            (
+                serde_json::json!({"issue": "https://github.com/o/r/pull/1"}),
+                "issue must be a valid GitHub Issue number or URL",
+            ),
         ] {
             let request = format!(
                 r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"session_create","arguments":{invalid_args}}}}}"#
@@ -2227,10 +2248,27 @@ mod tests {
                 super::error_code::INVALID_PARAMS,
                 "expected INVALID_PARAMS for {invalid_args}: {response}"
             );
+            let message = response["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(expected_message),
+                "expected {expected_message:?} in {message:?} for {invalid_args}"
+            );
         }
+    }
 
+    #[test]
+    fn session_create_accepts_valid_pr_issue_and_name_variants_at_mcp_boundary() {
+        assert!(
+            super::validate_session_source_arguments(
+                &serde_json::json!({"pr": "#42", "base_ref": null}),
+                true,
+            )
+            .is_ok()
+        );
         for valid_args in [
             serde_json::json!({"pr": "#42"}),
+            serde_json::json!({"issue": "9"}),
+            serde_json::json!({"name": "  valid-name  "}),
             serde_json::json!({"issue": "9", "base_ref": "refs/heads/main", "name": "custom"}),
         ] {
             let request = format!(

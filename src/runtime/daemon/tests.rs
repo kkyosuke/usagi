@@ -5417,6 +5417,127 @@ fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
 }
 
 #[test]
+fn workspace_idle_reapers_honor_keep_alive_and_fail_closed_safely() {
+    use usagi_core::domain::settings::{AgentIdleSleepHours, Settings, TerminalIdleCloseHours};
+
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let data = temporary.path().join("data");
+    let repo = temporary.path().join("repo");
+    let daemon_dir = data.join("daemon");
+    std::fs::create_dir_all(&repo).unwrap();
+    ensure_private_dir_all(&daemon_dir).unwrap();
+    let generation = DaemonGeneration::new();
+    let tenants = Arc::new(TenantRegistry::new(
+        daemon_dir,
+        FileWorkspaceFences {
+            pid: std::process::id(),
+        },
+        SystemTenantOpener {
+            data_home: data.clone(),
+            generation,
+        },
+        DEFAULT_TENANT_LIMIT,
+    ));
+    let root = paths::canonical_workspace_root(&repo).unwrap();
+    let tenant = tenants.adopt_initial(&root).unwrap();
+    let workspaces: Workspaces = tenants;
+
+    let agent = empty_agent_runtime(DispatchStore::new(&data));
+    let children = Arc::new(SpawnedChildren::default());
+    let terminal = new_terminal_runtime(
+        &data,
+        generation,
+        root,
+        DaemonPty::new(
+            Arc::new(TerminalPipelineMetrics::default()),
+            Arc::clone(&children),
+            Arc::new(ShutdownRequest::new()),
+        )
+        .0,
+        Arc::clone(&workspaces),
+        Arc::new(UserEnvironment::new(data.clone(), OpCli)),
+        usagi_daemon::usecase::terminal_retention_ipc::SharedTerminalRetention::new(),
+        &children,
+        false,
+        GENERIC_TERMINAL_LIMIT,
+    )
+    .unwrap();
+
+    // Valid settings + valid workspace keep-alive read.
+    assert_eq!(
+        workers::sleep_idle_agents_for_workspaces(&data, &agent, &workspaces),
+        None
+    );
+    assert_eq!(
+        workers::close_idle_terminals_for_workspaces(&data, &terminal, &workspaces),
+        Some(Vec::new())
+    );
+
+    // Corrupting sessions.json makes kept_alive_sessions return None:
+    // agent idle sleep fails closed (None), while terminal pass still reaches
+    // the owner with threshold=None so finish_unsaved_closes is not starved.
+    std::fs::write(tenant.state_dir().join("sessions.json"), "{invalid json").unwrap();
+    assert_eq!(
+        workers::sleep_idle_agents_for_workspaces(&data, &agent, &workspaces),
+        None
+    );
+    assert_eq!(
+        workers::close_idle_terminals_for_workspaces(&data, &terminal, &workspaces),
+        Some(Vec::new())
+    );
+
+    // Disabled thresholds and unreadable settings fail closed cleanly.
+    Storage::new(&data)
+        .save_settings(&Settings {
+            agent_idle_sleep_hours: AgentIdleSleepHours::new(0).unwrap(),
+            terminal_idle_close_hours: TerminalIdleCloseHours::new(0).unwrap(),
+            ..Settings::default()
+        })
+        .unwrap();
+    assert_eq!(
+        workers::sleep_idle_agents_for_workspaces(&data, &agent, &workspaces),
+        None
+    );
+    assert_eq!(
+        workers::close_idle_terminals_for_workspaces(&data, &terminal, &workspaces),
+        Some(Vec::new())
+    );
+
+    std::fs::write(data.join("settings.json"), b"{").unwrap();
+    assert_eq!(
+        workers::sleep_idle_agents_for_workspaces(&data, &agent, &workspaces),
+        None
+    );
+    assert_eq!(
+        workers::close_idle_terminals_for_workspaces(&data, &terminal, &workspaces),
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn resolve_wait_exit_status_returns_code_or_logs_error() {
+    let sample_ref = usagi_core::domain::id::TerminalRef {
+        daemon_generation: DaemonGeneration::new(),
+        terminal_id: usagi_core::domain::id::TerminalId::new(),
+        workspace_id: WorkspaceId::new(),
+        session_id: None,
+        worktree_id: usagi_core::domain::id::WorktreeId::new(),
+    };
+    assert_eq!(
+        super::pty::resolve_wait_exit_status("Agent", &sample_ref, Ok(0)),
+        Some(0)
+    );
+    assert_eq!(
+        super::pty::resolve_wait_exit_status(
+            "terminal",
+            &sample_ref,
+            Err(std::io::Error::other("waitpid failed")),
+        ),
+        None
+    );
+}
+
+#[test]
 fn sleep_and_keep_alive_parsers_trim_and_reject_blank_names() {
     use usagi_daemon::usecase::session_runtime::SessionRuntimeError;
 
@@ -6258,6 +6379,153 @@ fn failed_create_and_remove_replay_as_error_envelopes_without_success_hooks() {
 }
 
 #[test]
+fn session_response_envelope_covers_every_ok_outcome_variant() {
+    use usagi_core::infrastructure::ipc::{
+        EnvelopeKind, OperationId, RequestId, ResponseOutcome, SessionAction,
+    };
+    use usagi_daemon::usecase::session_runtime::SessionReply;
+
+    let hello = session_test_hello();
+    let req = || RequestId("req".into());
+
+    // Create / Remove attach Accepted + lifecycle hook when body is an object.
+    for (action, expected_kind) in [
+        (SessionAction::Create, "session.created"),
+        (SessionAction::Remove, "session.removed"),
+    ] {
+        let reply = SessionReply {
+            operation_id: "op-1".into(),
+            revision: 7,
+            body: serde_json::json!({"ok": true}),
+        };
+        let EnvelopeKind::Response { outcome, body, .. } =
+            session_response_envelope(action, Ok(reply), req(), &hello).kind
+        else {
+            panic!("expected Response");
+        };
+        assert_eq!(
+            outcome,
+            ResponseOutcome::Accepted {
+                operation_id: OperationId("op-1".into()),
+                operation_revision: 7,
+            }
+        );
+        assert_eq!(body["hook"]["kind"], expected_kind);
+        assert_eq!(body["hook"]["operation_id"], "op-1");
+        assert_eq!(body["hook"]["revision"], 7);
+    }
+
+    // Non-object Create body skips hook insertion cleanly; non-mutating List returns Ok.
+    let non_obj = SessionReply {
+        operation_id: "op-2".into(),
+        revision: 2,
+        body: serde_json::json!(null),
+    };
+    let EnvelopeKind::Response { body, .. } =
+        session_response_envelope(SessionAction::Create, Ok(non_obj), req(), &hello).kind
+    else {
+        panic!("expected Response");
+    };
+    assert_eq!(body, serde_json::Value::Null);
+
+    let list_reply = SessionReply {
+        operation_id: "op-3".into(),
+        revision: 3,
+        body: serde_json::json!({"sessions": []}),
+    };
+    let EnvelopeKind::Response { outcome, body, .. } =
+        session_response_envelope(SessionAction::List, Ok(list_reply), req(), &hello).kind
+    else {
+        panic!("expected Response");
+    };
+    assert_eq!(outcome, ResponseOutcome::Ok);
+    assert!(body.get("hook").is_none());
+}
+
+#[test]
+fn session_response_envelope_covers_every_error_variant() {
+    use usagi_core::infrastructure::ipc::{
+        EnvelopeKind, ErrorCode, RequestId, ResponseOutcome, SessionAction, SideEffect,
+    };
+    use usagi_daemon::usecase::session_runtime::{DelegationFailure, DelegationReconcile};
+
+    let hello = session_test_hello();
+    let req = || RequestId("req".into());
+
+    // Delegation failure maps both left_side_effect() branches.
+    for (reconcile, expected_side_effect) in [
+        (DelegationReconcile::Compensated, SideEffect::None),
+        (
+            DelegationReconcile::CompensationFailed,
+            SideEffect::PartialOrUnknown,
+        ),
+    ] {
+        let EnvelopeKind::Response { outcome, .. } = session_response_envelope(
+            SessionAction::DelegateBrief,
+            Err(SessionRuntimeError::Delegation(DelegationFailure {
+                code: ErrorCode::Unavailable,
+                message: "delegation failed".into(),
+                session_id: SessionId::new(),
+                run_operation_id: "run-1".into(),
+                reconcile,
+            })),
+            req(),
+            &hello,
+        )
+        .kind
+        else {
+            panic!("expected Response");
+        };
+        let ResponseOutcome::Error(error) = outcome else {
+            panic!("expected Error");
+        };
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(error.message, "delegation failed");
+        assert_eq!(error.side_effect, expected_side_effect);
+        assert!(error.details.is_some());
+    }
+
+    // Non-delegation error variants map to their protocol error codes and safe messages.
+    for (error, expected_code) in [
+        (
+            SessionRuntimeError::IdempotencyConflict,
+            ErrorCode::IdempotencyConflict,
+        ),
+        (
+            SessionRuntimeError::AgentFailure {
+                code: ErrorCode::StaleTarget,
+                message: "busy".into(),
+            },
+            ErrorCode::StaleTarget,
+        ),
+        (
+            SessionRuntimeError::Delivery("offline".into()),
+            ErrorCode::Unavailable,
+        ),
+        (
+            SessionRuntimeError::PermissionDenied,
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            SessionRuntimeError::UnknownSession,
+            ErrorCode::InvalidArgument,
+        ),
+    ] {
+        let expected_message = error.safe_message();
+        let EnvelopeKind::Response { outcome, .. } =
+            session_response_envelope(SessionAction::List, Err(error), req(), &hello).kind
+        else {
+            panic!("expected Response");
+        };
+        let ResponseOutcome::Error(proto_error) = outcome else {
+            panic!("expected Error");
+        };
+        assert_eq!(proto_error.code, expected_code);
+        assert_eq!(proto_error.message, expected_message);
+    }
+}
+
+#[test]
 fn only_an_exact_merged_pr_head_authorizes_squash_branch_deletion() {
     use usagi_core::domain::pr_inventory::{PrInventory, PrState, canonicalize};
 
@@ -6497,7 +6765,7 @@ fn removed_local_llm_setting_is_ignored_before_daemon_provisioning() {
     // Production selects the base itself, so its settings file is the base's.
     let data_home = paths::DataHome::new(base.path(), paths::RuntimeMode::Production);
     let storage = Storage::new(data_home.selected());
-    let tools = configured_mcp_tools(&data_home, workspace.path()).unwrap();
+    let tools = configured_mcp_tools(&data_home.selected(), workspace.path()).unwrap();
     assert_eq!(tools.families, McpToolFamilies { memory: true });
 
     std::fs::create_dir_all(storage.dir()).unwrap();
@@ -6506,7 +6774,7 @@ fn removed_local_llm_setting_is_ignored_before_daemon_provisioning() {
         r#"{"local_llm":{"enabled":true,"model":"qwen2.5-coder:7b"}}"#,
     )
     .unwrap();
-    let tools = configured_mcp_tools(&data_home, workspace.path()).unwrap();
+    let tools = configured_mcp_tools(&data_home.selected(), workspace.path()).unwrap();
     assert_eq!(tools.families, McpToolFamilies { memory: true });
 }
 
@@ -6527,7 +6795,7 @@ fn tool_families_follow_the_registered_workspace_and_fail_closed_when_unreadable
         })
         .unwrap();
     assert_eq!(
-        configured_mcp_tools(&data_home, workspace.path())
+        configured_mcp_tools(&data_home.selected(), workspace.path())
             .unwrap()
             .families,
         McpToolFamilies { memory: false }
@@ -6536,7 +6804,7 @@ fn tool_families_follow_the_registered_workspace_and_fail_closed_when_unreadable
     // A prompt that advertised tools the MCP server cannot register would be
     // worse than no launch, so an unreadable layer fails the provision.
     std::fs::write(store.path(), "{ not json").unwrap();
-    assert!(configured_mcp_tools(&data_home, workspace.path()).is_err());
+    assert!(configured_mcp_tools(&data_home.selected(), workspace.path()).is_err());
 }
 
 #[test]
@@ -7439,7 +7707,7 @@ fn the_agent_child_data_home_follows_the_runtime_mode_in_every_channel() {
             })
             .unwrap();
         assert!(
-            !configured_mcp_tools(&data_home, home.path())
+            !configured_mcp_tools(&data_home.selected(), home.path())
                 .unwrap()
                 .families
                 .memory
@@ -7629,12 +7897,89 @@ fn agy_workspace_documents_are_scoped_and_shell_safe() {
         Some(&sandbox_home),
         DefaultModel::Agy,
         &data_home,
-        workspace,
+        Some(workspace),
     )
     .unwrap();
     assert!(writable.iter().all(|root| {
         !plugin_workspace.starts_with(root) && !root.starts_with(&plugin_workspace)
     }));
+}
+
+#[test]
+fn agent_writable_roots_gates_memory_store_on_enabled_workspace() {
+    std::fs::create_dir_all("target").unwrap();
+    let fixture = tempfile::tempdir_in("target").unwrap();
+    let data_home = paths::DataHome::new(fixture.path(), paths::RuntimeMode::Production);
+    let workspace = WorkspaceId::new();
+    let sandbox_home = fixture.path().join("home");
+    std::fs::create_dir(&sandbox_home).unwrap();
+    let expected_memory_dir = data_home
+        .selected()
+        .join("agent-memory")
+        .join(workspace.to_string());
+
+    let enabled = super::agent_provisioning::ConfiguredMcpTools {
+        families: usagi_core::domain::agent::mcp_tools::McpToolFamilies { memory: true },
+    };
+    let disabled = super::agent_provisioning::ConfiguredMcpTools {
+        families: usagi_core::domain::agent::mcp_tools::McpToolFamilies { memory: false },
+    };
+    assert_eq!(
+        super::agent_provisioning::memory_workspace_for_tools(Some(&enabled), workspace),
+        Some(workspace)
+    );
+    assert_eq!(
+        super::agent_provisioning::memory_workspace_for_tools(Some(&disabled), workspace),
+        None
+    );
+    assert_eq!(
+        super::agent_provisioning::memory_workspace_for_tools(None, workspace),
+        None
+    );
+
+    let without_memory = agent_writable_roots(
+        SandboxMode::Root,
+        Path::new("/workspace"),
+        None,
+        Some(&sandbox_home),
+        DefaultModel::Agy,
+        &data_home,
+        None,
+    )
+    .unwrap();
+    assert!(!expected_memory_dir.exists());
+
+    let with_memory = agent_writable_roots(
+        SandboxMode::Root,
+        Path::new("/workspace"),
+        None,
+        Some(&sandbox_home),
+        DefaultModel::Agy,
+        &data_home,
+        Some(workspace),
+    )
+    .unwrap();
+    let memory_root = expected_memory_dir.canonicalize().unwrap();
+    assert!(with_memory.contains(&memory_root));
+    assert!(!without_memory.contains(&memory_root));
+
+    let with_claim = super::dispatch::mcp_claim_response_body(
+        "cred-1",
+        Path::new("/workspace"),
+        Some(&memory_root),
+    );
+    assert_eq!(with_claim["credential"], "cred-1");
+    assert_eq!(with_claim["store_root"], "/workspace");
+    assert_eq!(
+        with_claim["memory_root"],
+        paths::wire_workspace_root(&memory_root)
+    );
+
+    let without_claim =
+        super::dispatch::mcp_claim_response_body("cred-2", Path::new("/workspace"), None);
+    assert_eq!(without_claim["credential"], "cred-2");
+    assert_eq!(without_claim["store_root"], "/workspace");
+    assert!(without_claim.get("memory_root").is_none());
 }
 
 #[test]

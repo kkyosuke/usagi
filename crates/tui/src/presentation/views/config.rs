@@ -1139,13 +1139,14 @@ pub fn render_over(
         }
     }));
     lines.push(modal::footer(MODAL_FOOTER));
+    let body_height = lines.len().max(MODAL_BODY_HEIGHT);
     let config_base = modal::render_body_over(
         raw_height,
         raw_width,
         base,
         TITLE,
         MODAL_INNER_WIDTH,
-        MODAL_BODY_HEIGHT,
+        body_height,
         lines,
     );
     if let Some(editor) = config.environment_editor.as_ref() {
@@ -3231,5 +3232,25 @@ mod tests {
         let mut config = Config::load(&mut port);
         assert!(!config.commit_save(&mut port));
         assert_eq!(config.notice(), None);
+    }
+
+    #[test]
+    fn workspace_config_modal_keeps_footer_visible_when_notice_is_present() {
+        let mut port = FakeSettingsPort {
+            fail_save: true,
+            ..FakeSettingsPort::default()
+        };
+        let mut config =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        config.cycle_default_model();
+        move_to_field(&mut config, Field::Save);
+        assert!(config.begin_save());
+        assert!(!config.commit_save(&mut port));
+        assert_eq!(config.notice(), Some("Save failed: disk unavailable"));
+
+        let base = vec![" ".repeat(80); 32];
+        let rendered = render_over(32, 80, &base, &config).join("\n");
+        assert!(rendered.contains("Save failed: disk unavailable"));
+        assert!(rendered.contains("Esc: back"));
     }
 }

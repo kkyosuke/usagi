@@ -1419,6 +1419,23 @@ mod tests {
             })
         ));
 
+        let parsed = Cli::try_parse_from(["usagi", "session", "create", "--issue", "77"])
+            .unwrap()
+            .command
+            .unwrap();
+        let (outcome, _) = super::execute(parsed);
+        assert!(matches!(
+            outcome,
+            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                action: usagi_core::infrastructure::ipc::SessionAction::Create,
+                payload,
+                ..
+            }) if payload == serde_json::json!({
+                "role": null,
+                "issue": "77"
+            })
+        ));
+
         // Conflicting flag combinations are rejected by clap.
         assert!(
             Cli::try_parse_from(["usagi", "session", "create", "--pr", "1", "--issue", "2"])

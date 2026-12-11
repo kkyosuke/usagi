@@ -1429,19 +1429,6 @@ impl AgentRuntime {
         let records = self.coordinator.records().collect::<Vec<_>>();
         let mut idle = BTreeSet::new();
         for record in &records {
-            if record
-                .runtime
-                .session_id
-                .is_some_and(|session_id| excluded_sessions.contains(&session_id))
-            {
-                continue;
-            }
-            if self
-                .agent_id_for_record(record)
-                .is_some_and(|agent_id| active_parents.contains(&agent_id))
-            {
-                continue;
-            }
             let runtime = record.runtime.agent_runtime_id;
             if record.state != super::runtime::RuntimeState::Running
                 || !matches!(
@@ -1449,6 +1436,17 @@ impl AgentRuntime {
                     Some(AgentPhase::Ready | AgentPhase::Ended)
                 )
             {
+                continue;
+            }
+            if record
+                .runtime
+                .session_id
+                .is_some_and(|session_id| excluded_sessions.contains(&session_id))
+                || self
+                    .agent_id_for_record(record)
+                    .is_some_and(|agent_id| active_parents.contains(&agent_id))
+            {
+                self.last_activity_ms.insert(runtime, now);
                 continue;
             }
             let since = *self.last_activity_ms.entry(runtime).or_insert(now);

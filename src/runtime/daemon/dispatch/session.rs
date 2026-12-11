@@ -1368,17 +1368,20 @@ pub(in crate::runtime::daemon) fn sleep_all_sessions(
     sessions: &std::sync::Mutex<usagi_daemon::usecase::session_runtime::SessionRuntime>,
     agent: &SharedAgentRuntime,
 ) -> Result<(usize, usize, usize), SessionRuntimeError> {
-    let candidates = sessions
+    // Match canonical lock order (`Agent -> session scope`) and keep the
+    // session lock held across candidate selection and sleep so a concurrent
+    // `keep_alive` toggle cannot race between them.
+    let mut guard = agent
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .sleepable_sessions()?;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let session_guard = sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let candidates = session_guard.sleepable_sessions()?;
     let mut candidate_ids = Vec::with_capacity(candidates.len());
     for (id, _) in candidates {
         candidate_ids.push(id);
     }
-    let mut guard = agent
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.sleep_sessions(&candidate_ids).map_err(delivery_error)
 }
 

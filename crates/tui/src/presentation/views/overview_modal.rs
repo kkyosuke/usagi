@@ -293,7 +293,7 @@ impl OverviewModal {
     fn subcommands(&self) -> &'static [&'static str] {
         match self.selected_command().map(|command| command.name) {
             Some("clean") => &["--apply", "--apply --force"],
-            Some("session") => &["cleanup", "list", "overview", "remove"],
+            Some("session") => overview::SESSION_SUBCOMMANDS,
             _ => &[],
         }
     }
@@ -499,22 +499,29 @@ mod tests {
         modal.select_prev(); // artifact
         modal.select_prev(); // session
         modal.expand_selected();
-        assert_eq!(modal.submission(), "session cleanup");
-        modal.select_next();
-        assert_eq!(modal.submission(), "session list");
-        modal.select_next();
-        assert_eq!(modal.submission(), "session overview");
-        modal.select_next();
-        assert_eq!(modal.submission(), "session remove");
-        modal.select_next();
-        assert_eq!(modal.submission(), "session cleanup");
+        let expected = [
+            "session cache",
+            "session cleanup",
+            "session create",
+            "session keep-alive",
+            "session list",
+            "session overview",
+            "session remove",
+            "session resume",
+            "session sleep",
+        ];
+        for submission in expected {
+            assert_eq!(modal.submission(), submission);
+            modal.select_next();
+        }
+        assert_eq!(modal.submission(), "session cache");
         modal.select_prev();
-        assert_eq!(modal.submission(), "session remove");
+        assert_eq!(modal.submission(), "session sleep");
         let expanded = joined(&modal);
-        assert!(expanded.contains("        cleanup"));
-        assert!(expanded.contains("        list"));
         assert!(expanded.contains("        overview"));
-        assert!(expanded.contains("› remove"));
+        assert!(expanded.contains("        remove"));
+        assert!(expanded.contains("        resume"));
+        assert!(expanded.contains("› sleep"));
         assert!(expanded.contains("Esc: close"));
         assert!(modal.collapse());
         assert!(!modal.collapse());

@@ -41,6 +41,27 @@ fn snippets(deck: &WorkspaceDeck) -> &Snippets {
 }
 
 #[test]
+fn snippets_preview_reports_omitted_line_count_beyond_three_lines() {
+    let mut deck = deck();
+    deck.open_snippets();
+    let (token, _) = deck.take_snippets_request().unwrap();
+    let catalog = EffectiveSnippetCatalog {
+        snippets: vec![EffectiveSnippet {
+            id: id("long"),
+            title: "Long Prompt".into(),
+            body: "line 1\nline 2\nline 3\nline 4\nline 5".into(),
+            scope: SnippetScope::Workspace,
+            shadows_global: false,
+        }],
+    };
+    assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(catalog))));
+    let frame = render_overlay(&deck, 34, 120, &[]).join("\n");
+    assert!(frame.contains("line 3"), "{frame}");
+    assert!(!frame.contains("line 4"), "{frame}");
+    assert!(frame.contains("… +2 more line(s)"), "{frame}");
+}
+
+#[test]
 fn snippets_load_filter_navigate_insert_and_fence_stale_responses() {
     let mut deck = deck();
     assert_eq!(deck.snippets_token(), None);

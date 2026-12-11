@@ -168,7 +168,7 @@ impl CodexProvisioner for RootCodexProvisioner {
                 .map_err(|()| CodexProvisionFailure::MaterializationFailed)?;
         let tools = context
             .inject_mcp
-            .then(|| configured_mcp_tools(&self.data_home, &workspace_root))
+            .then(|| configured_mcp_tools(&self.data_home.selected(), &workspace_root))
             .transpose()
             .map_err(|()| CodexProvisionFailure::MaterializationFailed)?;
         let mut arguments = tools
@@ -206,7 +206,7 @@ impl CodexProvisioner for RootCodexProvisioner {
             self.sandbox_home.as_deref(),
             self.agent,
             &self.data_home,
-            context.scope.workspace_id,
+            memory_workspace_for_tools(tools.as_ref(), context.scope.workspace_id),
         )
         .map_err(|_| CodexProvisionFailure::MaterializationFailed)?;
         let read_only_roots = session_git
@@ -262,6 +262,15 @@ impl CodexProvisioner for RootCodexProvisioner {
     }
 }
 
+pub(super) fn memory_workspace_for_tools(
+    tools: Option<&ConfiguredMcpTools>,
+    workspace: WorkspaceId,
+) -> Option<WorkspaceId> {
+    tools
+        .is_some_and(|configured| configured.families.memory)
+        .then_some(workspace)
+}
+
 pub(super) fn agent_writable_roots(
     mode: SandboxMode,
     working_directory: &Path,
@@ -269,7 +278,7 @@ pub(super) fn agent_writable_roots(
     sandbox_home: Option<&Path>,
     agent: DefaultModel,
     data_home: &paths::DataHome,
-    workspace: WorkspaceId,
+    memory_workspace: Option<WorkspaceId>,
 ) -> Result<Vec<PathBuf>, ClaudeSandboxPolicyError> {
     let mut roots = if mode == SandboxMode::Root {
         root_agent_writable_roots(sandbox_home, agent)?
@@ -282,7 +291,9 @@ pub(super) fn agent_writable_roots(
         );
         roots
     };
-    roots.push(root_memory_store_root(data_home, workspace)?);
+    if let Some(workspace) = memory_workspace {
+        roots.push(root_memory_store_root(data_home, workspace)?);
+    }
     roots.sort();
     roots.dedup();
     Ok(roots)
@@ -473,11 +484,20 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
         } else {
             None
         };
+        let tools = context
+            .inject_mcp
+            .then(|| configured_mcp_tools(&self.data_home.selected(), &workspace_root))
+            .transpose()
+            .map_err(|()| ClaudeProvisionFailure::MaterializationFailed)?;
         let mut launch_roots = claude_writable_roots(mode, &working_directory);
-        launch_roots.push(
-            root_memory_store_root(&self.data_home, context.scope.workspace_id)
-                .map_err(|_| ClaudeProvisionFailure::InvalidSandboxPolicy)?,
-        );
+        if let Some(workspace) =
+            memory_workspace_for_tools(tools.as_ref(), context.scope.workspace_id)
+        {
+            launch_roots.push(
+                root_memory_store_root(&self.data_home, workspace)
+                    .map_err(|_| ClaudeProvisionFailure::InvalidSandboxPolicy)?,
+            );
+        }
         launch_roots.extend(
             session_git
                 .as_ref()
@@ -522,11 +542,6 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
         let role =
             effective_role_instruction(&self.workspaces, &self.data_home, &workspace_root, context)
                 .map_err(|()| ClaudeProvisionFailure::MaterializationFailed)?;
-        let tools = context
-            .inject_mcp
-            .then(|| configured_mcp_tools(&self.data_home, &workspace_root))
-            .transpose()
-            .map_err(|()| ClaudeProvisionFailure::MaterializationFailed)?;
         let mut arguments = tools
             .as_ref()
             .map(|_| claude_mcp_arguments(&self.mcp_command))
@@ -1342,11 +1357,11 @@ pub(super) struct ConfiguredMcpTools {
 /// whose prompt advertises tools its own MCP server could not register.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_disabled_family_leaves_both_the_registry_and_the_agent_prompt
 pub(super) fn configured_mcp_tools(
-    data_home: &paths::DataHome,
+    selected_data_dir: &Path,
     workspace_root: &Path,
 ) -> Result<ConfiguredMcpTools, ()> {
     let resolve = || -> anyhow::Result<ConfiguredMcpTools> {
-        let global = Storage::new(data_home.selected()).load_settings()?;
+        let global = Storage::new(selected_data_dir).load_settings()?;
         let local = WorkspaceSettingsStore::new(workspace_root).load()?;
         let effective = global.with_local(&local);
         Ok(ConfiguredMcpTools {

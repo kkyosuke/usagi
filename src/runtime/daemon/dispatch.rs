@@ -1869,6 +1869,21 @@ pub(super) fn request_mcp_credential(body: &serde_json::Value) -> Option<&str> {
     }
 }
 
+pub(super) fn mcp_claim_response_body(
+    credential: &str,
+    store_root: &Path,
+    memory_root: Option<&Path>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "credential": credential,
+        "store_root": paths::wire_workspace_root(store_root),
+    });
+    if let Some(memory_root) = memory_root {
+        body["memory_root"] = serde_json::Value::String(paths::wire_workspace_root(memory_root));
+    }
+    body
+}
+
 #[coverage(off)]
 // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_hook_capture_works_without_an_inherited_credential
 #[allow(clippy::too_many_arguments)] // Claim binds workspace roots, exact peer identity, and the admitted transport in one response.
@@ -1885,6 +1900,7 @@ pub(super) fn dispatch_mcp_child_claim(
     use usagi_core::infrastructure::ipc::DaemonRequest;
     use usagi_core::infrastructure::ipc::{ErrorCode, ProtocolError, ResponseOutcome};
 
+    let unavailable = |message| ProtocolError::new(ErrorCode::Unavailable, message);
     let result = (|| {
         if !matches!(request, DaemonRequest::McpChildClaim) {
             return Err(ProtocolError::new(
@@ -1893,9 +1909,9 @@ pub(super) fn dispatch_mcp_child_claim(
             ));
         }
         let (credential, session_id) = {
-            let mut runtime = agent.lock().map_err(|_| {
-                ProtocolError::new(ErrorCode::Unavailable, "agent owner is unavailable")
-            })?;
+            let mut runtime = agent
+                .lock()
+                .map_err(|_| unavailable("agent owner is unavailable"))?;
             if peer_process.ancestors.is_empty() {
                 return Err(ProtocolError::new(
                     ErrorCode::OwnershipUnknown,
@@ -1929,33 +1945,30 @@ pub(super) fn dispatch_mcp_child_claim(
             bound
                 .sessions()
                 .lock()
-                .map_err(|_| {
-                    ProtocolError::new(
-                        ErrorCode::Unavailable,
-                        "MCP caller session scope is unavailable",
-                    )
-                })?
+                .map_err(|_| unavailable("MCP caller session scope is unavailable"))?
                 .session_scope_by_id(session_id)
-                .map_err(|_| {
-                    ProtocolError::new(
-                        ErrorCode::Unavailable,
-                        "MCP caller session scope is unavailable",
-                    )
-                })?
+                .map_err(|_| unavailable("MCP caller session scope is unavailable"))?
                 .path
         } else {
             bound.tenant.root().to_path_buf()
         };
-        let memory_root = data_dir
-            .join("agent-memory")
-            .join(bound.tenant.workspace_id().to_string())
-            .canonicalize()
-            .map_err(|_| {
-                ProtocolError::new(ErrorCode::Unavailable, "agent memory store is unavailable")
-            })?;
-        validate_owned_directory(&memory_root).map_err(|_| {
-            ProtocolError::new(ErrorCode::Unavailable, "agent memory store is unavailable")
-        })?;
+        let memory_enabled =
+            super::agent_provisioning::configured_mcp_tools(data_dir, bound.tenant.root())
+                .map_err(|()| unavailable("agent memory settings are unavailable"))?
+                .families
+                .memory;
+        let memory_root = if memory_enabled {
+            let root = data_dir
+                .join("agent-memory")
+                .join(bound.tenant.workspace_id().to_string())
+                .canonicalize()
+                .map_err(|_| unavailable("agent memory store is unavailable"))?;
+            validate_owned_directory(&root)
+                .map_err(|_| unavailable("agent memory store is unavailable"))?;
+            Some(root)
+        } else {
+            None
+        };
         Ok((credential, store_root, memory_root))
     })();
     match result {
@@ -1963,11 +1976,7 @@ pub(super) fn dispatch_mcp_child_claim(
             hello,
             request_id,
             ResponseOutcome::Ok,
-            serde_json::json!({
-                "credential": credential,
-                "store_root": paths::wire_workspace_root(&store_root),
-                "memory_root": paths::wire_workspace_root(&memory_root),
-            }),
+            mcp_claim_response_body(&credential, &store_root, memory_root.as_deref()),
         ),
         Err(error) => envelope(
             hello,
@@ -1978,7 +1987,6 @@ pub(super) fn dispatch_mcp_child_claim(
     }
 }
 
-#[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_session_create_reaches_daemon_and_durable_lifecycle
 pub(super) fn session_response_envelope(
     action: usagi_core::infrastructure::ipc::SessionAction,
     result: Result<usagi_daemon::usecase::session_runtime::SessionReply, SessionRuntimeError>,
