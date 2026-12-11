@@ -384,6 +384,7 @@ fn build_gh_command(root: &Path, args: &[&str]) -> Command {
     command.env_remove("GH_REPO");
     command.env_remove("GH_HOST");
     command.env_remove("GH_ENTERPRISE_TOKEN");
+    command.env_remove("GITHUB_ENTERPRISE_TOKEN");
     command.env("GH_PROMPT_DISABLED", "1");
     command.env("GH_PAGER", "");
     command.args(args);
@@ -911,7 +912,7 @@ mod tests {
             "refs/remotes/origin/pr/42"
         );
 
-        // Numeric PR ref without repository skips origin remote verification.
+        // Numeric PR ref without repository pins to the GitHub origin URL when available.
         let plain_pr_ref = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#42").unwrap();
         let looked_up_plain_pr =
             lookup_github_metadata_with(root, &plain_pr_ref, true, &mut ok_gh, &mut ok_git)
@@ -1320,8 +1321,10 @@ mod tests {
 
         // Store write failure is logged rather than panicking.
         let broken = tempfile::tempdir().unwrap();
-        fs::create_dir_all(broken.path().join(".usagi/state.json")).unwrap();
+        let broken_store = WorkspaceStateStore::new(broken.path());
+        fs::create_dir_all(broken_store.state_path()).unwrap();
         seed_session_memo(broken.path(), id, "# PR #2: Broken store");
+        assert!(broken_store.load().is_err());
     }
 
     #[test]
@@ -1336,6 +1339,7 @@ mod tests {
         assert!(removed.iter().any(|key| key == "GH_REPO"));
         assert!(removed.iter().any(|key| key == "GH_HOST"));
         assert!(removed.iter().any(|key| key == "GH_ENTERPRISE_TOKEN"));
+        assert!(removed.iter().any(|key| key == "GITHUB_ENTERPRISE_TOKEN"));
 
         let plain_pr = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#42").unwrap();
         let mut seen_args = Vec::new();

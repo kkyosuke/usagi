@@ -3829,6 +3829,72 @@ mod snippets_frame {
     }
 
     #[test]
+    fn snippets_frame_inserts_multiline_snippet_when_bracketed_paste_is_enabled() {
+        let snap = snapshot("snippets-multiline-bracketed");
+        let terminal = scoped_terminal_ref(snap.workspace_id, None);
+        let calls = Arc::new(Mutex::new(StreamCalls::default()));
+        let start = b"one\r\ntwo\r\nthree".len() as u64;
+        let data = b"\x1b[?2004hready".to_vec();
+        calls.lock().unwrap().scripted_polls.push((
+            terminal.clone(),
+            vec![TerminalChunk {
+                start_offset: start,
+                end_offset: start + data.len() as u64,
+                data,
+            }],
+        ));
+        let mut deck = WorkspaceDeck::new(&snap);
+        deck.schedule_palette_visit(
+            snap.workspace.path.clone(),
+            snap.workspace_id,
+            Action::Tab {
+                target: Target::Root(snap.workspace_id),
+                selection: TabSelection::Live(terminal.clone()),
+                kind: PaneKind::Terminal,
+            },
+        );
+        let mut factory = MultiLineSnippetsFactory(PaletteStreamFactory {
+            inner: CountingBackendFactory::new(),
+            terminal,
+            calls: Arc::clone(&calls),
+        });
+        let mut inner = FakeTerminal::with_keys(&[
+            Key::Other,
+            Key::Live(LiveTerminalAction::OpenSnippets),
+            Key::Other,
+            Key::Enter,
+            Key::Live(LiveTerminalAction::RootTerminal),
+            Key::CtrlQ,
+            Key::Char('y'),
+        ]);
+        inner.size = Some((28, 120));
+        let mut term = MilestoneTerminal {
+            inner,
+            wait_for: ["ready", "Multi Line"].into(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        };
+        let step = crate::presentation::frame_loop::drive_workspace_controller(
+            &mut term,
+            snap,
+            &mut deck,
+            &mut SessionCommandLane::new(),
+            &[],
+            None,
+            &mut factory,
+            usagi_core::domain::settings::ModalSelectionMode::Action,
+            usagi_core::domain::settings::PrAutoOpen::default(),
+            WorkspaceEntryPolicy::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(step, WorkspaceStep::Quit));
+        assert_eq!(
+            calls.lock().unwrap().inputs,
+            vec![b"\x1b[200~line 1\nline 2\x1b[201~".to_vec()]
+        );
+    }
+
+    #[test]
     fn snippets_draft_blocks_other_overlays_and_workspace_switch_until_saved() {
         let first = snapshot("snippets-guard-a");
         let second = snapshot("snippets-guard-b");

@@ -1747,8 +1747,7 @@ shutdown の正本は [daemon の PR refresh scheduler](05-daemon.md#pr-refresh-
 
 modal 上部は All / Open / Closed / Merged の status tab を横に並べ、`←→` で tab、`↑↓` で表示中の PR を循環する。tab の絞り込みは対象 target の同じ inventory を読み直すため、tab を往復しても一覧は失われない。選択した tab に一致する PR がなくても modal は閉じず、空表示のまま別の tab へ移動できる。dismissed でない PR が inventory 全体からなくなった場合だけ modal を閉じる。
 `c` は canonical URL の clipboard copy、`Ctrl-X` は daemon に dismissed tombstone を保存する。Enter は選択中の canonical HTTPS PR URL を browser effect に 1 回渡す。合成ルートは macOS では
-`open`、Linux では `xdg-open`、Windows では `cmd /C start "" <url>`（空文字は `start` が消費する
-window title 引数）を argv として実行する。URL を shell command に補間せず、検証失敗、
+`open`、Linux では `xdg-open`、Windows では `rundll32 url.dll,FileProtocolHandler <url>` を argv として実行する。URL を shell command に補間せず、検証失敗、
 未対応 platform、起動失敗は TUI を終了させず safe feedback にする。同じ browser effect は
 [live terminal の URL クリック](#live-terminal-の出力表示と入力)でも再利用する。
 PR が Merged へ遷移した session は短時間の celebration state を持ち、その間 Garden が表示中なら当該 plot のうさぎが
@@ -2462,7 +2461,7 @@ burst も1件ずつ収束する。入力は1 MiB、stdout/stderr は各8 KiBを�
 URL 上でないセルのクリックはブラウザを開かず、通常クリックとして保持中の選択だけを解除し、scrollback offset は変えない。検出・検証は純粋コアが担い（`http(s)`
 スキームのみ許可し、制御文字・ESC・空白・非 ASCII を拒否する）、起動直前にも再検証してから argv で spawn するため、ANSI/端末制御
 列がブラウザ引数へ渡らない。起動は [PR modal と browser effect](#pr-modal-と-browser-effect) と同じ browser effect（macOS `open` /
-Linux `xdg-open` / Windows `cmd /C start "" <url>`）を使い、未対応 platform・起動失敗は TUI を乱さず safe feedback にする。
+Linux `xdg-open` / Windows `rundll32 url.dll,FileProtocolHandler <url>`）を使い、未対応 platform・起動失敗は TUI を乱さず safe feedback にする。
 pointer の release は PTY へ入力として転送しない。
 
 live terminal に focus がある間、leader が無い `Ctrl-C` / `Ctrl-Q` / `Ctrl-D` / `Ctrl-X` / `Ctrl-?`（`Ctrl-/`）以外の

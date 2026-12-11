@@ -168,7 +168,7 @@ impl CodexProvisioner for RootCodexProvisioner {
                 .map_err(|()| CodexProvisionFailure::MaterializationFailed)?;
         let tools = context
             .inject_mcp
-            .then(|| configured_mcp_tools(&self.data_home, &workspace_root))
+            .then(|| configured_mcp_tools(&self.data_home.selected(), &workspace_root))
             .transpose()
             .map_err(|()| CodexProvisionFailure::MaterializationFailed)?;
         let mut arguments = tools
@@ -486,7 +486,7 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
         };
         let tools = context
             .inject_mcp
-            .then(|| configured_mcp_tools(&self.data_home, &workspace_root))
+            .then(|| configured_mcp_tools(&self.data_home.selected(), &workspace_root))
             .transpose()
             .map_err(|()| ClaudeProvisionFailure::MaterializationFailed)?;
         let mut launch_roots = claude_writable_roots(mode, &working_directory);
@@ -1357,11 +1357,11 @@ pub(super) struct ConfiguredMcpTools {
 /// whose prompt advertises tools its own MCP server could not register.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_disabled_family_leaves_both_the_registry_and_the_agent_prompt
 pub(super) fn configured_mcp_tools(
-    data_home: &paths::DataHome,
+    selected_data_dir: &Path,
     workspace_root: &Path,
 ) -> Result<ConfiguredMcpTools, ()> {
     let resolve = || -> anyhow::Result<ConfiguredMcpTools> {
-        let global = Storage::new(data_home.selected()).load_settings()?;
+        let global = Storage::new(selected_data_dir).load_settings()?;
         let local = WorkspaceSettingsStore::new(workspace_root).load()?;
         let effective = global.with_local(&local);
         Ok(ConfiguredMcpTools {

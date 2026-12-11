@@ -63,7 +63,7 @@ impl AgyProvisioner for RootAgyProvisioner {
                 .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
         let tools = context
             .inject_mcp
-            .then(|| configured_mcp_tools(&self.data_home, &workspace_root))
+            .then(|| configured_mcp_tools(&self.data_home.selected(), &workspace_root))
             .transpose()
             .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
         let user = configured_environment(self.environment.as_ref(), &workspace_root)

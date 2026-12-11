@@ -999,14 +999,21 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     if !bracketed {
         return text.as_bytes().to_vec();
     }
-    let mut body = text.to_owned();
-    while body.contains(PASTE_END) || body.contains(C1_PASTE_END) {
-        body = body.replace(PASTE_END, "").replace(C1_PASTE_END, "");
-    }
-    let mut out = Vec::with_capacity(PASTE_START.len() + body.len() + PASTE_END.len());
+    let paste_end = PASTE_END.as_bytes();
+    let c1_paste_end = C1_PASTE_END.as_bytes();
+    let mut out = Vec::with_capacity(PASTE_START.len() + text.len() + paste_end.len());
     out.extend_from_slice(PASTE_START.as_bytes());
-    out.extend_from_slice(body.as_bytes());
-    out.extend_from_slice(PASTE_END.as_bytes());
+    let prefix_len = out.len();
+    for &byte in text.as_bytes() {
+        out.push(byte);
+        let body = &out[prefix_len..];
+        if body.ends_with(paste_end) {
+            out.truncate(out.len() - paste_end.len());
+        } else if body.ends_with(c1_paste_end) {
+            out.truncate(out.len() - c1_paste_end.len());
+        }
+    }
+    out.extend_from_slice(paste_end);
     out
 }
 
