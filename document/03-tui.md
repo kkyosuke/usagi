@@ -74,7 +74,7 @@ Recent は単体 workspace と保存済み Unite deck の履歴を検索して�
 project を離れて Welcome に戻ると保存済み履歴を読み直すため、同じ起動中に追加した project やグループも Recent に現れる。
 ディレクトリの消失を確認できた登録は Projects に残し、タブ列に警告アイコンと件数、行には `⚠ Folder missing` を表示する。
 該当行を選んで `Enter` を押すと、その場所を再確認し、まだ見つからない場合にその登録と Unite・前回のタブ履歴から該当パスを取り除く。
-ほかの行のマークは削除対象に含めない。`C` で一括整理を確定した場合は、フォルダが消失した全登録を同様に整理する。
+ほかの行のマークは削除対象に含めない。フィルタが空のときに `C` で一括整理を確定した場合は、フォルダが消失した全登録を同様に整理する。
 残ったメンバーと順序が同じ Unite 履歴は、最終利用時刻が新しい方にまとめる。Recent・Home の `+ Open`・再開候補には既存のメンバーを順序通り表示する。整理する前にフォルダを元に戻せば次の読み込みで通常の行に戻る。
 New と Config はそれぞれの backend port を通じて作成・保存し、失敗時は入力中の draft を保持する。
 
@@ -169,9 +169,9 @@ active project は一覧更新に追従し、inactive project は最後に取得
 
 | 入力 | 動作 |
 |---|---|
-| OpenWorkspace / `+ Open` click | Add workspace overlay。登録済み workspace を filter し、`Space` で複数選択、`Enter` で末尾へ追加する。`Tab` で Directory 入力へ切り替えると、未登録の既存ディレクトリを同じ open 経路で canonicalize・登録・追加する。表示中の open workspace は `Ctrl-X` で閉じる |
+| OpenWorkspace / `+ Open` click | Add workspace overlay。登録済み workspace を filter し、`Space` で複数選択、`Enter` で末尾へ追加する（mark がなければカーソル行の未オープン候補を追加する）。`Tab` で Directory 入力へ切り替えると、未登録の既存ディレクトリを同じ open 経路で canonicalize・登録・追加する。表示中の open workspace は `Ctrl-X` で閉じる |
 | ActivateWorkspace / tab click | 1〜9 番目またはクリックした project tab を active にする |
-| OpenWorkspaceSwitcher | 全 project / session の fuzzy finder。名前の部分一致または文字順一致で絞り、`↑↓` / `Enter` で project または session を開く。数字は従来どおり 1〜9 番目の project へ直接切り替える |
+| OpenWorkspaceSwitcher | 全 project / session の fuzzy finder。名前の部分一致または文字順一致で絞り、`↑↓` / `Enter` で project または session を開く。フィルタが空のときは数字 1〜9 で対応する project へ直接切り替える |
 | finder の `Ctrl-X` | 選択 project tab を deck から detach する。session row では何も変更せず、workspace 登録、session、daemon terminal は削除・終了しない |
 
 直接の `Ctrl+1` … `Ctrl+9` / `Ctrl++` は標準 binding にしない。legacy terminal では Control と数字・記号を一意に報告できないため、

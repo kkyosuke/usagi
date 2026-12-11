@@ -249,7 +249,7 @@ impl Context {
                 ("type / paste", "edit filter or path"),
                 ("Space", "mark project"),
                 ("Ctrl-X", "detach open project"),
-                ("Enter / Esc", "add / cancel"),
+                ("Enter / Esc", "add marked or highlighted / cancel"),
             ],
             Self::CommandPalette => &[
                 ("type / paste", "filter by name, project and session"),
@@ -269,7 +269,7 @@ impl Context {
                 ("type / paste", "search memory"),
                 ("↑ / ↓ · PgUp / PgDn", "select result / scroll reader"),
                 ("Enter", "open memory"),
-                ("Ctrl-N / e", "new / edit memory"),
+                ("Ctrl-N / e", "new / edit (in reader)"),
                 ("Ctrl-X", "delete memory"),
                 ("Ctrl-O m / Esc", "refresh / back or close"),
             ],
@@ -279,7 +279,7 @@ impl Context {
                 ("Enter", "insert into live terminal"),
                 ("Ctrl-N / e", "new / edit (empty filter)"),
                 ("Ctrl-X", "delete snippet"),
-                ("Esc", "close"),
+                ("Ctrl-O e / Esc", "refresh / close"),
             ],
             Self::UnifiedSearch => &[
                 ("type / paste", "search sessions, terminals and artifacts"),

@@ -1911,7 +1911,7 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     // The badge stays while any decision is pending, so a decision that was
     // seen in the list but not answered is still discoverable. Unread
     // decisions are emphasized in bold.
-    let notice = if home.decisions.is_empty() {
+    let mut notice = if home.decisions.is_empty() {
         (!home.decision_answers.is_empty()).then(|| {
             Style::new()
                 .dim()
@@ -1940,10 +1940,9 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     );
     let mode = mode_toggle(mode, home.icon_mode);
 
-    // Preserve the drawer entry first, then any pending decision notice so
-    // narrow terminals never hide `Reply needed (N)` behind secondary controls,
-    // then Shell, then the mode indicator. Whole optional segments are admitted
-    // only when they fit, and rendered in their stable left-to-right order.
+    // Preserve Director first, then pending `Reply needed (N)` so narrow
+    // terminals never hide actionable prompts behind secondary controls, then
+    // Shell, mode, and finally non-urgent `Saved answers (N)`.
     let mut used = widgets::display_width(&director);
     let mut try_admit = |segment: String| -> Option<String> {
         let segment_width = widgets::display_width(&segment);
@@ -1952,9 +1951,14 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
             segment
         })
     };
-    let admitted_notice = notice.and_then(&mut try_admit);
+    let mut admitted_notice = (!home.decisions.is_empty())
+        .then(|| notice.take().and_then(&mut try_admit))
+        .flatten();
     let admitted_terminal = try_admit(root_terminal);
     let admitted_mode = try_admit(mode);
+    if admitted_notice.is_none() {
+        admitted_notice = notice.and_then(&mut try_admit);
+    }
     let mut right_segments = Vec::with_capacity(4);
     if let Some(notice) = admitted_notice {
         right_segments.push((Some(HomeHeaderAction::Decisions), notice));
