@@ -75,14 +75,22 @@ pub fn save(store: &impl MemoryRepository, spec: NewMemory, now: DateTime<Utc>) 
     })
 }
 
-/// Fetch one memory by name, or `None` when it does not exist.
+/// Fetch one memory by name (exact match first, then normalized slug), or `None`
+/// when it does not exist.
 ///
 /// # Errors
 ///
 /// Returns an error when the name is unsafe or the backing file cannot be read
 /// or parsed.
 pub fn get(store: &impl MemoryRepository, name: &str) -> Result<Option<Memory>> {
-    store.get(name)
+    if let Some(found) = store.get(name)? {
+        return Ok(Some(found));
+    }
+    let slug = slugify(name);
+    if slug == name {
+        return Ok(None);
+    }
+    store.get(&slug)
 }
 
 /// Metadata summaries for every memory, in name order.
@@ -173,14 +181,22 @@ pub fn search(
     Ok(summaries)
 }
 
-/// Delete the memory named `name`, returning whether one was removed.
+/// Delete the memory named `name` (exact match first, then normalized slug),
+/// returning whether one was removed.
 ///
 /// # Errors
 ///
 /// Returns an error when the name is unsafe, the lock cannot be taken, or the
 /// file cannot be removed.
 pub fn delete(store: &impl MemoryRepository, name: &str) -> Result<bool> {
-    store.delete(name)
+    if store.delete(name)? {
+        return Ok(true);
+    }
+    let slug = slugify(name);
+    if slug == name {
+        return Ok(false);
+    }
+    store.delete(&slug)
 }
 
 #[cfg(test)]
@@ -362,5 +378,39 @@ mod tests {
             search(&store, "absent", &MemoryFilter::default()).unwrap(),
             [] as [super::MemorySummary; 0]
         );
+    }
+
+    #[test]
+    fn japanese_and_unslugified_names_do_not_collide_and_round_trip_through_get_and_delete() {
+        let (_tmp, store) = store();
+        let first = save(&store, spec("認証方針", "Auth policy"), ts(20)).unwrap();
+        let second = save(&store, spec("設計メモ", "Design note"), ts(21)).unwrap();
+        assert_ne!(first.name, second.name);
+        assert_eq!(list(&store).unwrap().len(), 2);
+
+        // Lookup by original Japanese or unslugified name resolves via slug fallback.
+        assert_eq!(
+            get(&store, "認証方針").unwrap().unwrap().title,
+            "Auth policy"
+        );
+        assert_eq!(
+            get(&store, "設計メモ").unwrap().unwrap().title,
+            "Design note"
+        );
+        let ascii = save(&store, spec("My Fact!", "ASCII fact"), ts(22)).unwrap();
+        assert_eq!(ascii.name, "my-fact");
+        assert_eq!(
+            get(&store, "My Fact!").unwrap().unwrap().title,
+            "ASCII fact"
+        );
+
+        // Unsafe traversal names still fail closed before slug fallback.
+        assert!(get(&store, "../escape").is_err());
+        assert!(delete(&store, "../escape").is_err());
+
+        assert!(delete(&store, "認証方針").unwrap());
+        assert!(get(&store, "認証方針").unwrap().is_none());
+        assert!(!delete(&store, "認証方針").unwrap());
+        assert!(get(&store, "設計メモ").unwrap().is_some());
     }
 }

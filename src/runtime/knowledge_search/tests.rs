@@ -661,4 +661,29 @@ fn knowledge_search_mutations_and_fallback_refuse_symlinked_usagi_directories() 
         with_sym_mem_fallback.search("precious", Arc::default()),
         Results::default()
     );
+
+    // 4. `search()` itself must reject symlinked `.usagi` and `.usagi/memory`.
+    let sym_search = sym_port.search("precious", Arc::default());
+    assert_eq!(sym_search.documents, Vec::new());
+    assert_eq!(sym_search.errors.len(), 1);
+    let sym_mem_search = sym_mem_port.search("precious", Arc::default());
+    assert_eq!(sym_mem_search.documents, Vec::new());
+    assert_eq!(sym_mem_search.errors.len(), 1);
+
+    // 5. A primary store with a dangling `.usagi/memory` symlink must stay on
+    // primary and fail closed rather than silently falling back to `fallback`.
+    let dangling_primary = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dangling_primary.path().join(".usagi")).unwrap();
+    std::os::unix::fs::symlink(
+        dangling_primary.path().join("does-not-exist"),
+        dangling_primary.path().join(".usagi/memory"),
+    )
+    .unwrap();
+    let valid_fallback = tempfile::tempdir().unwrap();
+    memory(valid_fallback.path(), "fb.md", "fb", "fallback-content");
+    let mut dangling_port =
+        KnowledgeSearch::with_fallback(dangling_primary.path(), valid_fallback.path());
+    let dangling_search = dangling_port.search("fallback-content", Arc::default());
+    assert_eq!(dangling_search.documents, Vec::new());
+    assert_eq!(dangling_search.errors.len(), 1);
 }

@@ -115,9 +115,23 @@ macro_rules! str_enum {
 
 pub(crate) use str_enum;
 
+fn fnv1a_32(text: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in text.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 /// Turn an arbitrary string into a filename-safe slug: lowercase, with every run
-/// of non-alphanumeric characters collapsed to a single hyphen. Falls back to
-/// `fallback` when the input has no usable characters.
+/// of non-alphanumeric characters collapsed to a single hyphen.
+///
+/// When the input has no ASCII alphanumerics but contains Unicode alphanumeric
+/// characters (for example Japanese titles), appends a deterministic 8-hex
+/// FNV-1a hash of the trimmed input to `fallback` so distinct non-ASCII names
+/// do not collide and overwrite each other. Purely empty or punctuation-only
+/// inputs fall back to `fallback`.
 #[must_use]
 pub fn slugify(text: &str, fallback: &str) -> String {
     let mut slug = String::new();
@@ -132,10 +146,14 @@ pub fn slugify(text: &str, fallback: &str) -> String {
         }
     }
     let trimmed = slug.trim_matches('-');
-    if trimmed.is_empty() {
-        fallback.to_string()
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let normalized = text.trim();
+    if normalized.chars().any(char::is_alphanumeric) {
+        format!("{fallback}-{:08x}", fnv1a_32(normalized))
     } else {
-        trimmed.to_string()
+        fallback.to_string()
     }
 }
 
@@ -380,6 +398,13 @@ mod tests {
         // No usable characters falls back to the caller's default.
         assert_eq!(slugify("!!!", "note"), "note");
         assert_eq!(slugify("", "memory"), "memory");
+        // Distinct non-ASCII alphanumeric inputs get distinct deterministic hashes.
+        let auth = slugify("認証方針", "note");
+        let design = slugify("設計メモ", "note");
+        assert!(auth.starts_with("note-"), "{auth}");
+        assert!(design.starts_with("note-"), "{design}");
+        assert_ne!(auth, design);
+        assert_eq!(slugify("  認証方針  ", "note"), auth);
     }
 
     #[test]

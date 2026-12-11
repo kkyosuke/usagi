@@ -32,7 +32,9 @@ impl KnowledgeSearch {
     }
 
     fn active_root(&self) -> &Path {
-        if self.root.join(".usagi/memory").exists() || !has_usable_memory_dir(&self.fallback) {
+        let primary_present = dir_is_symlink(&self.root.join(".usagi"))
+            || std::fs::symlink_metadata(self.root.join(".usagi/memory")).is_ok();
+        if primary_present || !has_usable_memory_dir(&self.fallback) {
             &self.root
         } else {
             &self.fallback
@@ -96,8 +98,15 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         if cancelled.load(Ordering::Acquire) {
             return result;
         }
+        let root = self.active_root();
+        if let Err(error) =
+            ensure_memory_dirs_not_symlink(root, "Memory store is unavailable; refresh to retry")
+        {
+            result.errors.push(error);
+            return result;
+        }
         match memory::search(
-            &MemoryStore::new(self.active_root()).with_lock_cancellation(Arc::clone(&cancelled)),
+            &MemoryStore::new(root).with_lock_cancellation(Arc::clone(&cancelled)),
             query,
             &memory::MemoryFilter::default(),
         ) {
