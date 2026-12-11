@@ -58,7 +58,7 @@ lifecycle は [5. daemon](05-daemon.md) を参照する。全画面を横断し�
 
 ## 画面と入力
 
-Welcome はマスコットと控えめな緑のロゴ、`Open last projects`、`Open / add projects`、
+Welcome はマスコットと Success の太字のロゴ、`Open last projects`、`Open / add projects`、
 `Clone repository` をまとめる。Welcome・Open・New・Config はマスコットの位置を端末の高さで固定するため、絞り込みや通知によって行がずれることはない。Config / Quit はメニューの直下、
 操作ヒントだけを最下行に表示する。高さ 20 行未満ではマスコットと項目間の余白を省き、短い端末では操作項目を優先する。
 前回の作業があれば再開を初期選択にし、project 名を薄く 1 行で添える。件数・active project の補足行、
@@ -567,7 +567,7 @@ cwd に native terminal を開くため、controller は両者を別 effect と�
 decision / PR / browser / notification は daemon または platform adapter の結果を controller へ還流する。
 従来 silent no-op だった操作も成功扱いせず、画面に安全な結果を返す。永続データの migration は発生しない。
 
-対話的な `usagi` / `usagi hop` の Welcome 起動時は、110ms 間隔で 14 フレームのスプラッシュを再生する。うさぎは Welcome と同じ位置に表示する。
+対話的な `usagi` / `usagi hop` の Welcome 起動時は、110ms 間隔で 14 フレームのスプラッシュを再生する。うさぎと完了後の `USAGI` ロゴは Welcome と同じ位置・スタイルで表示する。
 ピンクの usagi を先に表示し、`USAGI` を暗い緑から Success の太字へフェードインしてから Welcome を描く。
 非対話環境と `usagi config` はスプラッシュを再生しない。
 

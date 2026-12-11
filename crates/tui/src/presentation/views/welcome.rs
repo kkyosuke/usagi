@@ -283,7 +283,7 @@ pub fn render(
         content.push(mascot_screen::centered_line(
             width,
             "USAGI",
-            Role::Success.style().dim(),
+            mascot_screen::title_style(),
         ));
         content.push(String::new());
     }
@@ -560,5 +560,23 @@ mod tests {
         assert!(menu_row(item, true, 48).contains("\u{1b}[1;36mOpen"));
         assert!(menu_row(item, false, 48).contains("\u{1b}[37mOpen"));
         assert!(widgets::strip_ansi(&menu_row(item, false, 48)).ends_with("o  "));
+    }
+
+    #[test]
+    fn title_uses_bold_success_style_at_both_spacious_and_compact_heights() {
+        let welcome = Welcome::empty();
+        for height in [8, 16, 20, 24, 40] {
+            let frame = render(height, 80, &welcome, Utc::now());
+            let title = frame
+                .iter()
+                .find(|line| widgets::strip_ansi(line).trim() == "USAGI")
+                .expect("USAGI title line");
+            assert_eq!(
+                title,
+                &mascot_screen::centered_line(80, "USAGI", Role::Success.style().bold())
+            );
+            assert!(title.contains("\u{1b}[1;32mUSAGI\u{1b}[0m"));
+            assert!(!title.contains("2;32m"));
+        }
     }
 }
