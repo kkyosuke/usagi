@@ -28,7 +28,7 @@ pub enum PromptScope {
     Session,
 }
 
-const ROOT_SCOPE: &str = "<context>\nあなたは usagi が管理するワークスペースの root ディレクトリ（統括環境）で起動されています。\n</context>\n<instructions>\n受け取った指示をもとに、どのようなタスクを各セッションに実行させるべきかを判別してください。\n</instructions>";
+const ROOT_SCOPE: &str = "<context>\nあなたは usagi が管理するワークスペースの root ディレクトリ（統括環境）で起動されています。root は read-only の統括環境であり、コード編集やブランチ操作は直接行いません。\n</context>\n<instructions>\n受け取った指示をもとに、調査・実装・レビューなどの作業を隔離されたセッション（worktree）へ作成・委譲し、進捗や報告を確認・統合して利用者へ返してください。\n</instructions>";
 
 const SESSION_SCOPE: &str = r#"<context>
 あなたは usagi が管理するセッション専用の worktree 内で起動されています。このディレクトリは既に独立した作業環境のため、新たに git worktree を作成する必要はありません。
@@ -138,15 +138,27 @@ mod tests {
     const ALL: McpToolFamilies = McpToolFamilies { memory: true };
     const NONE: McpToolFamilies = McpToolFamilies { memory: false };
 
+    const ROOT_SCOPE_CONTRACT: &str = "<context>\nあなたは usagi が管理するワークスペースの root ディレクトリ（統括環境）で起動されています。root は read-only の統括環境であり、コード編集やブランチ操作は直接行いません。\n</context>\n<instructions>\n受け取った指示をもとに、調査・実装・レビューなどの作業を隔離されたセッション（worktree）へ作成・委譲し、進捗や報告を確認・統合して利用者へ返してください。\n</instructions>";
+
     #[test]
     fn the_session_boundary_matches_its_stable_contract_and_names_no_tool() {
+        assert_eq!(
+            scope_prompt(PromptScope::Root).as_bytes(),
+            ROOT_SCOPE_CONTRACT.as_bytes()
+        );
         assert_eq!(
             scope_prompt(PromptScope::Session).as_bytes(),
             SESSION_SCOPE_CONTRACT.as_bytes()
         );
         for scope in [PromptScope::Root, PromptScope::Session] {
             let boundary = scope_prompt(scope);
-            for tool in ["memory", "tools/list", "user_decision_request"] {
+            for tool in [
+                "memory",
+                "tools/list",
+                "user_decision_request",
+                "session_dispatch",
+                "session_delegate_brief",
+            ] {
                 assert!(
                     !boundary.contains(tool),
                     "{tool} leaked into the {scope:?} boundary"

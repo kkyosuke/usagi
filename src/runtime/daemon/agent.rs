@@ -481,17 +481,17 @@ pub(super) fn spawn_decision_maintenance(
                 shutdown.monitor_background_worker(BackgroundWorker::DecisionMaintenance);
             let mut notified = BTreeMap::new();
             while !shutdown.is_requested() {
-                if let Some(_lease) = super::active_cleanup_lease(&gate)
-                    && let Ok(unread) = decisions.maintain(chrono::Utc::now())
-                {
-                    if unread.is_empty() {
+                if let Some(_lease) = super::active_cleanup_lease(&gate) {
+                    let now = std::time::Instant::now();
+                    let unread = decisions.maintain(chrono::Utc::now()).ok();
+                    if unread.as_ref().is_some_and(BTreeMap::is_empty) {
                         notified.clear();
-                    } else if let Ok(mut runtime) = agent.owner.try_lock() {
-                        runtime.notify_decision_answers(
-                            &unread,
-                            &mut notified,
-                            std::time::Instant::now(),
-                        );
+                    }
+                    if let Ok(mut runtime) = agent.owner.try_lock() {
+                        if let Some(unread) = unread.as_ref().filter(|unread| !unread.is_empty()) {
+                            runtime.notify_decision_answers(unread, &mut notified, now);
+                        }
+                        runtime.notify_unread_inbox_reports(now);
                     }
                 }
                 if shutdown.wait_for_tick(tick) {

@@ -35,19 +35,20 @@ use super::{
     handle_interrupted_removal_confirmation, home_header_action_at,
     intercept_live_terminal_control, managed_background_terminal,
     managed_background_terminal_geometry, new_project_notice, open_director_from_new_button,
-    open_failure_notice, open_from_registry, opens_workspace_help, prepare_activation_settings,
-    prepare_batch_settings, prepare_deck_workspace, prepare_workspace_deck, project_bar,
-    project_controller_sessions, relative_time_clock, remember_registry_workspace,
-    remember_workspace_controller_state, remove_registry_paths, render_home, render_home_at,
-    render_missing_workspace_prompt, render_open, restore_workspace_closeup,
-    restore_workspace_controller_state, retarget_drawer_chords, right_pane_tab_at,
-    route_garden_input, route_pr_modal_click, route_workspace_input_before_reducer,
-    run_workspace_config, save_config_responsive, save_config_source_responsive, scroll_key_help,
-    select_right_pane_tab, session_name_for, sidebar_pointer_event, spawn_garden_observation_job,
-    spawn_restore_job, step_config, step_new, step_open, step_welcome,
-    surface_agent_tab_intent_error, sync_overlay_session_roots, sync_runtime_sessions,
-    sync_terminal_selection_motions, visit_garden_agent, workspace_has_unsaved_surface,
-    workspace_help_context, workspace_navigation_target, workspace_terminal_attachments,
+    open_director_organization_session, open_failure_notice, open_from_registry,
+    opens_workspace_help, prepare_activation_settings, prepare_batch_settings,
+    prepare_deck_workspace, prepare_workspace_deck, project_bar, project_controller_sessions,
+    relative_time_clock, remember_registry_workspace, remember_workspace_controller_state,
+    remove_registry_paths, render_home, render_home_at, render_missing_workspace_prompt,
+    render_open, restore_workspace_closeup, restore_workspace_controller_state,
+    retarget_drawer_chords, right_pane_tab_at, route_garden_input, route_pr_modal_click,
+    route_workspace_input_before_reducer, run_workspace_config, save_config_responsive,
+    save_config_source_responsive, scroll_key_help, select_right_pane_tab, session_name_for,
+    sidebar_pointer_event, spawn_garden_observation_job, spawn_restore_job, step_config, step_new,
+    step_open, step_welcome, surface_agent_tab_intent_error, sync_overlay_session_roots,
+    sync_runtime_sessions, sync_terminal_selection_motions, visit_garden_agent,
+    workspace_has_unsaved_surface, workspace_help_context, workspace_navigation_target,
+    workspace_terminal_attachments,
 };
 
 /// Render a single static Home frame from a workspace snapshot, using the same
@@ -2360,7 +2361,20 @@ pub(super) fn drive_workspace_controller(
             .is_none()
             .then(|| open_director_from_new_button(&mut runtime, &key, height, width))
             .flatten();
-        let director_new_clicked = director_new_effects.is_some();
+        let mut director_org_visit_effects = None;
+        if drawer_header_effects.is_none()
+            && director_new_effects.is_none()
+            && let Some(material) = drawn_material.as_ref()
+            && let Some(projection) = material.projection.director_drawer()
+        {
+            director_org_visit_effects = open_director_organization_session(
+                &mut runtime,
+                &key,
+                material.height,
+                material.width,
+                projection,
+            );
+        }
         let input_route = match garden_route {
             Some(GardenInputRoute::Local(effects)) => WorkspaceInputRoute::Garden(effects),
             Some(GardenInputRoute::Agent(effects)) => {
@@ -2371,8 +2385,11 @@ pub(super) fn drive_workspace_controller(
             None if drawer_header_effects.is_some() => {
                 WorkspaceInputRoute::Drawer(drawer_header_effects.expect("matched above"))
             }
-            None if director_new_clicked => WorkspaceInputRoute::Drawer(
+            None if director_new_effects.is_some() => WorkspaceInputRoute::Drawer(
                 director_new_effects.expect("matched Director New button"),
+            ),
+            None if director_org_visit_effects.is_some() => WorkspaceInputRoute::Drawer(
+                director_org_visit_effects.expect("matched Director Organization session"),
             ),
             None => route_workspace_input_before_reducer(
                 &mut ui,
@@ -2407,7 +2424,7 @@ pub(super) fn drive_workspace_controller(
         }
         if pointer_drawer_focus.is_some()
             && matches!(key, Key::Click { .. })
-            && !director_new_clicked
+            && !matches!(input_route, WorkspaceInputRoute::Drawer(_))
         {
             // Drawer chrome owns its whole rectangle. A click outside the PTY
             // viewport must not activate the Home sidebar hidden underneath.

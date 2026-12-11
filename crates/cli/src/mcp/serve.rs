@@ -645,9 +645,13 @@ fn tools_call(
     {
         return protocol::error(id, error_code::INVALID_PARAMS, &message);
     }
-    if descriptor.route() == ToolRoute::Session(SessionAction::Create)
-        && let Err(message) = validate_session_create_arguments(&arguments)
-    {
+    if matches!(
+        descriptor.route(),
+        ToolRoute::Session(SessionAction::Create | SessionAction::DelegateBrief)
+    ) && let Err(message) = validate_session_source_arguments(
+        &arguments,
+        descriptor.route() == ToolRoute::Session(SessionAction::Create),
+    ) {
         return protocol::error(id, error_code::INVALID_PARAMS, message);
     }
     apply_caller_policy(
@@ -670,7 +674,10 @@ fn tools_call(
     )
 }
 
-fn validate_session_create_arguments(arguments: &Value) -> Result<(), &'static str> {
+fn validate_session_source_arguments(
+    arguments: &Value,
+    require_identifier: bool,
+) -> Result<(), &'static str> {
     use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
     use usagi_core::domain::session_lifecycle::validate_session_name;
 
@@ -710,7 +717,7 @@ fn validate_session_create_arguments(arguments: &Value) -> Result<(), &'static s
         GitHubSourceRef::parse(GitHubSourceKind::Issue, raw)
             .map_err(|_| "issue must be a valid GitHub Issue number or URL")?;
     }
-    if name.is_none() && pr.is_none() && issue.is_none() {
+    if require_identifier && name.is_none() && pr.is_none() && issue.is_none() {
         return Err("one of name, pr, or issue is required");
     }
     Ok(())
@@ -871,11 +878,38 @@ fn session_tool_response(id: Value, reply: Result<DaemonReply, ClientError>) -> 
         Ok(DaemonReply::Accepted {
             operation_id,
             revision,
-            ..
-        }) => protocol::success(
-            id,
-            json!({"content":[{"type":"text","text":format!("accepted operation {operation_id} (revision {revision})")}]}),
-        ),
+            body,
+        }) => {
+            let summary = format!("accepted operation {operation_id} (revision {revision})");
+            let text = if let Some(created_session) =
+                body.get("created_session").and_then(Value::as_str)
+            {
+                let mut detail = serde_json::Map::new();
+                detail.insert("created_session".to_owned(), json!(created_session));
+                if let Some(session_id) = body
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .and_then(|sessions| {
+                        sessions
+                            .iter()
+                            .find(|session| {
+                                session.get("name").and_then(Value::as_str) == Some(created_session)
+                            })
+                            .and_then(|session| session.get("session_id"))
+                    })
+                    .cloned()
+                {
+                    detail.insert("session_id".to_owned(), session_id);
+                }
+                if let Some(source) = body.get("source").cloned() {
+                    detail.insert("source".to_owned(), source);
+                }
+                format!("{summary}\n{}", Value::Object(detail))
+            } else {
+                summary
+            };
+            protocol::success(id, json!({"content":[{"type":"text","text":text}]}))
+        }
         Ok(DaemonReply::Ok(value)) => protocol::success(
             id,
             json!({"content":[{"type":"text","text":value.to_string()}]}),
@@ -1341,7 +1375,8 @@ mod tests {
     fn tools_list_returns_every_tool_with_schema() {
         let v = call(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 44);
+        assert_eq!(tools.len(), 45);
+        assert!(tools.iter().any(|tool| tool["name"] == "session_sleep"));
         assert!(tools.iter().any(|tool| tool["name"] == "user_decision_ack"));
         // 各要素が name / description / inputSchema(object) を持つ。
         for tool in tools {
@@ -1349,6 +1384,89 @@ mod tests {
             assert!(tool["description"].as_str().is_some());
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
+    }
+
+    #[test]
+    fn session_tool_response_preserves_created_session_and_source_metadata() {
+        let reply = session_tool_response(
+            serde_json::json!(7),
+            Ok(DaemonReply::Accepted {
+                operation_id: "op-create".to_owned(),
+                revision: 9,
+                body: serde_json::json!({
+                    "created_session": "pr-42-fix-director",
+                    "sessions": [{"name": "pr-42-fix-director", "session_id": "sid-42"}],
+                    "source": {"kind": "pr", "number": 42, "title": "Fix director"}
+                }),
+            }),
+        );
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("accepted operation op-create (revision 9)\n"));
+        let detail: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(detail["created_session"], "pr-42-fix-director");
+        assert_eq!(detail["session_id"], "sid-42");
+        assert_eq!(detail["source"]["number"], 42);
+
+        let minimal = session_tool_response(
+            serde_json::json!(8),
+            Ok(DaemonReply::Accepted {
+                operation_id: "op-plain".to_owned(),
+                revision: 10,
+                body: serde_json::json!({
+                    "created_session": "plain-session"
+                }),
+            }),
+        );
+        let minimal_text = minimal["result"]["content"][0]["text"].as_str().unwrap();
+        let minimal_detail: Value =
+            serde_json::from_str(minimal_text.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(
+            minimal_detail,
+            serde_json::json!({"created_session": "plain-session"})
+        );
+    }
+
+    #[test]
+    fn session_delegate_brief_validates_source_combinations_before_daemon_call() {
+        let input = initialized_input(concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_delegate_brief\",\"arguments\":{\"brief\":\"x\",\"pr\":\"42\",\"issue\":\"7\",\"agent\":{\"runtime\":\"codex\",\"model\":\"default\"}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"session_delegate_brief\",\"arguments\":{\"brief\":\"x\",\"pr\":\"42\",\"base_ref\":\"main\",\"agent\":{\"runtime\":\"codex\",\"model\":\"default\"}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_delegate_brief\",\"arguments\":{\"brief\":\"x\",\"agent\":{\"runtime\":\"codex\",\"model\":\"default\"}}}}\n",
+        ));
+        let mut out = Vec::new();
+        let mut client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"name": "triage-1"}))),
+            requests: vec![],
+        };
+        let snapshot = RuntimeModelSnapshot::capture(
+            &WorkspaceAgentConfig::from_allowlists(vec![], vec!["default".into()]),
+            &FakeServeLocator(&["codex"]),
+        );
+        serve_with_client_and_features(
+            input.as_bytes(),
+            &mut out,
+            "9.9.9",
+            &mut client,
+            &snapshot,
+            McpToolFamilies::all(),
+        )
+        .unwrap();
+
+        let responses = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            responses[1]["error"]["code"],
+            super::error_code::INVALID_PARAMS
+        );
+        assert_eq!(
+            responses[2]["error"]["code"],
+            super::error_code::INVALID_PARAMS
+        );
+        assert!(responses[3].get("error").is_none(), "{}", responses[3]);
+        assert_eq!(client.requests.len(), 1);
     }
 
     #[test]
@@ -1383,7 +1501,8 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 40);
+        assert_eq!(names.len(), 41);
+        assert!(names.contains(&"session_sleep"));
         assert!(names.contains(&"user_decision_ack"));
         assert!(names.iter().all(|name| !name.starts_with("memory_")));
         for response in &responses[2..] {
@@ -2140,8 +2259,9 @@ mod tests {
     #[test]
     fn session_create_accepts_valid_pr_issue_and_name_variants_at_mcp_boundary() {
         assert!(
-            super::validate_session_create_arguments(
-                &serde_json::json!({"pr": "#42", "base_ref": null})
+            super::validate_session_source_arguments(
+                &serde_json::json!({"pr": "#42", "base_ref": null}),
+                true,
             )
             .is_ok()
         );

@@ -281,22 +281,71 @@ pub(super) fn perform_github_source_create(
 ) -> Result<GitHubCreateOutcome, SessionRuntimeError> {
     let mut lookup = lookup_github_metadata;
     let mut fetch = fetch_pr_head_ref;
-    perform_github_source_create_with(
+    perform_github_source_create_inner(
         runtime,
         git,
         workspace_root,
         request,
+        false,
         authorize,
         &mut lookup,
         &mut fetch,
     )
 }
 
+pub(super) fn perform_github_source_delegated_create(
+    runtime: &Mutex<SessionRuntime>,
+    git: &dyn GitRunner,
+    workspace_root: &Path,
+    request: GitHubCreateRequest<'_>,
+    authorize: &dyn Fn(&str) -> Result<(), SessionRuntimeError>,
+) -> Result<GitHubCreateOutcome, SessionRuntimeError> {
+    let mut lookup = lookup_github_metadata;
+    let mut fetch = fetch_pr_head_ref;
+    perform_github_source_create_inner(
+        runtime,
+        git,
+        workspace_root,
+        request,
+        true,
+        authorize,
+        &mut lookup,
+        &mut fetch,
+    )
+}
+
+#[cfg(test)]
 fn perform_github_source_create_with(
     runtime: &Mutex<SessionRuntime>,
     git: &dyn GitRunner,
     workspace_root: &Path,
     request: GitHubCreateRequest<'_>,
+    authorize: &dyn Fn(&str) -> Result<(), SessionRuntimeError>,
+    lookup: &mut dyn FnMut(
+        &Path,
+        &GitHubSourceRef,
+    ) -> Result<LookedUpGitHubSource, SessionRuntimeError>,
+    fetch: &mut dyn FnMut(&Path, u64) -> Result<String, SessionRuntimeError>,
+) -> Result<GitHubCreateOutcome, SessionRuntimeError> {
+    perform_github_source_create_inner(
+        runtime,
+        git,
+        workspace_root,
+        request,
+        false,
+        authorize,
+        lookup,
+        fetch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Shared seam injects lookup/fetch runners and create origin for direct and delegated paths.
+fn perform_github_source_create_inner(
+    runtime: &Mutex<SessionRuntime>,
+    git: &dyn GitRunner,
+    workspace_root: &Path,
+    request: GitHubCreateRequest<'_>,
+    delegated: bool,
     authorize: &dyn Fn(&str) -> Result<(), SessionRuntimeError>,
     lookup: &mut dyn FnMut(
         &Path,
@@ -318,32 +367,42 @@ fn perform_github_source_create_with(
         parent_session_id: caller.parent_session_id,
         creator_agent_id: caller.creator_agent_id,
     };
-    let (reply, replayed_name, prepared) =
-        perform_create_with_prepare(runtime, git, operation_id, replay_scope, || {
-            if let Some(name) = explicit_name.as_deref() {
-                authorize(name)?;
-            }
-            let looked_up = lookup(workspace_root, source)?;
-            let effective_name = if let Some(name) = explicit_name.as_deref() {
-                name.to_owned()
-            } else {
-                authorize(&looked_up.default_name)?;
-                looked_up.default_name.clone()
-            };
-            let fetched_base_ref = if source.kind == GitHubSourceKind::PullRequest {
-                Some(fetch(workspace_root, looked_up.metadata.number)?)
-            } else {
-                None
-            };
-            let create_payload = build_create_payload(
-                payload,
-                &effective_name,
-                fetched_base_ref.as_deref(),
-                caller,
-                Some(&source_key),
-            );
-            Ok((create_payload, (effective_name, looked_up)))
-        })?;
+    let prepare = || {
+        if let Some(name) = explicit_name.as_deref() {
+            authorize(name)?;
+        }
+        let looked_up = lookup(workspace_root, source)?;
+        let effective_name = if let Some(name) = explicit_name.as_deref() {
+            name.to_owned()
+        } else {
+            authorize(&looked_up.default_name)?;
+            looked_up.default_name.clone()
+        };
+        let fetched_base_ref = if source.kind == GitHubSourceKind::PullRequest {
+            Some(fetch(workspace_root, looked_up.metadata.number)?)
+        } else {
+            None
+        };
+        let create_payload = build_create_payload(
+            payload,
+            &effective_name,
+            fetched_base_ref.as_deref(),
+            caller,
+            Some(&source_key),
+        );
+        Ok((create_payload, (effective_name, looked_up)))
+    };
+    let (reply, replayed_name, prepared) = if delegated {
+        usagi_daemon::usecase::session_runtime::perform_delegated_create_with_prepare(
+            runtime,
+            git,
+            operation_id,
+            replay_scope,
+            prepare,
+        )?
+    } else {
+        perform_create_with_prepare(runtime, git, operation_id, replay_scope, prepare)?
+    };
     match prepared {
         Some((effective_name, looked_up)) => Ok(GitHubCreateOutcome {
             reply,
@@ -1043,25 +1102,30 @@ mod tests {
         assert_eq!(named_payload["name"], "plain");
         assert!(named_payload.get("github_source_key").is_none());
 
-        // Production wrapper fails before gh/git when explicit name is unauthorized.
-        let op_wrapper = OperationId::new().to_string();
+        // Production wrappers fail before gh/git when explicit name is unauthorized.
         let wrapper_payload = json!({"name": "forbidden", "pr": "42"});
-        let wrapper_err = perform_github_source_create(
-            &runtime,
-            &super::super::SystemGit,
-            &repo,
-            GitHubCreateRequest {
-                operation_id: &op_wrapper,
-                payload: &wrapper_payload,
-                explicit_name: Some("forbidden".into()),
-                source: &pr_ref,
-                caller,
-            },
-            &deny,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(wrapper_err, SessionRuntimeError::PermissionDenied);
+        for wrapper in [
+            perform_github_source_create,
+            perform_github_source_delegated_create,
+        ] {
+            let op_wrapper = OperationId::new().to_string();
+            let wrapper_err = wrapper(
+                &runtime,
+                &super::super::SystemGit,
+                &repo,
+                GitHubCreateRequest {
+                    operation_id: &op_wrapper,
+                    payload: &wrapper_payload,
+                    explicit_name: Some("forbidden".into()),
+                    source: &pr_ref,
+                    caller,
+                },
+                &deny,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(wrapper_err, SessionRuntimeError::PermissionDenied);
+        }
 
         // Unauthorized explicit name fails BEFORE lookup or fetch runs.
         let op_explicit = OperationId::new().to_string();
@@ -1282,6 +1346,30 @@ mod tests {
         assert_eq!(lookup_calls.get(), 1);
         assert_eq!(fetch_calls.get(), 0);
         assert_eq!(run_fetch(&repo, 9).unwrap(), "refs/remotes/origin/pr/9");
+
+        let op_delegated_issue = OperationId::new().to_string();
+        let delegated_issue = json!({"name": "delegated-issue", "issue": "9"});
+        let delegated_outcome = perform_github_source_create_inner(
+            &runtime,
+            &super::super::SystemGit,
+            &repo,
+            GitHubCreateRequest {
+                operation_id: &op_delegated_issue,
+                payload: &delegated_issue,
+                explicit_name: Some("delegated-issue".into()),
+                source: &issue_ref,
+                caller,
+            },
+            true,
+            &allow_auth,
+            &mut run_lookup,
+            &mut run_fetch,
+        )
+        .unwrap();
+        assert_eq!(
+            delegated_outcome.effective_name.as_deref(),
+            Some("delegated-issue")
+        );
     }
 
     #[test]

@@ -1036,6 +1036,7 @@ struct PeerProcess {
     pid: u32,
     process_start_identity: Option<String>,
     lineage: Option<(u32, u32)>,
+    ancestors: Vec<(u32, u32)>,
 }
 
 /// Disconnect wakeups are bounded to one item and coalesced. The worker derives

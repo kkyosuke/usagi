@@ -1003,7 +1003,7 @@ impl DispatchStore {
         let registry = self.load_registry()?;
         if registry.bindings.iter().any(|binding| {
             binding.run_id == operation_id
-                && binding.caller.session_id == caller.session_id
+                && binding.caller == *caller
                 && workspace_registry
                     .agent_workspaces
                     .get(&binding.worker.agent_id)
@@ -1014,7 +1014,7 @@ impl DispatchStore {
                 && prompt
                     .caller
                     .as_ref()
-                    .is_some_and(|parent| parent.session_id == caller.session_id)
+                    .is_some_and(|parent| parent == caller)
         }) {
             return Ok(DelegationReservationOutcome::AlreadyAdmitted);
         }
@@ -1074,6 +1074,32 @@ impl DispatchStore {
             });
         self.write_workspace_registry(&mut workspace_registry, Some(&registry))?;
         Ok(DelegationReservationOutcome::Reserved)
+    }
+
+    /// Returns every parent `AgentId` that currently has at least one active
+    /// (`Preparing` or `Running`) delegated child run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when durable dispatch state cannot be read.
+    pub fn active_delegation_parents(&self) -> Result<std::collections::BTreeSet<AgentId>> {
+        let _lock = StoreLock::acquire(&self.dir)?;
+        let registry = self.load_registry()?;
+        let active_runs: std::collections::BTreeSet<OperationId> = registry
+            .runs
+            .iter()
+            .filter(|run| matches!(run.status, RunStatus::Preparing | RunStatus::Running))
+            .map(|run| run.run_id)
+            .collect();
+        Ok(registry
+            .bindings
+            .iter()
+            .filter(|binding| {
+                binding.caller.agent_id != binding.worker.agent_id
+                    && active_runs.contains(&binding.run_id)
+            })
+            .map(|binding| binding.caller.agent_id)
+            .collect())
     }
 
     /// Releases a transient delegation slot after publication or failure.
@@ -5336,6 +5362,112 @@ mod tests {
             store.session_parent(legacy_ws, legacy_child_id).unwrap(),
             Some(legacy_parent_id)
         );
+    }
+
+    #[test]
+    fn active_delegation_parents_tracks_only_active_non_self_children_and_reserve_checks_exact_caller()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DispatchStore::new(tmp.path());
+        let workspace = WorkspaceId::new();
+        let child_session = SessionId::new();
+
+        let make_agent = |session_id, runtime| Agent {
+            agent_id: AgentId::new(),
+            session_id,
+            runtime: AgentProfileId::new(runtime).unwrap(),
+            model: ModelSelector::new("default").unwrap(),
+            status: AgentStatus::Running,
+            current_run: None,
+        };
+        let dir_a = make_agent(None, "claude");
+        let dir_b = make_agent(None, "claude");
+        let worker = make_agent(Some(child_session), "codex");
+        for agent in [&dir_a, &dir_b, &worker] {
+            store.upsert_agent(workspace, agent.clone()).unwrap();
+        }
+
+        let caller_a = CallerRef {
+            session_id: None,
+            agent_id: dir_a.agent_id,
+        };
+        let caller_b = CallerRef {
+            session_id: None,
+            agent_id: dir_b.agent_id,
+        };
+
+        // Self-binding (root Director's own run) must NOT count as having an active child.
+        let self_run = OperationId::new();
+        store
+            .upsert_run(DispatchRun {
+                run_id: self_run,
+                agent_id: dir_a.agent_id,
+                prompt: "self-run".into(),
+                started_at: now(),
+                ended_at: None,
+                status: RunStatus::Running,
+            })
+            .unwrap();
+        store
+            .upsert_binding(DispatchBinding {
+                run_id: self_run,
+                caller: caller_a.clone(),
+                worker: WorkerRef {
+                    session_id: None,
+                    agent_id: dir_a.agent_id,
+                },
+            })
+            .unwrap();
+        assert!(store.active_delegation_parents().unwrap().is_empty());
+
+        // Active child delegated by Director A puts ONLY Director A in active_delegation_parents.
+        let child_run = OperationId::new();
+        assert_eq!(
+            store.reserve_delegation(&caller_a, child_run, 1).unwrap(),
+            DelegationReservationOutcome::Reserved
+        );
+        store
+            .upsert_run(DispatchRun {
+                run_id: child_run,
+                agent_id: worker.agent_id,
+                prompt: "child-task".into(),
+                started_at: now(),
+                ended_at: None,
+                status: RunStatus::Running,
+            })
+            .unwrap();
+        store
+            .upsert_binding(DispatchBinding {
+                run_id: child_run,
+                caller: caller_a.clone(),
+                worker: WorkerRef {
+                    session_id: Some(child_session),
+                    agent_id: worker.agent_id,
+                },
+            })
+            .unwrap();
+        store.release_delegation(child_run).unwrap();
+        assert_eq!(
+            store.active_delegation_parents().unwrap(),
+            std::collections::BTreeSet::from([dir_a.agent_id])
+        );
+
+        // Retrying the same operation_id returns AlreadyAdmitted ONLY for the exact caller_a,
+        // NOT for another root Director (caller_b) sharing session_id = None.
+        assert_eq!(
+            store.reserve_delegation(&caller_a, child_run, 1).unwrap(),
+            DelegationReservationOutcome::AlreadyAdmitted
+        );
+        assert_eq!(
+            store.reserve_delegation(&caller_b, child_run, 1).unwrap(),
+            DelegationReservationOutcome::LimitReached
+        );
+
+        // Once the child run finishes, Director A is no longer protected as an active parent.
+        store
+            .transition_run(child_run, RunStatus::Completed, None)
+            .unwrap();
+        assert!(store.active_delegation_parents().unwrap().is_empty());
     }
 
     #[test]

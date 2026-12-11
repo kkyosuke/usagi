@@ -1385,6 +1385,12 @@ impl HomeProjection {
         self
     }
 
+    /// The drawn Director drawer projection, when open.
+    #[must_use]
+    pub const fn director_drawer(&self) -> Option<&DirectorDrawerProjection> {
+        self.director_drawer.as_ref()
+    }
+
     /// Replace the open root-terminal drawer's presentation material without
     /// changing its controller-owned open/closed or focus state.
     #[must_use]
@@ -2769,7 +2775,7 @@ pub fn render_home_at(
     if !director_in_front && let Some(drawer) = &home.director_drawer {
         frame = director_drawer::render_over(height, width, &frame, drawer);
     }
-    if let Some(drawer) = &home.root_terminal_drawer {
+    if !director_in_front && let Some(drawer) = &home.root_terminal_drawer {
         frame = root_terminal_drawer::render_over_for(
             height,
             width,

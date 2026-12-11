@@ -902,7 +902,7 @@ attachment は変えず、全高 drawer に完全に覆われても維持する�
 Director の左端に合わせ、Shell と Director を左右に並べる。Shell の terminal viewport と PTY はこの狭い幅へ resize し、
 Director を閉じると単独時の全幅へ戻す。選択 session の Agent pane は drawer 背景として通常の Home geometry を維持する。
 Director が全幅へ縮退する狭幅では Shell をゼロ幅に resize せず、従来の全幅 geometry のまま維持し、
-入力を所有する drawer を前面に描く（Director にフォーカスがあれば Director が Shell を覆い、Shell にフォーカスがあれば Shell を下段前面に重ねる）。
+入力を所有する drawer を前面に描く（Director にフォーカスがあれば Shell の描画をスキップして Director だけを前面に描き、全高 Shell が背面に残っていても Home header の最上行を覆わない。Shell にフォーカスがあれば Shell を前面に重ねる）。
 最後に開いた drawer が入力を所有し、もう一方の見えている panel をクリックすると、drawer を閉じずに入力を移す。
 2 つの drawer の toggle（`Ctrl-O Ctrl-T` / `Ctrl-O t`、`Ctrl-O Ctrl-G` / `Ctrl-O g` と header button）は入力の所有と無関係に独立しており、開いている drawer は
 閉じ、閉じている drawer は開いて入力を所有させる。入力を所有する drawer を閉じた場合は、残った drawer へ入力を戻す。
@@ -956,7 +956,7 @@ Organization は、root scope（`session_id: None`）の live / pending / interr
 tree は選択 Conversation が作成した session とその子孫だけを含む。
 作成者との対応が不明な session を別の Conversation に割り当てない（[所属情報の正本](10-session-roles.md#safe-projection-と非永続データ)）。
 Conversation 一覧は選択行に追従する viewport を持ち、長い一覧でも選択行と Console を開く操作を表示する。
-Agent / Session tree は `Ctrl-O ↑` / `Ctrl-O ↓` またはマウスホイールでスクロールし、`Ctrl-O End` で末尾へ移る。
+Agent / Session tree は `Ctrl-O ↑` / `Ctrl-O ↓` またはマウスホイールでスクロールし、`Ctrl-O End` で末尾へ移る。現在カーソル行には `› ` と強調色を表示し、子 session 行をクリックすると drawer を閉じて対象 session の Closeup を開く。
 ホイールはフォーカス中の Director の本文内だけで受け付け、背景や Shell 上では tree を動かさない。
 表示位置と総行数、表示範囲外の件数を示し、Conversation の切替時はその tree の先頭へ戻る。
 親 session を削除しても保存済みの所属を使って生存中の子孫を表示する。tree の行を置けない高さでは resize を促す。
@@ -984,7 +984,7 @@ terminal selection / copy と `Ctrl-O` control は既存の live terminal contra
 Organization へ戻る。
 
 Director を開いた状態で最後の live / starting root Agent が exit、close、launch failure、または authoritative restore により
-消えても drawer と route は保持する。Console は safe failure / stopped detail を表示し、`Ctrl-O b` で parent へ戻れる。
+消えても drawer と route は保持する。Console は safe failure / stopped detail を表示し、中断タブでは `Ctrl-O r resume · Ctrl-O b Org · Ctrl-O g close` の操作ヒントを示して `Ctrl-O r` での再開や `Ctrl-O b` での parent 復帰を案内する。
 drawer 全体を閉じるのは `Ctrl-O g`、header button、またはOrganizationの `Esc` である。
 
 picker の viewport は selection に追従し、候補が picker の行数を超える端末でも highlight 中の候補を必ず描く。
@@ -1041,8 +1041,8 @@ root background entry だけを更新し、managed foreground を奪わない。
 drawer open 中は focus 中の Director route が sidebar、managed pane、Home header の別 action、通常の global action の入力を
 所有し、それらへ key / click / pointer を伝播しない。Organization と New Conversation は management
 surface であり、通常文字や `Enter` を背面の PTY へ送らない。Director Console だけが root Agent terminal input と
-`Ctrl-O` tab controls を受理し、追加の入力 bar や command composer は持たない。`[ New ]` の mouse-down は
-drawer が先に消費し、同じ pointer gesture を背景 Closeup の click / focus / attach 選択へ fallthrough させない。picker 中の
+`Ctrl-O` tab controls を受理し、追加の入力 bar や command composer は持たない。`[ New ]`（起動中は `[ Starting… ]` の幅全体）の mouse-down は
+drawer が先に消費し、同じ pointer gesture を背景 Closeup の click / focus / attach 選択へ fallthrough させない。picker 中や起動中の
 button 再クリックは inert とし、launch は明示的な `Enter` だけが発行する。開閉は Home mode、selected cursor、active managed
 session、managed pane の selected tab、terminal scroll / text selection を変更しない。既存 modal が前面にある間は drawer
 shortcut と header button を受理せず、modal と drawer は同時に visible にならない。

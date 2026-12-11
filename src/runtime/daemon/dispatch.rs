@@ -509,16 +509,42 @@ pub(super) fn dispatch_agent_tool(
                             ProtocolError::new(code, error.safe_message())
                         })?;
                 }
-                let _delegation_permit = authorize_delegation(
-                    bound,
-                    agent,
-                    &caller,
-                    Some(&serde_json::json!(requested_role)),
-                    &operation_id,
-                )
-                .map_err(|error| {
-                    ProtocolError::new(ErrorCode::PermissionDenied, error.safe_message())
-                })?;
+                let _delegation_permit = if handoff {
+                    None
+                } else {
+                    Some(
+                        authorize_delegation(
+                            bound,
+                            agent,
+                            &caller,
+                            Some(&serde_json::json!(requested_role)),
+                            Some(&session_name),
+                            Some(&operation_id),
+                        )
+                        .map_err(|error| {
+                            ProtocolError::new(ErrorCode::PermissionDenied, error.safe_message())
+                        })?,
+                    )
+                };
+                if !handoff
+                    && let DispatchAgentIntent::New {
+                        ref runtime,
+                        ref model,
+                    } = selected
+                {
+                    agent
+                        .lock()
+                        .map_err(|_| {
+                            ProtocolError::new(ErrorCode::Unavailable, "agent owner is unavailable")
+                        })?
+                        .preflight_dispatch(
+                            &operation_id,
+                            &input.prompt,
+                            runtime,
+                            model,
+                            bound.tenant.root(),
+                        )?;
+                }
                 let created_body = if let Some(snapshot) = handoff_snapshot {
                     snapshot
                 } else {
@@ -1886,12 +1912,12 @@ pub(super) fn dispatch_mcp_child_claim(
             let mut runtime = agent
                 .lock()
                 .map_err(|_| unavailable("agent owner is unavailable"))?;
-            let (parent_pid, process_group) = peer_process.lineage.ok_or_else(|| {
-                ProtocolError::new(
+            if peer_process.ancestors.is_empty() {
+                return Err(ProtocolError::new(
                     ErrorCode::OwnershipUnknown,
                     "MCP child process lineage is unavailable",
-                )
-            })?;
+                ));
+            }
             let peer_start_identity =
                 peer_process
                     .process_start_identity
@@ -1902,11 +1928,10 @@ pub(super) fn dispatch_mcp_child_claim(
                             "MCP child process identity is unavailable",
                         )
                     })?;
-            let credential = runtime.claim_mcp_child(
+            let credential = runtime.claim_mcp_child_with_ancestors(
                 peer_process.pid,
                 peer_start_identity,
-                parent_pid,
-                process_group,
+                &peer_process.ancestors,
                 connection,
                 &|pid, expected_identity| match process_start_identity(pid) {
                     Ok(actual_identity) => actual_identity == expected_identity,

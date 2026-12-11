@@ -244,9 +244,7 @@ fn root_simple_command_is_read_only(command: &str) -> bool {
         return false;
     }
     if basename == "gh" {
-        return matches!(tokens.get(1).map(String::as_str), Some("pr"))
-            && matches!(tokens.get(2).map(String::as_str), Some("view" | "list"))
-            && !gh_opens_browser(&tokens);
+        return gh_command_is_read_only(&tokens);
     }
     if basename == "sleep" {
         if tokens.len() != 2 {
@@ -420,15 +418,37 @@ fn git_arg_cannot_consume_next_token(token: &str) -> bool {
             ))
 }
 
-/// Match the browser flag as gh parses it, including grouped short flags.
-/// Argument-taking flags end a short group and consume their following value.
-fn gh_opens_browser(tokens: &[String]) -> bool {
+/// Read-only `gh` commands permitted in root coordinator mode.
+///
+/// Allows PR and issue inspection (`view`, `list`, `diff`, `checks`) while
+/// rejecting browser-opening (`--web` / `-w`) and blocking watch flags
+/// (`--watch`).
+fn gh_command_is_read_only(tokens: &[String]) -> bool {
+    let allowed = matches!(
+        (
+            tokens.get(1).map(String::as_str),
+            tokens.get(2).map(String::as_str),
+        ),
+        (Some("pr"), Some("view" | "list" | "diff" | "checks"))
+            | (Some("issue"), Some("view" | "list"))
+    );
+    allowed && !gh_has_disallowed_flags(tokens)
+}
+
+/// Match browser-opening (`--web` / `-w`) or blocking watch (`--watch`) flags
+/// as `gh` parses them, including grouped short flags. Argument-taking flags
+/// end a short group and consume their following value.
+fn gh_has_disallowed_flags(tokens: &[String]) -> bool {
     let mut arguments = tokens.iter().skip(3);
     while let Some(token) = arguments.next() {
         if token == "--" {
             break;
         }
-        if token == "--web" || token.starts_with("--web=") {
+        if token == "--web"
+            || token.starts_with("--web=")
+            || token == "--watch"
+            || token.starts_with("--watch=")
+        {
             return true;
         }
         if matches!(
@@ -436,6 +456,7 @@ fn gh_opens_browser(tokens: &[String]) -> bool {
             "--repo"
                 | "--jq"
                 | "--template"
+                | "--json"
                 | "--assignee"
                 | "--author"
                 | "--base"
@@ -444,6 +465,13 @@ fn gh_opens_browser(tokens: &[String]) -> bool {
                 | "--limit"
                 | "--search"
                 | "--state"
+                | "--exclude"
+                | "--color"
+                | "--interval"
+                | "--app"
+                | "--mention"
+                | "--milestone"
+                | "--type"
         ) {
             arguments.next();
             continue;
@@ -455,7 +483,7 @@ fn gh_opens_browser(tokens: &[String]) -> bool {
             if flag == 'w' {
                 return true;
             }
-            if "RqtAaBHLlSs".contains(flag) {
+            if "RqtAaBHLlSseim".contains(flag) {
                 if offset + flag.len_utf8() == flags.len() {
                     arguments.next();
                 }
@@ -917,6 +945,21 @@ mod tests {
             "gh pr view 1 -cw",
             "gh pr view 1 -w=true",
             "gh pr list -w",
+            "gh pr diff 1 -w",
+            "gh pr diff 1 --web",
+            "gh pr diff 1 -e '*.lock' -w",
+            "gh pr checks 1 --watch",
+            "gh pr checks 1 --watch=true",
+            "gh pr checks 1 -w",
+            "gh pr checks 1 -i 5 --watch",
+            "gh issue view 42 --web",
+            "gh issue view 42 -cw",
+            "gh issue list --web",
+            "gh issue list -w",
+            "gh issue create --title x",
+            "gh issue edit 42",
+            "gh pr merge 1",
+            "gh pr review 1 --approve",
         ] {
             assert!(!root_command_is_read_only(command), "allowed {command}");
         }
@@ -929,6 +972,14 @@ mod tests {
             "gh pr view 1 --help",
             "gh pr list --search web",
             "gh pr list -- -w",
+            "gh pr diff 123",
+            "gh pr diff 123 --name-only --exclude '*.lock'",
+            "gh pr diff 123 --color never -e -w",
+            "gh pr checks 123 --required --json name,state",
+            "gh pr checks 123 -i 10 --jq .",
+            "gh issue view 42 -c --json title,body,comments",
+            "gh issue list --label bug --milestone -w --state open",
+            "gh issue list -m -w --limit 20",
         ] {
             assert!(root_command_is_read_only(command), "denied {command}");
         }

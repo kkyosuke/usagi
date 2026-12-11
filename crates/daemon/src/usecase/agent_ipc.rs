@@ -353,6 +353,44 @@ fn mcp_child_process_group_matches(
     child_process_group == provider_process_group || child_process_group == child_pid
 }
 
+/// Verifies that an MCP child belongs to a live Agent runtime either directly
+/// or through wrapper processes (such as `codex.js`, `bwrap`, or shell shims)
+/// without allowing unrelated process groups to hijack the claim.
+///
+/// `ancestors` is ordered nearest-first (`[(ppid(child), pgid(child)), ...]`).
+/// Every hop from the live Agent down to `child_pid` must either inherit the
+/// Agent's process group, inherit an intermediate ancestor's process group, or
+/// lead its own process group.
+fn mcp_child_matches_process_lineage(
+    provider_pid: u32,
+    provider_process_group: u32,
+    child_pid: u32,
+    ancestors: &[(u32, u32)],
+) -> bool {
+    let Some(anchor) = ancestors
+        .iter()
+        .position(|&(ancestor_pid, _)| ancestor_pid == provider_pid)
+    else {
+        return false;
+    };
+    let mut allowed_groups = vec![provider_process_group];
+    for hop in (0..=anchor).rev() {
+        let hop_pid = if hop == 0 {
+            child_pid
+        } else {
+            ancestors[hop - 1].0
+        };
+        let hop_group = ancestors[hop].1;
+        if hop_group != hop_pid && !allowed_groups.contains(&hop_group) {
+            return false;
+        }
+        if hop_group == hop_pid {
+            allowed_groups.push(hop_pid);
+        }
+    }
+    true
+}
+
 /// The routing decision for a terminal request that addresses a `TerminalRef`.
 pub enum TerminalOutcome<T = TerminalResponse> {
     /// The Agent owner recognizes the terminal and produced this result.
@@ -453,6 +491,10 @@ pub struct AgentRuntime {
     /// runtime the idle pass meets without an entry starts counting at that
     /// pass, so an unknown history is never read as a long idle time.
     last_activity_ms: BTreeMap<AgentRuntimeId, u64>,
+    /// Tracks which unread child report runs have already triggered a live PTY
+    /// wake for a specific caller run, avoiding duplicate wake spam while still
+    /// delivering once after exact resume or after the retry grace period.
+    inbox_wake_notified: BTreeMap<OperationId, (OperationId, std::time::Instant)>,
 }
 
 /// A daemon-restart stop that failed, including the exact subset already
@@ -768,6 +810,7 @@ impl AgentRuntime {
             mcp_callers: BTreeMap::new(),
             reported_phases: BTreeMap::new(),
             last_activity_ms: BTreeMap::new(),
+            inbox_wake_notified: BTreeMap::new(),
         }
     }
 
@@ -858,6 +901,7 @@ impl AgentRuntime {
             mcp_callers: BTreeMap::new(),
             reported_phases: BTreeMap::new(),
             last_activity_ms: BTreeMap::new(),
+            inbox_wake_notified: BTreeMap::new(),
         })
     }
 
@@ -1015,6 +1059,27 @@ impl AgentRuntime {
         connection: ConnectionId,
         existing_process_is_live: &dyn Fn(u32, &str) -> bool,
     ) -> Result<String, ProtocolError> {
+        self.claim_mcp_child_with_ancestors(
+            child_pid,
+            process_start_identity,
+            &[(parent_pid, process_group)],
+            connection,
+            existing_process_is_live,
+        )
+    }
+
+    /// Claims the one MCP child slot whose verified OS ancestor chain descends
+    /// from the live Agent process (directly or through wrapper launchers such
+    /// as `codex.js` / `bwrap` / shell shims) with an unbroken process-group
+    /// lineage.
+    pub fn claim_mcp_child_with_ancestors(
+        &mut self,
+        child_pid: u32,
+        process_start_identity: &str,
+        peer_ancestors: &[(u32, u32)],
+        connection: ConnectionId,
+        existing_process_is_live: &dyn Fn(u32, &str) -> bool,
+    ) -> Result<String, ProtocolError> {
         let mut matches = self.mcp_callers.iter_mut().filter(|(_, caller)| {
             caller.child.as_ref().is_none_or(|child| {
                 (child.pid == child_pid && child.process_start_identity == process_start_identity)
@@ -1025,12 +1090,12 @@ impl AgentRuntime {
                 .is_ok_and(|record| {
                     record.state == super::runtime::RuntimeState::Running
                         && record.process.as_ref().is_some_and(|process| {
-                            process.pid == parent_pid
-                                && mcp_child_process_group_matches(
-                                    process.process_group,
-                                    child_pid,
-                                    process_group,
-                                )
+                            mcp_child_matches_process_lineage(
+                                process.pid,
+                                process.process_group,
+                                child_pid,
+                                peer_ancestors,
+                            )
                         })
                 })
         });
@@ -1326,8 +1391,27 @@ impl AgentRuntime {
         self.sleep_idle_agents_excluding(threshold, &BTreeSet::new())
     }
 
+    /// Resolves the stable `AgentId` for a retained runtime record via its
+    /// launch provenance or durable dispatch binding.
+    pub(super) fn agent_id_for_record(
+        &self,
+        record: &super::runtime::DurableRuntimeRecord,
+    ) -> Option<AgentId> {
+        record
+            .launch_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.agent_id)
+            .or_else(|| {
+                self.dispatch
+                    .binding(record.operation.operation_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.worker.agent_id)
+            })
+    }
+
     /// Sleeps every idle resumable Agent except those belonging to a session in
-    /// `excluded_sessions` (keep-alive).
+    /// `excluded_sessions` (keep-alive) or awaiting active delegated children.
     pub fn sleep_idle_agents_excluding(
         &mut self,
         threshold: Duration,
@@ -1335,6 +1419,10 @@ impl AgentRuntime {
     ) -> Result<usize, ProtocolError> {
         let now = self.coordinator.retention().now_ms();
         let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
+        let active_parents = self
+            .dispatch
+            .active_delegation_parents()
+            .map_err(map_dispatch_storage_error)?;
         let reported = &self.reported_phases;
         self.last_activity_ms
             .retain(|runtime, _| reported.contains_key(runtime));
@@ -1354,6 +1442,9 @@ impl AgentRuntime {
                 .runtime
                 .session_id
                 .is_some_and(|session_id| excluded_sessions.contains(&session_id))
+                || self
+                    .agent_id_for_record(record)
+                    .is_some_and(|agent_id| active_parents.contains(&agent_id))
             {
                 self.last_activity_ms.insert(runtime, now);
                 continue;

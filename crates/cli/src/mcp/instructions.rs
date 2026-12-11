@@ -42,10 +42,10 @@ const MANUAL_SCOPE_LINE: &str =
     "この接続は daemon が起動した Agent 用の caller credential を持たない手動接続です。";
 
 const AUTHENTICATED_SESSION_LINE: &str = "\
-- session 管理: `session_create`（`name` または GitHub の `pr` / `issue` で作成し worktree 作成まで同期完了）/ `session_list` / `session_status` / `session_pr`（managed session 内なら `name` 省略で自 session）/ `session_prompt`（稼働中への `live` 送信または次回起動向け `queue`）/ `session_remove`（非同期削除を受理・完了は `session_list` で観測）";
+- session 管理: `session_create`（`name` または GitHub の `pr` / `issue` で作成し worktree 作成まで同期完了）/ `session_list` / `session_status` / `session_pr`（managed session 内なら `name` 省略で自 session）/ `session_prompt`（稼働中への `live` 送信または次回起動向け `queue`）/ `session_sleep`（worktree を保持したまま対象 session の live Agent を停止し `session_dispatch` 再投入に備える）/ `session_remove`（非同期削除を受理・完了は `session_list` で観測）";
 
 const DELEGATION_WITH_BRIEF_PREFIX: &str = "\
-- 委譲と完了報告: 新規タスクの即時委譲は `session_delegate_brief`（新規 session 作成と worker 起動を不可分実行、既存 agent の `id` は指定不可）、既存 session や既存 worker 再利用は `session_dispatch`、";
+- 委譲と完了報告: 新規タスクの即時委譲は `session_delegate_brief`（新規 session 作成と worker 起動を不可分実行、任意の `pr` / `issue` / `base_ref` 指定可、既存 agent の `id` は指定不可）、既存 session や既存 worker 再利用は `session_dispatch`、";
 
 const DELEGATION_WITHOUT_BRIEF_PREFIX: &str = "\
 - 委譲と完了報告: 既存 worker（`id` 指定）の再利用は `session_dispatch`、";
@@ -72,7 +72,7 @@ const AUTHENTICATED_MEMORY_LINE: &str = "\
 - workspace 共有メモリ: session をまたいで残す判断・制約・知見は `memory_search` / `memory_get` / `memory_save` / `memory_delete` を使う（作業固有の進捗は scratchpad を使う）";
 
 const MANUAL_SESSION_LINE: &str = "\
-- session 管理・再開（workspace 全体）: `session_create`（`name` または GitHub の `pr` / `issue` で作成し worktree 作成まで同期完了）/ `session_list` / `session_status` / `session_pr`（対象 `name` の明示が必要）/ `session_prompt`（稼働中への `live` 送信または次回起動向け `queue`）/ `session_remove`（非同期削除を受理・完了は `session_list` で観測）。中断 Agent の明示再開は `agent_resume_inventory` の exact `target` をそのまま `session_resume` へ渡す";
+- session 管理・再開（workspace 全体）: `session_create`（`name` または GitHub の `pr` / `issue` で作成し worktree 作成まで同期完了）/ `session_list` / `session_status` / `session_pr`（対象 `name` の明示が必要）/ `session_prompt`（稼働中への `live` 送信または次回起動向け `queue`）/ `session_sleep`（worktree を保持したまま対象 session の live Agent を停止）/ `session_remove`（非同期削除を受理・完了は `session_list` で観測）。中断 Agent の明示再開は `agent_resume_inventory` の exact `target` をそのまま `session_resume` へ渡す";
 
 const MANUAL_MEMORY_LINE: &str = "\
 - workspace 共有メモリ: session をまたいで残す判断・制約・知見は `memory_search` / `memory_get` / `memory_save` / `memory_delete` を使う";
@@ -152,6 +152,7 @@ mod tests {
         "name",
         "pr",
         "issue",
+        "base_ref",
         "live",
         "queue",
         "id",

@@ -688,18 +688,67 @@ pub fn perform_create_with_prepare<T, F>(
 where
     F: FnOnce() -> Result<(Value, T), SessionRuntimeError>,
 {
+    perform_create_with_prepare_from(
+        runtime,
+        git,
+        CreateOrigin::Direct,
+        operation_id,
+        replay_scope,
+        prepare,
+    )
+}
+
+/// Delegated counterpart of [`perform_create_with_prepare`], recording
+/// `CreateOrigin::Delegated` so failed setup commands can be rolled back
+/// atomically during `session_delegate_brief`.
+///
+/// # Errors
+///
+/// Returns `IdempotencyConflict` if `operation_id` was already journaled under a
+/// different request, or any admission/prepare/storage error.
+pub fn perform_delegated_create_with_prepare<T, F>(
+    runtime: &Mutex<SessionRuntime>,
+    git: &dyn GitRunner,
+    operation_id: &str,
+    replay_scope: PreparedCreateReplayScope<'_>,
+    prepare: F,
+) -> Result<(SessionReply, Option<String>, Option<T>), SessionRuntimeError>
+where
+    F: FnOnce() -> Result<(Value, T), SessionRuntimeError>,
+{
+    perform_create_with_prepare_from(
+        runtime,
+        git,
+        CreateOrigin::Delegated,
+        operation_id,
+        replay_scope,
+        prepare,
+    )
+}
+
+fn perform_create_with_prepare_from<T, F>(
+    runtime: &Mutex<SessionRuntime>,
+    git: &dyn GitRunner,
+    origin: CreateOrigin,
+    operation_id: &str,
+    replay_scope: PreparedCreateReplayScope<'_>,
+    prepare: F,
+) -> Result<(SessionReply, Option<String>, Option<T>), SessionRuntimeError>
+where
+    F: FnOnce() -> Result<(Value, T), SessionRuntimeError>,
+{
     let id = OperationId::parse(operation_id).map_err(|_| SessionRuntimeError::InvalidOperation)?;
     let create_lock = lock_runtime(runtime)?.create_lock(id);
     let _create = create_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((reply, session_name)) =
-        lock_runtime(runtime)?.replay_prepared_create(id, replay_scope)?
+        lock_runtime(runtime)?.replay_prepared_create(origin, id, replay_scope)?
     {
         return Ok((reply, session_name, None));
     }
     let (payload, prepared) = prepare()?;
-    let reply = perform_create_locked(runtime, git, CreateOrigin::Direct, operation_id, &payload)?;
+    let reply = perform_create_locked(runtime, git, origin, operation_id, &payload)?;
     Ok((reply, None, Some(prepared)))
 }
 
@@ -1779,6 +1828,29 @@ impl SessionRuntime {
             .ok_or(SessionRuntimeError::UnknownSession)
     }
 
+    /// Returns the stored role assignment for an existing session created by
+    /// `caller`, or `None` when no session with `name` exists for that caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when lifecycle state cannot be loaded.
+    pub fn existing_session_role_for_caller(
+        &self,
+        name: &str,
+        caller: &CallerRef,
+    ) -> Result<Option<Option<RoleId>>, SessionRuntimeError> {
+        Ok(self
+            .state()?
+            .sessions
+            .into_iter()
+            .find(|session| {
+                session.name == name
+                    && session.parent_session_id == caller.session_id
+                    && session.creator_agent_id == Some(caller.agent_id)
+            })
+            .map(|session| session.role_id))
+    }
+
     /// Resolves an available stable session identity to its trusted worktree.
     ///
     /// # Errors
@@ -2616,6 +2688,7 @@ impl SessionRuntime {
 
     fn replay_prepared_create(
         &self,
+        origin: CreateOrigin,
         operation_id: OperationId,
         scope: PreparedCreateReplayScope<'_>,
     ) -> Result<Option<(SessionReply, Option<String>)>, SessionRuntimeError> {
@@ -2627,16 +2700,16 @@ impl SessionRuntime {
         else {
             return Ok(None);
         };
+        let prefix = semantic_key(origin.semantic_action(), "");
         let suffix = format!(":github={}", scope.expected_source_key);
-        if !existing.semantic_key.starts_with("create:")
-            || !existing.semantic_key.ends_with(&suffix)
+        if !existing.semantic_key.starts_with(&prefix) || !existing.semantic_key.ends_with(&suffix)
         {
             return Err(SessionRuntimeError::IdempotencyConflict);
         }
         let reply = self.replay(&before, existing)?;
         let session_name = existing
             .semantic_key
-            .strip_prefix("create:")
+            .strip_prefix(&prefix)
             .and_then(|rest| rest.split(':').next())
             .and_then(|parsed_name| {
                 // Derived names are always lowercase; explicit names are authenticated

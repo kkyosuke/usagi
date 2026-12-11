@@ -1792,3 +1792,651 @@ fn agent_dispatch_refuses_non_terminal_typed_requests() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // Single end-to-end root Director scenario verifies wake isolation, NoReport self-skip, fresh AgentId, exact resume, and unread-inbox reminder dedupe/retry/prune.
+fn root_director_wakes_only_exact_owner_without_crosstalk_or_shared_queue_and_notifies_after_exact_resume()
+ {
+    let mut runtime = structured_claude_runtime();
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(fixture.path().join("claude"), "fixture").unwrap();
+    runtime.locator = Box::new(FixtureLocator(fixture.path().to_path_buf()));
+    let worktree = tempfile::tempdir().unwrap();
+    let workspace = WorkspaceId::new();
+    let root_scope = ResolvedAgentScope {
+        worktree_id: WorktreeId::new(),
+        working_directory: worktree.path().to_path_buf(),
+    };
+
+    // Launch two concurrent root Directors; each gets a distinct AgentId.
+    let dir_a = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(root_scope.clone())),
+        )
+        .unwrap();
+    let cred_a = runtime.mcp_callers.keys().next().unwrap().clone();
+    runtime
+        .report_agent_phase_with_session(
+            &cred_a,
+            AgentPhase::Ready,
+            Some(ProviderSessionId::new("director-a-session").unwrap()),
+        )
+        .unwrap();
+    let ctx_a = runtime.mcp_dispatch_context(&cred_a).unwrap();
+    let _dir_b = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(root_scope.clone())),
+        )
+        .unwrap();
+    let cred_b = runtime
+        .mcp_callers
+        .keys()
+        .find(|c| *c != &cred_a)
+        .unwrap()
+        .clone();
+    let ctx_b = runtime.mcp_dispatch_context(&cred_b).unwrap();
+    assert_ne!(ctx_a.caller.agent_id, ctx_b.caller.agent_id);
+
+    let dispatch_from = |caller: &CallerRef, name: &str| DispatchIntent {
+        workspace,
+        session_name: name.into(),
+        caller: caller.clone(),
+        agent: DispatchAgentIntent::New {
+            runtime: AgentProfileId::new("claude").unwrap(),
+            model: ModelSelector::new("test").unwrap(),
+        },
+        prompt: format!("run {name}"),
+    };
+
+    // Child W1 completes -> wakes ONLY Director A with root-specific wording.
+    let s1 = SessionId::new();
+    let w1 = runtime
+        .dispatch(
+            &OperationId::new().to_string(),
+            &dispatch_from(&ctx_a.caller, "w1"),
+            s1,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let cred_w1 = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == w1.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    pty_mut(&mut runtime).writes.clear();
+    pty_mut(&mut runtime).selected = None;
+    let delivery = runtime
+        .report_from_mcp(&cred_w1, None, InboxKind::Completed, "done-w1".into(), None)
+        .unwrap();
+    assert!(delivery.accepted);
+    assert_eq!(pty(&runtime).selected, Some(dir_a.terminal.clone()));
+    let wake_text = String::from_utf8_lossy(&pty(&runtime).writes).into_owned();
+    assert!(wake_text.contains("agent_inbox"));
+    assert!(wake_text.contains("agent_inbox_ack"));
+    assert!(wake_text.contains("report to the user"));
+    assert!(!wake_text.contains("report only to your caller"));
+    assert_eq!(
+        runtime.dispatch_store().inbox(&ctx_b.caller).unwrap(),
+        [] as [usagi_core::domain::agent::InboxMessage; 0]
+    );
+
+    // Child W2 exits without reporting -> synthesizes NoReport AND wakes ONLY Director A.
+    let s2 = SessionId::new();
+    let w2 = runtime
+        .dispatch(
+            &OperationId::new().to_string(),
+            &dispatch_from(&ctx_a.caller, "w2"),
+            s2,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    pty_mut(&mut runtime).writes.clear();
+    pty_mut(&mut runtime).selected = None;
+    runtime.exit(&w2.terminal, 1).unwrap();
+    assert_eq!(pty(&runtime).selected, Some(dir_a.terminal.clone()));
+    let no_report_text = String::from_utf8_lossy(&pty(&runtime).writes).into_owned();
+    assert!(no_report_text.contains("exited without reporting"));
+    assert!(no_report_text.contains("report to the user"));
+    assert_eq!(
+        runtime.dispatch_store().inbox(&ctx_a.caller).unwrap().len(),
+        2
+    );
+
+    // Child W3 starts while Director A is live; then Director A exits cleanly.
+    // Self-bound Director exit must NOT append a phantom NoReport to Director A's own inbox.
+    let s3 = SessionId::new();
+    let w3 = runtime
+        .dispatch(
+            &OperationId::new().to_string(),
+            &dispatch_from(&ctx_a.caller, "w3"),
+            s3,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let cred_w3 = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == w3.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    runtime.exit(&dir_a.terminal, 0).unwrap();
+    assert_eq!(
+        runtime.dispatch_store().inbox(&ctx_a.caller).unwrap().len(),
+        2,
+        "self-bound root Director exit must not synthesize a self NoReport"
+    );
+
+    // Launching a fresh root Director C after Director A exited must mint a distinct AgentId.
+    let dir_c = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(root_scope.clone())),
+        )
+        .unwrap();
+    let cred_c = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == dir_c.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let ctx_c = runtime.mcp_dispatch_context(&cred_c).unwrap();
+    assert_ne!(ctx_c.caller.agent_id, ctx_a.caller.agent_id);
+    assert_ne!(ctx_c.caller.agent_id, ctx_b.caller.agent_id);
+    assert_eq!(
+        runtime.dispatch_store().inbox(&ctx_c.caller).unwrap(),
+        [] as [usagi_core::domain::agent::InboxMessage; 0]
+    );
+
+    // While Director A is stopped, W3 completes: must NOT wake Director B/C and
+    // must NOT write into the shared `(workspace, None)` next-launch queue.
+    pty_mut(&mut runtime).writes.clear();
+    pty_mut(&mut runtime).selected = None;
+    runtime
+        .report_from_mcp(&cred_w3, None, InboxKind::Completed, "done-w3".into(), None)
+        .unwrap();
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    assert!(
+        runtime
+            .dispatch_store()
+            .queued_prompt(workspace, None)
+            .unwrap()
+            .is_none()
+    );
+
+    // Exact-resume Director A and run unread-inbox reminder maintenance.
+    let target_a = runtime
+        .inventory(workspace)
+        .resumable
+        .into_iter()
+        .find(|item| item.available && item.target.is_some())
+        .and_then(|item| item.target)
+        .expect("stopped Director A must stay exact-resumable");
+    let resumed_a = runtime
+        .resume_exact(
+            &OperationId::new().to_string(),
+            &target_a,
+            &FakeScope(Ok(root_scope)),
+        )
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    pty_mut(&mut runtime).writes.clear();
+    pty_mut(&mut runtime).selected = None;
+    // Transient PTY write failure must NOT record notification so the next pass retries immediately.
+    let notified_before = runtime.inbox_wake_notified.clone();
+    pty_mut(&mut runtime).write_failure = true;
+    runtime.notify_unread_inbox_reports(t0);
+    assert_eq!(runtime.inbox_wake_notified, notified_before);
+    pty_mut(&mut runtime).write_failure = false;
+    runtime.notify_unread_inbox_reports(t0);
+    assert_eq!(pty(&runtime).selected, Some(resumed_a.terminal));
+    assert!(String::from_utf8_lossy(&pty(&runtime).writes).contains("done-w3"));
+
+    // Within 300s grace window, reminder is deduplicated.
+    pty_mut(&mut runtime).writes.clear();
+    runtime.notify_unread_inbox_reports(t0 + std::time::Duration::from_secs(60));
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+
+    // After >= 300s without ACK, reminder retries once for the same run (including done-w3).
+    runtime.notify_unread_inbox_reports(t0 + std::time::Duration::from_secs(301));
+    assert!(
+        String::from_utf8_lossy(&pty(&runtime).writes).contains("done-w3"),
+        "retry after 300s must re-notify done-w3 even when notified_run == current run_id"
+    );
+
+    // Once all messages are acknowledged, reminders stop and state is pruned.
+    let page = runtime
+        .dispatch_store()
+        .inbox_page(&ctx_a.caller, None, 10, true, None)
+        .unwrap();
+    runtime
+        .dispatch_store()
+        .ack_inbox(&ctx_a.caller, page.next_cursor)
+        .unwrap();
+    pty_mut(&mut runtime).writes.clear();
+    runtime.notify_unread_inbox_reports(t0 + std::time::Duration::from_secs(700));
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    assert!(runtime.inbox_wake_notified.is_empty());
+
+    // Verify cross-session Manager NoReport notice wording ("report to your caller").
+    let mgr_session = SessionId::new();
+    let mgr = runtime
+        .dispatch(
+            &OperationId::new().to_string(),
+            &dispatch_from(&ctx_b.caller, "mgr"),
+            mgr_session,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let cred_mgr = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == mgr.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let ctx_mgr = runtime.mcp_dispatch_context(&cred_mgr).unwrap();
+    let leaf_session = SessionId::new();
+    let leaf = runtime
+        .dispatch(
+            &OperationId::new().to_string(),
+            &dispatch_from(&ctx_mgr.caller, "leaf"),
+            leaf_session,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    pty_mut(&mut runtime).writes.clear();
+    pty_mut(&mut runtime).selected = None;
+    runtime.exit(&leaf.terminal, 1).unwrap();
+    assert_eq!(pty(&runtime).selected, Some(mgr.terminal));
+    let mgr_no_report = String::from_utf8_lossy(&pty(&runtime).writes).into_owned();
+    assert!(mgr_no_report.contains("report to your caller"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercises direct child, duplicate claim, rogue pgid, orphan chain, inherited-pgid grandchild, and self-pgid grandchild against one spawn sequence.
+fn claim_mcp_child_with_ancestors_accepts_grandchild_wrapper_and_rejects_rogue_lineage() {
+    let mut runtime = runtime();
+    pty_mut(&mut runtime).spawn_counter = Some(Arc::new(AtomicU32::new(99))); // pids 100, 101, 102
+    let workspace = WorkspaceId::new();
+    let root_scope = scope();
+
+    let first = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(root_scope.clone())),
+        )
+        .unwrap();
+    let first_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == first.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let first_pid = 100u32;
+    let always_live = |_: u32, _: &str| true;
+    assert_eq!(
+        runtime
+            .claim_mcp_child_with_ancestors(
+                200,
+                "direct-200",
+                &[(first_pid, first_pid)],
+                ConnectionId::new(),
+                &always_live,
+            )
+            .unwrap(),
+        first_cred
+    );
+    // Duplicate live claim for the same run is rejected.
+    assert!(
+        runtime
+            .claim_mcp_child_with_ancestors(
+                201,
+                "dup-201",
+                &[(first_pid, first_pid)],
+                ConnectionId::new(),
+                &always_live,
+            )
+            .is_err()
+    );
+
+    // Second agent (pid=101, pgid=101): grandchild behind wrapper (pid=350, pgid=101).
+    let second = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(root_scope.clone())),
+        )
+        .unwrap();
+    let second_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == second.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let second_pid = 101u32;
+    // Rogue pgid on child breaks lineage -> rejected.
+    assert!(
+        runtime
+            .claim_mcp_child_with_ancestors(
+                400,
+                "rogue-400",
+                &[(399, 999), (second_pid, second_pid)],
+                ConnectionId::new(),
+                &always_live,
+            )
+            .is_err()
+    );
+    // Ancestors that never reach the agent pid -> rejected.
+    assert!(
+        runtime
+            .claim_mcp_child_with_ancestors(
+                401,
+                "orphan-401",
+                &[(399, second_pid), (1, 1)],
+                ConnectionId::new(),
+                &always_live,
+            )
+            .is_err()
+    );
+    // Grandchild with inherited pgid lineage -> accepted.
+    assert_eq!(
+        runtime
+            .claim_mcp_child_with_ancestors(
+                402,
+                "grandchild-402",
+                &[(350, second_pid), (second_pid, second_pid)],
+                ConnectionId::new(),
+                &always_live,
+            )
+            .unwrap(),
+        second_cred
+    );
+
+    // Third agent (pid=102, pgid=102): grandchild that became its own process group leader.
+    let third = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(root_scope)),
+        )
+        .unwrap();
+    let third_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == third.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let third_pid = 102u32;
+    assert_eq!(
+        runtime
+            .claim_mcp_child_with_ancestors(
+                502,
+                "self-pgid-grandchild-502",
+                &[(501, 502), (third_pid, third_pid)],
+                ConnectionId::new(),
+                &always_live,
+            )
+            .unwrap(),
+        third_cred
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Verifies anchored recovery, all 4 fail-closed anchor checks, and end-to-end exact resume after binding pruning.
+fn exact_resume_recovers_pruned_binding_from_daemon_anchors_and_fails_closed_otherwise() {
+    let mut runtime = structured_claude_runtime();
+    let workspace = WorkspaceId::new();
+    let root_scope = scope();
+    let dir = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(root_scope.clone())),
+        )
+        .unwrap();
+    let dir_cred = runtime.mcp_callers.keys().next().unwrap().clone();
+    runtime
+        .report_agent_phase_with_session(
+            &dir_cred,
+            AgentPhase::Ready,
+            Some(ProviderSessionId::new("director-pruned-session").unwrap()),
+        )
+        .unwrap();
+    runtime.exit(&dir.terminal, 0).unwrap();
+    let rt_ref = runtime
+        .coordinator
+        .runtime_for_terminal(&dir.terminal)
+        .unwrap();
+    let record = runtime.coordinator.record_for(&rt_ref).unwrap().clone();
+    let orig_op = record.operation.operation_id;
+
+    // Simulate RUN_RETENTION pruning by removing the binding from a synthetic
+    // record pointing at an unstored operation_id while preserving valid anchors.
+    let mut pruned = record.clone();
+    pruned.operation.operation_id = OperationId::new();
+    let recovered = runtime
+        .source_binding_for_resume(&pruned)
+        .unwrap()
+        .expect("anchored record must recover DispatchBinding after RUN_RETENTION pruning");
+    assert_eq!(recovered.run_id, pruned.operation.operation_id);
+    assert_eq!(
+        recovered.worker.agent_id,
+        record.launch_provenance.as_ref().unwrap().agent_id.unwrap()
+    );
+
+    // Fail-closed checks: missing anchors, mismatched workspace/session, unknown agent, mismatched agent session.
+    let mut no_owner = pruned.clone();
+    no_owner.user_decision_owner = None;
+    assert!(
+        runtime
+            .source_binding_for_resume(&no_owner)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut wrong_ws = pruned.clone();
+    wrong_ws.user_decision_owner.as_mut().unwrap().workspace_id = WorkspaceId::new();
+    assert!(
+        runtime
+            .source_binding_for_resume(&wrong_ws)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut unknown_agent = pruned.clone();
+    unknown_agent.launch_provenance.as_mut().unwrap().agent_id = Some(AgentId::new());
+    assert!(
+        runtime
+            .source_binding_for_resume(&unknown_agent)
+            .unwrap()
+            .is_none()
+    );
+
+    let session_agent = Agent {
+        agent_id: AgentId::new(),
+        session_id: Some(SessionId::new()),
+        runtime: AgentProfileId::new("claude").unwrap(),
+        model: ModelSelector::new("default").unwrap(),
+        status: AgentStatus::Idle,
+        current_run: None,
+    };
+    runtime
+        .dispatch
+        .upsert_agent(workspace, session_agent.clone())
+        .unwrap();
+    let mut wrong_session_agent = pruned.clone();
+    wrong_session_agent
+        .launch_provenance
+        .as_mut()
+        .unwrap()
+        .agent_id = Some(session_agent.agent_id);
+    assert!(
+        runtime
+            .source_binding_for_resume(&wrong_session_agent)
+            .unwrap()
+            .is_none()
+    );
+
+    // Simulate RUN_RETENTION pruning the finished run's binding while keeping
+    // the Agent record durable, and verify `resume_exact` succeeds end-to-end.
+    assert!(runtime.dispatch.binding(orig_op).unwrap().is_some());
+    let pruned_dir = tempfile::tempdir().unwrap();
+    let pruned_store = DispatchStore::new(pruned_dir.path());
+    let dir_agent = runtime
+        .dispatch
+        .agent(record.launch_provenance.as_ref().unwrap().agent_id.unwrap())
+        .unwrap()
+        .unwrap();
+    pruned_store.upsert_agent(workspace, dir_agent).unwrap();
+    runtime.dispatch = pruned_store;
+    assert!(runtime.dispatch.binding(orig_op).unwrap().is_none());
+    let target = runtime
+        .inventory(workspace)
+        .resumable
+        .into_iter()
+        .find(|item| item.available)
+        .and_then(|item| item.target)
+        .unwrap();
+    let resumed = runtime
+        .resume_exact(
+            &OperationId::new().to_string(),
+            &target,
+            &FakeScope(Ok(root_scope)),
+        )
+        .expect("exact resume must succeed using daemon anchors even after binding pruning");
+    assert_eq!(resumed.terminal.workspace_id, workspace);
+}
+
+#[test]
+fn prompt_with_caller_queues_delegated_prompt_and_live_cross_session_redispatch_guides_to_sleep() {
+    let mut runtime = structured_claude_runtime();
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(fixture.path().join("claude"), "fixture").unwrap();
+    runtime.locator = Box::new(FixtureLocator(fixture.path().to_path_buf()));
+    let worktree = tempfile::tempdir().unwrap();
+    let workspace = WorkspaceId::new();
+
+    let dir = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let dir_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == dir.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let dir_ctx = runtime.mcp_dispatch_context(&dir_cred).unwrap();
+
+    let child_session = SessionId::new();
+    let intent = DispatchIntent {
+        workspace,
+        session_name: "impl".into(),
+        caller: dir_ctx.caller.clone(),
+        agent: DispatchAgentIntent::New {
+            runtime: AgentProfileId::new("claude").unwrap(),
+            model: ModelSelector::new("test").unwrap(),
+        },
+        prompt: "initial".into(),
+    };
+    let worker = runtime
+        .dispatch(
+            &OperationId::new().to_string(),
+            &intent,
+            child_session,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+
+    // Cross-session re-dispatch while live must point to session_prompt / session_sleep.
+    let err = runtime
+        .dispatch(
+            &OperationId::new().to_string(),
+            &intent,
+            child_session,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert!(err.message.contains("session_prompt"));
+    assert!(err.message.contains("session_sleep"));
+    assert!(!err.message.contains("agent_message"));
+
+    // Exit the worker so PromptMode::Queue stores a durable follow-up prompt with caller provenance.
+    runtime.exit(&worker.terminal, 0).unwrap();
+
+    // Queued prompt with caller records caller and operation_id on the durable prompt.
+    let queue_op = OperationId::new();
+    let delivery = runtime
+        .prompt_with_caller(
+            workspace,
+            Some(child_session),
+            "next-turn",
+            PromptMode::Queue,
+            Some((dir_ctx.caller.clone(), queue_op)),
+        )
+        .unwrap();
+    assert!(delivery.queued);
+    let queued = runtime
+        .dispatch_store()
+        .queued_prompt(workspace, Some(child_session))
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.caller, Some(dir_ctx.caller.clone()));
+    assert_eq!(
+        runtime
+            .dispatch_store()
+            .reserve_delegation(&dir_ctx.caller, queue_op, 1)
+            .unwrap(),
+        usagi_core::infrastructure::store::dispatch::DelegationReservationOutcome::AlreadyAdmitted
+    );
+}

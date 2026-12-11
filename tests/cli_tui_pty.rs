@@ -3960,3 +3960,122 @@ fn real_pty_prompt_snippets_create_insert_into_terminal_and_delete() {
     reader.join().unwrap();
     stop_daemon(&home);
 }
+
+#[test]
+fn real_pty_director_narrow_shell_protection_new_launch_and_tab_switch() {
+    let _serial = serial();
+    let home = short_home();
+    let workspace_root = tempfile::tempdir().unwrap();
+    let workspace = workspace_root.path().join("director-e2e-workspace");
+    fs::create_dir(&workspace).unwrap();
+    git(&workspace, &["init", "-q"]);
+    git(
+        &workspace,
+        &["config", "user.email", "tui-e2e@example.test"],
+    );
+    git(&workspace, &["config", "user.name", "TUI E2E"]);
+    fs::write(workspace.join("README.md"), "fixture\n").unwrap();
+    git(&workspace, &["add", "README.md"]);
+    git(&workspace, &["commit", "-qm", "fixture"]);
+
+    write_prompt_settings(home.path());
+    let fixture_root = tempfile::tempdir().unwrap();
+    let fixtures = AgentFixtures::new(fixture_root.path());
+    fixtures.write();
+    let shell = fixture_root.path().join("fixture-shell");
+    let spawn_count = fixture_root.path().join("shell-spawn-count");
+    write_terminal_fixture(&shell, &spawn_count);
+    let fixture_path = fixtures.path_env();
+
+    let registered = home
+        .command_at(
+            Channel::Local,
+            &workspace,
+            &["open".as_ref(), workspace.as_os_str()],
+        )
+        .env("PATH", &fixture_path)
+        .env("SHELL", &shell)
+        .env(SANDBOX_PASSTHROUGH, "1")
+        .output()
+        .expect("workspace registers");
+    assert!(registered.status.success());
+    let (workspace_id, _session) = create_session(home.path(), "worker-one");
+    let _root = launch_agent(home.path(), workspace_id, None, "claude");
+
+    let (mut master, slave) = open_pty().unwrap();
+    let reader_master = master.try_clone().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let reader_capture = Arc::clone(&captured);
+    let reader = thread::spawn(move || read_pty_shared(reader_master, &reader_capture));
+    let baseline = capture_len(&captured);
+    let mut tui = spawn_hop_with_path(&home, &workspace, &fixture_path, &slave).unwrap();
+    open_registered_workspace(&mut master, &captured, baseline);
+
+    // 1. Open Director drawer, verify Organization renders with cursor marker (`›`),
+    // and open a second conversation via `Ctrl-O n` -> Enter.
+    toggle_director_with_key(&mut master);
+    wait_for_organization_conversations(&captured, baseline, 1);
+    let org_screen = screen_since(&captured, baseline).unwrap_or_default();
+    assert!(
+        org_screen.contains("Director / Organization"),
+        "{org_screen}"
+    );
+    assert!(org_screen.contains("› ♛ Director"), "{org_screen}");
+
+    send(&mut master, b"\x0fn");
+    wait_for_screen_since(&captured, baseline, "New Conversation");
+    send(&mut master, b"\r");
+    wait_for_screen_since(&captured, baseline, "Director / Organization / Console");
+    // Return to Organization and verify 2 conversations now exist.
+    send(&mut master, b"\x0fb");
+    wait_for_organization_conversations(&captured, baseline, 2);
+
+    // 2. Open Shell drawer (`Ctrl-O t`), maximize Shell (`Ctrl-O z`) so it covers
+    // `[switch]` on row 1, then click inside the side-by-side Director drawer so
+    // Director takes focus (`Director · FOCUS`, un-zooming Shell back to side-by-side
+    // drawer height while keeping Shell open behind it). Resizing to narrow width
+    // (75x24) must skip the hidden Shell render (`generic-ready-unique:` disappears)
+    // and preserve `[ ⌂ Shell ]` and `[ ♛ Director ]` on row 1.
+    send(&mut master, b"\x0ft");
+    wait_for_screen_since(&captured, baseline, "generic-ready-unique:");
+    wait_for_screen_since(&captured, baseline, "Director · click to focus");
+    send(&mut master, b"\x0fz");
+    wait_for_screen_absent_since(&captured, baseline, "[switch]");
+
+    click_visible_label(&mut master, &captured, baseline, "Director / Organization");
+    wait_for_screen_since(&captured, baseline, "Director · FOCUS");
+    wait_for_screen_since(&captured, baseline, "generic-ready-unique:");
+
+    resize_pty(&master, 75, 24).unwrap();
+    wait_for_screen_absent_since_at_size(&captured, baseline, 24, 75, "generic-ready-unique:");
+    let narrow = screen_since_at_size(&captured, baseline, 24, 75).unwrap_or_default();
+    let header_row = narrow.lines().nth(1).unwrap_or_default();
+    assert!(
+        header_row.contains("Director") && header_row.contains("Shell"),
+        "narrow focused Director must preserve Home header row over hidden Shell: {header_row}\n{narrow}"
+    );
+    assert!(
+        narrow.contains("Director · FOCUS"),
+        "narrow focused Director should keep focus indicator:\n{narrow}"
+    );
+
+    // Resize back to 100x24 and confirm Shell reappears side-by-side behind Director,
+    // then close Director & Shell cleanly and exit.
+    resize_pty(&master, 100, 24).unwrap();
+    wait_for_screen_since(&captured, baseline, "generic-ready-unique:");
+    send(&mut master, b"\x0fg");
+    wait_for_screen_absent_since(&captured, baseline, "Director / Organization");
+    send(&mut master, b"\x0ft");
+    wait_for_screen_absent_since(&captured, baseline, "generic-ready-unique:");
+    wait_for_screen_since(&captured, baseline, "[switch]");
+    let status = quit_from_switch(&mut master, &mut tui, &captured, baseline);
+    assert!(
+        status.success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&captured.lock().unwrap())
+    );
+    stop_daemon(&home);
+    drop(slave);
+    drop(master);
+    reader.join().unwrap();
+}

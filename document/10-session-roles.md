@@ -39,13 +39,13 @@ Config の `Team` は次の組み込み catalog を選ぶ。global の値は wor
 | 表示 | `team_template` | root default | session default | 許可する委譲経路 | `max_depth` |
 |---|---|---|---|---|---:|
 | none | `none` | 未指定 | 未指定 | 組み込み role なし | — |
-| hierarchical | `hierarchical` | Director | Manager | Director → Manager / Worker、Manager → Worker | 2 |
-| flat | `flat` | Director | Worker | Director → Worker | 1 |
+| hierarchical | `hierarchical` | Director | Manager | Director → Manager / Worker / Reviewer、Manager → Worker / Reviewer | 2 |
+| flat | `flat` | Director | Worker | Director → Worker / Reviewer | 1 |
 | pipeline | `pipeline` | Director | Planner | Director → Planner → Implementer → Tester | 3 |
 
 `none` は既定値であり、組み込み catalog を注入しない。未知の `team_template` token、および読み取れないworkspace設定も
 委譲権限を暗黙に増やさないよう `none` へ縮退する。
-各テンプレートの委譲上限 `max_concurrency` は 4 である。パイプライン型は role と委譲経路によって工程順を制約し、
+各テンプレートの委譲上限 `max_concurrency` は 4 である。`hierarchical` と `flat` はコードレビュー専用 role の `reviewer`（`scopes = ["session"]`、`delegation.enabled = false`）を標準で含み、実装とは独立した session でレビューを委譲できる。パイプライン型は role と委譲経路によって工程順を制約し、
 各 Agent が role instruction に従って次工程へ dispatch する。
 
 catalog は次の順で合成する。後の layer にある同一 role ID は、前の定義を field 単位で混ぜず定義全体を置換する。
@@ -79,7 +79,7 @@ instructions = "要求を分解し、Managerへ委譲して結果を統合する
 
 [roles.director.delegation]
 enabled = true
-child_roles = ["manager", "worker"]
+child_roles = ["manager", "worker", "reviewer"]
 max_depth = 2
 max_concurrency = 4
 
@@ -90,7 +90,7 @@ instructions = "担当範囲をWorkerへ委譲し、結果を検証してcaller�
 
 [roles.manager.delegation]
 enabled = true
-child_roles = ["worker"]
+child_roles = ["worker", "reviewer"]
 max_depth = 2
 max_concurrency = 4
 
@@ -116,18 +116,18 @@ role は組織上の責務を prompt として与える。階層型チームで 
 する場合は 2 層、大きいタスクを Manager へ dispatch し、その Manager が Worker session を作る場合は
 3 層になる。session の親は作成時の authenticated caller session として lifecycle state に固定し、既存 session
 への dispatch では変更しない。dispatch binding は実行ごとの immediate caller を保持するため、完了報告は
-Worker → Manager → Director と一段ずつ返る。`delegation` block を定義した role は daemon admission で
-`enabled`、`child_roles`、`max_depth`、`max_concurrency` を検証し、prompt の自己申告には依存しない。block を
+Worker → Manager → Director と一段ずつ返る。`delegation` block を定義した role は daemon admission（`session_create`・`session_dispatch`・`session_delegate_brief`）で
+`enabled`、`child_roles`、`max_depth`、`max_concurrency`（`session_create` は concurrency 予約を除く policy 検査）を検証し、prompt の自己申告には依存しない。既存 session への再 dispatch で `role` を省略した場合は、session に保存済みの role を `child_roles` に対して照合する。一方、同一 session 内の peer 協調である `agent_handoff` は新しい子 session を作らないため、cross-session の delegation policy ではなく同一 session の allowlist / 実行数上限で制御する。block を
 持たない role は従来の許可動作を維持する。depth admission も managed session では lifecycle state を直接読み、
 作成完了直後の daemon crash で dispatch sidecar への複製が遅れても深さを過小評価しない。sidecar は lifecycle に
 存在しない legacy scope の fallback に限る。
 
 階層型チームでは、利用者がTUI/CLIから手動作成する新規sessionを調整役として扱うため、`defaults.session` は
-`manager` とする。Director/Managerが実行者を委譲するときは `role = "worker"` を明示し、既定値に依存しない。
+`manager` とする。Director/Managerが実行者を委譲するときは `role = "worker"` や `role = "reviewer"` を明示し、既定値に依存しない。
 sidebar は各session名の横に `◆ Manager` / `● Worker` と階層インデントを常時表示し、Garden は `role-icon Role · parent › session` の nameplate と session 内の Agent を表すうさぎを表示する。Director drawerは `♛ Director` をrootとする親子ツリーを表示する。
 
-委譲は authenticated caller を dispatch binding に保存するため、worker の `session_complete` は直近の親 inbox だけへ届く。
-子の inbox commit 後は、live な Manager には通知を送り、停止中なら通知を next-launch queue に永続化する。
+委譲は authenticated caller を dispatch binding に保存するため、worker の `session_complete` / `agent_complete` / `agent_fail` と未報告終了（`NoReport`）は直近の親 inbox だけへ届く。
+子の inbox commit 後は、まず exact `AgentId` の live runtime へ通知を送る。root Director（`session_id: None`）の停止中は共有の root next-launch queue へ書き込まず他の Director へのクロストークを防ぎ、該当 Director が exact resume で復帰した後に未読 child report のリマインダーを exact `AgentId` へ配送する。cross-session の Manager では停止時に next-launch queue へ永続化する。また、アクティブな子 run を待機中の Director / Manager は idle sleep と容量 eviction の対象から保護し、容量逼迫時は root Director より先に idle な session worker を sleep する。
 `max_concurrency` は同じ親 session の実行中の子を予約枠として数える。
 root Agent からの委譲は workspace の root scope を1つの親として数え、Agent の runtime/model を変更しても
 同じ親の利用数と絶対深度を引き継ぐ。上限判定と一時枠の取得は dispatch store の同じ lock 内で行い、session

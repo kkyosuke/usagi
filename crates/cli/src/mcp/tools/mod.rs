@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn every_tool_has_valid_metadata() {
         let reg = registry();
-        assert_eq!(reg.len(), 45); // memory 4 + session 38 + terminal 2 + artifact 1
+        assert_eq!(reg.len(), 46); // memory 4 + session 39 + terminal 2 + artifact 1
 
         let mut seen = std::collections::HashSet::new();
         for tool in &reg {
@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn each_category_contributes_its_tools() {
         assert_eq!(super::memory::tools().len(), 4);
-        assert_eq!(super::session::tools().len(), 38);
+        assert_eq!(super::session::tools().len(), 39);
         assert_eq!(super::terminal::tools().len(), 2);
     }
 
@@ -465,7 +465,7 @@ mod tests {
                 .iter()
                 .all(|tool| !tool.descriptor.name().starts_with("memory_"))
         );
-        assert_eq!(without_memory.len(), 41);
+        assert_eq!(without_memory.len(), 42);
         assert!(
             without_memory
                 .iter()
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn every_advertised_tool_has_one_route_schema_validator_and_policy() {
         let registry = registry();
-        assert_eq!(registry.len(), 45);
+        assert_eq!(registry.len(), 46);
         for tool in &registry {
             let descriptor = &tool.descriptor;
             assert_ne!(descriptor.description(), "");
@@ -531,6 +531,11 @@ mod tests {
             (
                 "session_prompt",
                 ToolRoute::Session(Session::Prompt),
+                SessionCredential,
+            ),
+            (
+                "session_sleep",
+                ToolRoute::Session(Session::Sleep),
                 SessionCredential,
             ),
             (

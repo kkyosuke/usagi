@@ -766,6 +766,7 @@ pub(super) fn start_ipc_accept_loop(
                             pid: peer_pid,
                             process_start_identity: process_start_identity(peer_pid).ok(),
                             lineage: peer_ancestors.first().copied(),
+                            ancestors: peer_ancestors.clone(),
                         };
                         let Some(pre_handshake_permit) = pre_handshake.try_admit() else {
                             // No hello has been read, so sending a framed protocol

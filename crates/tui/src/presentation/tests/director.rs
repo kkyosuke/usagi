@@ -455,6 +455,7 @@ fn organization_tree_scroll_reaches_every_row_and_resets_for_other_conversations
                 depth: usize::from(i != 0),
                 label: format!("worker-{i:02}"),
                 status: "running".into(),
+                session_id: (i != 0).then(SessionId::new),
             })
             .collect(),
         ..DirectorDrawerProjection::default()
@@ -528,6 +529,7 @@ fn organization_wheel_only_scrolls_the_focused_drawer_body_outside_launch_picker
                 depth: 0,
                 label: "row".into(),
                 status: "running".into(),
+                session_id: None,
             };
             3
         ],
@@ -2903,4 +2905,357 @@ fn director_tab_activation_resumes_interrupted_only_on_console_selection() {
         Some(TabSelection::Interrupted(first_cont))
     );
     assert_eq!(pending_targets.len(), 1);
+}
+
+#[test]
+fn narrow_focused_director_keeps_row_zero_header_visible_and_clickable_over_full_height_shell() {
+    let workspace = WorkspaceId::new();
+    let mut runtime = WorkspaceRuntime::new(workspace, Vec::new());
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::RootTerminal));
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleRootTerminalFullHeight));
+    // Focus Director on top at narrow width (75x24) while full-height Shell stays open behind it.
+    let _ = runtime.apply_event(AppEvent::WorkspaceDrawerFocused(
+        WorkspaceDrawerFocus::Director,
+    ));
+    let narrow_home = HomeProjection::from_state(runtime.state(), "demo", &[]);
+    assert!(narrow_home.director_drawer().is_some());
+    let frame = crate::presentation::views::workspace::render_home(24, 75, &narrow_home);
+    let row0 = widgets::strip_ansi(&frame[0]);
+    assert!(
+        row0.contains("Director") && row0.contains("Shell"),
+        "narrow focused Director must preserve row 0 header buttons instead of letting hidden full-height Shell overwrite row 0: {row0}"
+    );
+    let director_col = (0..75)
+        .find(|col| {
+            crate::presentation::home_header_action_at(75, &narrow_home, *col, 0)
+                == Some(crate::presentation::HomeHeaderAction::Director)
+        })
+        .expect("narrow header exposes Director");
+    assert_eq!(
+        apply_drawer_header_while_director_open(
+            &mut runtime,
+            &Key::Click {
+                column: director_col,
+                row: 0,
+            },
+            24,
+            75,
+            &narrow_home,
+        ),
+        Some(Vec::new())
+    );
+    assert!(!runtime.state().director_drawer_open());
+}
+
+#[test]
+fn launching_director_new_pointer_covers_starting_badge_while_click_stays_inert() {
+    let (_, mut runtime, _) = launch_fixture(None);
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    let _ = start_conversation(&mut runtime);
+    assert!(runtime.state().director_launching().is_some());
+
+    let drawer = director_drawer::geometry(24, 100);
+    let row = u16::try_from(drawer.top + 2).unwrap();
+    let right = drawer.left + drawer.width - 2;
+    let starting_left = right - widgets::display_width("[ Starting… ]");
+    let starting_col = u16::try_from(starting_left).unwrap();
+    let click = Key::Click {
+        column: starting_col,
+        row,
+    };
+    assert!(crate::presentation::is_director_new_pointer(
+        &click, &runtime, 24, 100
+    ));
+    assert!(!crate::presentation::is_director_new_click(
+        &click, &runtime, 24, 100
+    ));
+    assert_eq!(
+        crate::presentation::open_director_from_new_button(&mut runtime, &click, 24, 100),
+        None
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Verifies every input guard (non-pointer, root row, unfocused, Console, Choosing, Overlay, Launching, closed) and successful Closeup jump in one scenario.
+fn clicking_child_session_in_organization_visits_session_and_respects_all_guards() {
+    let (mut ui, mut runtime, first) = launch_fixture(None);
+    let first_cont = ui.agent_continuation_for(&first).unwrap();
+    let child_id = SessionId::new();
+    let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::Sessions(vec![child_id])));
+    let mut workspace_state = state("demo");
+    workspace_state.sessions.truncate(1);
+    workspace_state.sessions[0].name = "clickable-worker".into();
+    ui.workspace = WorkspaceView::with_runtime_ids(ws("demo"), workspace_state, vec![child_id]);
+    ui.workspace.set_session_roles(BTreeMap::from([(
+        child_id,
+        crate::usecase::application::controller::SessionRoleProjection {
+            role_id: Some(usagi_core::domain::role::RoleId::new("worker").unwrap()),
+            role_summary: None,
+            parent_session_id: None,
+            creator_continuation: Some(first_cont),
+            director_continuation: Some(first_cont),
+            agent_status: Some(usagi_core::domain::agent::AgentStatus::Running),
+        },
+    )]));
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    let projection = crate::presentation::director_drawer_projection(&ui, &runtime, None);
+    let frame = director_drawer::render_over(24, 100, &[], &projection);
+    let plain: Vec<String> = frame.iter().map(|line| widgets::strip_ansi(line)).collect();
+    let drawer = director_drawer::geometry(24, 100);
+    let col = u16::try_from(drawer.left + 4).unwrap();
+    let child_row = u16::try_from(
+        plain
+            .iter()
+            .position(|line| line.contains("clickable-worker"))
+            .expect("child row rendered"),
+    )
+    .unwrap();
+    let director_row = u16::try_from(
+        plain
+            .iter()
+            .position(|line| line.contains("Director") && line.contains("active"))
+            .expect("director row rendered"),
+    )
+    .unwrap();
+
+    // Non-pointer key & clicking root Director row do nothing.
+    assert_eq!(
+        crate::presentation::open_director_organization_session(
+            &mut runtime,
+            &Key::Char('x'),
+            24,
+            100,
+            &projection,
+        ),
+        None
+    );
+    assert_eq!(
+        crate::presentation::open_director_organization_session(
+            &mut runtime,
+            &Key::Click {
+                column: col,
+                row: director_row,
+            },
+            24,
+            100,
+            &projection,
+        ),
+        None
+    );
+
+    // Clicking while unfocused, in Console, in Choosing, or under Overlay does nothing.
+    let child_click = Key::Click {
+        column: col,
+        row: child_row,
+    };
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::RootTerminal));
+    assert_eq!(
+        runtime.state().workspace_drawer_focus(),
+        Some(WorkspaceDrawerFocus::Terminal)
+    );
+    assert_eq!(
+        crate::presentation::open_director_organization_session(
+            &mut runtime,
+            &child_click,
+            24,
+            100,
+            &projection,
+        ),
+        None
+    );
+    let _ = runtime.apply_event(AppEvent::WorkspaceDrawerFocused(
+        WorkspaceDrawerFocus::Director,
+    ));
+    let _ = runtime.handle_key(Key::Enter);
+    assert_eq!(
+        crate::presentation::open_director_organization_session(
+            &mut runtime,
+            &child_click,
+            24,
+            100,
+            &projection,
+        ),
+        None
+    );
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::DirectorBack));
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::DirectorNew));
+    assert_eq!(
+        crate::presentation::open_director_organization_session(
+            &mut runtime,
+            &child_click,
+            24,
+            100,
+            &projection,
+        ),
+        None
+    );
+    let _ = runtime.handle_key(Key::Escape);
+    let _ = runtime.apply_event(AppEvent::AgentLaunchFailed(
+        crate::usecase::application::controller::Notice::new("blocked"),
+    ));
+    assert_eq!(
+        crate::presentation::open_director_organization_session(
+            &mut runtime,
+            &child_click,
+            24,
+            100,
+            &projection,
+        ),
+        None
+    );
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::Escape));
+
+    // Clicking while launching or with Director closed does nothing.
+    let op = start_conversation(&mut runtime);
+    assert_eq!(
+        crate::presentation::open_director_organization_session(
+            &mut runtime,
+            &child_click,
+            24,
+            100,
+            &projection,
+        ),
+        None
+    );
+    complete_director_launch(&mut runtime, Target::Root(first.workspace_id), op, false);
+
+    // Clicking the child session row in Organization enters Closeup for that session and closes Director + Shell.
+    let _effects = crate::presentation::open_director_organization_session(
+        &mut runtime,
+        &child_click,
+        24,
+        100,
+        &projection,
+    )
+    .expect("child click should visit session");
+    assert!(!runtime.state().director_drawer_open());
+    assert!(!runtime.state().root_terminal_drawer_open());
+    assert_eq!(runtime.state().active(), Some(child_id));
+    assert_eq!(
+        runtime.state().route(),
+        Route::Home(crate::usecase::application::controller::HomeMode::Closeup)
+    );
+    // Once Director is closed, clicking the old coordinates is ignored.
+    assert_eq!(
+        crate::presentation::open_director_organization_session(
+            &mut runtime,
+            &child_click,
+            24,
+            100,
+            &projection,
+        ),
+        None
+    );
+    // Re-opening only Director (Shell closed) and clicking the child row still visits cleanly.
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    assert!(!runtime.state().root_terminal_drawer_open());
+    let _effects = crate::presentation::open_director_organization_session(
+        &mut runtime,
+        &child_click,
+        24,
+        100,
+        &projection,
+    )
+    .expect("child click without Shell open should also visit session");
+    assert!(!runtime.state().director_drawer_open());
+    assert_eq!(runtime.state().active(), Some(child_id));
+}
+
+#[test]
+fn director_organization_terminates_on_parent_cycle_and_complete_launch_ignores_sessions() {
+    use crate::usecase::application::controller::SessionRoleProjection;
+    let director = AgentContinuationRef::new();
+    let other_director = AgentContinuationRef::new();
+    let id_a = SessionId::new();
+    let id_b = SessionId::new();
+    let id_other = SessionId::new();
+    let mut workspace_state = state("demo");
+    let template = workspace_state.sessions[0].clone();
+    workspace_state.sessions = ["cycle-a", "cycle-b", "other"]
+        .into_iter()
+        .map(|name| SessionRecord {
+            name: name.into(),
+            ..template.clone()
+        })
+        .collect();
+    let mut view =
+        WorkspaceView::with_runtime_ids(ws("demo"), workspace_state, vec![id_a, id_b, id_other]);
+    let role = |parent_session_id, director_continuation| SessionRoleProjection {
+        creator_continuation: None,
+        director_continuation: Some(director_continuation),
+        parent_session_id,
+        role_id: None,
+        role_summary: None,
+        agent_status: None,
+    };
+    view.set_session_roles(BTreeMap::from([
+        (id_a, role(Some(id_b), director)),
+        (id_b, role(Some(id_a), director)),
+        (id_other, role(None, other_director)),
+    ]));
+    let ui = io_runtime(view, Box::new(UnavailableSessionCommandPort));
+    let rows = director_organization(&ui, Some(director));
+    assert_eq!(rows.len(), 3);
+    assert!(rows[1].label.contains("cycle-a"));
+    assert!(rows[2].label.contains("cycle-b"));
+    assert_eq!(rows[1].session_id, Some(id_a));
+    assert_eq!(rows[2].session_id, Some(id_b));
+
+    // `complete_director_launch` ignores non-root session targets.
+    let (_, mut runtime, _) = launch_fixture(None);
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    let op = start_conversation(&mut runtime);
+    complete_director_launch(&mut runtime, Target::Session(id_a), op, true);
+    assert_eq!(runtime.state().director_launching(), Some(op));
+    assert_eq!(
+        runtime.state().director_route(),
+        DirectorRoute::Organization
+    );
+}
+
+#[test]
+fn director_three_tab_navigation_wraps_in_both_directions() {
+    let workspace = WorkspaceId::new();
+    let tabs = [
+        scoped_terminal_ref(workspace, None),
+        scoped_terminal_ref(workspace, None),
+        scoped_terminal_ref(workspace, None),
+    ];
+    let mut runtime = WorkspaceRuntime::new(workspace, Vec::new());
+    for tab in &tabs {
+        let op = OperationId::new();
+        let _ = runtime.request_pane(Target::Root(workspace), op, PaneKind::Agent);
+        let _ = runtime.complete_pane(Target::Root(workspace), op, tab.clone());
+    }
+    let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
+    let view = WorkspaceView::with_runtime_ids(ws("demo"), empty_state("demo"), Vec::new());
+    let mut ui = io_runtime(view, Box::new(UnavailableSessionCommandPort));
+    let _ = runtime.select_tab_selection(TabSelection::Live(tabs[0].clone()));
+    assert_eq!(runtime.director_terminal(), Some(tabs[0].clone()));
+
+    assert!(crate::presentation::select_director_tab(
+        &Key::Live(LiveTerminalAction::NextTab),
+        &mut ui,
+        &mut runtime
+    ));
+    assert_eq!(runtime.director_terminal(), Some(tabs[1].clone()));
+    assert!(crate::presentation::select_director_tab(
+        &Key::Live(LiveTerminalAction::NextTab),
+        &mut ui,
+        &mut runtime
+    ));
+    assert_eq!(runtime.director_terminal(), Some(tabs[2].clone()));
+    assert!(crate::presentation::select_director_tab(
+        &Key::Live(LiveTerminalAction::NextTab),
+        &mut ui,
+        &mut runtime
+    ));
+    assert_eq!(runtime.director_terminal(), Some(tabs[0].clone()));
+    assert!(crate::presentation::select_director_tab(
+        &Key::Live(LiveTerminalAction::PreviousTab),
+        &mut ui,
+        &mut runtime
+    ));
+    assert_eq!(runtime.director_terminal(), Some(tabs[2].clone()));
 }
