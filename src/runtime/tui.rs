@@ -1323,7 +1323,7 @@ impl BackendWorkspaceCommandPort for ProductionWorkspaceCommands {
 struct ProductionBackendFactory {
     helper_reaper: PlatformChildReaper,
     garden_reduced_motion: bool,
-    workspace_memory: Option<(PathBuf, PathBuf)>,
+    workspace_memory: BTreeMap<PathBuf, PathBuf>,
 }
 
 /// Filesystem adapter for the inline session-create collision hint.
@@ -1432,18 +1432,16 @@ impl Default for ProductionBackendFactory {
             garden_reduced_motion: reduced_motion_from_environment(
                 std::env::var_os("USAGI_REDUCE_MOTION").as_deref(),
             ),
-            workspace_memory: None,
+            workspace_memory: BTreeMap::new(),
         }
     }
 }
 
 impl ProductionBackendFactory {
     fn build_knowledge_search(&self, root: &Path) -> super::knowledge_search::KnowledgeSearch {
-        match &self.workspace_memory {
-            Some((workspace_root, primary)) if workspace_root == root => {
-                super::knowledge_search::KnowledgeSearch::with_fallback(primary, root)
-            }
-            _ => super::knowledge_search::KnowledgeSearch::new(root),
+        match self.workspace_memory.get(root) {
+            Some(primary) => super::knowledge_search::KnowledgeSearch::with_fallback(primary, root),
+            None => super::knowledge_search::KnowledgeSearch::new(root),
         }
     }
 
@@ -1566,7 +1564,8 @@ impl ControllerBackendFactory for ProductionBackendFactory {
         let memory_dir = data_dir
             .join("agent-memory")
             .join(snapshot.workspace_id.to_string());
-        self.workspace_memory = Some((snapshot.workspace.path.clone(), memory_dir));
+        self.workspace_memory
+            .insert(snapshot.workspace.path.clone(), memory_dir);
         let store = RepoEnvironmentStore::new(
             &snapshot.workspace.path,
             SettingsEnvironmentStore::new(data_dir.clone(), &snapshot.workspace.path),
@@ -1613,16 +1612,14 @@ impl ControllerBackendFactory for ProductionBackendFactory {
                 DaemonAgentCommandPort::new(spawn_poll_pump())
                     .with_inventory_pump(spawn_inventory_pump()),
             ),
-            // A third daemon client, dedicated to pane launches. Keeping it out
-            // of the resident stream client is what lets a slow or hung launch
-            // leave existing panes' poll / input / resize / detach untouched.
-            // It attaches to nothing, so its poll pump stays idle and is joined
-            // when the workspace's composition drops.
+            // Dedicated launch/restore clients never attach to live terminal
+            // streams, so omit the foreground poll pump instead of spawning two
+            // permanently idle 250ms worker threads per workspace.
             pane_launch_commands: Box::new(SerializedPaneLaunchPort::new(Box::new(
-                DaemonAgentCommandPort::new(spawn_poll_pump()),
+                DaemonAgentCommandPort::without_poll_pump(),
             ))),
             restore_commands: Box::new(
-                DaemonAgentCommandPort::new(spawn_poll_pump())
+                DaemonAgentCommandPort::without_poll_pump()
                     .with_restore_connection(restore_publisher),
             ),
             restore_connection: Box::new(restore_connection),
@@ -1670,20 +1667,100 @@ struct SessionSidebarObservation {
     artifact_count: ArtifactCount,
 }
 
+/// Single reusable worker thread that polls per-session Git diff and artifact
+/// counts on demand, avoiding per-second OS thread spawning and stopping
+/// promptly when the workspace metrics port is dropped.
+struct SidebarGitWorker {
+    requests: Option<mpsc::SyncSender<Vec<(SessionId, PathBuf)>>>,
+    responses: mpsc::Receiver<Option<SessionSidebarObservation>>,
+    cancelled: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+    in_flight: bool,
+}
+
+type SidebarObserveFn = Box<dyn Fn(SessionId, &Path) -> SessionSidebarObservation + Send>;
+
+impl SidebarGitWorker {
+    fn spawn_with(observe: SidebarObserveFn) -> Self {
+        let (req_tx, req_rx) = mpsc::sync_channel::<Vec<(SessionId, PathBuf)>>(1);
+        let (resp_tx, resp_rx) = mpsc::channel::<Option<SessionSidebarObservation>>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker = thread::Builder::new()
+            .name("usagi-sidebar-git".into())
+            .spawn(move || {
+                while let Ok(sessions) = req_rx.recv() {
+                    for (id, path) in sessions {
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = resp_tx.send(Some(observe(id, &path)));
+                    }
+                    let _ = resp_tx.send(None);
+                }
+            })
+            .ok();
+        Self {
+            requests: Some(req_tx),
+            responses: resp_rx,
+            cancelled,
+            worker,
+            in_flight: false,
+        }
+    }
+
+    fn drain(&mut self) -> Vec<SessionSidebarObservation> {
+        let mut out = Vec::new();
+        loop {
+            match self.responses.try_recv() {
+                Ok(Some(observation)) => out.push(observation),
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.in_flight = false;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        out
+    }
+
+    fn request_if_idle(&mut self, sessions: &[(SessionId, PathBuf)]) -> bool {
+        if self.in_flight || sessions.is_empty() {
+            return false;
+        }
+        self.in_flight = self
+            .requests
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(sessions.to_vec()).is_ok());
+        self.in_flight
+    }
+}
+
+impl Drop for SidebarGitWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.requests = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// The mascot's metrics and the sidebar's Git and artifact observations.
 ///
 /// `latest` used to sample the daemon inline behind a one-second cache, but that
 /// one sample per second still opened a fresh bootstrapped connection **on the
 /// render thread** (#551). The sampling rate is unchanged; the request now
 /// belongs to a resident lane and `poll_updates` drains cached observations.
-/// Git diffs were already on a worker thread and keep that shape.
+/// Git diffs reuse a single lazily started worker thread instead of spawning
+/// a fresh OS thread every second.
 struct DaemonMetricsPort {
     metrics: RefreshPump<Option<DaemonMetrics>>,
     latest: Option<DaemonMetrics>,
     git_diffs: BTreeMap<usagi_core::domain::id::SessionId, GitDiff>,
     artifact_counts: BTreeMap<SessionId, ArtifactCount>,
     git_sessions: Vec<(usagi_core::domain::id::SessionId, PathBuf)>,
-    git_receiver: Option<mpsc::Receiver<SessionSidebarObservation>>,
+    git_worker: Option<SidebarGitWorker>,
     last_git_refresh: Option<Instant>,
 }
 
@@ -1698,7 +1775,7 @@ impl DaemonMetricsPort {
             git_diffs: BTreeMap::new(),
             artifact_counts: BTreeMap::new(),
             git_sessions: Vec::new(),
-            git_receiver: None,
+            git_worker: None,
             last_git_refresh: None,
         }
     }
@@ -1734,45 +1811,29 @@ impl MetricsPort for DaemonMetricsPort {
             self.artifact_counts.retain(|id, _| active_ids.contains(id));
             artifacts_changed |= self.artifact_counts.len() != before;
         }
-        let mut finished = false;
-        if let Some(receiver) = &self.git_receiver {
-            loop {
-                match receiver.try_recv() {
-                    Ok(observation) => {
-                        let id = observation.session;
-                        if !self.git_sessions.iter().any(|(active, _)| *active == id) {
-                            continue;
-                        }
-                        if let Some(status) = observation.git_diff {
-                            git_changed |= self.git_diffs.get(&id) != Some(&status);
-                            self.git_diffs.insert(id, status);
-                        }
-                        artifacts_changed |=
-                            self.artifact_counts.get(&id) != Some(&observation.artifact_count);
-                        self.artifact_counts.insert(id, observation.artifact_count);
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        finished = true;
-                        break;
-                    }
+        if let Some(worker) = &mut self.git_worker {
+            for observation in worker.drain() {
+                let id = observation.session;
+                if !self.git_sessions.iter().any(|(active, _)| *active == id) {
+                    continue;
                 }
+                if let Some(status) = observation.git_diff {
+                    git_changed |= self.git_diffs.get(&id) != Some(&status);
+                    self.git_diffs.insert(id, status);
+                }
+                artifacts_changed |=
+                    self.artifact_counts.get(&id) != Some(&observation.artifact_count);
+                self.artifact_counts.insert(id, observation.artifact_count);
             }
         }
-        if finished {
-            self.git_receiver = None;
-        }
-        if self.git_receiver.is_none()
-            && self
-                .last_git_refresh
-                .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+        if self
+            .last_git_refresh
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
             && !self.git_sessions.is_empty()
         {
-            let (sender, receiver) = mpsc::channel();
-            let sessions = self.git_sessions.clone();
-            thread::spawn(move || {
-                let runner = SystemGit;
-                for (id, path) in sessions {
+            let worker = self.git_worker.get_or_insert_with(|| {
+                SidebarGitWorker::spawn_with(Box::new(|id, path| {
+                    let runner = SystemGit;
                     let artifact_count = usagi_core::infrastructure::artifacts::presented_files(
                         &path.join(usagi_core::infrastructure::artifacts::ARTIFACTS_DIR),
                     )
@@ -1780,7 +1841,7 @@ impl MetricsPort for DaemonMetricsPort {
                         ArtifactCount::Ready(files.len())
                     });
                     let git_diff =
-                        diff_status(&runner, &path)
+                        diff_status(&runner, path)
                             .ok()
                             .flatten()
                             .map(|status| GitDiff {
@@ -1790,15 +1851,16 @@ impl MetricsPort for DaemonMetricsPort {
                                 added: status.added,
                                 removed: status.removed,
                             });
-                    let _ = sender.send(SessionSidebarObservation {
+                    SessionSidebarObservation {
                         session: id,
                         git_diff,
                         artifact_count,
-                    });
-                }
+                    }
+                }))
             });
-            self.git_receiver = Some(receiver);
-            self.last_git_refresh = Some(Instant::now());
+            if worker.request_if_idle(&self.git_sessions) {
+                self.last_git_refresh = Some(Instant::now());
+            }
         }
         if git_changed {
             updates.push(MetricsUpdate::GitDiffs(self.git_diffs.clone()));
@@ -1987,11 +2049,10 @@ struct DaemonAgentCommandPort {
     /// generation that stops answering a scope query be dropped here without
     /// touching any pane's attachment.
     polls: BTreeMap<usagi_core::domain::id::DaemonGeneration, LaneClient>,
-    /// Foreground poll pump. `Resume` fetches run on its own thread and
-    /// connection at a bounded interactive cadence, so the render thread only
-    /// drains ready output and never blocks on the daemon. Attach registers a
-    /// terminal here; detach removes it.
-    pump: TerminalPollPump,
+    /// Foreground poll pump, present only on the resident stream port of a
+    /// workspace. Launch and restore clients never attach to live terminal
+    /// streams, so they leave it `None` instead of spawning idle threads.
+    pump: Option<TerminalPollPump>,
     /// Background scope-inventory pump, present only on the resident stream port
     /// of a workspace. It observes the exit metadata of **detached** background
     /// tabs through per-scope `Inventory` requests on its own thread and
@@ -2056,6 +2117,14 @@ impl AgentTabIntentPort for UserAgentTabIntentPort {
 
 impl DaemonAgentCommandPort {
     fn new(pump: TerminalPollPump) -> Self {
+        Self::with_optional_pump(Some(pump))
+    }
+
+    fn without_poll_pump() -> Self {
+        Self::with_optional_pump(None)
+    }
+
+    fn with_optional_pump(pump: Option<TerminalPollPump>) -> Self {
         Self {
             terminals: BTreeMap::new(),
             polls: BTreeMap::new(),
@@ -2254,13 +2323,11 @@ impl DaemonAgentCommandPort {
             .inventory
             .as_ref()
             .and_then(|inventory| inventory.metrics().degradation_summary());
-        for summary in self
+        let poll_summary = self
             .pump
-            .metrics()
-            .degradation_summary()
-            .into_iter()
-            .chain(inventory)
-        {
+            .as_ref()
+            .and_then(|pump| pump.metrics().degradation_summary());
+        for summary in poll_summary.into_iter().chain(inventory) {
             ErrorLog::record(&summary);
         }
     }
@@ -2987,8 +3054,9 @@ impl AgentCommandPort for DaemonAgentCommandPort {
         // on. Reattach (after a reconnect/resync) resets the pump to the fresh
         // offset, so an in-flight fetch of the previous registration is dropped
         // instead of rewinding the resynced cursor.
-        self.pump
-            .register(terminal, output_offset, self.terminal_epoch);
+        if let Some(pump) = &self.pump {
+            pump.register(terminal, output_offset, self.terminal_epoch);
+        }
         Ok(TerminalAttach {
             subscription,
             revision,
@@ -3017,7 +3085,9 @@ impl AgentCommandPort for DaemonAgentCommandPort {
         // Only a delivered resize can produce a redraw. Waking before a failed
         // connect made every frame restart the foreground pump while capacity
         // was exhausted, amplifying one outage into a reconnect storm.
-        self.pump.wake();
+        if let Some(pump) = &self.pump {
+            pump.wake();
+        }
         // The answer is the geometry the terminal now holds, which is the
         // request only while no smaller window shares this terminal. A daemon
         // that omits it left the terminal where the request asked for.
@@ -3032,7 +3102,9 @@ impl AgentCommandPort for DaemonAgentCommandPort {
         // Non-blocking: drain whatever the background pump has already fetched.
         // The daemon `Resume` IPC happens on the pump thread, so a busy daemon
         // never stalls the render/input loop.
-        self.pump.take(terminal, after_offset)
+        self.pump
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |pump| pump.take(terminal, after_offset))
     }
 
     fn terminal_connection_epoch(&self) -> Option<u64> {
@@ -3057,7 +3129,9 @@ impl AgentCommandPort for DaemonAgentCommandPort {
         }
         // The keystroke is about to produce output: restore the interactive
         // fetch cadence so the echo is not delayed by an idle backoff.
-        self.pump.wake();
+        if let Some(pump) = &self.pump {
+            pump.wake();
+        }
         // The operation identity is sent only to a daemon that advertises the
         // durable ledger. Sending it to a peer that ignores it would let this
         // client believe a lost acknowledgement is resolvable when it is not.
@@ -3159,8 +3233,10 @@ impl AgentCommandPort for DaemonAgentCommandPort {
         // Releasing a superseded subscription must not stop the stream a newer
         // attach established for the same terminal: that attach owns the pump
         // registration now.
-        if self.release_attachment(terminal, subscription) {
-            self.pump.unregister(terminal);
+        if self.release_attachment(terminal, subscription)
+            && let Some(pump) = &self.pump
+        {
+            pump.unregister(terminal);
         }
         // A subscription from a replaced connection is released locally. The
         // daemon dropped that attachment when the connection closed, so sending
@@ -5960,12 +6036,38 @@ mod tests {
             port.search("", std::sync::Arc::default()).documents,
             [] as [usagi_tui::usecase::application::knowledge_search::Document; 0]
         );
-        factory.workspace_memory =
-            Some((tmp.path().to_path_buf(), tmp.path().join("agent-memory")));
-        let mut port = factory.knowledge_search(tmp.path());
+        let ws_a = tmp.path().join("ws-a");
+        let ws_b = tmp.path().join("ws-b");
+        let mem_a = tmp.path().join("agent-memory/a");
+        let mem_b = tmp.path().join("agent-memory/b");
+        std::fs::create_dir_all(mem_a.join(".usagi/memory")).unwrap();
+        std::fs::write(
+            mem_a.join(".usagi/memory/note-a.md"),
+            "---\nname: note-a\ntitle: Workspace A note\ntype: project\ncreated_at: 2026-01-01T00:00:00Z\nupdated_at: 2026-01-01T00:00:00Z\n---\n\nbody a\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(mem_b.join(".usagi/memory")).unwrap();
+        factory.workspace_memory.insert(ws_a.clone(), mem_a);
+        factory.workspace_memory.insert(ws_b.clone(), mem_b);
+        let mut port_b = factory.knowledge_search(&ws_b);
         assert_eq!(
-            port.search("", std::sync::Arc::default()).documents,
-            [] as [usagi_tui::usecase::application::knowledge_search::Document; 0]
+            port_b.search("", std::sync::Arc::default()).documents.len(),
+            0
+        );
+        // Switching back to workspace A must still resolve workspace A's daemon memory root.
+        let mut port_a = factory.knowledge_search(&ws_a);
+        assert_eq!(
+            port_a.search("", std::sync::Arc::default()).documents.len(),
+            1
+        );
+        let mut no_pump = DaemonAgentCommandPort::without_poll_pump();
+        assert_eq!(
+            usagi_tui::usecase::application::agent_runtime_ports::AgentCommandPort::poll_terminal(
+                &mut no_pump,
+                &input_terminal_ref(),
+                0,
+            ),
+            Ok(Vec::new())
         );
     }
 
@@ -6187,7 +6289,7 @@ mod tests {
             DaemonAgentCommandPort {
                 terminals: scripted_owner_lane(client),
                 polls: BTreeMap::new(),
-                pump: TerminalPollPump::spawn(|_| Ok(Vec::new())),
+                pump: Some(TerminalPollPump::spawn(|_| Ok(Vec::new()))),
                 inventory: None,
                 terminal_epoch: 1,
                 attachments: Vec::new(),
@@ -6756,13 +6858,13 @@ mod tests {
             polls: BTreeMap::new(),
             // The pump answers every registered terminal, so a lost registration
             // is observable as output that stops arriving.
-            pump: TerminalPollPump::spawn(|fence| {
+            pump: Some(TerminalPollPump::spawn(|fence| {
                 Ok(vec![TerminalChunk {
                     start_offset: fence.after_offset,
                     end_offset: fence.after_offset + 2,
                     data: b"hi".to_vec(),
                 }])
-            }),
+            })),
             inventory: None,
             terminal_epoch: 1,
             attachments: Vec::new(),
@@ -7031,7 +7133,7 @@ mod tests {
         DaemonAgentCommandPort {
             terminals: scripted_owner_lane(client),
             polls: BTreeMap::new(),
-            pump: TerminalPollPump::spawn(|_| Ok(Vec::new())),
+            pump: Some(TerminalPollPump::spawn(|_| Ok(Vec::new()))),
             inventory: None,
             terminal_epoch: 1,
             attachments: Vec::new(),
@@ -7287,7 +7389,7 @@ mod tests {
             Err(TerminalError::Unavailable)
         );
 
-        assert_eq!(port.pump.metrics().wakes, 0);
+        assert_eq!(port.pump.as_ref().unwrap().metrics().wakes, 0);
         assert!(port.polls.is_empty());
         assert!(!port.terminals.is_empty());
         assert_eq!(port.terminal_connection_epoch(), Some(1));
@@ -7602,7 +7704,7 @@ mod tests {
         let mut port = DaemonAgentCommandPort {
             terminals: scripted_owner_lane(client),
             polls: BTreeMap::new(),
-            pump: TerminalPollPump::spawn(|_| Ok(Vec::new())),
+            pump: Some(TerminalPollPump::spawn(|_| Ok(Vec::new()))),
             inventory: None,
             terminal_epoch: 1,
             attachments: Vec::new(),
@@ -11063,5 +11165,78 @@ mod tests {
             configured.models_for(usagi_core::domain::settings::DefaultModel::Agy),
             &[] as &[usagi_core::domain::agent::ModelSelector]
         );
+    }
+
+    #[test]
+    fn sidebar_git_worker_reuses_thread_drains_observations_and_cancels_on_drop() {
+        use std::path::PathBuf;
+        use usagi_tui::usecase::application::metrics::ArtifactCount;
+
+        let s1 = SessionId::new();
+        let s2 = SessionId::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_calls = Arc::clone(&calls);
+
+        let mut worker = super::SidebarGitWorker::spawn_with(Box::new(move |id, _path| {
+            let n = worker_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 1 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            super::SessionSidebarObservation {
+                session: id,
+                git_diff: None,
+                artifact_count: ArtifactCount::Ready(n),
+            }
+        }));
+
+        // Empty session list and initial empty drain are no-ops.
+        assert!(!worker.request_if_idle(&[]));
+        assert!(worker.drain().is_empty());
+
+        // Single-session batch completes and clears in_flight.
+        assert!(worker.request_if_idle(&[(s1, PathBuf::from("/tmp/a"))]));
+        // Duplicate request while in flight is suppressed.
+        assert!(!worker.request_if_idle(&[(s1, PathBuf::from("/tmp/a"))]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observed = Vec::new();
+        while worker.in_flight {
+            observed.extend(worker.drain());
+            if worker.in_flight {
+                assert!(Instant::now() < deadline, "sidebar worker did not finish");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].session, s1);
+        assert_eq!(observed[0].artifact_count, ArtifactCount::Ready(0));
+
+        // Second batch blocks on first session; dropping the worker sets cancelled so
+        // the second session in the batch is skipped promptly via `worker_cancelled`.
+        assert!(
+            worker
+                .request_if_idle(&[(s1, PathBuf::from("/tmp/a")), (s2, PathBuf::from("/tmp/b")),])
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker entered batch");
+        let drop_cancelled = Arc::clone(&worker.cancelled);
+        let releaser = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !drop_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "drop did not signal cancellation"
+                );
+                std::thread::yield_now();
+            }
+            let _ = release_tx.send(());
+        });
+        drop(worker);
+        releaser.join().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

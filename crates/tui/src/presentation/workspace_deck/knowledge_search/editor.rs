@@ -76,19 +76,23 @@ impl BodyInput {
         &self.value
     }
 
-    fn boundary_at_or_after(&self, byte_offset: usize) -> usize {
-        self.value
+    fn boundary_at_or_after(&self, line_start: usize, byte_offset: usize) -> usize {
+        let local_offset = byte_offset.saturating_sub(line_start);
+        self.value[line_start..]
             .grapheme_indices(true)
-            .map(|(index, _)| index)
-            .find(|index| *index >= byte_offset)
+            .map(|(index, _)| line_start + index)
+            .find(|index| *index >= line_start + local_offset)
             .unwrap_or(self.value.len())
     }
 
     fn insert_text(&mut self, text: &str) {
         let remaining = MAX_MEMORY_BODY_BYTES.saturating_sub(self.value.len());
         let clean = sanitize_bounded(text, remaining);
+        let line_start = self.value[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
         self.value.insert_str(self.cursor, &clean);
-        self.cursor = self.boundary_at_or_after(self.cursor + clean.len());
+        self.cursor = self.boundary_at_or_after(line_start, self.cursor + clean.len());
     }
 
     fn backspace(&mut self) {
@@ -218,6 +222,7 @@ impl EditorField {
 pub(super) struct Editor {
     pub(super) overwrite: bool,
     pub(super) origin: Option<Document>,
+    pub(super) expected_fingerprint: Option<String>,
     pub(super) field: EditorField,
     pub(super) name: TextInput,
     pub(super) title: TextInput,
@@ -232,6 +237,7 @@ impl Editor {
         Self {
             overwrite: false,
             origin: None,
+            expected_fingerprint: None,
             field: EditorField::Name,
             name: TextInput::new(),
             title: TextInput::new(),
@@ -246,6 +252,7 @@ impl Editor {
         Self {
             overwrite: true,
             origin: Some(origin),
+            expected_fingerprint: memory.expected_fingerprint,
             field: EditorField::Title,
             name: TextInput::with_value(memory.name),
             title: TextInput::with_value(memory.title),
@@ -273,6 +280,7 @@ impl Editor {
             title: title.to_owned(),
             kind: self.kind,
             body: self.body.value().to_owned(),
+            expected_fingerprint: self.expected_fingerprint.clone(),
         })
     }
 

@@ -17,5 +17,6 @@ pub mod tool;
 pub mod tools;
 
 pub use serve::{
-    serve_with_client, serve_with_client_and_caller, serve_with_client_and_caller_for_claimed_child,
+    serve_with_client_and_caller, serve_with_client_and_caller_for_claimed_child,
+    serve_with_client_and_memory_root,
 };

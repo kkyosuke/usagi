@@ -11,8 +11,32 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::domain::memory::{Memory, MemorySummary, MemoryType, slugify};
+use crate::domain::memory::{
+    MAX_MEMORY_BODY_BYTES, MAX_MEMORY_NAME_CHARS, MAX_MEMORY_TITLE_CHARS, Memory, MemorySummary,
+    MemoryType, slugify,
+};
 use crate::usecase::ports::MemoryRepository;
+
+fn validate_memory_fields(
+    name: &str,
+    title: &str,
+    body: &str,
+    enforce_name_limit: bool,
+) -> Result<()> {
+    if enforce_name_limit && name.chars().count() > MAX_MEMORY_NAME_CHARS {
+        anyhow::bail!("Memory name is too long (max {MAX_MEMORY_NAME_CHARS} chars)");
+    }
+    if title.trim().is_empty() {
+        anyhow::bail!("Memory title is required");
+    }
+    if title.chars().count() > MAX_MEMORY_TITLE_CHARS {
+        anyhow::bail!("Memory title is too long (max {MAX_MEMORY_TITLE_CHARS} chars)");
+    }
+    if body.len() > MAX_MEMORY_BODY_BYTES {
+        anyhow::bail!("Memory body is too large (max 256 KiB)");
+    }
+    Ok(())
+}
 
 /// The fields supplied when saving a memory. `name` is slugified into the
 /// filename-safe identity by [`save`]; the timestamps are assigned there.
@@ -58,9 +82,9 @@ pub struct MemoryFilter {
 pub fn save(store: &impl MemoryRepository, spec: NewMemory, now: DateTime<Utc>) -> Result<Memory> {
     let name = slugify(&spec.name);
     store.transact(|transaction| {
-        let created_at = transaction
-            .get(&name)?
-            .map_or(now, |existing| existing.created_at);
+        let existing = transaction.get(&name)?;
+        validate_memory_fields(&name, &spec.title, &spec.body, existing.is_none())?;
+        let created_at = existing.map_or(now, |existing| existing.created_at);
         let memory = Memory {
             name,
             title: spec.title,
@@ -86,9 +110,10 @@ fn fallback_slug(name: &str) -> Option<String> {
     Some(slug)
 }
 
-/// Fetch one memory by name (exact match first, then normalized slug when the
-/// input contains alphanumerics and does not normalize to the reserved
-/// `MEMORY` filename), or `None` when it does not exist.
+/// Fetch one memory by name (exact canonical filename first, then normalized
+/// slug when the input contains alphanumerics and does not normalize to the
+/// reserved `MEMORY` filename, then a declared-name scan for hand-authored
+/// non-canonical filenames), or `None` when it does not exist.
 ///
 /// # Errors
 ///
@@ -98,10 +123,16 @@ pub fn get(store: &impl MemoryRepository, name: &str) -> Result<Option<Memory>> 
     if let Some(found) = store.get(name)? {
         return Ok(Some(found));
     }
-    match fallback_slug(name) {
-        Some(slug) => store.get(&slug),
-        None => Ok(None),
+    let slug = fallback_slug(name);
+    if let Some(slug) = slug.as_deref()
+        && let Some(found) = store.get(slug)?
+    {
+        return Ok(Some(found));
     }
+    let found = store.sources()?.into_iter().find(|source| {
+        source.memory.name == name || slug.as_deref() == Some(source.memory.name.as_str())
+    });
+    Ok(found.map(|source| source.memory))
 }
 
 /// Metadata summaries for every memory, in name order.
@@ -119,7 +150,8 @@ pub fn list(store: &impl MemoryRepository) -> Result<Vec<MemorySummary>> {
 ///
 /// # Errors
 ///
-/// Returns an error when a new memory has no title or persistence fails.
+/// Returns an error when a new memory has no title, exceeds shared size limits,
+/// or persistence fails.
 pub fn save_partial(
     store: &impl MemoryRepository,
     name: &str,
@@ -128,7 +160,7 @@ pub fn save_partial(
 ) -> Result<Memory> {
     let slug = slugify(name);
     store.transact(|transaction| {
-        let memory = if let Some(mut memory) = transaction.get(&slug)? {
+        let (memory, is_new) = if let Some(mut memory) = transaction.get(&slug)? {
             if let Some(title) = patch.title {
                 memory.title = title;
             }
@@ -142,20 +174,24 @@ pub fn save_partial(
                 memory.body = body;
             }
             memory.updated_at = now;
-            memory
+            (memory, false)
         } else {
-            Memory {
-                name: slug,
-                title: patch.title.ok_or_else(|| {
-                    anyhow::anyhow!("`title` is required when creating a new memory")
-                })?,
-                kind: patch.kind.unwrap_or_default(),
-                related: patch.related.unwrap_or_default(),
-                created_at: now,
-                updated_at: now,
-                body: patch.body.unwrap_or_default(),
-            }
+            (
+                Memory {
+                    name: slug,
+                    title: patch.title.ok_or_else(|| {
+                        anyhow::anyhow!("`title` is required when creating a new memory")
+                    })?,
+                    kind: patch.kind.unwrap_or_default(),
+                    related: patch.related.unwrap_or_default(),
+                    created_at: now,
+                    updated_at: now,
+                    body: patch.body.unwrap_or_default(),
+                },
+                true,
+            )
         };
+        validate_memory_fields(&memory.name, &memory.title, &memory.body, is_new)?;
         transaction.save(&memory)?;
         Ok(memory)
     })
@@ -442,6 +478,112 @@ mod tests {
         assert_eq!(
             get(&store, "my-note").unwrap().unwrap().title,
             "Slug sibling"
+        );
+    }
+
+    #[test]
+    fn save_and_save_partial_enforce_shared_limits_and_allow_editing_existing_long_names() {
+        use crate::domain::memory::{
+            MAX_MEMORY_BODY_BYTES, MAX_MEMORY_NAME_CHARS, MAX_MEMORY_TITLE_CHARS,
+        };
+
+        let (_tmp, store) = store();
+        let long_name = "m".repeat(MAX_MEMORY_NAME_CHARS + 3);
+        let long_title = "t".repeat(MAX_MEMORY_TITLE_CHARS + 1);
+        let long_body = "b".repeat(MAX_MEMORY_BODY_BYTES + 1);
+
+        // Creating new memories rejects overlong name, blank title, overlong title, and >256 KiB body.
+        assert!(
+            save(&store, spec(&long_name, "ok"), ts(1))
+                .unwrap_err()
+                .to_string()
+                .contains("too long")
+        );
+        assert!(
+            save(&store, spec("blank-title", "   "), ts(1))
+                .unwrap_err()
+                .to_string()
+                .contains("title is required")
+        );
+        assert!(
+            save(&store, spec("long-title", &long_title), ts(1))
+                .unwrap_err()
+                .to_string()
+                .contains("title is too long")
+        );
+        let mut oversized = spec("oversized", "ok");
+        oversized.body.clone_from(&long_body);
+        assert!(
+            save(&store, oversized, ts(1))
+                .unwrap_err()
+                .to_string()
+                .contains("256 KiB")
+        );
+        assert!(
+            save_partial(
+                &store,
+                &long_name,
+                MemoryPatch {
+                    title: Some("ok".into()),
+                    ..MemoryPatch::default()
+                },
+                ts(1),
+            )
+            .is_err()
+        );
+
+        // Pre-existing legacy >128-char memory remains editable via both save and save_partial.
+        let legacy = crate::domain::memory::Memory {
+            name: long_name.clone(),
+            title: "Legacy".into(),
+            kind: MemoryType::Project,
+            related: vec![],
+            created_at: ts(1),
+            updated_at: ts(1),
+            body: "initial".into(),
+        };
+        store.write(&legacy).unwrap();
+        let updated = save(&store, spec(&long_name, "Updated via save"), ts(2)).unwrap();
+        assert_eq!(updated.title, "Updated via save");
+        let patched = save_partial(
+            &store,
+            &long_name,
+            MemoryPatch {
+                body: Some("patched".into()),
+                ..MemoryPatch::default()
+            },
+            ts(3),
+        )
+        .unwrap();
+        assert_eq!(patched.body, "patched");
+    }
+
+    #[test]
+    fn get_finds_hand_authored_noncanonical_files_while_preferring_canonical_matches() {
+        let (tmp, store) = store();
+        let dir = tmp.path().join(".usagi/memory");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("hand-authored.md"),
+            "---\nname: declared-note\ntitle: From hand-authored file\ntype: project\ncreated_at: 2026-06-01T00:00:00Z\nupdated_at: 2026-06-01T00:00:00Z\n---\nbody\n",
+        )
+        .unwrap();
+
+        // Exact declared name and unslugified input both resolve via fallback scan.
+        assert_eq!(
+            get(&store, "declared-note").unwrap().unwrap().title,
+            "From hand-authored file"
+        );
+        assert_eq!(
+            get(&store, "Declared Note!").unwrap().unwrap().title,
+            "From hand-authored file"
+        );
+
+        // Once a canonical file exists for the same name, canonical lookup takes precedence.
+        save(&store, spec("declared-note", "Canonical winner"), ts(5)).unwrap();
+        assert_eq!(
+            get(&store, "declared-note").unwrap().unwrap().title,
+            "Canonical winner"
         );
     }
 }

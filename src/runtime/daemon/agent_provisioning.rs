@@ -214,6 +214,7 @@ impl CodexProvisioner for RootCodexProvisioner {
             self.agent,
             &self.data_home,
             memory_workspace_for_tools(tools.as_ref(), context.scope.workspace_id),
+            Some(&workspace_root),
         )
         .map_err(|_| CodexProvisionFailure::MaterializationFailed)?;
         let read_only_roots = session_git
@@ -283,6 +284,7 @@ pub(super) fn memory_workspace_for_tools(
         .then_some(workspace)
 }
 
+#[allow(clippy::too_many_arguments)] // Sandbox root computation requires explicit mode, git, home, agent, data_home, workspace, and repo_root inputs.
 pub(super) fn agent_writable_roots(
     mode: SandboxMode,
     working_directory: &Path,
@@ -291,6 +293,7 @@ pub(super) fn agent_writable_roots(
     agent: DefaultModel,
     data_home: &paths::DataHome,
     memory_workspace: Option<WorkspaceId>,
+    repo_root: Option<&Path>,
 ) -> Result<Vec<PathBuf>, ClaudeSandboxPolicyError> {
     let mut roots = if mode == SandboxMode::Root {
         root_agent_writable_roots(sandbox_home, agent)?
@@ -304,7 +307,7 @@ pub(super) fn agent_writable_roots(
         roots
     };
     if let Some(workspace) = memory_workspace {
-        roots.push(root_memory_store_root(data_home, workspace)?);
+        roots.push(root_memory_store_root(data_home, workspace, repo_root)?);
     }
     roots.sort();
     roots.dedup();
@@ -355,6 +358,7 @@ pub(super) fn root_agent_writable_roots(
 pub(super) fn root_memory_store_root(
     data_home: &paths::DataHome,
     workspace: WorkspaceId,
+    repo_root: Option<&Path>,
 ) -> Result<PathBuf, ClaudeSandboxPolicyError> {
     let agent_memory = data_home.selected().join("agent-memory");
     let requested = agent_memory.join(workspace.to_string());
@@ -366,6 +370,12 @@ pub(super) fn root_memory_store_root(
         requested.join(".usagi/memory"),
     ])
     .map_err(|_| ClaudeSandboxPolicyError::InvalidWritableRoot)?;
+    if let Some(repo_root) = repo_root {
+        usagi_core::infrastructure::store::memory::migrate_repo_memory_if_uninitialized(
+            repo_root, &requested,
+        )
+        .map_err(|_| ClaudeSandboxPolicyError::InvalidWritableRoot)?;
+    }
     usagi_daemon::infrastructure::unix_transport::ensure_private_dir_all(
         &requested.join(".usagi/memory"),
     )
@@ -495,7 +505,7 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
             memory_workspace_for_tools(tools.as_ref(), context.scope.workspace_id)
         {
             launch_roots.push(
-                root_memory_store_root(&self.data_home, workspace)
+                root_memory_store_root(&self.data_home, workspace, Some(&workspace_root))
                     .map_err(|_| ClaudeProvisionFailure::InvalidSandboxPolicy)?,
             );
         }

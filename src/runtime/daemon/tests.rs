@@ -7983,6 +7983,7 @@ fn agy_workspace_documents_are_scoped_and_shell_safe() {
         DefaultModel::Agy,
         &data_home,
         Some(workspace),
+        None,
     )
     .unwrap();
     assert!(writable.iter().all(|root| {
@@ -8030,6 +8031,7 @@ fn agent_writable_roots_gates_memory_store_on_enabled_workspace() {
         DefaultModel::Agy,
         &data_home,
         None,
+        None,
     )
     .unwrap();
     assert!(!expected_memory_dir.exists());
@@ -8042,6 +8044,7 @@ fn agent_writable_roots_gates_memory_store_on_enabled_workspace() {
         DefaultModel::Agy,
         &data_home,
         Some(workspace),
+        None,
     )
     .unwrap();
     let memory_root = expected_memory_dir.canonicalize().unwrap();
@@ -8493,7 +8496,15 @@ fn agent_memory_root_is_shared_by_workspace_and_outside_the_checkout() {
     let data_home = paths::DataHome::new(fixture.path(), paths::RuntimeMode::Production);
     let workspace = WorkspaceId::new();
 
-    let root = root_memory_store_root(&data_home, workspace).unwrap();
+    let repo = fixture.path().join("repo");
+    std::fs::create_dir_all(repo.join(".usagi/memory")).unwrap();
+    std::fs::write(
+        repo.join(".usagi/memory/legacy.md"),
+        "---\nname: legacy\ntitle: Legacy note\ntype: project\ncreated_at: 2026-06-17T00:00:00Z\nupdated_at: 2026-06-17T00:00:00Z\n---\nMigrated once.\n",
+    )
+    .unwrap();
+
+    let root = root_memory_store_root(&data_home, workspace, Some(&repo)).unwrap();
 
     assert_eq!(
         root,
@@ -8505,6 +8516,7 @@ fn agent_memory_root_is_shared_by_workspace_and_outside_the_checkout() {
             .unwrap()
     );
     assert!(root.join(".usagi/memory").is_dir());
+    assert!(root.join(".usagi/memory/legacy.md").is_file());
     assert_eq!(
         std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
         0o700
@@ -8534,7 +8546,7 @@ fn agent_memory_root_tightens_a_chain_left_by_an_earlier_release() {
     }
     std::fs::set_permissions(&requested, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let root = root_memory_store_root(&data_home, workspace).unwrap();
+    let root = root_memory_store_root(&data_home, workspace, None).unwrap();
 
     assert_eq!(root, requested.canonicalize().unwrap());
     for directory in &chain {

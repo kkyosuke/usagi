@@ -56,10 +56,11 @@ mod action_io {
 
     use super::{
         AppInfo, ClientPolicy, DaemonClient, EntryScreen, ExitCode, LauncherPolicyInputs,
-        McpDaemonRoute, RunOutcome, TuiRequest, Write, claude_sandbox, clean, cli_request_policy,
-        daemon, doctor_exit_code, execute_self_update, exit_code, guard_workspace,
-        managed_update_sync_exit_code, mcp_daemon_route, resolve_mcp_child_claim, tui,
-        write_client_error, write_daemon_outcome,
+        McpDaemonRoute, PathBuf, RunOutcome, TuiRequest, Write, claude_sandbox, clean,
+        cli_request_policy, daemon, doctor_exit_code, execute_self_update, exit_code,
+        guard_workspace, managed_update_sync_exit_code, mcp_daemon_route,
+        resolve_manual_mcp_memory_root, resolve_mcp_child_claim, tui, write_client_error,
+        write_daemon_outcome,
     };
 
     #[allow(clippy::too_many_lines)] // 1 つの決定表を分けると読み手が追う状態が増えるため、この関数はまとめて置く。
@@ -188,11 +189,42 @@ mod action_io {
                         } else {
                             // Manual MCP remains useful for unprivileged store and
                             // observation tools; caller-scoped mutation stays absent.
-                            usagi_cli::mcp::serve_with_client(
+                            // Resolve the adopted workspace's daemon `agent-memory/<id>`
+                            // root when available so manual MCP shares one store with
+                            // TUI and claimed agents.
+                            let cwd = std::env::current_dir().ok();
+                            let workspace_root = std::env::var_os(
+                                usagi_core::infrastructure::paths::WORKSPACE_ROOT_ENV,
+                            )
+                            .filter(|value| !value.is_empty())
+                            .map(PathBuf::from)
+                            .or(cwd);
+                            let memory_root = workspace_root.as_deref().and_then(|root| {
+                                let data_dir =
+                                    usagi_core::infrastructure::paths::data_dir().ok()?;
+                                let daemon_dir = data_dir.join("daemon");
+                                let adopted =
+                                    usagi_core::infrastructure::workspace_state::adopted(&daemon_dir)
+                                        .ok()?
+                                        .into_iter()
+                                        .filter_map(|state| {
+                                            let lifecycle =
+                                                usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore::new(
+                                                    state.dir(),
+                                                )
+                                                .load()
+                                                .ok()??;
+                                            Some((lifecycle.workspace_id, state.root().to_path_buf()))
+                                        })
+                                        .collect::<Vec<_>>();
+                                resolve_manual_mcp_memory_root(&data_dir, root, &adopted)
+                            });
+                            usagi_cli::mcp::serve_with_client_and_memory_root(
                                 stdin.lock(),
                                 out,
                                 info.version,
                                 &mut *client,
+                                memory_root.as_deref(),
                             )
                         }
                         .map(|()| ExitCode::SUCCESS)
@@ -711,6 +743,38 @@ fn resolve_mcp_child_claim(
         }
         Err(error) => Err(format!("mcp claim failed: {error:?}")),
     }
+}
+
+fn canonicalize_or_owned(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Resolves the canonical daemon-managed `agent-memory/<workspace-id>` root for
+/// a manually started `usagi mcp` running inside an adopted workspace (including
+/// any nested subdirectory or session worktree). Returns `None` when the path
+/// does not belong to an adopted workspace, letting standalone MCP fall back to
+/// the workspace root.
+fn resolve_manual_mcp_memory_root(
+    data_dir: &Path,
+    workspace_root: &Path,
+    adopted: &[(usagi_core::domain::id::WorkspaceId, PathBuf)],
+) -> Option<PathBuf> {
+    let canonical_target = canonicalize_or_owned(workspace_root);
+    let (workspace_id, repo_root) = adopted
+        .iter()
+        .filter_map(|(id, path)| {
+            let canonical_ws = canonicalize_or_owned(path);
+            canonical_target
+                .starts_with(&canonical_ws)
+                .then_some((canonical_ws.components().count(), (*id, path.as_path())))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, matched)| matched)?;
+    let primary = data_dir.join("agent-memory").join(workspace_id.to_string());
+    let _ = usagi_core::infrastructure::store::memory::migrate_repo_memory_if_uninitialized(
+        repo_root, &primary,
+    );
+    Some(primary)
 }
 
 // daemon bootstrap の trusted environment で sandbox backend を一度だけ探索する。macOS は既定パスの
@@ -1630,6 +1694,67 @@ mod tests {
         assert_eq!(
             super::cli_request_policy(&DaemonRequest::McpChildClaim),
             ClientPolicy::cli()
+        );
+    }
+
+    #[test]
+    fn resolve_manual_mcp_memory_root_maps_adopted_workspaces_deepest_prefix_and_migrates() {
+        use usagi_core::domain::id::WorkspaceId;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let parent_repo = tmp.path().join("mono");
+        let nested_repo = parent_repo.join("packages/sub");
+        let subdir = nested_repo.join("src");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(nested_repo.join(".usagi/memory")).unwrap();
+        std::fs::write(
+            nested_repo.join(".usagi/memory/legacy.md"),
+            "---\nname: legacy\ntitle: Legacy\ntype: project\ncreated_at: 2026-06-01T00:00:00Z\nupdated_at: 2026-06-01T00:00:00Z\n---\nbody\n",
+        )
+        .unwrap();
+
+        let parent_id = WorkspaceId::new();
+        let nested_id = WorkspaceId::new();
+        let missing_id = WorkspaceId::new();
+        let missing_path = tmp.path().join("does-not-exist");
+        let adopted = vec![
+            (parent_id, parent_repo.clone()),
+            (nested_id, nested_repo),
+            (missing_id, missing_path.clone()),
+        ];
+
+        // Subdirectory inside nested workspace selects deepest prefix and migrates legacy repo memories once.
+        let resolved_nested =
+            super::resolve_manual_mcp_memory_root(&data_dir, &subdir, &adopted).unwrap();
+        assert_eq!(
+            resolved_nested,
+            data_dir.join("agent-memory").join(nested_id.to_string())
+        );
+        assert!(resolved_nested.join(".usagi/memory/legacy.md").is_file());
+
+        // Parent repo outside nested matches parent workspace.
+        let resolved_parent =
+            super::resolve_manual_mcp_memory_root(&data_dir, &parent_repo, &adopted).unwrap();
+        assert_eq!(
+            resolved_parent,
+            data_dir.join("agent-memory").join(parent_id.to_string())
+        );
+
+        // Non-existent path exercises canonicalize fallback cleanly.
+        let resolved_missing =
+            super::resolve_manual_mcp_memory_root(&data_dir, &missing_path, &adopted).unwrap();
+        assert_eq!(
+            resolved_missing,
+            data_dir.join("agent-memory").join(missing_id.to_string())
+        );
+
+        // Unadopted directory returns None so standalone MCP stays on the directory root.
+        assert_eq!(
+            super::resolve_manual_mcp_memory_root(&data_dir, &outside, &adopted),
+            None
         );
     }
 }

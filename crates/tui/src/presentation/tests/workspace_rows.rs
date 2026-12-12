@@ -2691,13 +2691,18 @@ mod knowledge_cancellation {
         fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
             unreachable!("no document is selected")
         }
-        fn load_memory(&mut self, _: &str) -> Result<EditableMemory, String> {
+        fn load_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<EditableMemory, String> {
             unreachable!("no memory is edited")
         }
-        fn save_memory(&mut self, _: &EditableMemory, _: bool) -> Result<EditableMemory, String> {
+        fn save_memory(
+            &mut self,
+            _: &EditableMemory,
+            _: bool,
+            _: Arc<AtomicBool>,
+        ) -> Result<EditableMemory, String> {
             unreachable!("no memory is saved")
         }
-        fn delete_memory(&mut self, _: &str) -> Result<bool, String> {
+        fn delete_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
             unreachable!("no memory is deleted")
         }
     }
@@ -3371,19 +3376,20 @@ mod knowledge_save_guard {
         fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
             unreachable!("no document read")
         }
-        fn load_memory(&mut self, _: &str) -> Result<EditableMemory, String> {
+        fn load_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<EditableMemory, String> {
             unreachable!("no memory load")
         }
         fn save_memory(
             &mut self,
             memory: &EditableMemory,
             _: bool,
+            _: Arc<AtomicBool>,
         ) -> Result<EditableMemory, String> {
             self.save_started.send(()).unwrap();
             self.release_save.lock().unwrap().recv().unwrap();
             Ok(memory.clone())
         }
-        fn delete_memory(&mut self, _: &str) -> Result<bool, String> {
+        fn delete_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
             unreachable!("no memory delete")
         }
     }

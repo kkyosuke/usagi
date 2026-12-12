@@ -11,6 +11,7 @@ use editor::Editor;
 use usagi_core::domain::presentation_text::sanitize_presentation_line;
 
 const MAX_HORIZONTAL_OFFSET: usize = 524_288;
+pub(crate) const SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Mode {
@@ -37,6 +38,7 @@ pub(super) struct Search {
     epoch: u64,
     revision: u64,
     pending: Option<Request>,
+    dispatch_not_before: Option<std::time::Instant>,
     has_results: bool,
     results: Results,
     cursor: usize,
@@ -90,11 +92,25 @@ impl Search {
     fn queue(&mut self, request: Request) {
         self.revision = self.revision.wrapping_add(1);
         self.pending = Some(request);
+        self.dispatch_not_before = None;
+    }
+
+    fn queue_debounced_search(&mut self) {
+        self.results = Results::default();
+        self.has_results = false;
+        self.mode = Mode::List;
+        self.cursor = 0;
+        self.feedback = None;
+        self.status = "Searching…".into();
+        self.revision = self.revision.wrapping_add(1);
+        self.pending = Some(Request::Search(self.input.value().to_owned()));
+        self.dispatch_not_before = Some(std::time::Instant::now() + SEARCH_DEBOUNCE);
     }
 
     fn fence(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.pending = None;
+        self.dispatch_not_before = None;
     }
 
     fn refresh(&mut self) {
@@ -212,7 +228,7 @@ impl Search {
             _ => query_changed = super::search_input::edit(&mut self.input, key, QUERY_LIMIT),
         }
         if query_changed {
-            self.refresh();
+            self.queue_debounced_search();
         }
         OverlayIntent::Stay
     }
@@ -329,7 +345,9 @@ impl WorkspaceDeck {
             return;
         }
         self.knowledge_epoch = self.knowledge_epoch.wrapping_add(1);
-        self.overlay = Some(DeckOverlay::Knowledge(Search::opened(self.knowledge_epoch)));
+        self.overlay = Some(DeckOverlay::Knowledge(Box::new(Search::opened(
+            self.knowledge_epoch,
+        ))));
     }
 
     pub(crate) fn knowledge_search_token(&self) -> Option<(u64, u64)> {
@@ -339,12 +357,24 @@ impl WorkspaceDeck {
         }
     }
 
-    pub(crate) fn take_knowledge_request(&mut self) -> Option<((u64, u64), Request)> {
+    pub(crate) fn take_knowledge_request_due(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<((u64, u64), Request)> {
         let Some(DeckOverlay::Knowledge(search)) = &mut self.overlay else {
             return None;
         };
+        if search.dispatch_not_before.is_some_and(|until| now < until) {
+            return None;
+        }
+        search.dispatch_not_before = None;
         let request = search.pending.take()?;
         Some(((search.epoch, search.revision), request))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_knowledge_request(&mut self) -> Option<((u64, u64), Request)> {
+        self.take_knowledge_request_due(std::time::Instant::now() + SEARCH_DEBOUNCE)
     }
 
     pub(crate) fn apply_knowledge_response(
