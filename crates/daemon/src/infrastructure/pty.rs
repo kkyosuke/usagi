@@ -7,7 +7,8 @@
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pty_system};
@@ -15,12 +16,65 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pt
 use crate::usecase::terminal::{Geometry, PtyWriteError, PtyWriter};
 use usagi_core::domain::clock::MonotonicClock;
 
+/// Interruptible wake pipe shared between a [`PtyTerminal`] and its readers.
+///
+/// Closing the write end makes `poll(2)` on the read end immediately return
+/// `POLLHUP` for every blocked [`ReadinessReader`], preventing orphaned
+/// grandchildren that inherited the slave descriptor from parking reader
+/// threads and leaking master FDs forever.
+struct ReaderWake {
+    read: std::io::PipeReader,
+    write: Mutex<Option<std::io::PipeWriter>>,
+    closed: AtomicBool,
+}
+
+impl ReaderWake {
+    fn new() -> std::io::Result<Self> {
+        let (read, write) = std::io::pipe()?;
+        Ok(Self {
+            read,
+            write: Mutex::new(Some(write)),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn signal(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self
+            .write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read.as_raw_fd()
+    }
+}
+
+struct ManagedPtyChild {
+    child: Box<dyn Child + Send + Sync>,
+    reaped: bool,
+    exit_code: Option<i32>,
+}
+
 /// A spawned daemon-owned shell terminal.
 pub struct PtyTerminal {
     master: Box<dyn MasterPty + Send>,
     master_fd: RawFd,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
+    child: Mutex<ManagedPtyChild>,
     writer: Mutex<StallBoundedWriter<Box<dyn Write + Send>, PollReadiness>>,
+    reader_wake: Arc<ReaderWake>,
+}
+
+impl Drop for PtyTerminal {
+    fn drop(&mut self) {
+        self.reader_wake.signal();
+    }
 }
 
 /// Maximum duration of one PTY input write, including partial progress.
@@ -35,13 +89,16 @@ const PTY_INPUT_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 trait Readiness {
     /// Returns `Ok(true)` once `events` is ready (or the descriptor reports a
     /// condition the next read or write will surface), and `Ok(false)` when
-    /// `timeout` elapsed first. `None` waits without a bound.
+    /// `timeout` elapsed first or a shutdown wake fired. `None` waits without a
+    /// bound.
     fn wait(&mut self, events: libc::c_short, timeout: Option<Duration>) -> std::io::Result<bool>;
 }
 
-/// `poll(2)` on one descriptor the caller keeps open for every wait.
+/// `poll(2)` on one descriptor the caller keeps open for every wait, optionally
+/// paired with a [`ReaderWake`] shutdown pipe.
 struct PollReadiness {
     fd: RawFd,
+    wake: Option<Arc<ReaderWake>>,
 }
 
 impl Readiness for PollReadiness {
@@ -50,6 +107,27 @@ impl Readiness for PollReadiness {
             libc::c_int::try_from(timeout.as_nanos().div_ceil(1_000_000))
                 .unwrap_or(libc::c_int::MAX)
         });
+        if let Some(wake) = &self.wake {
+            if wake.is_closed() {
+                return Ok(false);
+            }
+            let mut descriptors = [
+                libc::pollfd {
+                    fd: self.fd,
+                    events,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.read_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `descriptors` is a valid, writable 2-element `pollfd` array for the call.
+            let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, timeout) };
+            let ready = poll_outcome(ready, std::io::Error::last_os_error())?;
+            return Ok(ready && descriptors[1].revents == 0 && !wake.is_closed());
+        }
         let mut descriptor = libc::pollfd {
             fd: self.fd,
             events,
@@ -181,7 +259,8 @@ impl<I: Read, R: Readiness> Read for ReadinessReader<I, R> {
             match self.inner.read(buffer) {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     match self.readiness.wait(libc::POLLIN, None) {
-                        Ok(_) => {}
+                        Ok(true) => {}
+                        Ok(false) => return Ok(0),
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(error) => return Err(error),
                     }
@@ -245,6 +324,7 @@ impl PtyTerminal {
             .as_raw_fd()
             .ok_or(std::io::Error::other("PTY master has no descriptor"))?;
         set_nonblocking(master_fd)?;
+        let reader_wake = Arc::new(ReaderWake::new()?);
         let mut command = CommandBuilder::new(program);
         command.args(args);
         // CommandBuilder starts with a snapshot of the daemon environment.
@@ -264,14 +344,22 @@ impl PtyTerminal {
         Ok(Self {
             master: pair.master,
             master_fd,
-            child: Mutex::new(child),
+            child: Mutex::new(ManagedPtyChild {
+                child,
+                reaped: false,
+                exit_code: None,
+            }),
             // The writer lives beside the master, which keeps `master_fd` open.
             writer: Mutex::new(StallBoundedWriter {
                 inner: writer,
-                readiness: PollReadiness { fd: master_fd },
+                readiness: PollReadiness {
+                    fd: master_fd,
+                    wake: None,
+                },
                 stall_timeout: PTY_INPUT_STALL_TIMEOUT,
                 stalled: false,
             }),
+            reader_wake,
         })
     }
 
@@ -291,15 +379,20 @@ impl PtyTerminal {
         Ok(Box::new(ReadinessReader {
             readiness: PollReadiness {
                 fd: reader.as_raw_fd(),
+                wake: Some(Arc::clone(&self.reader_wake)),
             },
             inner: reader,
         }))
     }
 
-    /// Returns the child PID observed directly from the freshly spawned PTY.
+    /// Returns the child PID observed directly from the freshly spawned PTY, or
+    /// `None` once the child has already been reaped.
     #[must_use]
     pub fn process_id(&self) -> Option<u32> {
-        self.child.lock().ok()?.process_id()
+        let managed = self.child.lock().ok()?;
+        (!managed.reaped)
+            .then(|| managed.child.process_id())
+            .flatten()
     }
 
     /// Whether the spawned child itself is the PTY's foreground process group.
@@ -358,12 +451,18 @@ impl PtyTerminal {
     /// code outside the supported range.
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=agent_real_pty
     pub fn wait(&self) -> std::io::Result<i32> {
-        self.child
+        let mut managed = self
+            .child
             .lock()
-            .map_err(|_| std::io::Error::other("PTY child lock poisoned"))?
-            .wait()
-            .map_err(io_error)
-            .and_then(|status| i32::try_from(status.exit_code()).map_err(std::io::Error::other))
+            .map_err(|_| std::io::Error::other("PTY child lock poisoned"))?;
+        if let Some(code) = managed.exit_code {
+            return Ok(code);
+        }
+        let status = managed.child.wait().map_err(io_error)?;
+        managed.reaped = true;
+        let code = i32::try_from(status.exit_code()).map_err(std::io::Error::other)?;
+        managed.exit_code = Some(code);
+        Ok(code)
     }
 
     /// Reports the child's exit code once it has exited, without waiting.
@@ -374,12 +473,20 @@ impl PtyTerminal {
     /// exit code is outside the supported range.
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=waiting_for_exit_leaves_the_terminal_lock_free
     pub fn try_wait(&self) -> std::io::Result<Option<i32>> {
-        self.child
+        let mut managed = self
+            .child
             .lock()
-            .map_err(|_| std::io::Error::other("PTY child lock poisoned"))?
-            .try_wait()?
-            .map(|status| i32::try_from(status.exit_code()).map_err(std::io::Error::other))
-            .transpose()
+            .map_err(|_| std::io::Error::other("PTY child lock poisoned"))?;
+        if let Some(code) = managed.exit_code {
+            return Ok(Some(code));
+        }
+        let Some(status) = managed.child.try_wait()? else {
+            return Ok(None);
+        };
+        managed.reaped = true;
+        let code = i32::try_from(status.exit_code()).map_err(std::io::Error::other)?;
+        managed.exit_code = Some(code);
+        Ok(Some(code))
     }
 
     /// Terminates this daemon-owned child and reaps it within
@@ -396,11 +503,28 @@ impl PtyTerminal {
     /// Returns an error when the child lock, termination, or status query fails.
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=agent_real_pty
     pub fn terminate_reap(&self) -> std::io::Result<ReapOutcome> {
-        self.child
-            .lock()
-            .map_err(|_| std::io::Error::other("PTY child lock poisoned"))?
-            .kill()
-            .map_err(io_error)?;
+        self.reader_wake.signal();
+        {
+            let mut managed = self
+                .child
+                .lock()
+                .map_err(|_| std::io::Error::other("PTY child lock poisoned"))?;
+            if managed.reaped {
+                return Ok(ReapOutcome::Reaped);
+            }
+            if let Some(pgid_target) = process_group_signal_target(managed.child.process_id()) {
+                // SAFETY: `portable-pty` spawns the child as the session and
+                // process-group leader (`setsid`), and `managed.reaped` is
+                // false under `self.child`'s lock so the OS cannot have
+                // recycled this PGID yet. `pgid_target <= -2`, so signaling
+                // `-pgid` kills only that PTY's process group, including
+                // grandchildren holding the slave descriptor.
+                unsafe {
+                    let _ = libc::kill(pgid_target, libc::SIGKILL);
+                }
+            }
+            managed.child.kill().map_err(io_error)?;
+        }
         poll_exit_within(
             &mut || self.try_wait().map(|status| status.is_some()),
             PTY_EXIT_POLL,
@@ -409,6 +533,15 @@ impl PtyTerminal {
             &mut std::thread::sleep,
         )
     }
+}
+
+/// Converts a PTY session-leader PID into the negative `kill(2)` process-group
+/// target (`-pgid`), rejecting `None`, `0`, `1` (which would negate to `-1` and
+/// signal every user process on POSIX), and out-of-range PIDs.
+fn process_group_signal_target(pid: Option<u32>) -> Option<libc::pid_t> {
+    pid.and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|&pgid| pgid > 1)
+        .map(|pgid| -pgid)
 }
 
 impl PtyWriter for PtyTerminal {
@@ -506,17 +639,157 @@ fn only_process(listing: &str, shell: u32) -> Option<bool> {
 /// How often [`wait_for_exit`] re-checks a child whose output already ended.
 pub const PTY_EXIT_POLL: Duration = Duration::from_millis(50);
 
-/// Reaps the child of a shared terminal on a thread of its own once it exits.
+/// Completion handle returned by [`reap_in_background`].
+pub struct BackgroundReapHandle {
+    receiver: std::sync::mpsc::Receiver<std::io::Result<i32>>,
+}
+
+impl BackgroundReapHandle {
+    /// Waits for the shared background reaper to observe the child's exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reaper channel closed before delivering an
+    /// outcome.
+    pub fn join(self) -> Result<std::io::Result<i32>, std::sync::mpsc::RecvError> {
+        self.receiver.recv()
+    }
+}
+
+type CompletedBackgroundReap = (
+    std::sync::mpsc::SyncSender<std::io::Result<i32>>,
+    std::io::Result<i32>,
+);
+
+struct PendingBackgroundReap {
+    terminal: Arc<Mutex<PtyTerminal>>,
+    done: std::sync::mpsc::SyncSender<std::io::Result<i32>>,
+}
+
+#[derive(Default)]
+struct BackgroundReaperState {
+    pending: Vec<PendingBackgroundReap>,
+    running: bool,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+struct BackgroundReaper {
+    state: Mutex<BackgroundReaperState>,
+}
+
+impl BackgroundReaper {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BackgroundReaperState::default()),
+        }
+    }
+
+    fn enqueue(
+        self: &Arc<Self>,
+        terminal: Arc<Mutex<PtyTerminal>>,
+        poll: Duration,
+    ) -> BackgroundReapHandle {
+        let (done, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut previous_worker = None;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.pending.push(PendingBackgroundReap { terminal, done });
+            if !state.running {
+                state.running = true;
+                previous_worker = state.worker.take();
+                let worker = Arc::clone(self);
+                let handle = std::thread::Builder::new()
+                    .name("usagi-pty-reaper".into())
+                    .spawn(move || worker.run_until_empty(poll))
+                    .expect("failed to spawn PTY background reaper thread");
+                state.worker = Some(handle);
+            }
+        }
+        drop(previous_worker);
+        BackgroundReapHandle { receiver }
+    }
+
+    #[cfg(test)]
+    fn join_worker(&self) {
+        let handle = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .worker
+            .take()
+            .expect("background reaper spawned a worker thread");
+        handle.join().unwrap();
+    }
+
+    fn poll_batch(&self) -> (Vec<CompletedBackgroundReap>, bool) {
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut state.pending)
+        };
+        let mut completed = Vec::new();
+        let mut remaining = Vec::new();
+        for item in batch {
+            let outcome = match item.terminal.lock() {
+                Ok(guard) => guard.try_wait(),
+                Err(_) => Err(std::io::Error::other("PTY terminal lock poisoned")),
+            };
+            match outcome {
+                Ok(Some(code)) => completed.push((item.done, Ok(code))),
+                Err(error) => completed.push((item.done, Err(error))),
+                Ok(None) => remaining.push(item),
+            }
+        }
+        let more = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.pending.extend(remaining);
+            if state.pending.is_empty() {
+                state.running = false;
+                false
+            } else {
+                true
+            }
+        };
+        (completed, more)
+    }
+
+    fn run_until_empty(&self, poll: Duration) {
+        loop {
+            let (completed, more) = self.poll_batch();
+            for (done, outcome) in completed {
+                let _ = done.send(outcome);
+            }
+            if !more {
+                return;
+            }
+            std::thread::sleep(poll);
+        }
+    }
+}
+
+fn shared_background_reaper() -> &'static Arc<BackgroundReaper> {
+    static REAPER: OnceLock<Arc<BackgroundReaper>> = OnceLock::new();
+    REAPER.get_or_init(|| Arc::new(BackgroundReaper::new()))
+}
+
+/// Reaps the child of a shared terminal on the single bounded background reaper
+/// worker once it exits.
 ///
 /// [`PtyTerminal::terminate_reap`] gives up on a child after
 /// [`PTY_TERMINATE_REAP_TIMEOUT`]; the terminal's output observer reaps only
-/// after its reader reaches EOF, which a child still exiting (or a grandchild
-/// holding the PTY) can postpone indefinitely. This thread waits as
-/// [`wait_for_exit`] does, never holding the terminal lock across the wait.
-pub fn reap_in_background(
-    terminal: Arc<Mutex<PtyTerminal>>,
-) -> std::thread::JoinHandle<std::io::Result<i32>> {
-    std::thread::spawn(move || wait_for_exit(&terminal, PTY_EXIT_POLL))
+/// after its reader reaches EOF, which a child still exiting can postpone.
+/// Enqueueing onto a single shared worker avoids unbounded thread spawning while
+/// never holding any terminal lock across sleeps.
+pub fn reap_in_background(terminal: Arc<Mutex<PtyTerminal>>) -> BackgroundReapHandle {
+    shared_background_reaper().enqueue(terminal, PTY_EXIT_POLL)
 }
 
 /// Longest time [`PtyTerminal::terminate_reap`] waits for a killed child.
@@ -632,15 +905,16 @@ fn io_error_with_context(context: &str, error: impl std::fmt::Display) -> std::i
 #[cfg(test)]
 mod tests {
     use super::{
-        MonotonicClock, PS_PROGRAMS, PollClock, PollReadiness, PtyTerminal, Readiness,
-        ReadinessReader, ReapOutcome, StallBoundedWriter, fcntl_outcome, only_process,
-        output_within, poll_exit_within, poll_outcome, processes_on_tty, reap_in_background,
-        set_nonblocking, wait_for_exit,
+        BackgroundReaper, MonotonicClock, PS_PROGRAMS, PollClock, PollReadiness, PtyTerminal,
+        ReaderWake, Readiness, ReadinessReader, ReapOutcome, StallBoundedWriter, fcntl_outcome,
+        only_process, output_within, poll_exit_within, poll_outcome, process_group_signal_target,
+        processes_on_tty, reap_in_background, set_nonblocking, shared_background_reaper,
+        wait_for_exit,
     };
     use crate::usecase::terminal::{Geometry, InputAck, InputRequest, PtyWriter, TerminalRegistry};
     use std::collections::VecDeque;
     use std::io::{Error, ErrorKind, Read, Write};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use usagi_core::domain::id::{
         ClientId, ConnectionId, DaemonGeneration, RequestId, SessionId, TerminalId, TerminalRef,
@@ -1231,6 +1505,7 @@ mod tests {
         let (read, write) = std::io::pipe().unwrap();
         let mut readable = PollReadiness {
             fd: std::os::fd::AsRawFd::as_raw_fd(&read),
+            wake: None,
         };
         assert!(
             !readable
@@ -1239,8 +1514,75 @@ mod tests {
         );
         let mut writable = PollReadiness {
             fd: std::os::fd::AsRawFd::as_raw_fd(&write),
+            wake: None,
         };
         assert!(writable.wait(libc::POLLOUT, None).unwrap());
+    }
+
+    #[test]
+    fn reader_wake_interrupts_poll_readiness_and_readiness_reader_returns_eof() {
+        assert_eq!(process_group_signal_target(None), None);
+        assert_eq!(process_group_signal_target(Some(0)), None);
+        assert_eq!(process_group_signal_target(Some(1)), None);
+        assert_eq!(process_group_signal_target(Some(u32::MAX)), None);
+        assert_eq!(process_group_signal_target(Some(42)), Some(-42));
+
+        let mut wake_reader = reader([ReadStep::WouldBlock], ScriptedReadiness::new([Ok(false)]));
+        assert_eq!(wake_reader.read(&mut [0; 4]).unwrap(), 0);
+
+        let (read, write) = std::io::pipe().unwrap();
+        let wake = Arc::new(ReaderWake::new().unwrap());
+        let mut writable = PollReadiness {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&write),
+            wake: Some(Arc::clone(&wake)),
+        };
+        assert!(writable.wait(libc::POLLOUT, None).unwrap());
+
+        let mut readable = PollReadiness {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&read),
+            wake: Some(Arc::clone(&wake)),
+        };
+        let wake_for_thread = Arc::clone(&wake);
+        let signaler = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            wake_for_thread.signal();
+        });
+        assert!(!readable.wait(libc::POLLIN, None).unwrap());
+        signaler.join().unwrap();
+
+        // Pre-closed wake returns false immediately without blocking.
+        assert!(!readable.wait(libc::POLLIN, None).unwrap());
+    }
+
+    #[test]
+    fn terminate_reap_wakes_reader_and_kills_grandchild_holding_pty_slave() {
+        let terminal = PtyTerminal::spawn_with(
+            "/bin/sh",
+            &[
+                "-c".to_owned(),
+                "/bin/sleep 30 & echo ready; exec /bin/sleep 30".to_owned(),
+            ],
+            &[],
+            std::path::Path::new("/"),
+            Geometry { cols: 80, rows: 24 },
+        )
+        .unwrap();
+        let mut reader = terminal.reader().unwrap();
+        let mut output = Vec::new();
+        let mut buffer = [0; 256];
+        while !String::from_utf8_lossy(&output).contains("ready") {
+            let read = reader.read(&mut buffer).unwrap();
+            assert_ne!(read, 0);
+            output.extend_from_slice(&buffer[..read]);
+        }
+        let reader_thread = std::thread::spawn(move || {
+            let mut sink = std::io::sink();
+            std::io::copy(&mut reader, &mut sink)
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(terminal.terminate_reap().unwrap(), ReapOutcome::Reaped);
+        reader_thread.join().unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=real_pty_input_to_a_child_that_never_reads_fails_instead_of_blocking
@@ -1668,10 +2010,70 @@ mod tests {
         // terminal close waits for unread output.
         let mut reader = terminal.lock().unwrap().reader().unwrap();
         let drain = std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
-        assert_eq!(reap_in_background(terminal).join().unwrap().unwrap(), 4);
+        assert_eq!(
+            reap_in_background(Arc::clone(&terminal))
+                .join()
+                .unwrap()
+                .unwrap(),
+            4
+        );
+        shared_background_reaper().join_worker();
+        // Once reaped, process_id is None and terminate_reap is a safe no-op
+        // that never signals a potentially recycled PID/PGID.
+        assert_eq!(terminal.lock().unwrap().process_id(), None);
+        assert_eq!(
+            terminal.lock().unwrap().terminate_reap().unwrap(),
+            ReapOutcome::Reaped
+        );
         // The reader reaches EOF once the child has exited; joining it keeps
         // no product reader running past the test.
         drain.join().unwrap().unwrap();
+
+        // Exercise a dedicated BackgroundReaper with two concurrent entries:
+        // a stdin-blocked child (deterministically hits `Ok(None)` retry and
+        // `sleep`) and a poisoned terminal lock (hits `state.running == true`
+        // and `Err(_)` in `poll_batch`).
+        let worker = Arc::new(BackgroundReaper::new());
+        let poisoned = Arc::new(Mutex::new(
+            PtyTerminal::spawn(
+                "/usr/bin/true",
+                std::path::Path::new("/"),
+                Geometry { cols: 80, rows: 24 },
+            )
+            .unwrap(),
+        ));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = poisoned.lock().unwrap();
+            panic!("poison background reaper terminal");
+        }));
+
+        let delayed = Arc::new(Mutex::new(
+            PtyTerminal::spawn_with(
+                "/bin/sh",
+                &["-c".to_owned(), "read line; exit 7".to_owned()],
+                &[],
+                std::path::Path::new("/"),
+                Geometry { cols: 80, rows: 24 },
+            )
+            .unwrap(),
+        ));
+        let mut delayed_reader = delayed.lock().unwrap().reader().unwrap();
+        let delayed_drain =
+            std::thread::spawn(move || std::io::copy(&mut delayed_reader, &mut std::io::sink()));
+
+        let h1 = worker.enqueue(Arc::clone(&delayed), Duration::from_millis(5));
+        let h2 = worker.enqueue(Arc::clone(&poisoned), Duration::from_millis(5));
+        // `h2` completes on the first batch while `delayed` is still blocked
+        // on `read line`, guaranteeing `Ok(None)` retry + `sleep(poll)`.
+        assert!(h2.join().unwrap().is_err());
+        delayed.lock().unwrap().write_all(b"\n").unwrap();
+        assert_eq!(h1.join().unwrap().unwrap(), 7);
+        worker.join_worker();
+        delayed_drain.join().unwrap().unwrap();
+        assert_eq!(
+            poisoned.lock().err().unwrap().into_inner().wait().unwrap(),
+            0
+        );
     }
 
     #[test]

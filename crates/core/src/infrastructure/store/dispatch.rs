@@ -283,6 +283,7 @@ fn prune_workspace_registry_entry(
     workspace_registry: &mut WorkspaceRegistry,
     registry: &Registry,
     lifecycles: &[crate::domain::session_lifecycle::WorkspaceLifecycleState],
+    had_unreadable: bool,
 ) -> bool {
     let before_agents = workspace_registry.agent_workspaces.len();
     workspace_registry.agent_workspaces.retain(|agent_id, _| {
@@ -301,12 +302,26 @@ fn prune_workspace_registry_entry(
         return true;
     }
     let mut protected = BTreeSet::new();
+    let loaded_workspaces: BTreeSet<WorkspaceId> =
+        lifecycles.iter().map(|state| state.workspace_id).collect();
     for state in lifecycles {
         protected.extend(
             state
                 .sessions
                 .iter()
                 .map(|session| (state.workspace_id, session.session_id)),
+        );
+    }
+    if had_unreadable {
+        // An unreadable workspace lifecycle could not be inspected; protect
+        // every lineage belonging to an unloaded workspace rather than
+        // deleting live parentage under partial visibility.
+        protected.extend(
+            workspace_registry
+                .lineages
+                .iter()
+                .filter(|lineage| !loaded_workspaces.contains(&lineage.workspace))
+                .map(|lineage| (lineage.workspace, lineage.session)),
         );
     }
     for prompt in &workspace_registry.prompts {
@@ -1146,31 +1161,60 @@ impl DispatchStore {
 
     fn load_workspace_lifecycles(
         &self,
-    ) -> Result<Vec<crate::domain::session_lifecycle::WorkspaceLifecycleState>> {
+    ) -> Result<(
+        Vec<crate::domain::session_lifecycle::WorkspaceLifecycleState>,
+        bool,
+    )> {
         let mut states = Vec::new();
+        let mut had_unreadable = false;
         for workspace in workspace_state::adopted(&self.dir)? {
-            if let Some(state) = DaemonLifecycleStore::new(workspace.dir()).load()? {
-                states.push(state);
+            match DaemonLifecycleStore::new(workspace.dir()).load() {
+                Ok(Some(state)) => states.push(state),
+                Ok(None) => {}
+                Err(error) => {
+                    had_unreadable = true;
+                    crate::infrastructure::error_log::ErrorLog::record(&format!(
+                        "skipping unreadable workspace lifecycle {}: {error:#}",
+                        workspace.dir().display()
+                    ));
+                }
             }
         }
-        if let Some(legacy) = DaemonLifecycleStore::new(&self.dir).load()?
-            && states
-                .iter()
-                .all(|state| state.workspace_id != legacy.workspace_id)
-        {
-            states.push(legacy);
+        match DaemonLifecycleStore::new(&self.dir).load() {
+            Ok(Some(legacy))
+                if states
+                    .iter()
+                    .all(|state| state.workspace_id != legacy.workspace_id) =>
+            {
+                states.push(legacy);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                had_unreadable = true;
+                crate::infrastructure::error_log::ErrorLog::record(&format!(
+                    "skipping unreadable legacy workspace lifecycle {}: {error:#}",
+                    self.dir.display()
+                ));
+            }
         }
-        Ok(states)
+        Ok((states, had_unreadable))
     }
 
     fn load_workspace_lifecycle(
         &self,
         workspace_id: WorkspaceId,
     ) -> Result<Option<crate::domain::session_lifecycle::WorkspaceLifecycleState>> {
-        Ok(self
-            .load_workspace_lifecycles()?
+        let (states, had_unreadable) = self.load_workspace_lifecycles()?;
+        if let Some(state) = states
             .into_iter()
-            .find(|state| state.workspace_id == workspace_id))
+            .find(|state| state.workspace_id == workspace_id)
+        {
+            return Ok(Some(state));
+        }
+        if had_unreadable {
+            anyhow::bail!("workspace lifecycle {workspace_id} could not be read");
+        }
+        Ok(None)
     }
 
     fn managed_session_parent(
@@ -1948,9 +1992,14 @@ impl DispatchStore {
             owned_registry = self.load_registry()?;
             &owned_registry
         };
-        let lifecycles = self.load_workspace_lifecycles()?;
+        let (lifecycles, had_unreadable) = self.load_workspace_lifecycles()?;
         while serialized_document_len(workspace_registry)? > self.limits.workspace_registry_bytes {
-            if !prune_workspace_registry_entry(workspace_registry, registry, &lifecycles) {
+            if !prune_workspace_registry_entry(
+                workspace_registry,
+                registry,
+                &lifecycles,
+                had_unreadable,
+            ) {
                 anyhow::bail!("dispatch workspace registry capacity is exhausted");
             }
         }
@@ -5053,7 +5102,8 @@ mod tests {
         assert!(prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            &[]
+            &[],
+            false
         ));
         assert!(!workspace_registry.agent_workspaces.contains_key(&orphan));
         assert!(
@@ -5074,7 +5124,8 @@ mod tests {
         assert!(!prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            &[]
+            &[],
+            false
         ));
     }
 
@@ -5148,7 +5199,8 @@ mod tests {
         assert!(prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            std::slice::from_ref(&lifecycle)
+            std::slice::from_ref(&lifecycle),
+            false
         ));
         assert!(
             !workspace_registry
@@ -5159,8 +5211,66 @@ mod tests {
         assert!(!prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            std::slice::from_ref(&lifecycle)
+            std::slice::from_ref(&lifecycle),
+            false
         ));
+    }
+
+    #[test]
+    fn workspace_registry_pruning_protects_unloaded_workspaces_when_lifecycles_are_partial() {
+        use crate::domain::session_lifecycle::WorkspaceLifecycleState;
+        let loaded_ws = WorkspaceId::new();
+        let corrupt_ws = WorkspaceId::new();
+        let retired_in_loaded = SessionId::new();
+        let live_in_corrupt = SessionId::new();
+        let lifecycle = WorkspaceLifecycleState::new(loaded_ws, now());
+        let registry = Registry::default();
+        let mut workspace_registry = WorkspaceRegistry {
+            lineages: vec![
+                SessionLineage {
+                    workspace: corrupt_ws,
+                    session: live_in_corrupt,
+                    parent: None,
+                },
+                SessionLineage {
+                    workspace: loaded_ws,
+                    session: retired_in_loaded,
+                    parent: None,
+                },
+            ],
+            ..WorkspaceRegistry::default()
+        };
+        assert!(prune_workspace_registry_entry(
+            &mut workspace_registry,
+            &registry,
+            std::slice::from_ref(&lifecycle),
+            true
+        ));
+        assert!(
+            !workspace_registry
+                .lineages
+                .iter()
+                .any(|item| item.session == retired_in_loaded)
+        );
+        assert!(
+            workspace_registry
+                .lineages
+                .iter()
+                .any(|item| item.session == live_in_corrupt)
+        );
+        assert!(!prune_workspace_registry_entry(
+            &mut workspace_registry,
+            &registry,
+            std::slice::from_ref(&lifecycle),
+            true
+        ));
+        assert!(prune_workspace_registry_entry(
+            &mut workspace_registry,
+            &registry,
+            std::slice::from_ref(&lifecycle),
+            false
+        ));
+        assert_eq!(workspace_registry.lineages.len(), 0);
     }
 
     #[test]
@@ -5362,6 +5472,47 @@ mod tests {
             store.session_parent(legacy_ws, legacy_child_id).unwrap(),
             Some(legacy_parent_id)
         );
+    }
+
+    #[test]
+    fn load_workspace_lifecycles_skips_corrupt_adopted_and_legacy_files() {
+        use crate::domain::session_lifecycle::{ManagedSession, WorkspaceLifecycleState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon_dir = tmp.path().join("daemon");
+        let healthy_root = tmp.path().join("repo-healthy");
+        let corrupt_root = tmp.path().join("repo-corrupt");
+        let empty_root = tmp.path().join("repo-empty");
+        for dir in [&daemon_dir, &healthy_root, &corrupt_root, &empty_root] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let healthy_dir = workspace_state::resolve(&daemon_dir, &healthy_root).unwrap();
+        let corrupt_dir = workspace_state::resolve(&daemon_dir, &corrupt_root).unwrap();
+        let _empty_dir = workspace_state::resolve(&daemon_dir, &empty_root).unwrap();
+
+        let healthy_ws = WorkspaceId::new();
+        let parent = ManagedSession::adopt_available("healthy-parent".into(), now());
+        let mut child = ManagedSession::adopt_available("healthy-child".into(), now());
+        child.parent_session_id = Some(parent.session_id);
+        let (parent_id, child_id) = (parent.session_id, child.session_id);
+        let mut lifecycle = WorkspaceLifecycleState::new(healthy_ws, now());
+        lifecycle.sessions = vec![parent, child];
+        DaemonLifecycleStore::new(healthy_dir.dir())
+            .initialize(&lifecycle, &healthy_root)
+            .unwrap();
+
+        // Corrupt adopted workspace and corrupt legacy file must be skipped without aborting healthy ones.
+        fs::write(corrupt_dir.dir().join("sessions.json"), "{corrupt").unwrap();
+        fs::write(daemon_dir.join("sessions.json"), "{corrupt").unwrap();
+
+        let store = DispatchStore::new(&daemon_dir);
+        assert_eq!(
+            store.session_parent(healthy_ws, child_id).unwrap(),
+            Some(parent_id)
+        );
+        // Looking up a workspace whose lifecycle could not be loaded must fail
+        // closed rather than silently treating it as absent.
+        assert!(store.load_workspace_lifecycle(WorkspaceId::new()).is_err());
     }
 
     #[test]

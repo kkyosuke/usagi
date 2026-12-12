@@ -860,10 +860,26 @@ impl AgentRuntime {
         }
     }
 
+    fn unread_inbox_for_caller(
+        &self,
+        credential: &str,
+    ) -> anyhow::Result<Option<CallerUnreadInbox>> {
+        let Some(context) = self.try_mcp_dispatch_context(credential)? else {
+            return Ok(None);
+        };
+        let unread = self
+            .dispatch
+            .inbox(&context.caller)?
+            .into_iter()
+            .filter(|message| !message.read && message.from.agent_id != context.caller.agent_id)
+            .collect();
+        Ok(Some(CallerUnreadInbox { context, unread }))
+    }
+
     /// Delivers unread child-report reminders to exact live Agents (including
     /// Directors and Managers resumed after a child completed while stopped)
-    /// once they reach `Ready` or `Ended`, without resetting idle-sleep timers
-    /// or cross-talking across Directors.
+    /// once they reach `Ready` or `Ended`, without resetting idle-sleep timers,
+    /// interrupting busy/unready Agents, or cross-talking across Directors.
     pub fn notify_unread_inbox_reports(&mut self, now: Instant) {
         self.notify_unread_inbox_reports_for(None, now);
     }
@@ -876,27 +892,22 @@ impl AgentRuntime {
         const RETRY_AFTER: Duration = Duration::from_secs(300);
 
         let mut unread_runs = std::collections::BTreeSet::new();
+        let mut had_read_error = false;
         let mut deliveries = Vec::new();
-        let callers: Vec<_> = self
-            .mcp_callers
-            .iter()
-            .filter_map(|(credential, caller)| {
-                let runtime_id = caller.runtime.agent_runtime_id;
-                if only_runtime.is_some_and(|target| target != runtime_id) {
-                    return None;
+        for (credential, caller) in &self.mcp_callers {
+            let runtime_id = caller.runtime.agent_runtime_id;
+            if only_runtime.is_some_and(|target| target != runtime_id) {
+                continue;
+            }
+            let loaded = match self.unread_inbox_for_caller(credential) {
+                Ok(Some(loaded)) => loaded,
+                Ok(None) => continue,
+                Err(_) => {
+                    had_read_error = true;
+                    continue;
                 }
-                self.mcp_dispatch_context(credential)
-                    .map(|context| (runtime_id, context))
-            })
-            .collect();
-        for (runtime_id, context) in callers {
-            let unread: Vec<InboxMessage> = self
-                .dispatch
-                .inbox(&context.caller)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|message| !message.read && message.from.agent_id != context.caller.agent_id)
-                .collect();
+            };
+            let CallerUnreadInbox { context, unread } = loaded;
             for message in &unread {
                 unread_runs.insert(message.run_id);
             }
@@ -926,7 +937,7 @@ impl AgentRuntime {
             let run_ids: Vec<OperationId> = pending.iter().map(|message| message.run_id).collect();
             deliveries.push((context.run_id, run_ids, notice));
         }
-        if only_runtime.is_none() {
+        if only_runtime.is_none() && !had_read_error {
             self.inbox_wake_notified
                 .retain(|run_id, _| unread_runs.contains(run_id));
         }
@@ -941,4 +952,9 @@ impl AgentRuntime {
             }
         }
     }
+}
+
+struct CallerUnreadInbox {
+    context: super::AuthenticatedDispatchCaller,
+    unread: Vec<InboxMessage>,
 }

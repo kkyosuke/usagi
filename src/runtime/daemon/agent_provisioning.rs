@@ -10,8 +10,8 @@ use super::secure_path::{
 use super::{
     AGENT_PHASE_HOOK_EVENTS, Arc, BTreeMap, BTreeSet, ClaudeProvision, ClaudeProvisionFailure,
     ClaudeProvisioner, CodexProvision, CodexProvisionFailure, CodexProvisioner, DefaultModel,
-    EnvironmentVariableName, ErrorLog, FmtWrite, McpToolFamilies, Output, OutputJournal, Path,
-    PathBuf, PromptScope, ProvisionContext, SandboxLauncher, SandboxMode, SharedUserEnvironment,
+    EnvironmentVariableName, ErrorLog, McpToolFamilies, Output, OutputJournal, Path, PathBuf,
+    PromptScope, ProvisionContext, SandboxLauncher, SandboxMode, SharedUserEnvironment,
     SpawnProvision, Storage, WorkspaceId, WorkspaceSettingsStore, Workspaces,
     claude_product_mcp_arguments, claude_sandbox, codex_product_mcp_arguments,
     launch_system_prompt, paths, scoped_settings_json, user_env,
@@ -20,6 +20,7 @@ use super::{
 use usagi_core::infrastructure::git::{join_repository, workspace_checkouts};
 
 mod agy;
+mod prompt_args;
 mod session_git;
 pub(super) use agy::RootAgyProvisioner;
 #[cfg(test)]
@@ -27,6 +28,11 @@ pub(super) use agy::{
     agentapi_repair_mode, agy_arguments_for_integration, agy_workspace_alias_name,
     agy_workspace_arguments, agy_workspace_documents, materialize_agy_workspace,
     prepare_agy_writable_paths, publish_agy_workspace_alias,
+};
+#[cfg(test)]
+pub(super) use prompt_args::{codex_developer_instructions_arguments, toml_basic_string};
+pub(super) use prompt_args::{
+    codex_system_prompt_arguments, insert_root_git_environment, shell_quote,
 };
 pub(super) use session_git::{SessionGitPolicy, session_git_policy};
 
@@ -649,48 +655,6 @@ pub(super) fn read_git_indirection(
     path.canonicalize().map_err(|_| ())
 }
 
-/// Override process-launching repository configuration and optional index refreshes.
-pub(super) fn insert_root_git_environment(spawn: &mut SpawnProvision) {
-    for (name, value) in [
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GIT_CONFIG_GLOBAL", "/dev/null"),
-        ("GIT_CONFIG_COUNT", "10"),
-        ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
-        ("GIT_CONFIG_VALUE_0", "false"),
-        ("GIT_CONFIG_KEY_1", "core.hooksPath"),
-        ("GIT_CONFIG_VALUE_1", "/dev/null"),
-        ("GIT_CONFIG_KEY_2", "submodule.recurse"),
-        ("GIT_CONFIG_VALUE_2", "false"),
-        ("GIT_CONFIG_KEY_3", "status.submoduleSummary"),
-        ("GIT_CONFIG_VALUE_3", "false"),
-        ("GIT_CONFIG_KEY_4", "diff.ignoreSubmodules"),
-        ("GIT_CONFIG_VALUE_4", "all"),
-        ("GIT_CONFIG_KEY_5", "extensions.worktreeConfig"),
-        ("GIT_CONFIG_VALUE_5", "false"),
-        ("GIT_CONFIG_KEY_6", "gpg.program"),
-        ("GIT_CONFIG_VALUE_6", "/dev/null"),
-        ("GIT_CONFIG_KEY_7", "gpg.ssh.program"),
-        ("GIT_CONFIG_VALUE_7", "/dev/null"),
-        ("GIT_CONFIG_KEY_8", "gpg.x509.program"),
-        ("GIT_CONFIG_VALUE_8", "/dev/null"),
-        ("GIT_CONFIG_KEY_9", "gpg.openpgp.program"),
-        ("GIT_CONFIG_VALUE_9", "/dev/null"),
-        ("GIT_OPTIONAL_LOCKS", "0"),
-        ("GIT_PAGER", ""),
-        ("GIT_EXTERNAL_DIFF", ""),
-        ("GH_PAGER", ""),
-        ("PAGER", ""),
-        ("GH_BROWSER", ""),
-        ("BROWSER", ""),
-        ("GH_PROMPT_DISABLED", "1"),
-    ] {
-        spawn.insert_daemon_environment(
-            EnvironmentVariableName::new(name).expect("literal environment variable name is valid"),
-            value.to_owned(),
-        );
-    }
-}
-
 /// A linked worktree may keep its Git common directory outside the checkout.
 /// The root sandbox's host-wide writable areas must never cover that directory;
 /// otherwise a read-only checkout would still leave refs/index authority writable.
@@ -1299,53 +1263,6 @@ pub(super) fn codex_integration_arguments(command: &Path) -> Result<Vec<String>,
         arguments.extend(["-c".into(), format!("hooks.{event} = {groups}")]);
     }
     Ok(arguments)
-}
-
-/// The scope-specific system prompt rendered as one Codex `-c` assignment.
-/// Both argv elements stay ephemeral and precede the durable product argv.
-pub(super) fn codex_system_prompt_arguments(
-    mode: SandboxMode,
-    mcp: Option<McpToolFamilies>,
-    role: Option<(&usagi_core::domain::role::RoleId, &str)>,
-) -> Vec<String> {
-    codex_developer_instructions_arguments(&launch_system_prompt(prompt_scope(mode), mcp, role))
-}
-
-pub(super) fn codex_developer_instructions_arguments(prompt: &str) -> Vec<String> {
-    vec![
-        "-c".to_owned(),
-        format!("developer_instructions={}", toml_basic_string(prompt)),
-    ]
-}
-
-/// Renders a TOML basic string without involving a shell. The prompt contains
-/// newlines, and callers may supply quotes, backslashes, or control characters,
-/// so every character TOML forbids literally is escaped.
-pub(super) fn toml_basic_string(text: &str) -> String {
-    let mut rendered = String::with_capacity(text.len() + 2);
-    rendered.push('"');
-    for character in text.chars() {
-        match character {
-            '\\' => rendered.push_str(r"\\"),
-            '"' => rendered.push_str(r#"\""#),
-            '\u{0008}' => rendered.push_str(r"\b"),
-            '\t' => rendered.push_str(r"\t"),
-            '\n' => rendered.push_str(r"\n"),
-            '\u{000c}' => rendered.push_str(r"\f"),
-            '\r' => rendered.push_str(r"\r"),
-            character if character.is_control() => {
-                write!(&mut rendered, r"\u{:04X}", u32::from(character))
-                    .expect("writing to a String cannot fail");
-            }
-            character => rendered.push(character),
-        }
-    }
-    rendered.push('"');
-    rendered
-}
-
-pub(super) fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r#"'"'"'"#))
 }
 
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_disabled_family_leaves_both_the_registry_and_the_agent_prompt
