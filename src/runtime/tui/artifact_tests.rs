@@ -11,7 +11,7 @@ fn refresh_artifact_counts(port: &mut DaemonMetricsPort) -> Vec<MetricsUpdate> {
     port.last_git_refresh = None;
     let mut updates = port.poll_updates(None);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while port.git_receiver.is_some() {
+    while port.git_worker.as_ref().is_some_and(|w| w.in_flight) {
         assert!(
             Instant::now() < deadline,
             "sidebar observation worker timed out"
@@ -63,7 +63,7 @@ fn sidebar_artifact_counts_follow_files_without_requiring_git_changes() {
         git_diffs: BTreeMap::new(),
         artifact_counts: BTreeMap::new(),
         git_sessions: vec![(session, tmp.path().to_path_buf())],
-        git_receiver: None,
+        git_worker: None,
         last_git_refresh: None,
     };
     let updates = refresh_artifact_counts(&mut port);
@@ -132,14 +132,21 @@ fn sidebar_artifact_counts_follow_files_without_requiring_git_changes() {
     // A late result for a removed session cannot restore its badge.
     let (sender, receiver) = mpsc::channel();
     sender
-        .send(SessionSidebarObservation {
+        .send(Some(SessionSidebarObservation {
             session,
             git_diff: None,
             artifact_count: ArtifactCount::Ready(99),
-        })
+        }))
         .unwrap();
+    sender.send(None).unwrap();
     drop(sender);
-    port.git_receiver = Some(receiver);
+    port.git_worker = Some(SidebarGitWorker {
+        requests: None,
+        responses: receiver,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        worker: None,
+        in_flight: true,
+    });
     assert!(
         port.poll_updates(Some(&[]))
             .contains(&MetricsUpdate::ArtifactCounts(BTreeMap::new()))
@@ -161,7 +168,7 @@ fn sidebar_keeps_artifacts_accessible_when_the_index_cannot_be_read() {
         git_diffs: BTreeMap::new(),
         artifact_counts: BTreeMap::new(),
         git_sessions: vec![(session, row.root.clone())],
-        git_receiver: None,
+        git_worker: None,
         last_git_refresh: None,
     };
     let mut projection = usagi_tui::usecase::application::metrics::MetricsProjection::default();

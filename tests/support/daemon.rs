@@ -482,6 +482,33 @@ pub fn lifecycle_state_path(data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| daemon_dir.join("sessions.json"))
 }
 
+/// この data directory の daemon が adopt した `workspace` の canonical agent-memory root
+/// (`<data_dir>/agent-memory/<workspace-id>`) を返す。
+pub fn agent_memory_root(data_dir: &Path, workspace: &Path) -> PathBuf {
+    let canonical = usagi_core::infrastructure::paths::canonical_workspace_root(workspace)
+        .expect("fixture workspace resolves");
+    let daemon_dir = data_dir.join("daemon");
+    let state = workspace_state::adopted(&daemon_dir)
+        .expect("adopted workspace states read")
+        .into_iter()
+        .find(|state| state.root() == canonical.as_path())
+        .unwrap_or_else(|| {
+            panic!(
+                "workspace {} not adopted in {}",
+                canonical.display(),
+                daemon_dir.display()
+            )
+        });
+    let lifecycle =
+        usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore::new(state.dir())
+            .load()
+            .expect("lifecycle state reads")
+            .expect("lifecycle state exists");
+    data_dir
+        .join("agent-memory")
+        .join(lifecycle.workspace_id.to_string())
+}
+
 fn recorded_workspace_root(data_dir: &Path) -> Option<String> {
     // daemon は adopt した workspace ごとに state subtree を持つ。fixture の daemon が
     // adopt するのは fixture workspace だけなので、最初の 1 件がその root である。

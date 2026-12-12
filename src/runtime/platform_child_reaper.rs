@@ -3,15 +3,38 @@
 use std::io;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
 const MAX_TRACKED_CHILDREN: usize = 32;
 const REAP_INTERVAL: Duration = Duration::from_millis(20);
 
+struct ReaperQueue {
+    children: Vec<TrackedChild>,
+    closed: bool,
+}
+
 struct ReaperState {
-    children: Mutex<Vec<TrackedChild>>,
+    queue: Mutex<ReaperQueue>,
+    wake: Condvar,
+}
+
+struct ReaperLifetime {
+    state: Arc<ReaperState>,
+}
+
+impl Drop for ReaperLifetime {
+    fn drop(&mut self) {
+        let mut queue = self
+            .state
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.closed = true;
+        drop(queue);
+        self.state.wake.notify_all();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,31 +65,36 @@ struct TrackedChild {
 #[derive(Clone)]
 pub(crate) struct PlatformChildReaper {
     state: Weak<ReaperState>,
-    _lifetime: Arc<()>,
+    _lifetime: Option<Arc<ReaperLifetime>>,
 }
 
 impl Default for PlatformChildReaper {
     #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=platform_child_reaper_reaps_short_helpers_around_a_long_lived_child
     fn default() -> Self {
         let state = Arc::new(ReaperState {
-            children: Mutex::new(Vec::with_capacity(MAX_TRACKED_CHILDREN)),
+            queue: Mutex::new(ReaperQueue {
+                children: Vec::with_capacity(MAX_TRACKED_CHILDREN),
+                closed: false,
+            }),
+            wake: Condvar::new(),
         });
-        let lifetime = Arc::new(());
         let worker_state = Arc::clone(&state);
-        let worker_lifetime = Arc::downgrade(&lifetime);
         if thread::Builder::new()
             .name("usagi-platform-child-reaper".to_owned())
-            .spawn(move || reap_children(&worker_state, &worker_lifetime))
+            .spawn(move || reap_children(&worker_state))
             .is_err()
         {
             return Self {
                 state: Weak::new(),
-                _lifetime: lifetime,
+                _lifetime: None,
             };
         }
+        let lifetime = Arc::new(ReaperLifetime {
+            state: Arc::clone(&state),
+        });
         Self {
             state: Arc::downgrade(&state),
-            _lifetime: lifetime,
+            _lifetime: Some(lifetime),
         }
     }
 }
@@ -92,19 +120,21 @@ impl PlatformChildReaper {
         let Some(state) = self.state.upgrade() else {
             return Err(io::Error::other("platform child reaper is unavailable"));
         };
-        let mut children = state.children.try_lock().map_err(|_| {
+        let mut queue = state.queue.try_lock().map_err(|_| {
             io::Error::new(io::ErrorKind::WouldBlock, "platform child reaper is busy")
         })?;
-        if children.len() >= MAX_TRACKED_CHILDREN {
+        if queue.children.len() >= MAX_TRACKED_CHILDREN {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "too many platform helpers",
             ));
         }
-        children.push(TrackedChild {
+        queue.children.push(TrackedChild {
             child: command.spawn()?,
             completion,
         });
+        drop(queue);
+        state.wake.notify_all();
         Ok(())
     }
 
@@ -112,48 +142,55 @@ impl PlatformChildReaper {
     pub(crate) fn tracked(&self) -> Option<usize> {
         self.state
             .upgrade()?
-            .children
+            .queue
             .try_lock()
             .ok()
-            .map(|children| children.len())
+            .map(|queue| queue.children.len())
     }
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=platform_child_reaper_reaps_short_helpers_around_a_long_lived_child
-fn reap_children(state: &ReaperState, lifetime: &Weak<()>) {
+fn reap_children(state: &ReaperState) {
+    let mut queue = state
+        .queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
-        let accepting = lifetime.upgrade().is_some();
-        let empty = {
-            let mut children = state
-                .children
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut index = children.len();
-            while index > 0 {
-                index -= 1;
-                match children[index].child.try_wait() {
-                    Ok(Some(status)) => {
-                        let mut tracked = children.swap_remove(index);
-                        let _ = tracked.child.wait();
-                        if let Some(sender) = tracked.completion.take() {
-                            let _ = sender.send(classify_helper_exit(status));
-                        }
+        let mut index = queue.children.len();
+        while index > 0 {
+            index -= 1;
+            match queue.children[index].child.try_wait() {
+                Ok(Some(status)) => {
+                    let mut tracked = queue.children.swap_remove(index);
+                    let _ = tracked.child.wait();
+                    if let Some(sender) = tracked.completion.take() {
+                        let _ = sender.send(classify_helper_exit(status));
                     }
-                    Err(_) => {
-                        let mut tracked = children.swap_remove(index);
-                        if let Some(sender) = tracked.completion.take() {
-                            let _ = sender.send(HelperExit::Unconfirmed);
-                        }
-                    }
-                    Ok(None) => {}
                 }
+                Err(_) => {
+                    let mut tracked = queue.children.swap_remove(index);
+                    if let Some(sender) = tracked.completion.take() {
+                        let _ = sender.send(HelperExit::Unconfirmed);
+                    }
+                }
+                Ok(None) => {}
             }
-            children.is_empty()
-        };
-        if !accepting && empty {
-            return;
         }
-        thread::sleep(REAP_INTERVAL);
+        if queue.children.is_empty() {
+            if queue.closed {
+                return;
+            }
+            queue = state
+                .wake
+                .wait(queue)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        } else {
+            let (guard, _) = state
+                .wake
+                .wait_timeout(queue, REAP_INTERVAL)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue = guard;
+        }
     }
 }
 
@@ -163,7 +200,7 @@ mod tests {
 
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, ExitStatus, Stdio};
-    use std::sync::{Arc, Weak};
+    use std::sync::Weak;
     use std::time::{Duration, Instant};
 
     use super::{HelperExit, MAX_TRACKED_CHILDREN, PlatformChildReaper, classify_helper_exit};
@@ -280,7 +317,7 @@ mod tests {
 
         let unavailable = PlatformChildReaper {
             state: Weak::new(),
-            _lifetime: Arc::new(()),
+            _lifetime: None,
         };
         assert_eq!(
             unavailable.spawn(&mut helper("exit 0")).unwrap_err().kind(),
@@ -288,7 +325,7 @@ mod tests {
         );
 
         let state = reaper.state.upgrade().unwrap();
-        let guard = state.children.lock().unwrap();
+        let guard = state.queue.lock().unwrap();
         let mut blocked = helper(&format!("touch '{}'", marker.display()));
         assert_eq!(
             reaper.spawn(&mut blocked).unwrap_err().kind(),

@@ -295,6 +295,7 @@ fn knowledge_search_create_memory_edits_fields_and_saves_with_refresh() {
         title: "My Title".into(),
         kind: MemoryType::User,
         body: "Ab\ncd\nef\n".into(),
+        expected_fingerprint: None,
     };
     assert_eq!(
         request,
@@ -410,6 +411,7 @@ fn knowledge_search_edit_existing_memory_loads_skips_readonly_name_and_returns_t
             title: "First memory".into(),
             kind: MemoryType::Project,
             body: "line 1\nline 2".into(),
+            expected_fingerprint: Some("sha256:abc".into()),
         }))
     ));
     let edit_frame = render_overlay(&deck, 30, 110, &[]).join("\n");
@@ -429,6 +431,10 @@ fn knowledge_search_edit_existing_memory_loads_skips_readonly_name_and_returns_t
     assert_eq!(editor.clone(), *editor);
     assert!(format!("{editor:?}").contains("Editor"));
     assert!(format!("{:?}", editor.field).contains("Title"));
+    assert_eq!(
+        editor.validate().unwrap().expected_fingerprint.as_deref(),
+        Some("sha256:abc")
+    );
 
     deck.handle_overlay_key(&Key::Escape);
     let (re_read_token, re_read_req) = deck.take_knowledge_request().unwrap();
@@ -768,4 +774,31 @@ fn knowledge_search_modes_derives_notice_stale_clear_and_confirm_delete_refresh_
     deck.handle_overlay_key(&Key::Paste("title".into()));
     deck.handle_overlay_key(&Key::Char('\u{13}'));
     assert!(deck.overlay_mutation_in_flight());
+}
+
+#[test]
+fn knowledge_search_debounces_rapid_query_typing_but_keeps_refresh_immediate() {
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let now = std::time::Instant::now();
+    // Initial open dispatches immediately without waiting for debounce.
+    let (_, initial) = deck.take_knowledge_request_due(now).unwrap();
+    assert_eq!(initial, Request::Search(String::new()));
+
+    // Rapid typing coalesces into a single debounced search request.
+    deck.handle_overlay_key(&Key::Char('a'));
+    assert!(deck.take_knowledge_request_due(now).is_none());
+    deck.handle_overlay_key(&Key::Char('b'));
+    assert!(deck.take_knowledge_request_due(now).is_none());
+    let (_, coalesced) = deck
+        .take_knowledge_request_due(std::time::Instant::now() + super::SEARCH_DEBOUNCE)
+        .unwrap();
+    assert_eq!(coalesced, Request::Search("ab".into()));
+
+    // Explicit refresh (Ctrl-O m) dispatches immediately without debounce.
+    deck.handle_overlay_key(&Key::Live(LiveTerminalAction::OpenKnowledgeSearch));
+    let (_, immediate) = deck
+        .take_knowledge_request_due(std::time::Instant::now())
+        .unwrap();
+    assert_eq!(immediate, Request::Search("ab".into()));
 }

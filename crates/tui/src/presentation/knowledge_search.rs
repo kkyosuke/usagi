@@ -51,18 +51,20 @@ pub(super) fn spawn(
                     .unwrap_or_else(|_| Err("Document is unavailable".into())),
             ),
             Request::Load(path) => Response::Loaded(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| port.load_memory(&path)))
-                    .unwrap_or_else(|_| Err("Memory editor is unavailable".into())),
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    port.load_memory(&path, cancel)
+                }))
+                .unwrap_or_else(|_| Err("Memory editor is unavailable".into())),
             ),
             Request::Save { memory, overwrite } => Response::Saved(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    port.save_memory(&memory, overwrite)
+                    port.save_memory(&memory, overwrite, cancel)
                 }))
                 .unwrap_or_else(|_| Err("Failed to save memory".into())),
             ),
             Request::Delete(path) => Response::Deleted(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    port.delete_memory(&path)
+                    port.delete_memory(&path, cancel)
                 }))
                 .unwrap_or_else(|_| Err("Failed to delete memory".into())),
             ),

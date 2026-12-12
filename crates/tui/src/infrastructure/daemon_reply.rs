@@ -14,7 +14,7 @@ use usagi_core::infrastructure::ipc::{
     AgentLaunchIntent, ClientError, DaemonReply, DaemonRequest, HistorySnapshotReply, PrSnapshot,
     TerminalAction, TerminalGeometry, TerminalRequest, TerminalSnapshotMode,
 };
-use usagi_core::usecase::vt_screen::{ScreenCheckpoint, VtScreen};
+use usagi_core::usecase::vt_screen::ScreenCheckpoint;
 
 use crate::usecase::application::agent_runtime_ports::{AgentPaneAdmission, ExactAgentResume};
 use crate::usecase::application::controller::{
@@ -638,7 +638,7 @@ pub fn decode_history_snapshot(
     if reply.terminal != *expected_terminal {
         return Err("terminal history snapshot did not match the requested terminal".to_owned());
     }
-    if VtScreen::from_checkpoint(&reply.checkpoint).is_err() {
+    if reply.checkpoint.validate().is_err() {
         return Err("terminal history snapshot failed screen validation".to_owned());
     }
     Ok(reply)

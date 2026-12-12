@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::id::{DaemonGeneration, SessionId, TerminalId, WorktreeId};
+use crate::usecase::vt_screen::VtScreen;
 
 fn result() -> TerminalSearchResult {
     TerminalSearchResult::unavailable(
