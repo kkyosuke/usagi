@@ -23,7 +23,7 @@ use usagi_core::{
 use usagi_daemon::usecase::{
     desktop_notifications::{
         DesktopNotifier, Ledger, MAX_SUBJECTS, Notification, NotificationStore, Observation,
-        deliver,
+        deliver_with_completeness,
     },
     shutdown::{BackgroundWorker, ShutdownRequest},
 };
@@ -34,6 +34,11 @@ use super::{
 
 const LEDGER_BYTES: usize = 2 * 1024 * 1024;
 const TICK: Duration = Duration::from_secs(5);
+
+struct SnapshotOutcome {
+    observations: Vec<Observation>,
+    partial: bool,
+}
 
 struct FileLedger(PathBuf);
 
@@ -55,14 +60,22 @@ impl NotificationStore for FileLedger {
 }
 
 /// Read durable workspaces, including retired tenants whose PRs still refresh.
-/// Any read failure leaves the previous checkpoint intact, never a partial view.
-fn snapshot(dir: &Path, now: DateTime<Utc>) -> Result<Vec<Observation>> {
+/// Unreadable per-workspace lifecycles or decisions are isolated from healthy
+/// workspaces and marked `partial = true` so the checkpoint never prunes
+/// unseen keys while a sibling store is unreadable.
+fn snapshot(dir: &Path, now: DateTime<Utc>) -> Result<SnapshotOutcome> {
     let prs = PrInventoryStore::new(dir).load()?;
     let decisions = UserDecisionStore::new(dir);
     let mut observations = BTreeMap::new();
+    let mut partial = false;
     for workspace in workspace_state::adopted(dir)? {
-        let Some(lifecycle) = DaemonLifecycleStore::new(workspace.dir()).load()? else {
-            continue;
+        let lifecycle = match DaemonLifecycleStore::new(workspace.dir()).load() {
+            Ok(Some(lifecycle)) => lifecycle,
+            Ok(None) => continue,
+            Err(_) => {
+                partial = true;
+                continue;
+            }
         };
         let project = workspace
             .root()
@@ -75,7 +88,13 @@ fn snapshot(dir: &Path, now: DateTime<Utc>) -> Result<Vec<Observation>> {
             .filter(|session| session.lifecycle == SessionLifecycle::Available)
             .map(|session| (session.session_id, session.name.as_str()))
             .collect();
-        for decision in decisions.pending(lifecycle.workspace_id)? {
+        let pending = if let Ok(pending) = decisions.pending(lifecycle.workspace_id) {
+            pending
+        } else {
+            partial = true;
+            Vec::new()
+        };
+        for decision in pending {
             if decision.expires_at.is_some_and(|expires| expires <= now) {
                 continue;
             }
@@ -127,7 +146,10 @@ fn snapshot(dir: &Path, now: DateTime<Utc>) -> Result<Vec<Observation>> {
             bail!("notification snapshot capacity exceeded");
         }
     }
-    Ok(observations.into_values().collect())
+    Ok(SnapshotOutcome {
+        observations: observations.into_values().collect(),
+        partial,
+    })
 }
 
 fn command(
@@ -199,10 +221,16 @@ fn start_with(
             let mut unavailable = false;
             while !shutdown.is_requested() {
                 if let Some(_lease) = active_cleanup_lease(&gate) {
-                    let result = snapshot(&dir, Utc::now()).and_then(|items| {
-                        deliver(&items, &FileLedger(dir.clone()), &mut *notifier)
+                    let result = snapshot(&dir, Utc::now()).and_then(|outcome| {
+                        deliver_with_completeness(
+                            &outcome.observations,
+                            !outcome.partial,
+                            &FileLedger(dir.clone()),
+                            &mut *notifier,
+                        )
+                        .map(|failed| (failed, outcome.partial))
                     });
-                    let failed = !matches!(result, Ok(0));
+                    let failed = !matches!(result, Ok((0, false)));
                     if failed && !unavailable {
                         report("Desktop notifications unavailable; background work continues");
                     }
@@ -361,11 +389,13 @@ mod tests {
             },
         );
         PrInventoryStore::new(dir).save(&prs).unwrap();
-        let items = snapshot(dir, Utc::now() + chrono::Duration::minutes(2)).unwrap();
+        let outcome = snapshot(dir, Utc::now() + chrono::Duration::minutes(2)).unwrap();
+        assert!(!outcome.partial);
+        let items = outcome.observations;
         assert_eq!(items.len(), 3);
         let (tx, rx) = mpsc::channel();
         let store = FileLedger(dir.into());
-        deliver(&items, &store, &mut Recording(tx.clone())).unwrap();
+        deliver_with_completeness(&items, true, &store, &mut Recording(tx.clone())).unwrap();
         let sent: Vec<_> = rx.try_iter().collect();
         assert_eq!(sent.len(), 3);
         assert!(sent.iter().all(|item| !item.body.contains("private")));
@@ -374,7 +404,8 @@ mod tests {
         let persisted = std::fs::read_to_string(dir.join("desktop-notifications.json")).unwrap();
         assert!(!persisted.contains("private"));
         assert!(!persisted.contains("build"));
-        deliver(&items, &FileLedger(dir.into()), &mut Recording(tx)).unwrap();
+        deliver_with_completeness(&items, true, &FileLedger(dir.into()), &mut Recording(tx))
+            .unwrap();
         assert_eq!(rx.try_iter().count(), 0);
         std::fs::write(dir.join("pr-inventory.json"), "broken").unwrap();
         assert!(snapshot(dir, Utc::now()).is_err());
@@ -467,9 +498,16 @@ mod tests {
                 },
             );
             store.save(&prs).unwrap();
-            let items = snapshot(dir, Utc::now()).unwrap();
-            assert_eq!(items.len(), 1);
-            deliver(&items, &FileLedger(dir.into()), &mut notifier).unwrap();
+            let outcome = snapshot(dir, Utc::now()).unwrap();
+            assert!(!outcome.partial);
+            assert_eq!(outcome.observations.len(), 1);
+            deliver_with_completeness(
+                &outcome.observations,
+                true,
+                &FileLedger(dir.into()),
+                &mut notifier,
+            )
+            .unwrap();
         }
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
@@ -483,8 +521,10 @@ mod tests {
             inventory.entries.get_mut(&identity).unwrap().head_oid = None;
         }
         store.save(&prs).unwrap();
-        deliver(
-            &snapshot(dir, Utc::now()).unwrap(),
+        let outcome = snapshot(dir, Utc::now()).unwrap();
+        deliver_with_completeness(
+            &outcome.observations,
+            !outcome.partial,
             &FileLedger(dir.into()),
             &mut notifier,
         )
@@ -498,7 +538,7 @@ mod tests {
             inventory.entries.get_mut(&identity).unwrap().state = PrState::Dismissed;
         }
         store.save(&prs).unwrap();
-        assert!(snapshot(dir, Utc::now()).unwrap().is_empty());
+        assert!(snapshot(dir, Utc::now()).unwrap().observations.is_empty());
     }
 
     #[test]
@@ -644,5 +684,86 @@ mod tests {
         PrInventoryStore::new(dir).save(&prs).unwrap();
         assert!(snapshot(dir, Utc::now()).is_err());
         assert!(!dir.join("desktop-notifications.json").exists());
+    }
+
+    #[test]
+    fn snapshot_isolates_corrupt_workspace_lifecycle_and_unreadable_decisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (healthy_ws, healthy_session) = workspace(dir, "healthy");
+        let decision_id = question(dir, healthy_ws, Some(healthy_session), None);
+
+        // Initial complete delivery checkpoints the healthy decision.
+        let (tx, rx) = mpsc::channel();
+        let initial = snapshot(dir, Utc::now()).unwrap();
+        assert!(!initial.partial);
+        deliver_with_completeness(
+            &initial.observations,
+            true,
+            &FileLedger(dir.into()),
+            &mut Recording(tx.clone()),
+        )
+        .unwrap();
+        assert_eq!(rx.try_iter().count(), 1);
+
+        // Add an adopted workspace with a corrupt lifecycle file; healthy decisions must still appear
+        // and the snapshot must be marked partial so unseen checkpoints are never pruned.
+        let corrupt_root = dir.join("corrupt");
+        let corrupt_state = workspace_state::resolve(dir, &corrupt_root).unwrap();
+        std::fs::write(corrupt_state.dir().join("sessions.json"), "{corrupt").unwrap();
+
+        let outcome = snapshot(dir, Utc::now()).unwrap();
+        assert!(outcome.partial);
+        assert!(
+            outcome
+                .observations
+                .iter()
+                .any(|item| item.key.contains(&decision_id.to_string()))
+        );
+
+        // Add a PR observation on the healthy session and corrupt the decisions file:
+        // decision read errors are isolated while PR observations still succeed,
+        // and delivering the partial snapshot preserves the decision checkpoint.
+        let mut prs = PrInventoryStore::new(dir).load().unwrap();
+        let identity = canonicalize("https://github.com/acme/app/pull/7").unwrap();
+        let mut entry = PrEntry::new(identity.clone());
+        entry.state = PrState::Open;
+        entry.head_oid = Some("a".repeat(40));
+        entry.checks = Some(PrChecksState::Failing);
+        let mut inventory = PrInventory::default();
+        inventory.entries.insert(identity, entry);
+        prs.sessions.insert(healthy_session, inventory);
+        PrInventoryStore::new(dir).save(&prs).unwrap();
+
+        let original_decisions = std::fs::read(UserDecisionStore::new(dir).path()).unwrap();
+        std::fs::write(UserDecisionStore::new(dir).path(), "{corrupt").unwrap();
+        let outcome = snapshot(dir, Utc::now()).unwrap();
+        assert!(outcome.partial);
+        assert!(
+            outcome
+                .observations
+                .iter()
+                .any(|item| item.key.contains("pr:"))
+        );
+        deliver_with_completeness(
+            &outcome.observations,
+            !outcome.partial,
+            &FileLedger(dir.into()),
+            &mut Recording(tx.clone()),
+        )
+        .unwrap();
+        assert_eq!(rx.try_iter().count(), 1);
+
+        // Once decisions recover, the previously checkpointed decision is NOT re-notified.
+        std::fs::write(UserDecisionStore::new(dir).path(), original_decisions).unwrap();
+        let recovered = snapshot(dir, Utc::now()).unwrap();
+        deliver_with_completeness(
+            &recovered.observations,
+            !recovered.partial,
+            &FileLedger(dir.into()),
+            &mut Recording(tx),
+        )
+        .unwrap();
+        assert_eq!(rx.try_iter().count(), 0);
     }
 }
