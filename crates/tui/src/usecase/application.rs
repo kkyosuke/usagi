@@ -89,6 +89,10 @@ pub struct WorkspaceSnapshot {
     pub session_lifecycles: BTreeMap<SessionId, SessionLifecycleProjection>,
     /// Sessions pinned against automatic idle sleep / terminal idle close.
     pub session_keep_alives: BTreeSet<SessionId>,
+    /// Per-session role and daemon agent-phase projections keyed by session ID.
+    pub session_roles: BTreeMap<SessionId, controller::SessionRoleProjection>,
+    /// Live root Director agent phase observed in the daemon snapshot.
+    pub root_agent_phase: Option<usagi_core::domain::session_lifecycle::AgentPhase>,
     /// Workspace-configured provider models available for manual Agent launch.
     pub configured_agent_models: crate::usecase::agent_command::ConfiguredAgentModels,
 }
@@ -120,6 +124,8 @@ impl WorkspaceSnapshot {
             agent_resumes: BTreeMap::new(),
             session_lifecycles: BTreeMap::new(),
             session_keep_alives: BTreeSet::new(),
+            session_roles: BTreeMap::new(),
+            root_agent_phase: None,
             configured_agent_models: crate::usecase::agent_command::ConfiguredAgentModels::default(
             ),
         }
@@ -153,6 +159,8 @@ impl WorkspaceSnapshot {
             agent_resumes,
             session_lifecycles,
             session_keep_alives: BTreeSet::new(),
+            session_roles: BTreeMap::new(),
+            root_agent_phase: None,
             configured_agent_models: crate::usecase::agent_command::ConfiguredAgentModels::default(
             ),
         }
@@ -162,6 +170,26 @@ impl WorkspaceSnapshot {
     #[must_use]
     pub fn with_session_keep_alives(mut self, session_keep_alives: BTreeSet<SessionId>) -> Self {
         self.session_keep_alives = session_keep_alives;
+        self
+    }
+
+    /// Attach initial per-session role and daemon agent-phase projections.
+    #[must_use]
+    pub fn with_session_roles(
+        mut self,
+        session_roles: BTreeMap<SessionId, controller::SessionRoleProjection>,
+    ) -> Self {
+        self.session_roles = session_roles;
+        self
+    }
+
+    /// Attach the live root Director agent phase observed in the daemon snapshot.
+    #[must_use]
+    pub fn with_root_agent_phase(
+        mut self,
+        root_agent_phase: Option<usagi_core::domain::session_lifecycle::AgentPhase>,
+    ) -> Self {
+        self.root_agent_phase = root_agent_phase;
         self
     }
 
@@ -836,6 +864,15 @@ mod tests {
             failure_stage: Some(usagi_core::domain::session_lifecycle::FailureStage::Create),
             failure_summary: Some("create failed".into()),
         };
+        let role = super::controller::SessionRoleProjection {
+            director_continuation: None,
+            creator_continuation: None,
+            role_id: None,
+            role_summary: None,
+            parent_session_id: None,
+            agent_status: None,
+            agent_phase: Some(usagi_core::domain::session_lifecycle::AgentPhase::Waiting),
+        };
         let snapshot = WorkspaceSnapshot::with_runtime_projection(
             Workspace::new("work", "/tmp/work"),
             state_with_session(),
@@ -843,7 +880,14 @@ mod tests {
             vec![session_id],
             std::collections::BTreeMap::from([(session_id, resume)]),
             std::collections::BTreeMap::from([(session_id, lifecycle.clone())]),
-        );
+        )
+        .with_session_roles(std::collections::BTreeMap::from([(
+            session_id,
+            role.clone(),
+        )]))
+        .with_root_agent_phase(Some(
+            usagi_core::domain::session_lifecycle::AgentPhase::Waiting,
+        ));
 
         assert_eq!(snapshot.workspace_id, workspace_id);
         assert_eq!(snapshot.session_ids, vec![session_id]);
@@ -851,6 +895,11 @@ mod tests {
         assert_eq!(
             snapshot.session_lifecycles.get(&session_id),
             Some(&lifecycle)
+        );
+        assert_eq!(snapshot.session_roles.get(&session_id), Some(&role));
+        assert_eq!(
+            snapshot.root_agent_phase,
+            Some(usagi_core::domain::session_lifecycle::AgentPhase::Waiting)
         );
     }
 

@@ -225,21 +225,22 @@ pub(super) fn director_new_projection(runtime: &WorkspaceRuntime) -> DirectorNew
 fn organization_status(
     lifecycle: Option<usagi_core::domain::session_lifecycle::SessionLifecycle>,
     agent: Option<usagi_core::domain::agent::AgentStatus>,
+    agent_phase: Option<usagi_core::domain::session_lifecycle::AgentPhase>,
 ) -> &'static str {
     use usagi_core::domain::agent::AgentStatus;
-    use usagi_core::domain::session_lifecycle::SessionLifecycle;
+    use usagi_core::domain::session_lifecycle::{AgentPhase, SessionLifecycle};
     match lifecycle {
         Some(SessionLifecycle::Creating) => "creating",
         Some(SessionLifecycle::Initializing) => "initializing",
         Some(SessionLifecycle::Deleting) => "deleting",
         Some(SessionLifecycle::Failed) => "failed",
-        Some(SessionLifecycle::Available) | None => match agent {
-            Some(AgentStatus::Starting) => "starting",
-            Some(AgentStatus::Running) => "running",
-            Some(AgentStatus::Idle) => "waiting",
-            Some(AgentStatus::Exited) => "stopped",
-            Some(AgentStatus::Failed) => "failed",
-            None => "ready",
+        Some(SessionLifecycle::Available) | None => match (agent, agent_phase) {
+            (Some(AgentStatus::Failed), _) => "failed",
+            (Some(AgentStatus::Idle), _) | (_, Some(AgentPhase::Waiting)) => "waiting",
+            (Some(AgentStatus::Starting), _) => "starting",
+            (Some(AgentStatus::Running), _) => "running",
+            (Some(AgentStatus::Exited), _) => "stopped",
+            (None, _) => "ready",
         },
     }
 }
@@ -253,13 +254,17 @@ pub(super) fn director_header_status(
 ) -> super::views::workspace::DirectorHeaderStatus {
     use crate::usecase::application::controller::TargetPhase;
     use usagi_core::domain::agent::AgentStatus;
-    use usagi_core::domain::session_lifecycle::SessionLifecycle;
+    use usagi_core::domain::session_lifecycle::{AgentPhase, SessionLifecycle};
 
     let mut status = super::views::workspace::DirectorHeaderStatus::default();
-    match state.phase_for(Target::Root(state.workspace())) {
-        TargetPhase::Waiting => status.waiting = status.waiting.saturating_add(1),
-        TargetPhase::Running => status.running = status.running.saturating_add(1),
-        TargetPhase::Absent | TargetPhase::Ready | TargetPhase::Done => {}
+    let root_state_phase = state.phase_for(Target::Root(state.workspace()));
+    let root_daemon_phase = ui.workspace.root_agent_phase();
+    if root_state_phase == TargetPhase::Waiting || root_daemon_phase == Some(AgentPhase::Waiting) {
+        status.waiting = status.waiting.saturating_add(1);
+    } else if root_state_phase == TargetPhase::Running
+        || root_daemon_phase == Some(AgentPhase::Running)
+    {
+        status.running = status.running.saturating_add(1);
     }
 
     let roles = ui.workspace.session_roles();
@@ -297,13 +302,16 @@ pub(super) fn director_header_status(
         if lifecycle == Some(SessionLifecycle::Deleting) {
             continue;
         }
-        let agent = roles.get(session_id).and_then(|role| role.agent_status);
+        let role = roles.get(session_id);
+        let agent = role.and_then(|role| role.agent_status);
+        let role_phase = role.and_then(|role| role.agent_phase);
         let phase = state.phase_for(Target::Session(*session_id));
         if lifecycle == Some(SessionLifecycle::Failed) || agent == Some(AgentStatus::Failed) {
             status.failed = status.failed.saturating_add(1);
-        } else if phase == TargetPhase::Waiting {
+        } else if phase == TargetPhase::Waiting || role_phase == Some(AgentPhase::Waiting) {
             status.waiting = status.waiting.saturating_add(1);
         } else if phase == TargetPhase::Running
+            || role_phase == Some(AgentPhase::Running)
             || matches!(agent, Some(AgentStatus::Starting | AgentStatus::Running))
             || matches!(
                 lifecycle,
@@ -384,6 +392,7 @@ pub(super) fn director_organization(
                 .get(session_id)
                 .map(|projection| projection.lifecycle),
             roles.get(session_id).and_then(|role| role.agent_status),
+            roles.get(session_id).and_then(|role| role.agent_phase),
         );
         let row = DirectorOrganizationRow {
             depth: 0,

@@ -14404,3 +14404,89 @@ fn restore_plan_dispatch_and_screen_checkpoint_runtime_cover_live_and_error_path
         }
     }
 }
+
+#[test]
+fn resolve_effective_role_from_catalog_logs_actionable_diagnostics_on_malformed_or_invalid_roles() {
+    use usagi_core::domain::role::{RoleId, RoleScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let data_home = root.path().join("data");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&data_home).unwrap();
+    std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+
+    // Valid custom catalog resolves explicit session role and root default.
+    std::fs::write(
+        workspace.join(".usagi/roles.toml"),
+        concat!(
+            "version = 1\n",
+            "[defaults]\nroot = \"lead\"\nsession = \"worker\"\n",
+            "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"lead-inst\"\n",
+            "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"worker-inst\"\n",
+        ),
+    )
+    .unwrap();
+    let worker_id = RoleId::new("worker").unwrap();
+    let lead_id = RoleId::new("lead").unwrap();
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            Some(&worker_id),
+            RoleScope::Session,
+        ),
+        Ok(Some((worker_id.clone(), "worker-inst".to_owned())))
+    );
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            None,
+            RoleScope::Root,
+        ),
+        Ok(Some((lead_id.clone(), "lead-inst".to_owned())))
+    );
+    // Legacy session with no assigned role stays generic even when a catalog exists.
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            None,
+            RoleScope::Session,
+        ),
+        Ok(None)
+    );
+
+    // Scope mismatch fails resolution and logs a diagnostic instead of failing silently.
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            Some(&lead_id),
+            RoleScope::Session,
+        ),
+        Err(())
+    );
+    let missing_id = RoleId::new("missing").unwrap();
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            Some(&missing_id),
+            RoleScope::Session,
+        ),
+        Err(())
+    );
+
+    // Malformed roles.toml fails load_effective and logs a diagnostic.
+    std::fs::write(workspace.join(".usagi/roles.toml"), "version = 99\n").unwrap();
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            Some(&worker_id),
+            RoleScope::Session,
+        ),
+        Err(())
+    );
+}

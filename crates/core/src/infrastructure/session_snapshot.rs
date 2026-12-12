@@ -229,6 +229,10 @@ pub struct SessionListSnapshot {
     pub root_worktree_id: WorktreeId,
     pub revision: u64,
     pub sessions: Vec<SessionListItem>,
+    /// Highest-priority live phase across root runtimes in this workspace,
+    /// included only on unscoped workspace observations (omitted for scoped callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_agent_phase: Option<AgentPhase>,
 }
 
 /// Git state for the single checkout owned by a managed session.
@@ -345,14 +349,24 @@ mod tests {
                 role_summary: Some("Review changes".to_owned()),
                 runtime: Some(runtime()).into(),
             }],
+            root_agent_phase: Some(AgentPhase::Waiting),
         };
 
         let encoded = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(encoded["sessions"][0]["agent_phase"], "interrupted");
         assert_eq!(encoded["sessions"][0]["organization_depth"], 2);
+        assert_eq!(encoded["root_agent_phase"], "waiting");
         assert!(encoded["sessions"][0].get("creator_agent_id").is_none());
         let decoded = serde_json::from_value::<SessionListSnapshot>(encoded).unwrap();
         assert_eq!(decoded, snapshot);
+        let mut without_root = serde_json::to_value(&snapshot).unwrap();
+        without_root
+            .as_object_mut()
+            .unwrap()
+            .remove("root_agent_phase");
+        let decoded_without_root =
+            serde_json::from_value::<SessionListSnapshot>(without_root).unwrap();
+        assert_eq!(decoded_without_root.root_agent_phase, None);
         assert!(
             ManagedSession::from(decoded.sessions[0].session.clone())
                 .creator_agent_id

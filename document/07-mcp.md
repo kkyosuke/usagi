@@ -167,7 +167,7 @@ registry から導出し、本書へ転記しない。
 1 つの実行経路と caller policy を持つ。request ごとの引数検証・caller policy 適用は毎回行い、
 設定・runtime availability の変更は再接続時に反映する。また `tools/list` では `session_create` /
 `session_delegate_brief` の `role` と `session_dispatch` の `session.role` に接続時点の有効な session role 一覧を
-`enum` として付与する（未設定または壊れた `roles.toml` の場合は `enum` を付けず省略案内のみを載せ、MCP 起動を止めずに
+`enum` として付与する（認証済み root caller では解決された root role の `delegation.child_roles` で絞り込み、`delegation.enabled = false` なら空にする。未設定または壊れた `roles.toml` の場合は `ErrorLog` へ診断を記録した上で `enum` を付けず省略案内のみを載せ、MCP 起動を止めずに
 daemon 側の live fail-closed 検証を権威とする）。`tools/call` 側は文字列型のみを検査し、接続中の `roles.toml` 更新を
 再接続なしに daemon へ通す。`tools/call` の実挙動は次のとおりである。
 

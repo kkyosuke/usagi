@@ -733,6 +733,74 @@ impl AgentRuntime {
             })
     }
 
+    pub(super) fn sanitize_wake_summary(summary: &str) -> String {
+        const MAX_WAKE_SUMMARY_CHARS: usize = 200;
+
+        let mut cleaned = String::with_capacity(summary.len().min(MAX_WAKE_SUMMARY_CHARS));
+        let mut chars = summary.chars().peekable();
+        let mut pending_space = false;
+        let mut count = 0usize;
+        let mut truncated = false;
+
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for next in chars.by_ref() {
+                            if ('@'..='~').contains(&next) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(next) = chars.next() {
+                            if next == '\x07' {
+                                break;
+                            }
+                            if next == '\x1b' && chars.peek().copied() == Some('\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        chars.next();
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
+                pending_space = !cleaned.is_empty();
+                continue;
+            }
+            if ch.is_control() {
+                continue;
+            }
+            if count + usize::from(pending_space) >= MAX_WAKE_SUMMARY_CHARS {
+                truncated = true;
+                break;
+            }
+            if pending_space {
+                cleaned.push(' ');
+                count += 1;
+                pending_space = false;
+            }
+            cleaned.push(ch);
+            count += 1;
+        }
+        if truncated {
+            cleaned.push('…');
+        }
+        if cleaned.is_empty() {
+            "(see inbox)".to_owned()
+        } else {
+            cleaned
+        }
+    }
+
     fn child_report_wake_notice(
         delivered_to: &CallerRef,
         run_id: OperationId,
@@ -743,15 +811,21 @@ impl AgentRuntime {
             (true, InboxKind::NoReport) => format!(
                 "A delegated child stopped without reporting (run {run_id}). Read agent_inbox, inspect the session status, acknowledge with agent_inbox_ack, and decide whether to retry or report to the user."
             ),
-            (true, InboxKind::Completed | InboxKind::Failed) => format!(
-                "A child report is ready (run {run_id}). Read agent_inbox, verify and integrate the result, acknowledge with agent_inbox_ack, and report to the user. Summary: {summary}"
-            ),
+            (true, InboxKind::Completed | InboxKind::Failed) => {
+                let preview = Self::sanitize_wake_summary(summary);
+                format!(
+                    "A child report is ready (run {run_id}). Read agent_inbox, verify and integrate the result, acknowledge with agent_inbox_ack, and report to the user. Summary: {preview}"
+                )
+            }
             (false, InboxKind::NoReport) => format!(
                 "A delegated child stopped without reporting (run {run_id}). Read your session inbox, inspect the child session, and decide whether to retry or report to your caller."
             ),
-            (false, InboxKind::Completed | InboxKind::Failed) => format!(
-                "A child report is ready (run {run_id}). Read your session inbox, verify the result, aggregate all required children, then report only to your caller. Summary: {summary}"
-            ),
+            (false, InboxKind::Completed | InboxKind::Failed) => {
+                let preview = Self::sanitize_wake_summary(summary);
+                format!(
+                    "A child report is ready (run {run_id}). Read your session inbox, verify the result, aggregate all required children, then report only to your caller. Summary: {preview}"
+                )
+            }
         }
     }
 

@@ -59,10 +59,42 @@ fn working_directories(
     Ok((working_directory, workspace_root))
 }
 
-/// Resolves only safe role identity under the session lock, then reads the
-/// current definition from the registered workspace catalog. The instruction
-/// remains in this ephemeral provision path and is never copied into a launch
-/// request, durable snapshot, dispatch record, response, or log.
+/// Loads the effective role catalog and resolves the launch role for `scope`,
+/// logging actionable diagnostics on catalog or resolution errors.
+pub(super) fn resolve_effective_role_from_catalog(
+    data_home: &Path,
+    workspace_root: &Path,
+    assigned: Option<&usagi_core::domain::role::RoleId>,
+    scope: usagi_core::domain::role::RoleScope,
+) -> Result<Option<(usagi_core::domain::role::RoleId, String)>, ()> {
+    use usagi_core::domain::role::RoleScope;
+    let catalog =
+        usagi_core::infrastructure::role_catalog::load_effective(data_home, workspace_root)
+            .map_err(|error| {
+                ErrorLog::record(&format!(
+                    "agent role catalog unavailable during pre-spawn setup: {error}"
+                ));
+            })?;
+    // Legacy managed sessions stay generic; root launches resolve the current root default.
+    let selected = if scope == RoleScope::Session && assigned.is_none() {
+        None
+    } else {
+        catalog.resolve(assigned, scope).map_err(|error| {
+            ErrorLog::record(&format!(
+                "agent role resolution failed for scope {scope:?}: {error}"
+            ));
+        })?
+    };
+    Ok(selected.and_then(|id| {
+        catalog
+            .roles
+            .get(&id)
+            .map(|def| (id, def.instructions.clone()))
+    }))
+}
+
+/// Resolves safe role identity under the session lock, then reads instructions
+/// from the workspace catalog without persisting them to snapshots or logs.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_role_prompt_contract_reaches_every_shipping_agent_argv
 pub(super) fn effective_role_instruction(
     workspaces: &Workspaces,
@@ -71,41 +103,27 @@ pub(super) fn effective_role_instruction(
     context: &ProvisionContext,
 ) -> Result<Option<(usagi_core::domain::role::RoleId, String)>, ()> {
     use usagi_core::domain::role::RoleScope;
-
-    let assigned = match context.scope.session_id {
-        Some(session_id) => workspaces
-            .workspace(context.scope.workspace_id)
-            .ok_or(())?
-            .runtime()
-            .lock()
-            .map_err(|_| ())?
-            .session_role(session_id)
-            .map_err(|_| ())?,
-        None => None,
+    let (assigned, scope) = match context.scope.session_id {
+        Some(session_id) => {
+            let Some(bound) = workspaces.workspace(context.scope.workspace_id) else {
+                return Err(());
+            };
+            let Ok(runtime) = bound.runtime().lock() else {
+                return Err(());
+            };
+            let Ok(role) = runtime.session_role(session_id) else {
+                return Err(());
+            };
+            (role, RoleScope::Session)
+        }
+        None => (None, RoleScope::Root),
     };
-    let catalog = usagi_core::infrastructure::role_catalog::load_effective(
+    resolve_effective_role_from_catalog(
         &data_home.selected(),
         workspace_root,
+        assigned.as_ref(),
+        scope,
     )
-    .map_err(|_| ())?;
-    let scope = if context.scope.session_id.is_some() {
-        RoleScope::Session
-    } else {
-        RoleScope::Root
-    };
-    // A legacy managed session remains generic even if a catalog is introduced
-    // later. Root launches have no durable session assignment and therefore
-    // resolve the current root default at each launch.
-    let selected = if context.scope.session_id.is_some() && assigned.is_none() {
-        None
-    } else {
-        catalog.resolve(assigned.as_ref(), scope).map_err(|_| ())?
-    };
-    let Some(selected) = selected else {
-        return Ok(None);
-    };
-    let definition = catalog.roles.get(&selected).ok_or(())?;
-    Ok(Some((selected, definition.instructions.clone())))
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=repairs_reused_codex_arg0_files_before_launch

@@ -3536,6 +3536,7 @@ fn projected_snapshot(
         root_worktree_id,
         revision: state.state_revision,
         sessions,
+        root_agent_phase: None,
     })
     .expect("typed lifecycle snapshot is serializable")
 }
