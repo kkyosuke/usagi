@@ -31,6 +31,7 @@ fn client(capabilities: Vec<String>) -> ClientHello {
         required_capabilities: Vec::new(),
         build: build("current"),
         workspace: Some(ClientWorkspace::Unbound),
+        client_auth: None,
     }
 }
 

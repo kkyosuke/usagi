@@ -2025,9 +2025,7 @@ impl SessionRuntime {
         }
         let role_id = resolve_create_role(&catalog, existing_session, requested_role.as_ref())?;
         let base_ref = session_base_ref(payload)?;
-        let setup_commands = WorkspaceSessionConfig::read(&self.repo_root)
-            .setup_commands()
-            .to_vec();
+        let setup_commands = resolve_setup_commands(&self.repo_root, payload);
         let github_source_key = payload.get("github_source_key").and_then(Value::as_str);
         let request_key = |continuation| {
             let key = create_semantic_key(
@@ -3190,6 +3188,20 @@ fn session_base_ref(payload: &Value) -> Result<Option<String>, SessionRuntimeErr
         })
         .ok_or(SessionRuntimeError::InvalidRequest)?;
     Ok(Some(refname.to_owned()))
+}
+
+fn resolve_setup_commands(repo_root: &Path, payload: &Value) -> Vec<String> {
+    if payload
+        .get("skip_setup_commands")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        Vec::new()
+    } else {
+        WorkspaceSessionConfig::read(repo_root)
+            .setup_commands()
+            .to_vec()
+    }
 }
 
 fn validate_teardown_target(

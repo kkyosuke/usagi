@@ -3273,6 +3273,20 @@ fn configured_setup_commands_run_in_order_without_holding_the_session_lock() {
         ]
     );
     assert!(observed_unlocked.load(Ordering::SeqCst));
+
+    let skipped = perform_create(
+        &runtime,
+        &FakeSessionGit::ok(),
+        &operation(),
+        &json!({"name":"fork-pr","skip_setup_commands":true}),
+    )
+    .unwrap();
+    assert_eq!(skipped.body["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "skip_setup_commands must bypass unsandboxed setup_commands"
+    );
     assert_eq!(reply.body["sessions"][0]["lifecycle"], "available");
     assert!(reply.body["sessions"][0].get("setup_plan").is_none());
 }

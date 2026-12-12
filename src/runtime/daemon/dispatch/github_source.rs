@@ -98,6 +98,9 @@ pub(super) struct LookedUpGitHubSource {
     pub(super) default_name: String,
     pub(super) initial_memo: String,
     pub(super) metadata: GitHubSourceMetadata,
+    /// Cross-repository (fork) PRs carry untrusted code, so unsandboxed
+    /// workspace `setup_commands` are skipped automatically.
+    pub(super) skip_setup_commands: bool,
 }
 
 /// Outcome of a GitHub-seeded `SessionAction::Create` (fresh or replayed).
@@ -234,6 +237,7 @@ pub(super) fn build_create_payload(
     } else {
         map.remove("github_source_key");
     }
+    map.remove("skip_setup_commands");
     map.insert(
         "parent_session_id".to_owned(),
         serde_json::json!(caller.parent_session_id),
@@ -383,13 +387,18 @@ fn perform_github_source_create_inner(
         } else {
             None
         };
-        let create_payload = build_create_payload(
+        let mut create_payload = build_create_payload(
             payload,
             &effective_name,
             fetched_base_ref.as_deref(),
             caller,
             Some(&source_key),
         );
+        if looked_up.skip_setup_commands
+            && let Some(map) = create_payload.as_object_mut()
+        {
+            map.insert("skip_setup_commands".to_owned(), serde_json::json!(true));
+        }
         Ok((create_payload, (effective_name, looked_up)))
     };
     let (reply, replayed_name, prepared) = if delegated {
@@ -442,10 +451,14 @@ fn build_gh_command(root: &Path, args: &[&str]) -> Command {
     confine_git_environment(&mut command);
     command.env_remove("GH_REPO");
     command.env_remove("GH_HOST");
+    command.env_remove("GH_CONFIG_DIR");
+    command.env_remove("GH_BROWSER");
+    command.env_remove("BROWSER");
     command.env_remove("GH_ENTERPRISE_TOKEN");
     command.env_remove("GITHUB_ENTERPRISE_TOKEN");
     command.env("GH_PROMPT_DISABLED", "1");
     command.env("GH_PAGER", "");
+    command.env("PAGER", "");
     command.args(args);
     command
 }
@@ -469,27 +482,32 @@ fn origin_github_repository(workspace_root: &Path, run_git: ProcessRunner<'_>) -
     parse_github_remote_repository(&String::from_utf8_lossy(&stdout))
 }
 
-fn verify_pr_origin_matches(
+fn verify_origin_matches(
     workspace_root: &Path,
+    kind: GitHubSourceKind,
     target_repo: &str,
     run_git: ProcessRunner<'_>,
 ) -> Result<(), SessionRuntimeError> {
+    let label = match kind {
+        GitHubSourceKind::PullRequest => "PR",
+        GitHubSourceKind::Issue => "Issue",
+    };
     let ChildOutputObservation::Success { stdout, .. } =
         run_git(workspace_root, &["remote", "get-url", "origin"])
     else {
-        return Err(SessionRuntimeError::DurableFailure(
-            "PR URL requires an origin remote pointing to the same GitHub repository".to_owned(),
-        ));
+        return Err(SessionRuntimeError::DurableFailure(format!(
+            "{label} URL requires an origin remote pointing to the same GitHub repository"
+        )));
     };
     let origin_url = String::from_utf8_lossy(&stdout);
     let Some(origin_repo) = parse_github_remote_repository(&origin_url) else {
-        return Err(SessionRuntimeError::DurableFailure(
-            "origin remote is not a GitHub repository matching the PR URL".to_owned(),
-        ));
+        return Err(SessionRuntimeError::DurableFailure(format!(
+            "origin remote is not a GitHub repository matching the {label} URL"
+        )));
     };
     if !origin_repo.eq_ignore_ascii_case(target_repo) {
         return Err(SessionRuntimeError::DurableFailure(format!(
-            "PR repository {target_repo} does not match origin repository {origin_repo}"
+            "{label} repository {target_repo} does not match origin repository {origin_repo}"
         )));
     }
     Ok(())
@@ -502,35 +520,42 @@ fn lookup_github_metadata_with(
     run_gh: ProcessRunner<'_>,
     run_git: ProcessRunner<'_>,
 ) -> Result<LookedUpGitHubSource, SessionRuntimeError> {
-    let mut pinned_pr_url = None;
-    if source.kind == GitHubSourceKind::PullRequest {
-        if !single_repo {
-            return Err(SessionRuntimeError::DurableFailure(
-                "PR-seeded sessions require a single Git repository workspace".to_owned(),
-            ));
-        }
-        if let Some(target_repo) = source.repository.as_deref() {
-            verify_pr_origin_matches(workspace_root, target_repo, run_git)?;
-        } else if let Some(origin_repo) = origin_github_repository(workspace_root, run_git) {
-            // Pin shorthand PR lookups to `origin` when it is a GitHub remote so
-            // `gh pr view` cannot resolve `upstream` while `git fetch` fetches `origin`.
-            pinned_pr_url = Some(format!(
-                "https://github.com/{origin_repo}/pull/{}",
-                source.number
-            ));
-        }
+    let mut pinned_url = None;
+    if source.kind == GitHubSourceKind::PullRequest && !single_repo {
+        return Err(SessionRuntimeError::DurableFailure(
+            "PR-seeded sessions require a single Git repository workspace".to_owned(),
+        ));
+    }
+    if let Some(target_repo) = source.repository.as_deref() {
+        verify_origin_matches(workspace_root, source.kind, target_repo, run_git)?;
+    } else if let Some(origin_repo) = origin_github_repository(workspace_root, run_git) {
+        // Pin shorthand PR/Issue lookups to `origin` when it is a GitHub remote
+        // so `gh` cannot resolve a different `upstream` remote.
+        let segment = match source.kind {
+            GitHubSourceKind::PullRequest => "pull",
+            GitHubSourceKind::Issue => "issues",
+        };
+        pinned_url = Some(format!(
+            "https://github.com/{origin_repo}/{segment}/{}",
+            source.number
+        ));
+    } else if source.kind == GitHubSourceKind::PullRequest {
+        return Err(SessionRuntimeError::DurableFailure(
+            "PR lookup requires an origin remote pointing to a GitHub repository".to_owned(),
+        ));
     }
 
-    let gh_arg = pinned_pr_url.unwrap_or_else(|| source.gh_argument());
+    let gh_arg = pinned_url.unwrap_or_else(|| source.gh_argument());
     let gh_observation = match source.kind {
         GitHubSourceKind::PullRequest => run_gh(
             workspace_root,
             &[
                 "pr",
                 "view",
-                &gh_arg,
                 "--json",
-                "number,title,url,body,headRefName,baseRefName,author",
+                "number,title,url,body,headRefName,baseRefName,author,isCrossRepository",
+                "--",
+                &gh_arg,
             ],
         ),
         GitHubSourceKind::Issue => run_gh(
@@ -538,9 +563,10 @@ fn lookup_github_metadata_with(
             &[
                 "issue",
                 "view",
-                &gh_arg,
                 "--json",
                 "number,title,url,body,author",
+                "--",
+                &gh_arg,
             ],
         ),
     };
@@ -566,13 +592,17 @@ fn lookup_github_metadata_with(
         }
     };
 
-    let metadata = parse_gh_metadata_json(source, &stdout)?;
+    let (metadata, is_cross_repository) = parse_gh_metadata_json(source, &stdout)?;
     let default_name = derive_session_name(metadata.kind, metadata.number, &metadata.title);
     let initial_memo = build_initial_memo(&metadata);
     Ok(LookedUpGitHubSource {
         default_name,
         initial_memo,
         metadata,
+        // Fail closed on PRs: only run unsandboxed workspace setup_commands when
+        // `gh` explicitly confirms the PR is same-repository (`isCrossRepository: false`).
+        skip_setup_commands: source.kind == GitHubSourceKind::PullRequest
+            && is_cross_repository != Some(false),
     })
 }
 
@@ -613,12 +643,14 @@ struct GhItemPayload {
     head_ref_name: Option<String>,
     #[serde(default, rename = "baseRefName")]
     base_ref_name: Option<String>,
+    #[serde(default, rename = "isCrossRepository")]
+    is_cross_repository: Option<bool>,
 }
 
 fn parse_gh_metadata_json(
     source: &GitHubSourceRef,
     raw: &[u8],
-) -> Result<GitHubSourceMetadata, SessionRuntimeError> {
+) -> Result<(GitHubSourceMetadata, Option<bool>), SessionRuntimeError> {
     let parsed: GhItemPayload = serde_json::from_slice(raw).map_err(|_| {
         SessionRuntimeError::DurableFailure("gh returned invalid PR/Issue JSON".to_owned())
     })?;
@@ -627,16 +659,19 @@ fn parse_gh_metadata_json(
             "gh returned incomplete or mismatched PR/Issue metadata".to_owned(),
         ));
     }
-    Ok(GitHubSourceMetadata {
-        kind: source.kind,
-        number: parsed.number,
-        title: parsed.title,
-        url: parsed.url,
-        body: parsed.body,
-        author: parsed.author.and_then(|author| author.login),
-        head_ref: parsed.head_ref_name,
-        base_ref: parsed.base_ref_name,
-    })
+    Ok((
+        GitHubSourceMetadata {
+            kind: source.kind,
+            number: parsed.number,
+            title: parsed.title,
+            url: parsed.url,
+            body: parsed.body,
+            author: parsed.author.and_then(|author| author.login),
+            head_ref: parsed.head_ref_name,
+            base_ref: parsed.base_ref_name,
+        },
+        parsed.is_cross_repository,
+    ))
 }
 
 /// Atomically seed the initial session scratchpad memo when the session has not
@@ -780,8 +815,12 @@ mod tests {
             })
             .collect();
         assert!(envs.contains(&("GH_REPO".to_owned(), None)));
+        assert!(envs.contains(&("GH_CONFIG_DIR".to_owned(), None)));
+        assert!(envs.contains(&("GH_BROWSER".to_owned(), None)));
+        assert!(envs.contains(&("BROWSER".to_owned(), None)));
         assert!(envs.contains(&("GH_PROMPT_DISABLED".to_owned(), Some("1".to_owned()))));
         assert!(envs.contains(&("GH_PAGER".to_owned(), Some(String::new()))));
+        assert!(envs.contains(&("PAGER".to_owned(), Some(String::new()))));
         assert!(envs.contains(&("GIT_TERMINAL_PROMPT".to_owned(), Some("0".to_owned()))));
         assert!(
             envs.iter()
@@ -803,6 +842,7 @@ mod tests {
                 head_ref: None,
                 base_ref: None,
             },
+            skip_setup_commands: false,
         }
     }
 
@@ -915,21 +955,23 @@ mod tests {
             "https://github.com/kkyosuke/usagi/pull/42",
         )
         .unwrap();
-        let foreign_pr_ref = GitHubSourceRef::parse(
-            GitHubSourceKind::PullRequest,
-            "https://github.com/other/repo/pull/42",
-        )
-        .unwrap();
         let issue_ref = GitHubSourceRef::parse(GitHubSourceKind::Issue, "9").unwrap();
 
-        let gh_calls = Cell::new(0usize);
         let mut ok_gh = |_: &Path, args: &[&str]| {
-            gh_calls.set(gh_calls.get() + 1);
+            assert_eq!(args[args.len() - 2], "--");
             if args[0] == "pr" {
+                assert_eq!(
+                    args[args.len() - 1],
+                    "https://github.com/kkyosuke/usagi/pull/42"
+                );
                 ok_stdout(
                     r#"{"number":42,"title":"Fix\u001b[31m diff modal","url":"https://github.com/kkyosuke/usagi/pull/42\n","body":"Details here","headRefName":"feat/diff","baseRefName":"main","author":{"login":"kkyosuke"}}"#,
                 )
             } else {
+                assert_eq!(
+                    args[args.len() - 1],
+                    "https://github.com/kkyosuke/usagi/issues/9"
+                );
                 ok_stdout(
                     r#"{"number":9,"title":"Track crash","url":"https://github.com/kkyosuke/usagi/issues/9","body":"Steps","author":{"login":"alice"}}"#,
                 )
@@ -981,35 +1023,69 @@ mod tests {
         let looked_up_issue =
             lookup_github_metadata_with(root, &issue_ref, false, &mut ok_gh, &mut ok_git).unwrap();
         assert_eq!(looked_up_issue.default_name, "issue-9-track-crash");
+    }
 
-        let calls_before_origin_errors = gh_calls.get();
+    #[test]
+    fn lookup_rejects_mismatched_and_non_github_origins() {
+        let root = Path::new("/repo");
+        let pr_url_ref = GitHubSourceRef::parse(
+            GitHubSourceKind::PullRequest,
+            "https://github.com/kkyosuke/usagi/pull/42",
+        )
+        .unwrap();
+        let plain_pr_ref = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#42").unwrap();
+        let foreign_pr_ref = GitHubSourceRef::parse(
+            GitHubSourceKind::PullRequest,
+            "https://github.com/other/repo/pull/42",
+        )
+        .unwrap();
+        let foreign_issue_ref = GitHubSourceRef::parse(
+            GitHubSourceKind::Issue,
+            "https://github.com/other/repo/issues/9",
+        )
+        .unwrap();
+        let gh_calls = Cell::new(0usize);
+        let mut counting_gh = |_: &Path, _: &[&str]| {
+            gh_calls.set(gh_calls.get() + 1);
+            ChildOutputObservation::ExitFailure
+        };
+        let mut github_origin =
+            |_: &Path, _: &[&str]| ok_stdout("git@github.com:kkyosuke/usagi.git\n");
+        let mut non_github_origin = |_: &Path, _: &[&str]| ok_stdout("/tmp/local-origin.git\n");
+        let mut missing_origin = |_: &Path, _: &[&str]| ChildOutputObservation::ExitFailure;
+
         assert!(matches!(
-            lookup_github_metadata_with(root, &foreign_pr_ref, true, &mut ok_gh, &mut ok_git),
+            lookup_github_metadata_with(root, &foreign_pr_ref, true, &mut counting_gh, &mut github_origin),
             Err(SessionRuntimeError::DurableFailure(msg)) if msg.contains("does not match origin")
         ));
-        let mut non_github_origin = |_: &Path, _: &[&str]| ok_stdout("/tmp/local-origin.git\n");
         assert!(matches!(
-            lookup_github_metadata_with(
-                root,
-                &pr_url_ref,
-                true,
-                &mut ok_gh,
-                &mut non_github_origin
-            ),
+            lookup_github_metadata_with(root, &foreign_issue_ref, false, &mut counting_gh, &mut github_origin),
+            Err(SessionRuntimeError::DurableFailure(msg)) if msg.contains("does not match origin")
+        ));
+        assert!(matches!(
+            lookup_github_metadata_with(root, &pr_url_ref, true, &mut counting_gh, &mut non_github_origin),
             Err(SessionRuntimeError::DurableFailure(msg)) if msg.contains("not a GitHub repository")
         ));
-        let mut missing_origin = |_: &Path, _: &[&str]| ChildOutputObservation::ExitFailure;
+        assert!(matches!(
+            lookup_github_metadata_with(root, &plain_pr_ref, true, &mut counting_gh, &mut non_github_origin),
+            Err(SessionRuntimeError::DurableFailure(msg)) if msg.contains("GitHub repository")
+        ));
+        assert!(matches!(
+            lookup_github_metadata_with(root, &pr_url_ref, true, &mut counting_gh, &mut missing_origin),
+            Err(SessionRuntimeError::DurableFailure(msg)) if msg.contains("origin remote")
+        ));
+        assert_eq!(gh_calls.get(), 0);
         assert!(matches!(
             lookup_github_metadata_with(
                 root,
                 &pr_url_ref,
                 true,
-                &mut ok_gh,
-                &mut missing_origin
+                &mut counting_gh,
+                &mut github_origin
             ),
-            Err(SessionRuntimeError::DurableFailure(msg)) if msg.contains("origin remote")
+            Err(SessionRuntimeError::DurableFailure(_))
         ));
-        assert_eq!(gh_calls.get(), calls_before_origin_errors);
+        assert_eq!(gh_calls.get(), 1);
     }
 
     #[test]
@@ -1426,13 +1502,18 @@ mod tests {
             .collect();
         assert!(removed.iter().any(|key| key == "GH_REPO"));
         assert!(removed.iter().any(|key| key == "GH_HOST"));
+        assert!(removed.iter().any(|key| key == "GH_CONFIG_DIR"));
+        assert!(removed.iter().any(|key| key == "GH_BROWSER"));
+        assert!(removed.iter().any(|key| key == "BROWSER"));
         assert!(removed.iter().any(|key| key == "GH_ENTERPRISE_TOKEN"));
         assert!(removed.iter().any(|key| key == "GITHUB_ENTERPRISE_TOKEN"));
 
         let plain_pr = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#42").unwrap();
+        let plain_issue = GitHubSourceRef::parse(GitHubSourceKind::Issue, "#42").unwrap();
         let mut seen_args = Vec::new();
         let mut record_gh = |_: &Path, args: &[&str]| {
-            seen_args.push(args[2].to_owned());
+            assert_eq!(args[args.len() - 2], "--");
+            seen_args.push((*args.last().unwrap()).to_owned());
             ok_stdout(
                 r#"{"number":42,"title":"Pin origin","url":"https://github.com/kkyosuke/usagi/pull/42","body":""}"#,
             )
@@ -1444,20 +1525,39 @@ mod tests {
                 .unwrap();
 
         let mut local_origin = |_: &Path, _: &[&str]| ok_stdout("/tmp/local-origin.git\n");
-        let _ =
-            lookup_github_metadata_with(root, &plain_pr, true, &mut record_gh, &mut local_origin)
-                .unwrap();
+        assert!(matches!(
+            lookup_github_metadata_with(root, &plain_pr, true, &mut record_gh, &mut local_origin),
+            Err(SessionRuntimeError::DurableFailure(msg)) if msg.contains("GitHub repository")
+        ));
 
         let mut missing_origin = |_: &Path, _: &[&str]| ChildOutputObservation::ExitFailure;
-        let _ =
-            lookup_github_metadata_with(root, &plain_pr, true, &mut record_gh, &mut missing_origin)
-                .unwrap();
+        assert!(matches!(
+            lookup_github_metadata_with(root, &plain_pr, true, &mut record_gh, &mut missing_origin),
+            Err(SessionRuntimeError::DurableFailure(msg)) if msg.contains("GitHub repository")
+        ));
+
+        let _ = lookup_github_metadata_with(
+            root,
+            &plain_issue,
+            true,
+            &mut record_gh,
+            &mut github_origin,
+        )
+        .unwrap();
+        let _ = lookup_github_metadata_with(
+            root,
+            &plain_issue,
+            true,
+            &mut record_gh,
+            &mut local_origin,
+        )
+        .unwrap();
 
         assert_eq!(
             seen_args,
             vec![
                 "https://github.com/kkyosuke/usagi/pull/42".to_owned(),
-                "42".to_owned(),
+                "https://github.com/kkyosuke/usagi/issues/42".to_owned(),
                 "42".to_owned(),
             ]
         );
@@ -1506,7 +1606,7 @@ mod tests {
             creator_continuation: None,
         };
         let stripped = build_create_payload(
-            &json!({"name": "spoof", "github_source_key": "forged"}),
+            &json!({"name": "spoof", "github_source_key": "forged", "skip_setup_commands": true}),
             "real-name",
             None,
             caller,
@@ -1514,6 +1614,7 @@ mod tests {
         );
         assert_eq!(stripped["name"], "real-name");
         assert!(stripped.get("github_source_key").is_none());
+        assert!(stripped.get("skip_setup_commands").is_none());
 
         let kept = build_create_payload(
             &json!({"name": "spoof"}),
@@ -1553,5 +1654,88 @@ mod tests {
         let mut no_sessions = json!({"revision": 1});
         scope_create_reply_for_caller(&mut no_sessions, None);
         assert_eq!(no_sessions, json!({"revision": 1}));
+    }
+
+    #[test]
+    fn cross_repository_fork_pr_marks_and_applies_skip_setup_commands() {
+        let (_dir, repo, runtime) = temp_git_session_runtime();
+        let pr_ref = GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#77").unwrap();
+        let mut github_origin =
+            |_: &Path, _: &[&str]| ok_stdout("git@github.com:kkyosuke/usagi.git\n");
+
+        // Same-repository PR explicitly confirmed by `isCrossRepository: false` keeps setup_commands.
+        let mut same_repo_gh = |_: &Path, _: &[&str]| {
+            ok_stdout(
+                r#"{"number":77,"title":"Same repo PR","url":"https://github.com/kkyosuke/usagi/pull/77","body":"body","isCrossRepository":false}"#,
+            )
+        };
+        let same_repo = lookup_github_metadata_with(
+            &repo,
+            &pr_ref,
+            true,
+            &mut same_repo_gh,
+            &mut github_origin,
+        )
+        .unwrap();
+        assert!(!same_repo.skip_setup_commands);
+
+        // Omitted `isCrossRepository` fails closed and skips setup_commands.
+        let mut omitted_gh = |_: &Path, _: &[&str]| {
+            ok_stdout(
+                r#"{"number":77,"title":"Unknown PR","url":"https://github.com/kkyosuke/usagi/pull/77","body":"body"}"#,
+            )
+        };
+        let omitted =
+            lookup_github_metadata_with(&repo, &pr_ref, true, &mut omitted_gh, &mut github_origin)
+                .unwrap();
+        assert!(omitted.skip_setup_commands);
+
+        let mut fork_gh = |_: &Path, _: &[&str]| {
+            ok_stdout(
+                r#"{"number":77,"title":"Fork PR","url":"https://github.com/kkyosuke/usagi/pull/77","body":"body","isCrossRepository":true}"#,
+            )
+        };
+        let looked_up =
+            lookup_github_metadata_with(&repo, &pr_ref, true, &mut fork_gh, &mut github_origin)
+                .unwrap();
+        assert!(looked_up.skip_setup_commands);
+
+        // Configure a workspace setup command that would create a marker file
+        // if setup ran; fork PR creation must skip it.
+        fs::create_dir_all(repo.join(".usagi")).unwrap();
+        fs::write(
+            repo.join(".usagi/config.toml"),
+            "[session]\nsetup_commands = [\"touch FORK_SETUP_RAN\"]\n",
+        )
+        .unwrap();
+
+        let op_id = OperationId::new().to_string();
+        let payload = json!({"pr": "#77"});
+        let caller = CreateCallerContext::default();
+        let allow_auth = |_: &str| Ok(());
+        let mut run_lookup = |_: &Path, _: &GitHubSourceRef| Ok(looked_up.clone());
+        let mut run_fetch = |_: &Path, _: u64| Ok("refs/remotes/origin/pr/42".to_owned());
+        let outcome = perform_github_source_create_with(
+            &runtime,
+            &super::super::SystemGit,
+            &repo,
+            GitHubCreateRequest {
+                operation_id: &op_id,
+                payload: &payload,
+                explicit_name: Some("fork-pr-77".to_owned()),
+                source: &pr_ref,
+                caller,
+            },
+            &allow_auth,
+            &mut run_lookup,
+            &mut run_fetch,
+        )
+        .unwrap();
+        assert_eq!(outcome.effective_name.as_deref(), Some("fork-pr-77"));
+        assert!(
+            !repo
+                .join(".usagi/sessions/fork-pr-77/FORK_SETUP_RAN")
+                .exists()
+        );
     }
 }

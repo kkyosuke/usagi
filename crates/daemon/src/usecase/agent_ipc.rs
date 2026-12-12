@@ -1057,6 +1057,17 @@ impl AgentRuntime {
             .map(|_| caller.operation)
     }
 
+    /// Resolves the canonical workspace ID of a live MCP caller's owning Agent runtime.
+    #[must_use]
+    pub fn mcp_caller_workspace(&self, credential: &str) -> Option<WorkspaceId> {
+        let caller = self.mcp_callers.get(credential)?;
+        self.coordinator
+            .record_for(&caller.runtime)
+            .ok()
+            .filter(|record| record.state == super::runtime::RuntimeState::Running)
+            .map(|_| caller.runtime.terminal.workspace_id)
+    }
+
     /// Claims the one MCP child slot whose OS parent is the live Agent process
     /// and whose process group is inherited or self-led. The bearer crosses
     /// only this authenticated IPC response and is thereafter fenced to the
@@ -1192,11 +1203,14 @@ impl AgentRuntime {
     }
 
     /// Refuses unauthenticated privileged IPC requests originating from a
-    /// currently running managed Agent runtime or its descendant tree.
+    /// currently running managed Agent runtime, its descendant tree, or any
+    /// peer lacking positive host-client authentication (such as a sandboxed
+    /// agent child that double-forked / called `setsid()` to shed ancestry).
     pub fn authorize_peer_request(
         &self,
         peer_pid: u32,
         ancestors: &[(u32, u32)],
+        human_authenticated: bool,
         body: &serde_json::Value,
     ) -> Result<(), ProtocolError> {
         let kind = body.get("kind").and_then(serde_json::Value::as_str);
@@ -1235,6 +1249,12 @@ impl AgentRuntime {
             return Err(ProtocolError::new(
                 ErrorCode::PermissionDenied,
                 "sandboxed agent processes must authenticate with a daemon-issued MCP credential",
+            ));
+        }
+        if !human_authenticated {
+            return Err(ProtocolError::new(
+                ErrorCode::PermissionDenied,
+                "privileged daemon requests require host client authentication or a daemon-issued MCP credential",
             ));
         }
         Ok(())

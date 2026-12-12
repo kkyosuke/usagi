@@ -298,6 +298,8 @@ pub(super) struct StandbyWorkerState {
     pub(super) listener: Option<SecureUnixListener>,
     pub(super) instance_lock: Option<super::instance_lock::LockedPrivateFile>,
     pub(super) promoted: Option<DaemonRecord>,
+    pub(super) client_auth:
+        Option<Arc<usagi_daemon::infrastructure::unix_transport::ClientAuthTokenGuard>>,
 }
 
 /// The private endpoint a standby generation binds, and nothing else.
@@ -344,6 +346,7 @@ impl<'a> StandbyIpc<'a> {
                 listener: None,
                 instance_lock: None,
                 promoted: None,
+                client_auth: None,
             })),
             custody_worker: Arc::new(Mutex::new(None)),
             cleanup: RefCell::new(None),
@@ -443,6 +446,12 @@ impl StandbyEndpoint for StandbyIpc<'_> {
         let (listener, wire) = bind_ipc_listener(self.data_dir)?;
         let generation = usagi_core::domain::id::DaemonGeneration::parse(&wire.0)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let client_auth = Arc::new(
+            usagi_daemon::infrastructure::unix_transport::create_client_auth_token(
+                self.data_dir,
+                &wire.0,
+            )?,
+        );
         let cleanup = listener.cleanup_handle();
         let gate = AdmissionGate::new(
             generation,
@@ -466,7 +475,10 @@ impl StandbyEndpoint for StandbyIpc<'_> {
                 *self.cleanup.borrow_mut() = Some(cleanup);
                 *self.gate.borrow_mut() = Some(gate);
                 match self.worker_state.lock() {
-                    Ok(mut state) => state.worker = Some(worker),
+                    Ok(mut state) => {
+                        state.worker = Some(worker);
+                        state.client_auth = Some(client_auth);
+                    }
                     Err(_) => {
                         return Err(std::io::Error::other("standby worker lock is poisoned"));
                     }
@@ -529,6 +541,7 @@ impl StandbyEndpoint for StandbyIpc<'_> {
         if cleanup.is_ok() {
             if let Ok(mut state) = self.worker_state.lock() {
                 state.listener.take();
+                state.client_auth.take();
             }
             self.cleanup.borrow_mut().take();
         }
@@ -1097,6 +1110,7 @@ impl StandbyProbe for UnixStandbyProbe<'_> {
                 required_capabilities: Vec::new(),
                 build: self.build.clone(),
                 workspace: Some(ClientWorkspace::Unbound),
+                client_auth: None,
             }),
             DEFAULT_MAX_FRAME_BYTES,
         )?;
@@ -1332,6 +1346,7 @@ fn promote_standby_generation(
         // Share the opportunistic fence handle with the tenant retirement
         // worker so a subsequent handoff releases it only after live work drains.
         initial_fence,
+        state.client_auth.clone(),
         Arc::clone(&shutdown.process),
     ) {
         Ok(active) => active,
