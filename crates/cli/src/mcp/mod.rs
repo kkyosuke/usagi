@@ -18,5 +18,5 @@ pub mod tools;
 
 pub use serve::{
     ClaimedMcpCaller, serve_with_client, serve_with_client_and_caller,
-    serve_with_client_and_caller_at, serve_with_client_and_caller_at_roots,
+    serve_with_client_and_caller_for_claimed_child,
 };

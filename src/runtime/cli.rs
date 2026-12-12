@@ -164,9 +164,7 @@ mod action_io {
                             };
                         if let Some(claim) = claim {
                             if let Some(store_root) = claim.store_root {
-                                let memory_root =
-                                    claim.memory_root.as_deref().unwrap_or(&store_root);
-                                usagi_cli::mcp::serve_with_client_and_caller_at_roots(
+                                usagi_cli::mcp::serve_with_client_and_caller_for_claimed_child(
                                     stdin.lock(),
                                     out,
                                     info.version,
@@ -174,7 +172,7 @@ mod action_io {
                                     usagi_cli::mcp::ClaimedMcpCaller {
                                         credential: &claim.credential,
                                         store_root: &store_root,
-                                        memory_root,
+                                        memory_root: claim.memory_root.as_deref(),
                                         is_root: claim.is_root,
                                     },
                                 )
@@ -312,6 +310,7 @@ mod action_io {
                 cache_dir,
                 writable_roots,
                 read_only_roots,
+                deny_read_roots,
                 command,
             } => claude_sandbox(
                 mode,
@@ -324,6 +323,7 @@ mod action_io {
                     cache_dir,
                     writable_roots,
                     read_only_roots,
+                    deny_read_roots,
                 },
                 command,
                 err,
@@ -504,6 +504,7 @@ fn claude_sandbox(
         backend: policy.backend,
         launch_roots: policy.writable_roots,
         read_only_roots: policy.read_only_roots,
+        deny_read_roots: policy.deny_read_roots,
         tmpdir: policy.tmpdir,
         home: policy.home,
         linux_home_entries,
@@ -531,7 +532,12 @@ fn claude_sandbox(
 fn linux_home_entry_inventory(home: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(home)? {
-        entries.push(entry?.path());
+        let entry = entry?;
+        // Never bind-mount through a symlink (including dangling symlinks) in `$HOME`.
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
+        entries.push(entry.path());
     }
     entries.sort();
     Ok(entries)
@@ -553,6 +559,7 @@ struct LauncherPolicyInputs {
     cache_dir: Option<PathBuf>,
     writable_roots: Vec<PathBuf>,
     read_only_roots: Vec<PathBuf>,
+    deny_read_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +568,7 @@ enum LauncherPolicyError {
     ProtectedRoot,
     WritableRoot,
     ReadOnlyRoot,
+    DenyReadRoot,
 }
 
 fn validate_launcher_policy_inputs(
@@ -574,6 +582,7 @@ fn validate_launcher_policy_inputs(
         cache_dir,
         writable_roots,
         read_only_roots,
+        deny_read_roots,
     } = policy;
     let (protected_root, backend, tmpdir, home, cache_dir) = (
         protected_root.as_deref(),
@@ -610,6 +619,9 @@ fn validate_launcher_policy_inputs(
     }
     for root in read_only_roots {
         validate_launcher_path(root, LauncherPolicyError::ReadOnlyRoot, true)?;
+    }
+    for root in deny_read_roots {
+        validate_launcher_path(root, LauncherPolicyError::DenyReadRoot, false)?;
     }
     for root in [tmpdir, home, cache_dir].into_iter().flatten() {
         validate_launcher_path(root, LauncherPolicyError::WritableRoot, false)?;
@@ -954,6 +966,16 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("z"), "z").unwrap();
         std::fs::create_dir(home.path().join("a")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.path().join("z"), home.path().join(".claude.json"))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                home.path().join("nonexistent"),
+                home.path().join(".gitconfig"),
+            )
+            .unwrap();
+        }
         assert_eq!(
             linux_home_entry_inventory(home.path()).unwrap(),
             [home.path().join("a"), home.path().join("z")]
@@ -1015,14 +1037,24 @@ mod tests {
                 cache_dir: Some(protected.clone()),
                 writable_roots: vec![protected.clone()],
                 read_only_roots: vec![protected.join("missing-read-only-root")],
+                deny_read_roots: Vec::new(),
             }),
             Err(LauncherPolicyError::ReadOnlyRoot)
         );
 
         std::fs::create_dir(protected.join("read-only")).unwrap();
+        std::fs::create_dir(protected.join("deny-read")).unwrap();
         std::fs::write(protected.join("read-only-file"), "existing").unwrap();
         std::fs::write(protected.join("writable-file"), "existing").unwrap();
-        // backend・tmpdir・home・cache・writable / read-only path がすべて
+        // deny-read root は存在しない path や通常ファイルを拒否する（directory のみ許可）。
+        assert_eq!(
+            validate_launcher_policy_inputs(&LauncherPolicyInputs {
+                deny_read_roots: vec![protected.join("read-only-file").canonicalize().unwrap()],
+                ..LauncherPolicyInputs::default()
+            }),
+            Err(LauncherPolicyError::DenyReadRoot)
+        );
+        // backend・tmpdir・home・cache・writable / read-only / deny-read path がすべて
         // 所有された canonical path なら受け入れる。
         assert_eq!(
             validate_launcher_policy_inputs(&LauncherPolicyInputs {
@@ -1039,6 +1071,7 @@ mod tests {
                     protected.join("read-only").canonicalize().unwrap(),
                     protected.join("read-only-file").canonicalize().unwrap(),
                 ],
+                deny_read_roots: vec![protected.join("deny-read").canonicalize().unwrap()],
             }),
             Ok(())
         );

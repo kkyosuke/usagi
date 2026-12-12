@@ -540,6 +540,10 @@ pub struct ClientHello {
     /// a typed refusal instead of an unreadable frame.
     #[serde(default)]
     pub workspace: Option<ClientWorkspace>,
+    /// Optional daemon-minted host-client authentication token read from the
+    /// daemon's private `client-auth` directory (masked inside Agent sandboxes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_auth: Option<String>,
 }
 
 /// The server's successful handshake result.
@@ -979,14 +983,22 @@ pub trait WorkspaceResolver {
     ///
     /// Returns the typed [`WORKSPACE_MISMATCH_ERROR_ID`] refusal when no
     /// workspace of this daemon can serve the declaration.
-    fn resolve(&self, declared: Option<&ClientWorkspace>) -> Result<String, ProtocolError>;
+    fn resolve(
+        &self,
+        declared: Option<&ClientWorkspace>,
+        client_auth: Option<&str>,
+    ) -> Result<String, ProtocolError>;
 }
 
 /// The resolver of a daemon that serves exactly one workspace.
 struct FixedWorkspace<'a>(&'a str);
 
 impl WorkspaceResolver for FixedWorkspace<'_> {
-    fn resolve(&self, _: Option<&ClientWorkspace>) -> Result<String, ProtocolError> {
+    fn resolve(
+        &self,
+        _: Option<&ClientWorkspace>,
+        _: Option<&str>,
+    ) -> Result<String, ProtocolError> {
         Ok(self.0.to_owned())
     }
 }
@@ -1031,7 +1043,7 @@ pub fn negotiate_with(
     // Resolution runs *after* the generation fence, so a client that reached the
     // wrong daemon generation cannot make this one adopt a workspace on its way
     // to being refused.
-    let trusted = workspaces.resolve(hello.workspace.as_ref())?;
+    let trusted = workspaces.resolve(hello.workspace.as_ref(), hello.client_auth.as_deref())?;
     workspace_admission(hello.workspace.as_ref(), &trusted)?;
     let protocol = hello
         .supported_protocols

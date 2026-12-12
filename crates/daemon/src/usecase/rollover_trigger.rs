@@ -387,6 +387,7 @@ mod tests {
                 required_capabilities: Vec::new(),
                 build: build("old"),
                 workspace: None,
+                client_auth: None,
             },
         );
         let probe = RecordingProbe::new(ProbeReply::Hello(Box::new(hello(
