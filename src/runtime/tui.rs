@@ -3643,6 +3643,7 @@ struct LifecycleSnapshot {
     sessions: Vec<ManagedSession>,
     agent_resumes: BTreeMap<SessionId, ProviderResumeProjection>,
     session_roles: BTreeMap<SessionId, SessionRoleProjection>,
+    root_agent_phase: Option<usagi_core::domain::session_lifecycle::AgentPhase>,
 }
 
 impl LifecycleSnapshot {
@@ -3782,6 +3783,7 @@ fn lifecycle_snapshot(value: &serde_json::Value) -> Result<LifecycleSnapshot, St
                             .runtime
                             .as_ref()
                             .and_then(|runtime| runtime.agent_status),
+                        agent_phase: item.runtime.as_ref().map(|runtime| runtime.agent_phase),
                     },
                 )
             })
@@ -3799,6 +3801,7 @@ fn lifecycle_snapshot(value: &serde_json::Value) -> Result<LifecycleSnapshot, St
             sessions,
             agent_resumes,
             session_roles,
+            root_agent_phase: snapshot.root_agent_phase,
         })
     })();
     record_lifecycle_snapshot_error(&result);
@@ -4614,6 +4617,7 @@ fn session_snapshot_result(
         agent_resumes: Some(snapshot.agent_resumes.clone()),
         session_lifecycles: Some(snapshot.session_lifecycles()),
         session_roles: Some(snapshot.session_roles.clone()),
+        root_agent_phase: snapshot.root_agent_phase,
         revision: Some(snapshot.revision),
         notes_updated_at: Some(legacy.updated_at),
         created_session: None,
@@ -4712,6 +4716,8 @@ impl FsWorkspaceLoader {
             session_lifecycles,
         )
         .with_session_keep_alives(session_keep_alives)
+        .with_session_roles(lifecycle.session_roles)
+        .with_root_agent_phase(lifecycle.root_agent_phase)
         .with_configured_agent_models(configured_models))
     }
 }
@@ -8115,6 +8121,7 @@ mod tests {
             sessions: vec![available, failed, deleting, creating],
             agent_resumes: std::collections::BTreeMap::new(),
             session_roles: std::collections::BTreeMap::new(),
+            root_agent_phase: None,
         };
 
         // Available, Failed and Deleting are listed; the Creating row is not.
@@ -8328,7 +8335,7 @@ mod tests {
         let managed_object = managed_value.as_object_mut().unwrap();
         managed_object.insert("role_summary".to_owned(), json!("Writes code"));
         managed_object.insert("parent_session_id".to_owned(), json!(parent_session_id));
-        managed_object.insert("agent_phase".to_owned(), json!("running"));
+        managed_object.insert("agent_phase".to_owned(), json!("waiting"));
         managed_object.insert("agent_resumable".to_owned(), json!(false));
         managed_object.insert(
             "agent_resume_reason".to_owned(),
@@ -8355,10 +8362,15 @@ mod tests {
             "revision": 1,
             "workspace_id": WorkspaceId::new(),
             "root_worktree_id": usagi_core::domain::id::WorktreeId::new(),
+            "root_agent_phase": "waiting",
             "sessions": [managed_value]
         }))
         .unwrap();
 
+        assert_eq!(
+            parsed.root_agent_phase,
+            Some(usagi_core::domain::session_lifecycle::AgentPhase::Waiting)
+        );
         let role = &parsed.session_roles[&session_id];
         assert_eq!(role.role_id.as_ref().unwrap().as_str(), "coder");
         assert_eq!(role.role_summary.as_deref(), Some("Writes code"));
@@ -8368,6 +8380,10 @@ mod tests {
         assert_eq!(
             role.agent_status,
             Some(usagi_core::domain::agent::AgentStatus::Running)
+        );
+        assert_eq!(
+            role.agent_phase,
+            Some(usagi_core::domain::session_lifecycle::AgentPhase::Waiting)
         );
     }
 
@@ -8420,9 +8436,14 @@ mod tests {
             sessions: vec![managed],
             agent_resumes: BTreeMap::new(),
             session_roles: BTreeMap::new(),
+            root_agent_phase: Some(usagi_core::domain::session_lifecycle::AgentPhase::Running),
         };
         rename_session_display_name(&workspace, &snapshot, id, "New name").unwrap();
         let refreshed = session_snapshot_result("ok", &snapshot, &workspace).unwrap();
+        assert_eq!(
+            refreshed.root_agent_phase,
+            Some(usagi_core::domain::session_lifecycle::AgentPhase::Running)
+        );
         let records = refreshed.sessions.unwrap();
         assert_eq!(refreshed.session_ids.unwrap(), vec![id]);
         assert_eq!(records[0].name, "canonical");
@@ -8462,6 +8483,7 @@ mod tests {
             sessions: vec![available],
             agent_resumes: std::collections::BTreeMap::new(),
             session_roles: std::collections::BTreeMap::new(),
+            root_agent_phase: None,
         };
         let legacy = SessionRecord {
             name: "legacy".into(),
@@ -9525,6 +9547,7 @@ mod tests {
             sessions: vec![broken, healthy, canonical],
             agent_resumes: BTreeMap::new(),
             session_roles: BTreeMap::new(),
+            root_agent_phase: None,
         };
 
         let notes = load_workspace_notes(directory.path(), &lifecycle).unwrap();
@@ -10004,6 +10027,7 @@ mod tests {
             sessions: Vec::new(),
             agent_resumes: std::collections::BTreeMap::new(),
             session_roles: std::collections::BTreeMap::new(),
+            root_agent_phase: None,
         };
         let workspace = Workspace::new("broken", workspace.path());
         assert!(session_snapshot_result("refresh", &snapshot, &workspace).is_err());
@@ -11034,6 +11058,7 @@ mod tests {
             sessions: vec![kept, normal],
             agent_resumes: BTreeMap::new(),
             session_roles: BTreeMap::new(),
+            root_agent_phase: None,
         };
         assert_eq!(
             snapshot.session_keep_alives(),

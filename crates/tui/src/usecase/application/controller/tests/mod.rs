@@ -196,6 +196,7 @@ fn role_projection_does_not_change_lifecycle_capabilities() {
                 role_summary: None,
                 parent_session_id: None,
                 agent_status: None,
+                agent_phase: None,
             },
         )]))),
     );

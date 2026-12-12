@@ -3756,6 +3756,7 @@ printf '%s\n%s\n%s\n' \
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // End-to-end Director autonomy scenarios share one live daemon harness to keep heavy E2E fast.
 fn production_director_autonomy_unreported_turn_end_and_duplicate_report_signaling() {
     let mut mcp = McpHarness::start();
     let caller_credential = mcp.launch_root_caller();
@@ -3862,6 +3863,80 @@ while IFS= read -r _line; do :; done
                         msg["run_id"] == silent["run_id"]
                             && msg["kind"] == "no_report"
                             && msg["summary"] == "worker ended its turn without a completion report"
+                    })
+                })
+    });
+
+    assert_hierarchical_custom_role_and_multiline_summary_e2e(&mut mcp, &caller_credential);
+}
+
+fn assert_hierarchical_custom_role_and_multiline_summary_e2e(
+    mcp: &mut McpHarness,
+    caller_credential: &str,
+) {
+    // Built-in `hierarchical` team + custom workspace `.usagi/roles.toml` (`qa-lead`):
+    // root `tools/list` advertises `qa-lead`, `session_delegate_brief` accepts `role = "qa-lead"`,
+    // and a multiline/ANSI/Ctrl-C worker summary is preserved verbatim in `agent_inbox`.
+    let settings = usagi_core::domain::settings::Settings {
+        team_template: usagi_core::domain::settings::TeamTemplate::Hierarchical,
+        ..Default::default()
+    };
+    usagi_core::infrastructure::store::workspace::Storage::new(mcp.data_dir())
+        .save_settings(&settings)
+        .unwrap();
+    fs::create_dir_all(mcp.workspace().join(".usagi")).unwrap();
+    fs::write(
+        mcp.workspace().join(".usagi/roles.toml"),
+        "version = 1\n[roles.qa-lead]\nsummary = \"QA verification lead\"\nscopes = [\"session\"]\ninstructions = \"Verify quality.\"\n",
+    )
+    .unwrap();
+    mcp.restart_with_credential(caller_credential);
+    let tools = mcp.tools();
+    let brief_tool = tools
+        .iter()
+        .find(|t| t["name"] == "session_delegate_brief")
+        .expect("session_delegate_brief must be listed");
+    let role_enum = brief_tool
+        .pointer("/inputSchema/properties/role/enum")
+        .and_then(|v| v.as_array())
+        .expect("hierarchical + custom role catalog must populate role enum");
+    let advertised = role_enum
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(advertised, vec!["manager", "qa-lead", "reviewer", "worker"]);
+
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+printf '%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"qa-worker","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"line1\r\n\u0003\u001b[31mred\u001b[0m\nline2"}}}' \
+  | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
+"#,
+    );
+    let qa = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "qa-custom-worker",
+            "role": "qa-lead",
+            "brief": "verify custom role and multiline summary",
+            "agent": {"runtime": "claude", "model": "fixture-claude"}
+        }),
+    ));
+    assert_eq!(qa["name"], "qa-custom-worker");
+    wait_until(|| {
+        let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
+        inbox.get("error").is_none()
+            && tool_text(&inbox)["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["run_id"] == qa["run_id"]
+                            && msg["kind"] == "completed"
+                            && msg["summary"] == "line1\r\n\x03\x1b[31mred\x1b[0m\nline2"
                     })
                 })
     });

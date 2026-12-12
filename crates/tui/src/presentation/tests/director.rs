@@ -287,6 +287,7 @@ fn organization_status_prioritizes_session_lifecycle_over_agent_activity() {
                     role_id: None,
                     role_summary: None,
                     agent_status: agent,
+                    agent_phase: None,
                 },
             )]));
             ui.workspace.set_session_lifecycles(
@@ -331,6 +332,7 @@ fn failed_session_is_reported_failed_in_organization() {
             role_id: None,
             role_summary: None,
             agent_status: None,
+            agent_phase: None,
         },
     )]));
     view.set_session_lifecycles(BTreeMap::from([(
@@ -412,6 +414,7 @@ fn director_organization_keeps_orphans_with_saved_root_membership() {
             role_id: None,
             role_summary: None,
             agent_status: None,
+            agent_phase: None,
         },
     )]));
     let ui = io_runtime(view, Box::new(UnavailableSessionCommandPort));
@@ -614,6 +617,7 @@ fn director_organization_is_scoped_to_the_selected_conversation_and_descendants(
         role_id: None,
         role_summary: None,
         agent_status: None,
+        agent_phase: None,
     };
     view.set_session_roles(BTreeMap::from([
         (ids[0], role(Some(first), None)),
@@ -828,20 +832,16 @@ fn director_organization_projects_statuses_hierarchy_and_orphans() {
         "♛ Director"
     );
 
-    let director_child = SessionId::new();
-    let manager_child = SessionId::new();
-    let stopped_child = SessionId::new();
-    let running_child = SessionId::new();
-    let failed_child = SessionId::new();
-    let orphan = SessionId::new();
-    let ids = vec![
+    let ids = [0; 6].map(|_| SessionId::new());
+    let [
         director_child,
         manager_child,
         stopped_child,
         running_child,
         failed_child,
         orphan,
-    ];
+    ] = ids;
+    let ids = ids.to_vec();
     let mut workspace_state = state("demo");
     let template = workspace_state.sessions[0].clone();
     workspace_state.sessions = [
@@ -862,6 +862,7 @@ fn director_organization_projects_statuses_hierarchy_and_orphans() {
         role_summary: None,
         parent_session_id,
         agent_status,
+        agent_phase: None,
     };
     let mut roles = BTreeMap::from([
         (director_child, role(None, Some(AgentStatus::Starting))),
@@ -2562,6 +2563,7 @@ fn director_tab_selection_and_organization_projection_cover_live_pending_and_con
                 creator_continuation: Some(first_cont),
                 director_continuation: Some(first_cont),
                 agent_status: Some(usagi_core::domain::agent::AgentStatus::Running),
+                agent_phase: None,
             },
         )]));
     let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
@@ -2996,6 +2998,7 @@ fn clicking_child_session_in_organization_visits_session_and_respects_all_guards
             creator_continuation: Some(first_cont),
             director_continuation: Some(first_cont),
             agent_status: Some(usagi_core::domain::agent::AgentStatus::Running),
+            agent_phase: None,
         },
     )]));
     let _ = runtime.handle_key(Key::Live(LiveTerminalAction::Director));
@@ -3188,6 +3191,7 @@ fn director_organization_terminates_on_parent_cycle_and_complete_launch_ignores_
         role_id: None,
         role_summary: None,
         agent_status: None,
+        agent_phase: None,
     };
     view.set_session_roles(BTreeMap::from([
         (id_a, role(Some(id_b), director)),
@@ -3337,6 +3341,7 @@ fn director_header_status_aggregates_root_and_delegated_hierarchy_without_human_
             role_id: None,
             role_summary: None,
             agent_status,
+            agent_phase: None,
         }
     };
     view.set_session_roles(BTreeMap::from([
@@ -3493,5 +3498,114 @@ fn director_header_status_aggregates_root_and_delegated_hierarchy_without_human_
     assert!(
         header.contains("[ ♛ Director !4 ]"),
         "expected Director attention badge in Home header: {header}"
+    );
+}
+
+#[test]
+fn director_header_and_organization_reflect_daemon_snapshot_agent_phases() {
+    use crate::presentation::director::{director_header_status, director_organization};
+    use crate::presentation::views::workspace::DirectorHeaderStatus;
+    use crate::usecase::application::controller::SessionRoleProjection;
+    use usagi_core::domain::agent::AgentStatus;
+    use usagi_core::domain::session_lifecycle::AgentPhase;
+
+    let workspace = WorkspaceId::new();
+    let director = AgentContinuationRef::new();
+    let id_waiting = SessionId::new();
+    let id_running = SessionId::new();
+    let id_failed = SessionId::new();
+    let all_ids = vec![id_waiting, id_running, id_failed];
+
+    let mut workspace_state = state("demo");
+    let template = workspace_state.sessions[0].clone();
+    workspace_state.sessions = ["wait-child", "run-child", "fail-child"]
+        .iter()
+        .map(|name| SessionRecord {
+            name: (*name).to_owned(),
+            ..template.clone()
+        })
+        .collect();
+    let mut view = WorkspaceView::with_runtime_ids(ws("demo"), workspace_state, all_ids.clone());
+    view.set_session_roles(BTreeMap::from([
+        (
+            id_waiting,
+            SessionRoleProjection {
+                director_continuation: Some(director),
+                creator_continuation: None,
+                role_id: None,
+                role_summary: None,
+                parent_session_id: None,
+                // Live child on permission prompt still reports AgentStatus::Running while daemon observes AgentPhase::Waiting.
+                agent_status: Some(AgentStatus::Running),
+                agent_phase: Some(AgentPhase::Waiting),
+            },
+        ),
+        (
+            id_running,
+            SessionRoleProjection {
+                director_continuation: Some(director),
+                creator_continuation: None,
+                role_id: None,
+                role_summary: None,
+                parent_session_id: None,
+                agent_status: None,
+                agent_phase: Some(AgentPhase::Running),
+            },
+        ),
+        (
+            id_failed,
+            SessionRoleProjection {
+                director_continuation: Some(director),
+                creator_continuation: None,
+                role_id: None,
+                role_summary: None,
+                parent_session_id: None,
+                agent_status: Some(AgentStatus::Failed),
+                agent_phase: Some(AgentPhase::Waiting),
+            },
+        ),
+    ]));
+    view.set_root_agent_phase(Some(AgentPhase::Running));
+    let mut ui = io_runtime(view, Box::new(UnavailableSessionCommandPort));
+    let runtime = WorkspaceRuntime::new(workspace, all_ids);
+
+    // Zero BackendEvent::RuntimePhase events: snapshot phases alone drive both header badge and org rows.
+    assert_eq!(
+        director_header_status(&ui, runtime.state()),
+        DirectorHeaderStatus {
+            running: 2, // root(Running) + id_running(Running)
+            waiting: 1, // id_waiting(Waiting overrides AgentStatus::Running)
+            failed: 1,  // id_failed(Failed beats AgentPhase::Waiting)
+        }
+    );
+
+    let org_rows = director_organization(&ui, Some(director));
+    let statuses = org_rows
+        .iter()
+        .skip(1)
+        .map(|row| row.status.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(statuses, vec!["waiting", "ready", "failed"]);
+
+    // Root transitioning to Waiting in the daemon snapshot moves root from running to waiting.
+    ui.workspace.set_root_agent_phase(Some(AgentPhase::Waiting));
+    assert_eq!(
+        director_header_status(&ui, runtime.state()),
+        DirectorHeaderStatus {
+            running: 1,
+            waiting: 2,
+            failed: 1,
+        }
+    );
+
+    // Root transitioning to Ready clears root running/waiting contribution.
+    ui.workspace.set_root_agent_phase(Some(AgentPhase::Ready));
+    assert_eq!(
+        director_header_status(&ui, runtime.state()),
+        DirectorHeaderStatus {
+            running: 1,
+            waiting: 1,
+            failed: 1,
+        }
     );
 }

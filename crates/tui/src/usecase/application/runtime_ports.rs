@@ -159,6 +159,8 @@ pub struct SessionCommandResult {
     pub created_session: Option<String>,
     /// Daemon-authoritative sessions currently pinned with `keep_alive`.
     pub session_keep_alives: Option<std::collections::BTreeSet<SessionId>>,
+    /// Highest-priority live phase across root runtimes in this workspace.
+    pub root_agent_phase: Option<usagi_core::domain::session_lifecycle::AgentPhase>,
 }
 
 impl SessionCommandResult {
@@ -176,6 +178,7 @@ impl SessionCommandResult {
             notes_updated_at: None,
             created_session: None,
             session_keep_alives: None,
+            root_agent_phase: None,
         }
     }
 }

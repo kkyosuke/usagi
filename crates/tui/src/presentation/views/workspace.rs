@@ -1641,6 +1641,8 @@ pub struct Workspace {
     session_roles: BTreeMap<SessionId, SessionRoleProjection>,
     /// Daemon-authoritative sessions pinned with keep-alive.
     session_keep_alives: BTreeSet<SessionId>,
+    /// Daemon-observed highest-priority live phase across root runtimes.
+    root_agent_phase: Option<AgentPhase>,
     /// Monotonic generation of daemon-derived row material. It is a cache key,
     /// never an authority; the records and stable IDs above remain the `SSoT`.
     material_revision: u64,
@@ -1671,6 +1673,7 @@ impl Workspace {
             session_lifecycles: BTreeMap::new(),
             session_roles: BTreeMap::new(),
             session_keep_alives: BTreeSet::new(),
+            root_agent_phase: None,
             material_revision: 0,
         }
     }
@@ -1774,6 +1777,19 @@ impl Workspace {
     #[must_use]
     pub fn session_roles(&self) -> &BTreeMap<SessionId, SessionRoleProjection> {
         &self.session_roles
+    }
+
+    /// Replace the daemon-observed highest-priority live root Agent phase.
+    pub fn set_root_agent_phase(&mut self, phase: Option<AgentPhase>) {
+        if self.root_agent_phase != phase {
+            self.root_agent_phase = phase;
+            self.material_revision = self.material_revision.saturating_add(1);
+        }
+    }
+
+    #[must_use]
+    pub const fn root_agent_phase(&self) -> Option<AgentPhase> {
+        self.root_agent_phase
     }
 
     /// Replace the daemon-authoritative set of keep-alive pinned sessions.
@@ -4116,6 +4132,7 @@ mod tests {
                         role_summary: None,
                         parent_session_id: Some(parent),
                         agent_status: None,
+                        agent_phase: None,
                     },
                 )
             }),
@@ -5331,6 +5348,7 @@ mod tests {
                     role_summary: None,
                     parent_session_id: None,
                     agent_status: Some(DispatchAgentStatus::Idle),
+                    agent_phase: None,
                 },
             )]))),
         );
@@ -6635,6 +6653,7 @@ mod tests {
                         role_summary: None,
                         parent_session_id: None,
                         agent_status: None,
+                        agent_phase: None,
                     },
                 ),
                 (
@@ -6646,6 +6665,7 @@ mod tests {
                         role_summary: None,
                         parent_session_id: Some(session_id),
                         agent_status: None,
+                        agent_phase: None,
                     },
                 ),
             ]))),
@@ -10551,5 +10571,28 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("∞ alpha"), "{rendered}");
+    }
+
+    #[test]
+    fn set_root_agent_phase_bumps_material_revision_only_on_change() {
+        let record = usagi_core::domain::workspace::Workspace::new("repo", "/work");
+        let mut view = Workspace::with_runtime_ids(record, WorkspaceState::default(), Vec::new());
+        assert_eq!(view.root_agent_phase(), None);
+        let initial = view.material_revision();
+
+        view.set_root_agent_phase(None);
+        assert_eq!(view.material_revision(), initial);
+
+        view.set_root_agent_phase(Some(AgentPhase::Waiting));
+        assert_eq!(view.root_agent_phase(), Some(AgentPhase::Waiting));
+        let after_waiting = view.material_revision();
+        assert!(after_waiting > initial);
+
+        view.set_root_agent_phase(Some(AgentPhase::Waiting));
+        assert_eq!(view.material_revision(), after_waiting);
+
+        view.set_root_agent_phase(Some(AgentPhase::Running));
+        assert_eq!(view.root_agent_phase(), Some(AgentPhase::Running));
+        assert!(view.material_revision() > after_waiting);
     }
 }

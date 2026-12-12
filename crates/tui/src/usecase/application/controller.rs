@@ -183,6 +183,7 @@ pub struct SessionRoleProjection {
     pub role_summary: Option<String>,
     pub parent_session_id: Option<SessionId>,
     pub agent_status: Option<usagi_core::domain::agent::AgentStatus>,
+    pub agent_phase: Option<usagi_core::domain::session_lifecycle::AgentPhase>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

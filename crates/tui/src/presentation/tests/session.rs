@@ -74,6 +74,7 @@ fn session_refresh_discovers_an_agent_started_after_its_session_was_observed() {
                 agent_resumes: None,
                 session_lifecycles: None,
                 session_roles: None,
+                root_agent_phase: None,
                 session_keep_alives: None,
                 revision: Some(7),
                 notes_updated_at: None,
@@ -291,6 +292,7 @@ fn daemon_session_change_invalidates_the_joined_material_and_redraws() {
         agent_resumes: None,
         session_lifecycles: None,
         session_roles: None,
+        root_agent_phase: None,
         session_keep_alives: None,
         revision: Some(1),
         notes_updated_at: None,
@@ -361,6 +363,7 @@ fn a_session_created_after_entry_re_aims_the_resident_pr_lane() {
         agent_resumes: None,
         session_lifecycles: None,
         session_roles: None,
+        root_agent_phase: None,
         session_keep_alives: None,
         revision: Some(1),
         notes_updated_at: None,
@@ -444,6 +447,7 @@ fn preview_roots_follow_only_current_snapshots_including_same_named_recreation()
         agent_resumes: None,
         session_lifecycles: None,
         session_roles: None,
+        root_agent_phase: None,
         session_keep_alives: None,
         notes_updated_at: None,
         created_session: None,
@@ -1212,6 +1216,7 @@ fn stale_session_completion_does_not_replace_a_newer_snapshot() {
                 agent_resumes: None,
                 session_lifecycles: None,
                 session_roles: None,
+                root_agent_phase: None,
                 session_keep_alives: None,
                 revision: Some(2),
                 notes_updated_at: None,
@@ -1241,6 +1246,7 @@ fn stale_session_completion_does_not_replace_a_newer_snapshot() {
                 agent_resumes: None,
                 session_lifecycles: None,
                 session_roles: None,
+                root_agent_phase: None,
                 session_keep_alives: None,
                 revision: Some(1),
                 notes_updated_at: None,
@@ -1320,6 +1326,7 @@ fn drain_session_completions_refluxes_create_success_with_created_identity() {
         agent_resumes: None,
         session_lifecycles: None,
         session_roles: None,
+        root_agent_phase: None,
         session_keep_alives: None,
         revision: None,
         notes_updated_at: None,
@@ -1613,6 +1620,7 @@ fn session_snapshot_adapter_preserves_reconciliation_boundary_for_pointer_state(
         agent_resumes: None,
         session_lifecycles: None,
         session_roles: None,
+        root_agent_phase: None,
         session_keep_alives: None,
         revision: None,
         notes_updated_at: None,
@@ -2852,4 +2860,71 @@ fn drain_host_actions_routes_keep_alive_sleep_all_and_cache_and_syncs_runtime() 
     assert!(
         matches!(cache_rx.recv_timeout(timeout).unwrap(), AppEvent::Backend(BackendEvent::Notice(n)) if n.message == "Session cache: idle")
     );
+}
+
+#[test]
+fn adopt_session_snapshot_updates_root_agent_phase_and_preserves_when_omitted() {
+    use crate::presentation::session_commands::adopt_session_snapshot;
+    use usagi_core::domain::session_lifecycle::AgentPhase;
+
+    let id = SessionId::new();
+    let workspace_view = WorkspaceView::with_runtime_ids(ws("demo"), state("demo"), vec![id]);
+    let mut ui = io_runtime(workspace_view, Box::new(UnavailableSessionCommandPort));
+    assert_eq!(ui.workspace.root_agent_phase(), None);
+
+    adopt_session_snapshot(
+        &mut ui,
+        SessionCommandResult {
+            message: String::new(),
+            sessions: Some(state("demo").sessions),
+            session_ids: Some(vec![id]),
+            agent_resumes: None,
+            session_lifecycles: None,
+            session_roles: None,
+            root_agent_phase: Some(AgentPhase::Waiting),
+            revision: Some(1),
+            notes_updated_at: None,
+            created_session: None,
+            session_keep_alives: None,
+        },
+    );
+    assert_eq!(ui.workspace.root_agent_phase(), Some(AgentPhase::Waiting));
+
+    // A follow-up command result that omits root_agent_phase must not clobber the observed phase.
+    adopt_session_snapshot(
+        &mut ui,
+        SessionCommandResult {
+            message: String::new(),
+            sessions: Some(state("demo").sessions),
+            session_ids: Some(vec![id]),
+            agent_resumes: None,
+            session_lifecycles: None,
+            session_roles: None,
+            root_agent_phase: None,
+            revision: Some(2),
+            notes_updated_at: None,
+            created_session: None,
+            session_keep_alives: None,
+        },
+    );
+    assert_eq!(ui.workspace.root_agent_phase(), Some(AgentPhase::Waiting));
+
+    // A newer snapshot carrying Running replaces Waiting.
+    adopt_session_snapshot(
+        &mut ui,
+        SessionCommandResult {
+            message: String::new(),
+            sessions: Some(state("demo").sessions),
+            session_ids: Some(vec![id]),
+            agent_resumes: None,
+            session_lifecycles: None,
+            session_roles: None,
+            root_agent_phase: Some(AgentPhase::Running),
+            revision: Some(3),
+            notes_updated_at: None,
+            created_session: None,
+            session_keep_alives: None,
+        },
+    );
+    assert_eq!(ui.workspace.root_agent_phase(), Some(AgentPhase::Running));
 }

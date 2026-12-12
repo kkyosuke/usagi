@@ -115,6 +115,8 @@ pub fn load_effective(
     let workspace = read_optional(&workspace_path)?;
     let template = load_team_template(data_home, workspace_root);
     let mut effective = builtin_catalog(template);
+    let mut director_overridden = false;
+    let mut custom_role_ids = BTreeSet::new();
     effective.configured =
         template != TeamTemplate::None || global.is_some() || workspace.is_some();
     if let Some(global) = global {
@@ -124,7 +126,13 @@ pub fn load_effective(
         if global.defaults.session.is_some() {
             effective.defaults.session = global.defaults.session;
         }
-        effective.roles.extend(global.roles);
+        for (id, role) in global.roles {
+            if id.as_str() == "director" {
+                director_overridden = true;
+            }
+            custom_role_ids.insert(id.clone());
+            effective.roles.insert(id, role);
+        }
     }
     if let Some(workspace) = workspace {
         if workspace.defaults.root.is_some() {
@@ -134,8 +142,30 @@ pub fn load_effective(
             effective.defaults.session = workspace.defaults.session;
         }
         for (id, role) in workspace.roles {
+            if id.as_str() == "director" {
+                director_overridden = true;
+            }
+            custom_role_ids.insert(id.clone());
             effective.roles.insert(id, role);
         }
+    }
+    if matches!(template, TeamTemplate::Hierarchical | TeamTemplate::Flat) && !director_overridden {
+        let custom_session_roles = custom_role_ids
+            .into_iter()
+            .filter(|id| {
+                effective
+                    .roles
+                    .get(id)
+                    .is_some_and(|role| role.scopes.contains(&RoleScope::Session))
+            })
+            .collect::<Vec<_>>();
+        effective
+            .roles
+            .get_mut(&role_id("director"))
+            .and_then(|director| director.delegation.as_mut())
+            .expect("built-in hierarchical and flat templates define director delegation")
+            .child_roles
+            .extend(custom_session_roles);
     }
     validate_default(&effective, RoleScope::Root)?;
     validate_default(&effective, RoleScope::Session)?;
@@ -1072,5 +1102,91 @@ instructions = "review"
         for error in errors {
             assert_ne!(error.to_string(), "");
         }
+    }
+
+    #[test]
+    fn builtin_hierarchical_and_flat_extend_director_child_roles_for_custom_session_roles() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let save_template = |template: TeamTemplate| {
+            let settings = crate::domain::settings::Settings {
+                team_template: template,
+                ..Default::default()
+            };
+            crate::infrastructure::store::workspace::Storage::new(&home)
+                .save_settings(&settings)
+                .unwrap();
+        };
+        let director_children = || {
+            let catalog = load_effective(&home, root.path()).unwrap();
+            catalog.roles[&role_id("director")]
+                .delegation
+                .as_ref()
+                .unwrap()
+                .child_roles
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // Hierarchical + global/workspace custom session roles (with demoted overridden to root-only).
+        save_template(TeamTemplate::Hierarchical);
+        write(
+            &home.join("roles.toml"),
+            concat!(
+                "version = 1\n",
+                "[roles.global-qa]\nsummary = \"Global QA\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+                "[roles.demoted]\nsummary = \"Demoted\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        );
+        write(
+            &root.path().join(".usagi/roles.toml"),
+            concat!(
+                "version = 1\n",
+                "[roles.qa-lead]\nsummary = \"QA\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+                "[roles.chief]\nsummary = \"Root only\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.demoted]\nsummary = \"Now root only\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+            ),
+        );
+        assert_eq!(
+            director_children(),
+            vec!["global-qa", "manager", "qa-lead", "reviewer", "worker"]
+        );
+
+        // Flat also allows custom session-scoped roles; Pipeline stays strict (`planner` only).
+        save_template(TeamTemplate::Flat);
+        assert_eq!(
+            director_children(),
+            vec!["global-qa", "qa-lead", "reviewer", "worker"]
+        );
+        save_template(TeamTemplate::Pipeline);
+        assert_eq!(director_children(), vec!["planner"]);
+
+        // Explicit `[roles.director]` override in workspace or global keeps exact child_roles verbatim.
+        save_template(TeamTemplate::Hierarchical);
+        write(
+            &root.path().join(".usagi/roles.toml"),
+            concat!(
+                "version = 1\n",
+                "[roles.director]\nsummary = \"Strict\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.director.delegation]\nenabled = true\nchild_roles = [\"manager\"]\n",
+                "[roles.qa-lead]\nsummary = \"QA\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        );
+        assert_eq!(director_children(), vec!["manager"]);
+
+        fs::remove_file(root.path().join(".usagi/roles.toml")).unwrap();
+        write(
+            &home.join("roles.toml"),
+            concat!(
+                "version = 1\n",
+                "[roles.director]\nsummary = \"Strict Global\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.director.delegation]\nenabled = true\nchild_roles = [\"worker\"]\n",
+                "[roles.global-qa]\nsummary = \"Global QA\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        );
+        assert_eq!(director_children(), vec!["worker"]);
     }
 }

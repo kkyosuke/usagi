@@ -310,6 +310,7 @@ mod tests {
             sessions: vec![session],
             agent_resumes: BTreeMap::new(),
             session_roles: BTreeMap::new(),
+            root_agent_phase: None,
         }
     }
 

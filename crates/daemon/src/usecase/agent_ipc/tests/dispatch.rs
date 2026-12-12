@@ -3203,3 +3203,184 @@ fn wake_delivery_defers_while_caller_is_busy_or_booting_and_flushes_on_ended_or_
         None
     );
 }
+
+#[test]
+fn sanitize_wake_summary_handles_escape_control_whitespace_and_truncation() {
+    assert_eq!(AgentRuntime::sanitize_wake_summary("clean ok"), "clean ok");
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary(
+            "  \x1b[31mred\x1b[0m\t\x1b]0;title\x07\r\nnext\x1b]2;st\x1b\\ \x1bM\x03\x00\x7fline\u{00a0}end\x1b"
+        ),
+        "red next line end"
+    );
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary(" \r\n\t\x03\x1b[2J\x1b]0;x\x07\x1b "),
+        "(see inbox)"
+    );
+    let exact_200 = "a".repeat(200);
+    assert_eq!(AgentRuntime::sanitize_wake_summary(&exact_200), exact_200);
+    let over_200 = "a".repeat(201);
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary(&over_200),
+        format!("{exact_200}…")
+    );
+    let space_at_200 = format!("{} b", "a".repeat(199));
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary(&space_at_200),
+        format!("{}…", "a".repeat(199))
+    );
+    let fits_with_space = format!("{} b", "a".repeat(198));
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary(&fits_with_space),
+        fits_with_space
+    );
+    // Spaces count toward the 200-char limit (kills `count += 1` -> `-=` / `*=` mutants).
+    let overflows_after_space = format!("{} bc", "a".repeat(198));
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary(&overflows_after_space),
+        format!("{} b…", "a".repeat(198))
+    );
+    // OSC containing literal `\` and non-ST `\x1bX` must not terminate early before `\x1b\\` (kills `&&` -> `||`).
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary("pre\x1b]2;dir\\name\x1bXstill-osc\x1b\\post"),
+        "prepost"
+    );
+}
+
+#[test]
+fn child_report_wake_sanitizes_pty_notice_while_preserving_verbatim_inbox() {
+    let mut rt = structured_claude_runtime();
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(fixture.path().join("claude"), "fixture").unwrap();
+    rt.locator = Box::new(FixtureLocator(fixture.path().to_path_buf()));
+    let worktree = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId::new();
+    let cred_for = |rt: &AgentRuntime, terminal: &TerminalRef| {
+        rt.mcp_callers
+            .iter()
+            .find(|(_, caller)| caller.runtime.terminal == *terminal)
+            .map(|(cred, _)| cred.clone())
+            .unwrap()
+    };
+    let root_admit = rt
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace: ws,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let root_cred = cred_for(&rt, &root_admit.terminal);
+    let root_ctx = rt.mcp_dispatch_context(&root_cred).unwrap();
+    rt.report_agent_phase(&root_cred, AgentPhase::Ready)
+        .unwrap();
+
+    let dispatch_child = |rt: &mut AgentRuntime, name: &str, caller: CallerRef| {
+        let admit = rt
+            .dispatch(
+                &OperationId::new().to_string(),
+                &DispatchIntent {
+                    workspace: ws,
+                    session_name: name.into(),
+                    caller,
+                    agent: DispatchAgentIntent::New {
+                        runtime: AgentProfileId::new("claude").unwrap(),
+                        model: ModelSelector::new("test").unwrap(),
+                    },
+                    prompt: name.into(),
+                },
+                SessionId::new(),
+                &FakeScope(Ok(configured_scope(worktree.path()))),
+            )
+            .unwrap();
+        cred_for(rt, &admit.terminal)
+    };
+    let mgr_cred = dispatch_child(&mut rt, "mgr", root_ctx.caller.clone());
+    let mgr_ctx = rt.mcp_dispatch_context(&mgr_cred).unwrap();
+    rt.report_agent_phase(&mgr_cred, AgentPhase::Ready).unwrap();
+    let leaf_cred = dispatch_child(&mut rt, "leaf", mgr_ctx.caller.clone());
+
+    let raw_summary = "line1\r\n\x03\x1b[31mline2\x1b[0m\nline3";
+    for (child_cred, parent_caller, kind) in [
+        (&leaf_cred, &mgr_ctx.caller, InboxKind::Completed),
+        (&mgr_cred, &root_ctx.caller, InboxKind::Failed),
+    ] {
+        pty_mut(&mut rt).writes.clear();
+        rt.report_from_mcp(child_cred, None, kind, raw_summary.to_owned(), None)
+            .unwrap();
+        let wake = String::from_utf8_lossy(&pty(&rt).writes).into_owned();
+        assert!(wake.contains("Summary: line1 line2 line3"), "{wake:?}");
+        assert!(!wake.contains('\x03'));
+        assert!(!wake.contains('\x1b'));
+        assert!(!wake.contains('\n'));
+        assert_eq!(wake.matches('\r').count(), 1);
+        let inbox = rt.dispatch_store().inbox(parent_caller).unwrap();
+        assert_eq!(inbox[0].summary, raw_summary);
+    }
+}
+
+#[test]
+fn root_phase_prioritizes_live_root_attention_and_ignores_exited_or_foreign_roots() {
+    let mut rt = runtime();
+    let ws = WorkspaceId::new();
+    let other_ws = WorkspaceId::new();
+    let launch_cred =
+        |rt: &mut AgentRuntime, workspace: WorkspaceId, session: Option<SessionId>| {
+            let admit = rt
+                .launch(
+                    &OperationId::new().to_string(),
+                    &AgentLaunchIntent {
+                        workspace,
+                        session,
+                        profile: None,
+                        model: None,
+                    },
+                    &FakeScope(Ok(scope())),
+                )
+                .unwrap();
+            let cred = rt
+                .mcp_callers
+                .iter()
+                .find(|(_, caller)| caller.runtime.terminal == admit.terminal)
+                .map(|(cred, _)| cred.clone())
+                .unwrap();
+            (admit.terminal, cred)
+        };
+
+    assert_eq!(rt.root_phase(ws), AgentPhase::Absent);
+
+    let (_, foreign_cred) = launch_cred(&mut rt, other_ws, None);
+    rt.report_agent_phase(&foreign_cred, AgentPhase::Waiting)
+        .unwrap();
+    let (_, session_cred) = launch_cred(&mut rt, ws, Some(SessionId::new()));
+    rt.report_agent_phase(&session_cred, AgentPhase::Waiting)
+        .unwrap();
+    assert_eq!(rt.root_phase(ws), AgentPhase::Absent);
+
+    let (root1_term, cred1) = launch_cred(&mut rt, ws, None);
+    assert_eq!(rt.root_phase(ws), AgentPhase::Ready);
+
+    rt.report_agent_phase(&cred1, AgentPhase::Exited).unwrap();
+    assert_eq!(rt.root_phase(ws), AgentPhase::Exited);
+
+    let (root2_term, cred2) = launch_cred(&mut rt, ws, None);
+    assert_eq!(rt.root_phase(ws), AgentPhase::Ready);
+    rt.report_agent_phase(&cred2, AgentPhase::Ended).unwrap();
+    assert_eq!(rt.root_phase(ws), AgentPhase::Ended);
+
+    rt.report_agent_phase(&cred1, AgentPhase::Ready).unwrap();
+    assert_eq!(rt.root_phase(ws), AgentPhase::Ready);
+    rt.report_agent_phase(&cred1, AgentPhase::Running).unwrap();
+    assert_eq!(rt.root_phase(ws), AgentPhase::Running);
+    rt.report_agent_phase(&cred2, AgentPhase::Waiting).unwrap();
+    assert_eq!(rt.root_phase(ws), AgentPhase::Waiting);
+
+    rt.exit(&root2_term, 0).unwrap();
+    assert_eq!(rt.root_phase(ws), AgentPhase::Running);
+    rt.exit(&root1_term, 0).unwrap();
+    assert_eq!(rt.root_phase(ws), AgentPhase::Absent);
+}

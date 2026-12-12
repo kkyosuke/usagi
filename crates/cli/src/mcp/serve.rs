@@ -111,15 +111,49 @@ impl<'a> ServerTools<'a> {
 
 /// Loads effective session-scoped role IDs in deterministic ascending order.
 ///
-/// A malformed `roles.toml` degrades to an empty advertisement here rather than
-/// blocking MCP startup; the daemon remains the live fail-closed authority on
-/// every mutating tool call.
-fn load_session_roles(data_home: &Path, workspace_root: &Path) -> Vec<String> {
-    let Ok(catalog) =
-        usagi_core::infrastructure::role_catalog::load_effective(data_home, workspace_root)
-    else {
-        return Vec::new();
-    };
+/// When serving an authenticated root caller whose resolved root role enforces
+/// a delegation `child_roles` allowlist, the advertised list is narrowed to
+/// roles that caller may actually delegate. A malformed `roles.toml` logs a
+/// diagnostic and degrades to an empty advertisement rather than blocking MCP
+/// startup; the daemon remains the live fail-closed authority on mutating calls.
+fn load_session_roles(data_home: &Path, workspace_root: &Path, root_caller: bool) -> Vec<String> {
+    let catalog =
+        match usagi_core::infrastructure::role_catalog::load_effective(data_home, workspace_root) {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                usagi_core::infrastructure::error_log::ErrorLog::record(&format!(
+                    "MCP startup could not load role catalog: {error}"
+                ));
+                return Vec::new();
+            }
+        };
+    let root_policy = root_caller
+        .then(|| {
+            catalog
+                .resolve(None, usagi_core::domain::role::RoleScope::Root)
+                .ok()
+                .flatten()
+                .and_then(|id| catalog.roles.get(&id))
+                .and_then(|role| role.delegation.as_ref())
+        })
+        .flatten();
+    if let Some(policy) = root_policy {
+        if !policy.enabled {
+            return Vec::new();
+        }
+        if !policy.child_roles.is_empty() {
+            return catalog
+                .roles
+                .iter()
+                .filter(|(id, role)| {
+                    role.scopes
+                        .contains(&usagi_core::domain::role::RoleScope::Session)
+                        && policy.child_roles.contains(*id)
+                })
+                .map(|(id, _)| id.as_str().to_owned())
+                .collect();
+        }
+    }
     catalog
         .roles
         .iter()
@@ -134,6 +168,7 @@ fn load_session_roles(data_home: &Path, workspace_root: &Path) -> Vec<String> {
 #[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=mcp_e2e
 fn load_runtime_configuration(
     workspace_root: &Path,
+    root_caller: bool,
 ) -> io::Result<(RuntimeModelSnapshot, McpToolFamilies, Vec<String>)> {
     let storage = Storage::open_default().map_err(configuration_io_error)?;
     let global = storage.load_settings().map_err(configuration_io_error)?;
@@ -142,7 +177,7 @@ fn load_runtime_configuration(
         .map_err(configuration_io_error)?;
     let families = McpToolFamilies::from_settings(&global.with_local(&local));
     let snapshot = runtime_model_snapshot(workspace_root, &PathExecutableLocator);
-    let session_roles = load_session_roles(storage.dir(), workspace_root);
+    let session_roles = load_session_roles(storage.dir(), workspace_root, root_caller);
     Ok((snapshot, families, session_roles))
 }
 
@@ -192,7 +227,7 @@ pub fn serve_with_client(
         store_root.clone(),
         std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
     );
-    let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root)?;
+    let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root, false)?;
     serve_with_client_and_capabilities(
         input,
         out,
@@ -226,7 +261,9 @@ pub fn serve_with_client_and_caller(
         store_root.clone(),
         std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
     );
-    let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root)?;
+    let root_caller = store_root == workspace_root;
+    let (snapshot, families, session_roles) =
+        load_runtime_configuration(&workspace_root, root_caller)?;
     serve_with_client_and_capabilities(
         input,
         out,
@@ -289,7 +326,9 @@ pub fn serve_with_client_and_caller_at_roots(
         store_root.to_path_buf(),
         std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
     );
-    let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root)?;
+    let root_caller = store_root == workspace_root;
+    let (snapshot, families, session_roles) =
+        load_runtime_configuration(&workspace_root, root_caller)?;
     serve_with_client_and_capabilities(
         input,
         out,
@@ -2941,34 +2980,119 @@ mod tests {
 
     #[test]
     fn load_session_roles_reads_effective_session_roles_and_degrades_on_malformed_catalog() {
+        use usagi_core::domain::settings::{Settings, TeamTemplate};
+
         let root = tempdir().unwrap();
         let data_home = root.path().join("data");
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&data_home).unwrap();
         std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+        let save_template = |team_template| {
+            usagi_core::infrastructure::store::workspace::Storage::new(&data_home)
+                .save_settings(&Settings {
+                    team_template,
+                    ..Default::default()
+                })
+                .unwrap();
+        };
 
+        let empty: [&str; 0] = [];
         // Default TeamTemplate::None -> empty list.
         assert_eq!(
-            super::load_session_roles(&data_home, &workspace),
-            Vec::<String>::new()
+            super::load_session_roles(&data_home, &workspace, false),
+            empty
+        );
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            empty
         );
 
-        // Workspace/global settings selecting hierarchical template -> session roles only (excludes root-only `director`).
-        let mut settings = usagi_core::domain::settings::Settings::default();
-        settings.team_template = usagi_core::domain::settings::TeamTemplate::Hierarchical;
-        usagi_core::infrastructure::store::workspace::Storage::new(&data_home)
-            .save_settings(&settings)
-            .unwrap();
+        // Hierarchical template + custom session role -> both manual/session and root callers see custom role.
+        save_template(TeamTemplate::Hierarchical);
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            "version = 1\n[roles.qa-lead]\nsummary = \"QA\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+        )
+        .unwrap();
+        let expected = ["manager", "qa-lead", "reviewer", "worker"];
         assert_eq!(
-            super::load_session_roles(&data_home, &workspace),
-            vec!["manager", "reviewer", "worker"]
+            super::load_session_roles(&data_home, &workspace, false),
+            expected
+        );
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            expected
+        );
+
+        // Pipeline template -> root caller is narrowed to director's child_roles (`planner`),
+        // while non-root callers still list all session-scoped roles.
+        std::fs::remove_file(workspace.join(".usagi/roles.toml")).unwrap();
+        save_template(TeamTemplate::Pipeline);
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            ["planner"]
+        );
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, false),
+            ["implementer", "planner", "tester"]
+        );
+
+        // Root policy with `child_roles` listing both a session role and a root-only role
+        // advertises only the session-scoped role.
+        save_template(TeamTemplate::None);
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            concat!(
+                "version = 1\n[defaults]\nroot = \"lead\"\n",
+                "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.lead.delegation]\nenabled = true\nchild_roles = [\"lead\", \"worker\"]\n",
+                "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+                "[roles.other]\nsummary = \"Other\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            ["worker"]
+        );
+
+        // Root policy with `delegation.enabled = false` advertises no session roles to root caller.
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            concat!(
+                "version = 1\n[defaults]\nroot = \"lead\"\n",
+                "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.lead.delegation]\nenabled = false\n",
+                "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            empty
+        );
+
+        // Root policy with `delegation.enabled = true` and empty `child_roles` falls back to all session roles.
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            concat!(
+                "version = 1\n[defaults]\nroot = \"lead\"\n",
+                "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.lead.delegation]\nenabled = true\n",
+                "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            ["worker"]
         );
 
         // Malformed workspace roles.toml -> degrades to empty without failing MCP startup.
         std::fs::write(workspace.join(".usagi/roles.toml"), "version = 99\n").unwrap();
         assert_eq!(
-            super::load_session_roles(&data_home, &workspace),
-            Vec::<String>::new()
+            super::load_session_roles(&data_home, &workspace, false),
+            empty
         );
     }
 
