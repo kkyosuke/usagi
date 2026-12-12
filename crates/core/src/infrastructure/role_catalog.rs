@@ -105,6 +105,12 @@ impl std::error::Error for RoleCatalogError {}
 /// Returns [`RoleCatalogError`] when either catalog cannot be read, exceeds
 /// the size limit, has an unsupported or malformed schema, or fails semantic
 /// role/default validation.
+///
+/// # Panics
+///
+/// Never panics in practice: the built-in hierarchical and flat team
+/// templates always define a `director` role with delegation, and the
+/// custom-role merge is skipped whenever `roles.toml` overrides `director`.
 pub fn load_effective(
     data_home: &Path,
     workspace_root: &Path,
