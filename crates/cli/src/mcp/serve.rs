@@ -109,21 +109,53 @@ impl<'a> ServerTools<'a> {
     }
 }
 
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Determines whether an authenticated MCP caller is operating in root scope.
+///
+/// Uses the daemon's authoritative `is_root` claim flag when available; on
+/// compatibility daemons that omit it, only treats the caller as root when
+/// `USAGI_WORKSPACE_ROOT` is explicitly set and resolves to the same path as
+/// `store_root`.
+fn infer_root_caller(
+    authoritative: Option<bool>,
+    store_root: &Path,
+    configured_workspace_root: Option<&Path>,
+) -> bool {
+    if let Some(is_root) = authoritative {
+        return is_root;
+    }
+    configured_workspace_root
+        .filter(|root| !root.as_os_str().is_empty())
+        .is_some_and(|workspace_root| {
+            canonical_or_owned(store_root) == canonical_or_owned(workspace_root)
+        })
+}
+
 /// Loads effective session-scoped role IDs in deterministic ascending order.
 ///
-/// When serving an authenticated root caller whose resolved root role enforces
-/// a delegation `child_roles` allowlist, the advertised list is narrowed to
-/// roles that caller may actually delegate. A malformed `roles.toml` logs a
-/// diagnostic and degrades to an empty advertisement rather than blocking MCP
-/// startup; the daemon remains the live fail-closed authority on mutating calls.
+/// When serving an authenticated root caller whose resolved root role defines
+/// a `delegation` policy, the advertised list mirrors the daemon's
+/// `authorize_delegation` rules: `enabled = false` or empty `child_roles`
+/// advertises no roles, while a root role without a `delegation` block keeps
+/// all session-scoped roles. A malformed `roles.toml` logs a safe diagnostic
+/// without file contents and degrades to an empty advertisement rather than
+/// blocking MCP startup; the daemon remains the live fail-closed authority on
+/// mutating calls.
 fn load_session_roles(data_home: &Path, workspace_root: &Path, root_caller: bool) -> Vec<String> {
     let catalog =
         match usagi_core::infrastructure::role_catalog::load_effective(data_home, workspace_root) {
             Ok(catalog) => catalog,
             Err(error) => {
-                usagi_core::infrastructure::error_log::ErrorLog::record(&format!(
-                    "MCP startup could not load role catalog: {error}"
-                ));
+                usagi_core::infrastructure::error_log::ErrorLog::record_in(
+                    data_home,
+                    &format!(
+                        "MCP startup could not load role catalog: {}",
+                        error.safe_log_summary()
+                    ),
+                );
                 return Vec::new();
             }
         };
@@ -141,18 +173,16 @@ fn load_session_roles(data_home: &Path, workspace_root: &Path, root_caller: bool
         if !policy.enabled {
             return Vec::new();
         }
-        if !policy.child_roles.is_empty() {
-            return catalog
-                .roles
-                .iter()
-                .filter(|(id, role)| {
-                    role.scopes
-                        .contains(&usagi_core::domain::role::RoleScope::Session)
-                        && policy.child_roles.contains(*id)
-                })
-                .map(|(id, _)| id.as_str().to_owned())
-                .collect();
-        }
+        return catalog
+            .roles
+            .iter()
+            .filter(|(id, role)| {
+                role.scopes
+                    .contains(&usagi_core::domain::role::RoleScope::Session)
+                    && policy.child_roles.contains(*id)
+            })
+            .map(|(id, _)| id.as_str().to_owned())
+            .collect();
     }
     catalog
         .roles
@@ -241,6 +271,15 @@ pub fn serve_with_client(
     )
 }
 
+/// Authenticated caller metadata returned by the daemon's `McpChildClaim`.
+#[derive(Clone, Copy, Debug)]
+pub struct ClaimedMcpCaller<'a> {
+    pub credential: &'a str,
+    pub store_root: &'a Path,
+    pub memory_root: &'a Path,
+    pub is_root: Option<bool>,
+}
+
 /// Serves one daemon-claimed MCP child. The credential is held only in this
 /// process's memory and is never read from or copied into its environment.
 ///
@@ -257,11 +296,9 @@ pub fn serve_with_client_and_caller(
     caller_credential: &str,
 ) -> io::Result<()> {
     let store_root = std::env::current_dir()?;
-    let workspace_root = resolve_workspace_root(
-        store_root.clone(),
-        std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
-    );
-    let root_caller = store_root == workspace_root;
+    let configured_workspace = std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from);
+    let root_caller = infer_root_caller(None, &store_root, configured_workspace.as_deref());
+    let workspace_root = resolve_workspace_root(store_root.clone(), configured_workspace);
     let (snapshot, families, session_roles) =
         load_runtime_configuration(&workspace_root, root_caller)?;
     serve_with_client_and_capabilities(
@@ -300,9 +337,12 @@ pub fn serve_with_client_and_caller_at(
         out,
         version,
         client,
-        caller_credential,
-        store_root,
-        store_root,
+        ClaimedMcpCaller {
+            credential: caller_credential,
+            store_root,
+            memory_root: store_root,
+            is_root: None,
+        },
     )
 }
 
@@ -318,15 +358,16 @@ pub fn serve_with_client_and_caller_at_roots(
     out: &mut dyn Write,
     version: &str,
     client: &mut dyn DaemonClient,
-    caller_credential: &str,
-    store_root: &Path,
-    memory_root: &Path,
+    caller: ClaimedMcpCaller<'_>,
 ) -> io::Result<()> {
-    let workspace_root = resolve_workspace_root(
-        store_root.to_path_buf(),
-        std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
+    let configured_workspace = std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from);
+    let root_caller = infer_root_caller(
+        caller.is_root,
+        caller.store_root,
+        configured_workspace.as_deref(),
     );
-    let root_caller = store_root == workspace_root;
+    let workspace_root =
+        resolve_workspace_root(caller.store_root.to_path_buf(), configured_workspace);
     let (snapshot, families, session_roles) =
         load_runtime_configuration(&workspace_root, root_caller)?;
     serve_with_client_and_capabilities(
@@ -336,8 +377,8 @@ pub fn serve_with_client_and_caller_at_roots(
         client,
         ServerCapabilities {
             tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
-            caller_credential: Some(caller_credential),
-            memory_root,
+            caller_credential: Some(caller.credential),
+            memory_root: caller.memory_root,
         },
     )
 }
@@ -3072,7 +3113,7 @@ mod tests {
             empty
         );
 
-        // Root policy with `delegation.enabled = true` and empty `child_roles` falls back to all session roles.
+        // Root policy with `delegation.enabled = true` and empty `child_roles` is fail-closed (matches daemon `authorize_delegation`).
         std::fs::write(
             workspace.join(".usagi/roles.toml"),
             concat!(
@@ -3085,15 +3126,94 @@ mod tests {
         .unwrap();
         assert_eq!(
             super::load_session_roles(&data_home, &workspace, true),
+            empty
+        );
+    }
+
+    #[test]
+    fn load_session_roles_keeps_legacy_unrestricted_root_and_logs_safe_diagnostic_on_error() {
+        let root = tempdir().unwrap();
+        let data_home = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&data_home).unwrap();
+        std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+        let empty: [&str; 0] = [];
+
+        // Root role with NO `[roles.<id>.delegation]` block preserves legacy permissive behavior.
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            concat!(
+                "version = 1\n[defaults]\nroot = \"lead\"\n",
+                "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
             ["worker"]
         );
 
-        // Malformed workspace roles.toml -> degrades to empty without failing MCP startup.
-        std::fs::write(workspace.join(".usagi/roles.toml"), "version = 99\n").unwrap();
+        // Malformed workspace roles.toml -> degrades to empty and logs a safe diagnostic under `data_home/logs` without leaking instructions.
+        let sentinel = "ROLE_SECRET_DO_NOT_LOG";
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            format!(
+                "version = 1\n[roles.worker]\nsummary = \"W\"\nscopes = [\"session\"]\ninstructions = \"{sentinel}\\q\"\n"
+            ),
+        )
+        .unwrap();
         assert_eq!(
             super::load_session_roles(&data_home, &workspace, false),
             empty
         );
+        let log_contents = std::fs::read_dir(data_home.join("logs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .collect::<String>();
+        assert!(
+            log_contents
+                .contains("MCP startup could not load role catalog: malformed role catalog"),
+            "{log_contents}"
+        );
+        assert!(!log_contents.contains(sentinel), "{log_contents}");
+    }
+
+    #[test]
+    fn infer_root_caller_prefers_authoritative_flag_and_requires_explicit_workspace_root_on_fallback()
+     {
+        let root = tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let session = workspace.join(".usagi/sessions/s1");
+        std::fs::create_dir_all(&session).unwrap();
+
+        // Authoritative daemon flag always wins regardless of paths or env.
+        assert!(super::infer_root_caller(Some(true), &session, None));
+        assert!(!super::infer_root_caller(
+            Some(false),
+            &workspace,
+            Some(&workspace)
+        ));
+
+        // Legacy compat fallback (authoritative == None): never classifies as root when env is absent or empty.
+        assert!(!super::infer_root_caller(None, &workspace, None));
+        assert!(!super::infer_root_caller(
+            None,
+            &workspace,
+            Some(Path::new(""))
+        ));
+        assert!(!super::infer_root_caller(None, &session, Some(&workspace)));
+        assert!(super::infer_root_caller(None, &workspace, Some(&workspace)));
+        assert!(super::infer_root_caller(
+            None,
+            &workspace.join("."),
+            Some(&workspace)
+        ));
+
+        // Non-existent paths fall back to raw path comparison without panicking.
+        let missing = root.path().join("missing");
+        assert!(super::infer_root_caller(None, &missing, Some(&missing)));
     }
 
     #[test]

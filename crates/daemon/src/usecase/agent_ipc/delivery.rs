@@ -765,18 +765,18 @@ impl AgentRuntime {
                             }
                         }
                     }
-                    Some(_) => {
+                    Some(next) if !next.is_control() => {
                         chars.next();
                     }
-                    None => {}
+                    Some(_) | None => {}
                 }
                 continue;
             }
-            if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
+            if ch.is_whitespace() {
                 pending_space = !cleaned.is_empty();
                 continue;
             }
-            if ch.is_control() {
+            if !usagi_core::domain::presentation_text::presentation_character_is_safe(ch) {
                 continue;
             }
             if count + usize::from(pending_space) >= MAX_WAKE_SUMMARY_CHARS {

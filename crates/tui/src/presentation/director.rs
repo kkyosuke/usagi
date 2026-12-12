@@ -309,15 +309,16 @@ pub(super) fn director_header_status(
         let phase = state.phase_for(Target::Session(*session_id));
         if lifecycle == Some(SessionLifecycle::Failed) || agent == Some(AgentStatus::Failed) {
             status.failed = status.failed.saturating_add(1);
+        } else if matches!(
+            lifecycle,
+            Some(SessionLifecycle::Creating | SessionLifecycle::Initializing)
+        ) {
+            status.running = status.running.saturating_add(1);
         } else if phase == TargetPhase::Waiting || role_phase == Some(AgentPhase::Waiting) {
             status.waiting = status.waiting.saturating_add(1);
         } else if phase == TargetPhase::Running
             || role_phase == Some(AgentPhase::Running)
             || matches!(agent, Some(AgentStatus::Starting | AgentStatus::Running))
-            || matches!(
-                lifecycle,
-                Some(SessionLifecycle::Creating | SessionLifecycle::Initializing)
-            )
         {
             status.running = status.running.saturating_add(1);
         }

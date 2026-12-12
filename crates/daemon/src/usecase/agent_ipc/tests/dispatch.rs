@@ -3245,6 +3245,25 @@ fn sanitize_wake_summary_handles_escape_control_whitespace_and_truncation() {
         AgentRuntime::sanitize_wake_summary("pre\x1b]2;dir\\name\x1bXstill-osc\x1b\\post"),
         "prepost"
     );
+    // Double-ESC must not disable CSI stripping, and ESC before newline must preserve word separation.
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary("\x1b\x1b[31mred\x1b\nnext"),
+        "red next"
+    );
+    // Unterminated CSI/OSC drop safely; C1 controls and BiDi overrides are stripped.
+    assert_eq!(AgentRuntime::sanitize_wake_summary("ok\x1b[31"), "ok");
+    assert_eq!(AgentRuntime::sanitize_wake_summary("ok\x1b]0;title"), "ok");
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary("safe\u{009b}\u{202e}text\u{2066}x\u{2069}"),
+        "safetextx"
+    );
+    // Multibyte UTF-8 truncates cleanly at 200 Unicode scalar boundaries.
+    let jp_200 = "あ".repeat(200);
+    let jp_201 = "あ".repeat(201);
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary(&jp_201),
+        format!("{jp_200}…")
+    );
 }
 
 #[test]

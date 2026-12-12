@@ -3525,44 +3525,26 @@ fn director_header_and_organization_reflect_daemon_snapshot_agent_phases() {
             ..template.clone()
         })
         .collect();
+    let role = |agent_status, agent_phase| SessionRoleProjection {
+        director_continuation: Some(director),
+        creator_continuation: None,
+        role_id: None,
+        role_summary: None,
+        parent_session_id: None,
+        agent_status,
+        agent_phase,
+    };
     let mut view = WorkspaceView::with_runtime_ids(ws("demo"), workspace_state, all_ids.clone());
     view.set_session_roles(BTreeMap::from([
+        // Live child on permission prompt still reports AgentStatus::Running while daemon observes AgentPhase::Waiting.
         (
             id_waiting,
-            SessionRoleProjection {
-                director_continuation: Some(director),
-                creator_continuation: None,
-                role_id: None,
-                role_summary: None,
-                parent_session_id: None,
-                // Live child on permission prompt still reports AgentStatus::Running while daemon observes AgentPhase::Waiting.
-                agent_status: Some(AgentStatus::Running),
-                agent_phase: Some(AgentPhase::Waiting),
-            },
+            role(Some(AgentStatus::Running), Some(AgentPhase::Waiting)),
         ),
-        (
-            id_running,
-            SessionRoleProjection {
-                director_continuation: Some(director),
-                creator_continuation: None,
-                role_id: None,
-                role_summary: None,
-                parent_session_id: None,
-                agent_status: None,
-                agent_phase: Some(AgentPhase::Running),
-            },
-        ),
+        (id_running, role(None, Some(AgentPhase::Running))),
         (
             id_failed,
-            SessionRoleProjection {
-                director_continuation: Some(director),
-                creator_continuation: None,
-                role_id: None,
-                role_summary: None,
-                parent_session_id: None,
-                agent_status: Some(AgentStatus::Failed),
-                agent_phase: Some(AgentPhase::Waiting),
-            },
+            role(Some(AgentStatus::Failed), Some(AgentPhase::Waiting)),
         ),
     ]));
     view.set_root_agent_phase(Some(AgentPhase::Running));
@@ -3608,4 +3590,29 @@ fn director_header_and_organization_reflect_daemon_snapshot_agent_phases() {
             failed: 1,
         }
     );
+
+    // Creating/Initializing lifecycle takes precedence over AgentPhase::Waiting in both header and org tree.
+    ui.workspace.set_session_lifecycles(BTreeMap::from([(
+        id_waiting,
+        usagi_core::domain::session_lifecycle::SessionLifecycleProjection {
+            lifecycle: usagi_core::domain::session_lifecycle::SessionLifecycle::Creating,
+            failure_stage: None,
+            failure_summary: None,
+        },
+    )]));
+    assert_eq!(
+        director_header_status(&ui, runtime.state()),
+        DirectorHeaderStatus {
+            running: 2,
+            waiting: 0,
+            failed: 1,
+        }
+    );
+    let org_rows = director_organization(&ui, Some(director));
+    let org_statuses = org_rows
+        .iter()
+        .skip(1)
+        .map(|row| row.status.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(org_statuses, vec!["creating", "running", "failed"]);
 }

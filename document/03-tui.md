@@ -944,7 +944,7 @@ button の強調は mode toggle と同じ「入力 focus を持つ面がアク�
 initializing）があるときは `[ ♛ Director ·N ]` を accent で、応答待ち（waiting）または失敗（failed）があるときは
 `[ ♛ Director !N ]`（`waiting + failed` 件数）を warning + bold で優先表示する。この集計は初回 workspace open と定期 refresh で
 受け取る daemon の `session_list` snapshot（各 session の `agent_phase` と unscoped `root_agent_phase`）も反映し、
-権限プロンプト等で `waiting` になった root Director や子孫 session を即時 `!N`（Organization tree でも `waiting`）として示す。drawer を開いたうち Director が focus を持つ
+権限プロンプト等で `waiting` になった root Director や子孫 session を即時 `!N`（子孫 session は Organization tree でも `waiting` / `running`）として示す。drawer を開いたうち Director が focus を持つ
 frame では件数付きラベルのまま accent + reverse になり、入力先が一意に読める。狭幅で mode toggle を落として button だけを
 clip する場合も、描画幅と hit-test は同じ header layout を共有する。
 

@@ -98,6 +98,45 @@ impl fmt::Display for RoleCatalogError {
 
 impl std::error::Error for RoleCatalogError {}
 
+impl RoleCatalogError {
+    /// Formats a diagnostic summary safe for persistent error logs.
+    ///
+    /// Never includes raw `roles.toml` source lines or `toml::de::Error`
+    /// snippets so role `instructions` cannot leak into log files.
+    #[must_use]
+    pub fn safe_log_summary(&self) -> String {
+        match self {
+            Self::Io { path, source } => {
+                format!("could not read {}: {}", path.display(), source.kind())
+            }
+            Self::TooLarge(path) => {
+                format!("role catalog {} exceeds 1 MiB", path.display())
+            }
+            Self::Malformed { path, .. } => {
+                format!("malformed role catalog {}", path.display())
+            }
+            Self::UnsupportedVersion { path, version } => {
+                format!(
+                    "unsupported role catalog version {version} in {}",
+                    path.display()
+                )
+            }
+            Self::EmptyScopes { path, role } => {
+                format!("role \"{role}\" has no scopes in {}", path.display())
+            }
+            Self::InvalidInstructions { path, role } => {
+                format!(
+                    "role \"{role}\" instructions are invalid in {}",
+                    path.display()
+                )
+            }
+            Self::InvalidDefault { scope, role } => {
+                format!("default role \"{role}\" is not valid for {scope:?} scope")
+            }
+        }
+    }
+}
+
 /// Reads, validates, and deterministically merges the global and workspace catalogs.
 ///
 /// # Errors
@@ -1194,5 +1233,73 @@ instructions = "review"
             ),
         );
         assert_eq!(director_children(), vec!["worker"]);
+    }
+
+    #[test]
+    fn safe_log_summary_covers_all_variants_and_never_leaks_instructions() {
+        let sentinel = "ROLE_SECRET_DO_NOT_LOG";
+        let path = PathBuf::from("/tmp/roles.toml");
+
+        let syntax_source = format!(
+            "version = 1\n[roles.worker]\nsummary = \"w\"\nscopes = [\"session\"]\ninstructions = \"{sentinel}\\q\"\n"
+        );
+        let syntax_err = parse_source(&path, &syntax_source).unwrap_err();
+        assert!(syntax_err.to_string().contains(sentinel));
+        let syntax_safe = syntax_err.safe_log_summary();
+        assert!(syntax_safe.contains("malformed role catalog /tmp/roles.toml"));
+        assert!(!syntax_safe.contains(sentinel));
+
+        let unknown_field_source = format!(
+            "version = 1\n[roles.worker]\nsummary = \"w\"\nscopes = [\"session\"]\ninstructions = \"{sentinel}\"\nextra = \"{sentinel}\"\n"
+        );
+        let unknown_safe = parse_source(&path, &unknown_field_source)
+            .unwrap_err()
+            .safe_log_summary();
+        assert!(unknown_safe.contains("malformed role catalog /tmp/roles.toml"));
+        assert!(!unknown_safe.contains(sentinel));
+
+        let other_variants = [
+            (
+                RoleCatalogError::Io {
+                    path: path.clone(),
+                    source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, sentinel),
+                },
+                "could not read /tmp/roles.toml",
+            ),
+            (RoleCatalogError::TooLarge(path.clone()), "exceeds 1 MiB"),
+            (
+                RoleCatalogError::UnsupportedVersion {
+                    path: path.clone(),
+                    version: 99,
+                },
+                "unsupported role catalog version 99",
+            ),
+            (
+                RoleCatalogError::EmptyScopes {
+                    path: path.clone(),
+                    role: role_id("worker"),
+                },
+                "has no scopes",
+            ),
+            (
+                RoleCatalogError::InvalidInstructions {
+                    path,
+                    role: role_id("worker"),
+                },
+                "instructions are invalid",
+            ),
+            (
+                RoleCatalogError::InvalidDefault {
+                    scope: RoleScope::Root,
+                    role: role_id("worker"),
+                },
+                "not valid for Root scope",
+            ),
+        ];
+        for (error, expected_fragment) in other_variants {
+            let summary = error.safe_log_summary();
+            assert!(summary.contains(expected_fragment), "{summary}");
+            assert!(!summary.contains(sentinel), "{summary}");
+        }
     }
 }

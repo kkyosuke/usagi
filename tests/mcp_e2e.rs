@@ -3874,16 +3874,48 @@ fn assert_hierarchical_custom_role_and_multiline_summary_e2e(
     mcp: &mut McpHarness,
     caller_credential: &str,
 ) {
+    // First verify `TeamTemplate::Pipeline` narrows the authenticated root caller's
+    // `tools/list` role enum strictly to `["planner"]` (not `implementer`/`tester`).
+    let data_dir = mcp.data_dir().clone();
+    let save_template = |team_template| {
+        let settings = usagi_core::domain::settings::Settings {
+            team_template,
+            ..Default::default()
+        };
+        usagi_core::infrastructure::store::workspace::Storage::new(&data_dir)
+            .save_settings(&settings)
+            .unwrap();
+    };
+    let advertised_roles = |mcp: &mut McpHarness| -> Vec<String> {
+        let tools = mcp.tools();
+        let brief_tool = tools
+            .iter()
+            .find(|t| t["name"] == "session_delegate_brief")
+            .expect("session_delegate_brief must be listed");
+        brief_tool
+            .pointer("/inputSchema/properties/role/enum")
+            .and_then(|v| v.as_array())
+            .expect("role catalog must populate role enum")
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect()
+    };
+
+    save_template(usagi_core::domain::settings::TeamTemplate::Pipeline);
+    mcp.restart_with_credential(caller_credential);
+    assert_eq!(advertised_roles(mcp), vec!["planner"]);
+
+    // Scoped MCP `session_list` must omit `root_agent_phase` (unscoped TUI/CLI snapshots only).
+    let scoped_list = tool_text(&mcp.tool("session_list", &json!({})));
+    assert!(
+        scoped_list.get("root_agent_phase").is_none(),
+        "scoped MCP session_list must omit root_agent_phase: {scoped_list}"
+    );
+
     // Built-in `hierarchical` team + custom workspace `.usagi/roles.toml` (`qa-lead`):
     // root `tools/list` advertises `qa-lead`, `session_delegate_brief` accepts `role = "qa-lead"`,
     // and a multiline/ANSI/Ctrl-C worker summary is preserved verbatim in `agent_inbox`.
-    let settings = usagi_core::domain::settings::Settings {
-        team_template: usagi_core::domain::settings::TeamTemplate::Hierarchical,
-        ..Default::default()
-    };
-    usagi_core::infrastructure::store::workspace::Storage::new(mcp.data_dir())
-        .save_settings(&settings)
-        .unwrap();
+    save_template(usagi_core::domain::settings::TeamTemplate::Hierarchical);
     fs::create_dir_all(mcp.workspace().join(".usagi")).unwrap();
     fs::write(
         mcp.workspace().join(".usagi/roles.toml"),
@@ -3891,20 +3923,10 @@ fn assert_hierarchical_custom_role_and_multiline_summary_e2e(
     )
     .unwrap();
     mcp.restart_with_credential(caller_credential);
-    let tools = mcp.tools();
-    let brief_tool = tools
-        .iter()
-        .find(|t| t["name"] == "session_delegate_brief")
-        .expect("session_delegate_brief must be listed");
-    let role_enum = brief_tool
-        .pointer("/inputSchema/properties/role/enum")
-        .and_then(|v| v.as_array())
-        .expect("hierarchical + custom role catalog must populate role enum");
-    let advertised = role_enum
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(advertised, vec!["manager", "qa-lead", "reviewer", "worker"]);
+    assert_eq!(
+        advertised_roles(mcp),
+        vec!["manager", "qa-lead", "reviewer", "worker"]
+    );
 
     mcp.replace_fixture_agent(
         "claude",

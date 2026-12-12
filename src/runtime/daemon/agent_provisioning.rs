@@ -71,18 +71,21 @@ pub(super) fn resolve_effective_role_from_catalog(
     let catalog =
         usagi_core::infrastructure::role_catalog::load_effective(data_home, workspace_root)
             .map_err(|error| {
-                ErrorLog::record(&format!(
-                    "agent role catalog unavailable during pre-spawn setup: {error}"
-                ));
+                let summary = error.safe_log_summary();
+                ErrorLog::record_in(
+                    data_home,
+                    &format!("agent role catalog unavailable during pre-spawn setup: {summary}"),
+                );
             })?;
     // Legacy managed sessions stay generic; root launches resolve the current root default.
     let selected = if scope == RoleScope::Session && assigned.is_none() {
         None
     } else {
         catalog.resolve(assigned, scope).map_err(|error| {
-            ErrorLog::record(&format!(
-                "agent role resolution failed for scope {scope:?}: {error}"
-            ));
+            ErrorLog::record_in(
+                data_home,
+                &format!("agent role resolution failed for scope {scope:?}: {error}"),
+            );
         })?
     };
     Ok(selected.and_then(|id| {
