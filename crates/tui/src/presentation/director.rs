@@ -85,6 +85,25 @@ pub(super) fn handle_director_picker_input(
 
 /// Project the root pane entry into the frontmost Agent-only drawer.
 ///
+fn selected_interrupted_info(
+    tabs: &[PaneTab],
+    selected: Option<&TabSelection>,
+) -> (Option<String>, bool) {
+    tabs.iter()
+        .find_map(|tab| match tab {
+            PaneTab::Interrupted(interrupted)
+                if selected == Some(&TabSelection::Interrupted(interrupted.tab.continuation)) =>
+            {
+                Some((
+                    Some(interrupted.tab.safe_detail().to_owned()),
+                    interrupted.tab.resumable(),
+                ))
+            }
+            _ => None,
+        })
+        .unwrap_or((None, false))
+}
+
 /// Stable identity and selection remain in the pane/intent reducers. This
 /// adapter exposes only safe labels and the already-rendered VT rows.
 pub(super) fn director_drawer_projection(
@@ -141,17 +160,10 @@ pub(super) fn director_drawer_projection(
     {
         view.feedback = pane.error().map(str::to_owned);
     }
-    let interrupted_detail = if terminal_view.is_none() {
-        pane.tabs().iter().find_map(|tab| match tab {
-            PaneTab::Interrupted(interrupted)
-                if selected == Some(TabSelection::Interrupted(interrupted.tab.continuation)) =>
-            {
-                Some(interrupted.tab.safe_detail().to_owned())
-            }
-            _ => None,
-        })
+    let (interrupted_detail, interrupted_resumable) = if terminal_view.is_none() {
+        selected_interrupted_info(pane.tabs(), selected.as_ref())
     } else {
-        None
+        (None, false)
     };
     // Management routes do not draw `terminal_view`, but a root launch can
     // fail while an older live Director remains selected. Keep the pane-safe
@@ -185,6 +197,7 @@ pub(super) fn director_drawer_projection(
         organization_cursor: runtime.director_organization_cursor(),
         terminal_view,
         interrupted_detail,
+        interrupted_resumable,
         feedback,
         new: director_new_projection(runtime),
     }
@@ -389,7 +402,9 @@ pub(super) fn director_organization(
             depth: 0,
             label: format!(
                 "{role_identity} · {}",
-                usagi_core::domain::presentation_text::sanitize_presentation_line(&session.name)
+                usagi_core::domain::presentation_text::sanitize_presentation_line(
+                    session.display_label()
+                )
             ),
             status: status.to_owned(),
             session_id: Some(*session_id),
@@ -543,8 +558,8 @@ pub(super) fn open_director_from_new_button(
         .then(|| runtime.apply_event(AppEvent::Key(AppKey::OpenDirectorNew)))
 }
 
-/// Resolve a click on a child session row inside `Director / Organization`
-/// into an immediate Closeup visit.
+/// Resolve a click or Enter press on a child session row inside
+/// `Director / Organization` into an immediate Closeup visit.
 pub(super) fn open_director_organization_session(
     runtime: &mut WorkspaceRuntime,
     key: &Key,
@@ -552,15 +567,6 @@ pub(super) fn open_director_organization_session(
     width: usize,
     projection: &DirectorDrawerProjection,
 ) -> Option<Vec<Effect>> {
-    let (column, row) = match key {
-        Key::Click { column, row }
-        | Key::Pointer(PointerEvent {
-            kind: PointerKind::Down,
-            column,
-            row,
-        }) => (*column, *row),
-        _ => return None,
-    };
     if runtime.state().overlay().is_some()
         || !runtime.state().director_drawer_open()
         || runtime.state().workspace_drawer_focus() != Some(WorkspaceDrawerFocus::Director)
@@ -570,8 +576,27 @@ pub(super) fn open_director_organization_session(
     {
         return None;
     }
-    let session =
-        super::director_drawer::organization_session_at(height, width, projection, column, row)?;
+    let session = match key {
+        Key::Click { column, row }
+        | Key::Pointer(PointerEvent {
+            kind: PointerKind::Down,
+            column,
+            row,
+        }) => super::director_drawer::organization_session_at(
+            height, width, projection, *column, *row,
+        )?,
+        Key::Enter => {
+            let last = projection.organization.len().checked_sub(1)?;
+            projection
+                .organization
+                .get(projection.organization_cursor.min(last))?
+                .session_id?
+        }
+        _ => return None,
+    };
+    if !runtime.state().session_can_use(session) {
+        return Some(Vec::new());
+    }
     let mut effects = runtime.apply_event(AppEvent::Key(AppKey::ToggleDirectorDrawer));
     if runtime.state().root_terminal_drawer_open() {
         effects.extend(runtime.apply_event(AppEvent::Key(AppKey::ToggleRootTerminalDrawer)));

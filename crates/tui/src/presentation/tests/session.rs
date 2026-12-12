@@ -2030,14 +2030,12 @@ fn step_config_routes_workspace_session_setup_editor_input_and_cancel() {
         Key::Tab,
         Key::Other,
         Key::Tab,
-        Key::Management {
-            action: AppKey::SaveRoles,
-            passthrough: vec![19],
-        },
     ] {
         let _ = step_config(&mut config, key, &mut settings);
     }
     let _ = step_config(&mut config, Key::Escape, &mut settings);
+    assert!(config.close_confirm().is_some());
+    let _ = step_config(&mut config, Key::Char('d'), &mut settings);
     assert!(!config.is_editing_setup_commands());
     assert_eq!(settings.setup_saves, 0);
 
@@ -2047,8 +2045,14 @@ fn step_config_routes_workspace_session_setup_editor_input_and_cancel() {
         Key::Paste("cargo fetch\ncargo test".to_owned()),
         &mut settings,
     );
-    let _ = step_config(&mut config, Key::Tab, &mut settings);
-    let _ = step_config(&mut config, Key::Enter, &mut settings);
+    let _ = step_config(
+        &mut config,
+        Key::Management {
+            action: AppKey::SaveRoles,
+            passthrough: vec![19],
+        },
+        &mut settings,
+    );
     assert!(!config.is_editing_setup_commands());
     assert_eq!(settings.setup_commands, ["cargo fetch", "cargo test"]);
 }
@@ -2852,4 +2856,81 @@ fn drain_host_actions_routes_keep_alive_sleep_all_and_cache_and_syncs_runtime() 
     assert!(
         matches!(cache_rx.recv_timeout(timeout).unwrap(), AppEvent::Backend(BackendEvent::Notice(n)) if n.message == "Session cache: idle")
     );
+}
+
+#[test]
+fn director_organization_enter_opens_usable_child_and_blocks_failed_child() {
+    use crate::presentation::director::{
+        director_drawer_projection, open_director_organization_session,
+    };
+    use crate::usecase::application::controller::Selection;
+    use usagi_core::domain::session_lifecycle::{
+        FailureStage, SessionLifecycle, SessionLifecycleProjection,
+    };
+
+    let workspace = WorkspaceId::new();
+    let usable = SessionId::new();
+    let failed = SessionId::new();
+    let mut runtime = WorkspaceRuntime::new(workspace, vec![usable, failed]);
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleDirectorDrawer));
+    let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::SessionLifecycles(
+        BTreeMap::from([(
+            failed,
+            SessionLifecycleProjection {
+                lifecycle: SessionLifecycle::Failed,
+                failure_stage: Some(FailureStage::Create),
+                failure_summary: Some("failed".into()),
+            },
+        )]),
+    )));
+
+    let projection = crate::presentation::views::director_drawer::DirectorDrawerProjection {
+        route: crate::usecase::application::controller::DirectorRoute::Organization,
+        organization: vec![
+            crate::presentation::views::director_drawer::DirectorOrganizationRow {
+                depth: 0,
+                label: "Director".into(),
+                status: "active".into(),
+                session_id: None,
+            },
+            crate::presentation::views::director_drawer::DirectorOrganizationRow {
+                depth: 1,
+                label: "◇ Reviewer · alpha".into(),
+                status: "running".into(),
+                session_id: Some(usable),
+            },
+            crate::presentation::views::director_drawer::DirectorOrganizationRow {
+                depth: 1,
+                label: "● Worker · broken".into(),
+                status: "failed".into(),
+                session_id: Some(failed),
+            },
+        ],
+        organization_cursor: 2,
+        ..Default::default()
+    };
+
+    // Unusable failed session returns Some(empty) and keeps the drawer open.
+    let blocked =
+        open_director_organization_session(&mut runtime, &Key::Enter, 24, 100, &projection);
+    assert_eq!(blocked, Some(Vec::new()));
+    assert!(runtime.state().director_drawer_open());
+
+    // Usable session opens Closeup and closes the Director drawer.
+    let mut usable_projection = projection;
+    usable_projection.organization_cursor = 1;
+    let opened =
+        open_director_organization_session(&mut runtime, &Key::Enter, 24, 100, &usable_projection);
+    assert!(opened.is_some());
+    assert!(!runtime.state().director_drawer_open());
+    assert_eq!(
+        runtime.state().selected(),
+        Selection::Target(Target::Session(usable))
+    );
+
+    let ui = io_runtime(
+        WorkspaceView::with_runtime_ids(ws("demo"), state("demo"), vec![usable]),
+        Box::new(UnavailableSessionCommandPort),
+    );
+    let _ = director_drawer_projection(&ui, &runtime, None);
 }

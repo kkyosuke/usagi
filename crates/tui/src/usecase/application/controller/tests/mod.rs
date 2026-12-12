@@ -274,7 +274,10 @@ fn management_classifier_keeps_navigation_ctrl_a_and_ignores_caret_only_keys() {
         classify_management_input(key(KeyCode::Home, plain())),
         Some(AppKey::CtrlA)
     );
-    assert_eq!(classify_management_input(key(KeyCode::End, plain())), None);
+    assert_eq!(
+        classify_management_input(key(KeyCode::End, plain())),
+        Some(AppKey::End)
+    );
     assert_eq!(
         classify_management_input(key(
             KeyCode::Char('e'),
@@ -287,7 +290,11 @@ fn management_classifier_keeps_navigation_ctrl_a_and_ignores_caret_only_keys() {
     );
     assert_eq!(
         classify_management_input(key(KeyCode::Delete, plain())),
-        None
+        Some(AppKey::Delete)
+    );
+    assert_eq!(
+        classify_management_input(key(KeyCode::BackTab, shift())),
+        Some(AppKey::BackTab)
     );
     assert_eq!(
         classify_management_input(key(KeyCode::Home, shift())),
@@ -860,6 +867,12 @@ fn failed_delete_ctrl_x_retries_the_force_removal_and_plain_x_is_inert() {
     }
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::CtrlX)),
+        [] as [Effect; 0]
+    );
+    assert_eq!(state.overlay(), Some(Overlay::ForceRemoveConfirmation));
+    assert_eq!(state.force_remove_confirmation(), Some((session, false)));
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('y'))),
         vec![Effect::RemoveSession {
             workspace,
             session,
@@ -898,7 +911,7 @@ fn selecting_a_delete_failure_confirms_before_forced_removal() {
         [] as [Effect; 0]
     );
     assert_eq!(state.overlay(), Some(Overlay::ForceRemoveConfirmation));
-    assert_eq!(state.force_remove_confirmation(), Some((session, true)));
+    assert_eq!(state.force_remove_confirmation(), Some((session, false)));
 
     let _ = update(
         &mut state,
@@ -918,8 +931,6 @@ fn selecting_a_delete_failure_confirms_before_forced_removal() {
         )]))),
     );
     let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
-
-    let _ = update(&mut state, AppEvent::Key(AppKey::Right));
     assert_eq!(state.force_remove_confirmation(), Some((session, false)));
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::Enter)),
@@ -928,6 +939,10 @@ fn selecting_a_delete_failure_confirms_before_forced_removal() {
     assert_eq!(state.overlay(), None);
 
     let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Right));
+    assert_eq!(state.force_remove_confirmation(), Some((session, true)));
+    let _ = update(&mut state, AppEvent::Key(AppKey::BackTab));
+    assert_eq!(state.force_remove_confirmation(), Some((session, false)));
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::Char('y'))),
         vec![Effect::RemoveSession {
@@ -1150,15 +1165,26 @@ fn entry(name: &str, value: &str) -> EnvironmentEntry {
 fn daemon_modal_runs_one_non_force_action_and_fences_its_completion() {
     let (workspace, _, _) = ids();
     let mut state = AppState::home(workspace, Vec::new());
-    state.overlay = Some(Overlay::Overview);
-    let _ = update(
-        &mut state,
-        AppEvent::Key(AppKey::SubmitOverview("daemon".into())),
-    );
+    let open_daemon = |state: &mut AppState| {
+        state.overlay = Some(Overlay::Overview);
+        let _ = update(
+            state,
+            AppEvent::Key(AppKey::SubmitOverview("daemon".into())),
+        );
+    };
+    open_daemon(&mut state);
 
     assert_eq!(state.daemon_control().selected(), DaemonAction::Restart);
     let _ = update(&mut state, AppEvent::Key(AppKey::Down));
     assert_eq!(state.daemon_control().selected(), DaemonAction::Stop);
+    // Stop opens a safe [no] confirmation instead of stopping immediately.
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Enter)),
+        [] as [Effect; 0]
+    );
+    assert_eq!(state.daemon_control().confirming_stop(), Some(false));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Left));
+    assert_eq!(state.daemon_control().confirming_stop(), Some(true));
     let effects = update(&mut state, AppEvent::Key(AppKey::Enter));
     assert_eq!(
         effects,
@@ -1169,7 +1195,6 @@ fn daemon_modal_runs_one_non_force_action_and_fences_its_completion() {
         }]
     );
     assert_eq!(state.daemon_control().pending(), Some(DaemonAction::Stop));
-
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::Enter)),
         [] as [Effect; 0]
@@ -1209,11 +1234,7 @@ fn daemon_modal_runs_one_non_force_action_and_fences_its_completion() {
     assert_eq!(state.overlay(), Some(Overlay::Daemon));
 
     let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
-    state.overlay = Some(Overlay::Overview);
-    let _ = update(
-        &mut state,
-        AppEvent::Key(AppKey::SubmitOverview("daemon".into())),
-    );
+    open_daemon(&mut state);
     assert_eq!(state.daemon_control(), &DaemonControlState::default());
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::Char('s'))),
@@ -1225,11 +1246,7 @@ fn daemon_modal_runs_one_non_force_action_and_fences_its_completion() {
     );
 
     let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
-    state.overlay = Some(Overlay::Overview);
-    let _ = update(
-        &mut state,
-        AppEvent::Key(AppKey::SubmitOverview("daemon".into())),
-    );
+    open_daemon(&mut state);
     assert!(matches!(
         update(&mut state, AppEvent::Key(AppKey::Char('s'))).as_slice(),
         [Effect::DaemonControl {
@@ -1273,6 +1290,11 @@ fn daemon_modal_navigation_wraps_and_stop_shortcut_is_direct() {
     }
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::Char('x'))),
+        [] as [Effect; 0]
+    );
+    assert_eq!(state.daemon_control().confirming_stop(), Some(false));
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('y'))),
         vec![Effect::DaemonControl {
             workspace,
             action: DaemonAction::Stop,
@@ -1367,7 +1389,13 @@ fn role_editor_reducer_keeps_invalid_source_and_switches_scopes() {
             .as_str(),
         "invalid role catalog"
     );
-    let switched = update(&mut state, AppEvent::Key(AppKey::Tab));
+    // Dirty scope switch asks Save / Discard / Keep editing first.
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Tab)),
+        [] as [Effect; 0]
+    );
+    assert!(state.role_editor().unwrap().close_confirm().is_some());
+    let switched = update(&mut state, AppEvent::Key(AppKey::Char('d')));
     assert_eq!(
         switched,
         vec![Effect::LoadRoles {
@@ -1438,7 +1466,10 @@ fn role_editor_scrolls_long_sources_and_follows_tail_edits() {
     );
 
     assert_eq!(state.role_editor().unwrap().scroll_top(), 16);
-    let _ = update(&mut state, AppEvent::Key(AppKey::Up));
+    // Moving the caret above the viewport top scrolls the viewport to follow it.
+    for _ in 0..14 {
+        let _ = update(&mut state, AppEvent::Key(AppKey::Up));
+    }
     assert_eq!(state.role_editor().unwrap().scroll_top(), 15);
     let _ = update(&mut state, AppEvent::Key(AppKey::PageUp));
     assert_eq!(state.role_editor().unwrap().scroll_top(), 1);
@@ -1449,6 +1480,7 @@ fn role_editor_scrolls_long_sources_and_follows_tail_edits() {
     let _ = update(&mut state, AppEvent::Key(AppKey::PageDown));
     assert_eq!(state.role_editor().unwrap().scroll_top(), 16);
 
+    let _ = update(&mut state, AppEvent::Key(AppKey::End));
     let _ = update(&mut state, AppEvent::Key(AppKey::PageUp));
     let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
     let _ = update(&mut state, AppEvent::Key(AppKey::Char('x')));
@@ -1477,6 +1509,11 @@ fn overview_global_env_uses_ctrl_s_source_save_and_ignores_tab() {
     assert_eq!(state.environment_editor().unwrap().draft(), "TOKEN=secret");
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::Tab)),
+        [] as [Effect; 0]
+    );
+    assert!(state.environment_editor().unwrap().is_save_focused());
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::BackTab)),
         [] as [Effect; 0]
     );
     assert!(!state.environment_editor().unwrap().is_save_focused());
@@ -1648,14 +1685,14 @@ fn paste_is_inserted_into_every_reducer_owned_home_input() {
 
     let mut roles = AppState::home(workspace, Vec::new());
     roles.overlay = Some(Overlay::Roles);
-    roles.role_editor = Some(RoleEditor {
-        scope: RoleEditorScope::Workspace,
-        source: "version = 1\n".to_owned(),
-        error: None,
-        loading: false,
-        saving: false,
-        scroll_top: 0,
-    });
+    roles.role_editor = Some(RoleEditor::loading(RoleEditorScope::Workspace));
+    let _ = update(
+        &mut roles,
+        AppEvent::Backend(BackendEvent::RolesLoaded {
+            scope: RoleEditorScope::Workspace,
+            source: "version = 1\n".to_owned(),
+        }),
+    );
     let _ = update(
         &mut roles,
         AppEvent::Key(AppKey::Paste("[roles.dev]\nmodel = \"codex\"\n".to_owned())),
@@ -2448,9 +2485,11 @@ fn coverage_contract_exercises_reducer_noop_error_and_reconcile_paths() {
         scope: EnvScope::Workspace,
         entries: Vec::new(),
         source: EnvironmentSourceEditor::default(),
+        initial_source: String::new(),
         loading: false,
         saving: false,
         error: None,
+        close_confirm: None,
     });
     state.overlay = Some(Overlay::Overview);
     let _ = submit_overview(&mut state, "session create created");
@@ -3217,4 +3256,510 @@ fn a_stale_decision_scroll_does_not_move_another_overlay() {
     );
     assert_eq!(state.overlay(), Some(Overlay::Overview));
     assert_eq!(state.interaction_count, interactions);
+}
+
+#[test]
+fn role_editor_supports_caret_navigation_scrolling_and_escape_close_confirm() {
+    let (workspace, _, _) = ids();
+    let mut state = AppState::home(workspace, Vec::new());
+
+    // Guard when overlay is Roles without an active RoleEditor.
+    state.overlay = Some(Overlay::Roles);
+    state.role_editor = None;
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('a'))),
+        [] as [Effect; 0]
+    );
+    assert_eq!(state.overlay(), None);
+
+    // Open and load multi-line TOML.
+    state.overlay = Some(Overlay::Roles);
+    state.role_editor = Some(RoleEditor::loading(RoleEditorScope::Global));
+    let long_source = (0..20)
+        .map(|index| format!("line-{index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::RolesLoaded {
+            scope: RoleEditorScope::Global,
+            source: long_source,
+        }),
+    );
+    assert!(!state.role_editor().unwrap().is_dirty());
+    assert!(state.role_editor().unwrap().scroll_top() > 0);
+
+    for key in [
+        AppKey::PageUp,
+        AppKey::PageUp,
+        AppKey::PageDown,
+        AppKey::Up,
+        AppKey::Down,
+        AppKey::Home,
+        AppKey::End,
+        AppKey::CtrlA,
+        AppKey::Right,
+        AppKey::Left,
+    ] {
+        let _ = update(&mut state, AppEvent::Key(key));
+    }
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::BackTab)),
+        vec![Effect::LoadRoles {
+            scope: RoleEditorScope::Workspace,
+        }]
+    );
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::RolesLoaded {
+            scope: RoleEditorScope::Workspace,
+            source: "abc\ndef".into(),
+        }),
+    );
+    for key in [
+        AppKey::Home,
+        AppKey::Delete,
+        AppKey::Char('X'),
+        AppKey::Enter,
+        AppKey::Paste("😀".into()),
+        AppKey::Backspace,
+    ] {
+        let _ = update(&mut state, AppEvent::Key(key));
+    }
+    assert!(state.role_editor().unwrap().is_dirty());
+    assert!(state.role_editor().unwrap().cursor() > 0);
+
+    // Dirty Escape opens close_confirm; exercise all choice keys and save+close.
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    assert_eq!(
+        state.role_editor().unwrap().close_confirm(),
+        Some(NoteCloseChoice::KeepEditing)
+    );
+    for (key, expected) in [
+        (AppKey::Left, Some(NoteCloseChoice::Discard)),
+        (AppKey::BackTab, Some(NoteCloseChoice::Save)),
+        (AppKey::Right, Some(NoteCloseChoice::Discard)),
+        (AppKey::Tab, Some(NoteCloseChoice::KeepEditing)),
+        (AppKey::PageUp, Some(NoteCloseChoice::KeepEditing)),
+        (AppKey::Char('k'), None),
+    ] {
+        let _ = update(&mut state, AppEvent::Key(key));
+        assert_eq!(state.role_editor().unwrap().close_confirm(), expected);
+    }
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert_eq!(state.role_editor().unwrap().close_confirm(), None);
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let effects = update(&mut state, AppEvent::Key(AppKey::Char('s')));
+    assert!(matches!(effects.as_slice(), [Effect::SaveRoles { .. }]));
+    assert!(state.role_editor().unwrap().is_saving());
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::RolesLoaded {
+            scope: RoleEditorScope::Workspace,
+            source: "saved".into(),
+        }),
+    );
+    assert_eq!(state.overlay(), None);
+    assert!(state.role_editor().is_none());
+}
+
+#[test]
+fn role_editor_scope_switch_confirmation_handles_discard_save_and_error() {
+    let (workspace, _, _) = ids();
+    let mut state = AppState::home(workspace, Vec::new());
+
+    // Dirty Tab triggers SwitchScope confirmation: Enter on Discard switches scope.
+    state.overlay = Some(Overlay::Roles);
+    state.role_editor = Some(RoleEditor::loading(RoleEditorScope::Global));
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::RolesLoaded {
+            scope: RoleEditorScope::Global,
+            source: "base".into(),
+        }),
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('!')));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Tab));
+    assert_eq!(
+        state.role_editor().unwrap().close_confirm(),
+        Some(NoteCloseChoice::KeepEditing)
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::Left));
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Enter)),
+        vec![Effect::LoadRoles {
+            scope: RoleEditorScope::Workspace,
+        }]
+    );
+
+    // Dirty ToggleRoleScope + Enter on Save saves and then loads Global on RolesLoaded.
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::RolesLoaded {
+            scope: RoleEditorScope::Workspace,
+            source: "ws".into(),
+        }),
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('?')));
+    let _ = update(&mut state, AppEvent::Key(AppKey::ToggleRoleScope));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Tab));
+    let effects = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert!(matches!(effects.as_slice(), [Effect::SaveRoles { .. }]));
+    assert_eq!(
+        update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::RolesLoaded {
+                scope: RoleEditorScope::Workspace,
+                source: "ws?".into(),
+            }),
+        ),
+        vec![Effect::LoadRoles {
+            scope: RoleEditorScope::Global,
+        }]
+    );
+
+    // RolesError clears pending_close; dirty Escape + 'd' discards and closes.
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::RolesLoaded {
+            scope: RoleEditorScope::Global,
+            source: "g".into(),
+        }),
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('1')));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('s')));
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::RolesError {
+            scope: RoleEditorScope::Global,
+            error: SafeError {
+                message: SafeMessage::new("invalid"),
+                error_id: "err".into(),
+            },
+        }),
+    );
+    assert!(state.role_editor().unwrap().error().is_some());
+    assert_eq!(state.role_editor().unwrap().close_confirm(), None);
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('d')));
+    assert_eq!(state.overlay(), None);
+}
+
+#[test]
+fn environment_editor_supports_caret_keys_unified_tab_and_close_confirmation() {
+    let (workspace, _, _) = ids();
+    let mut state = AppState::home(workspace, Vec::new());
+    let load_global = |state: &mut AppState| {
+        state.overlay = Some(Overlay::Environment);
+        state.environment_editor = Some(EnvironmentEditor::loading(EnvScope::Global));
+        let _ = update(
+            state,
+            AppEvent::Backend(BackendEvent::EnvironmentLoaded {
+                scope: EnvScope::Global,
+                entries: vec![EnvironmentEntry {
+                    name: "FOO".into(),
+                    value: "bar".into(),
+                }],
+                inherited: Vec::new(),
+            }),
+        );
+    };
+
+    load_global(&mut state);
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    assert_eq!(state.overlay(), None);
+
+    load_global(&mut state);
+    let _ = update(&mut state, AppEvent::Key(AppKey::Tab));
+    assert!(state.environment_editor().unwrap().is_save_focused());
+    let _ = update(&mut state, AppEvent::Key(AppKey::BackTab));
+    assert!(!state.environment_editor().unwrap().is_save_focused());
+
+    for key in [
+        AppKey::Home,
+        AppKey::Delete,
+        AppKey::Char('F'),
+        AppKey::End,
+        AppKey::Char('2'),
+        AppKey::CtrlA,
+    ] {
+        let _ = update(&mut state, AppEvent::Key(key));
+    }
+    assert!(state.environment_editor().unwrap().is_dirty());
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    assert_eq!(
+        state.environment_editor().unwrap().close_confirm(),
+        Some(NoteCloseChoice::KeepEditing)
+    );
+    for key in [
+        AppKey::Left,
+        AppKey::Right,
+        AppKey::Tab,
+        AppKey::BackTab,
+        AppKey::PageUp,
+        AppKey::Char('k'),
+    ] {
+        let _ = update(&mut state, AppEvent::Key(key));
+    }
+    assert_eq!(state.environment_editor().unwrap().close_confirm(), None);
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert_eq!(state.environment_editor().unwrap().close_confirm(), None);
+
+    for save_keys in [vec![AppKey::Char('s')], vec![AppKey::Tab, AppKey::Enter]] {
+        let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        let mut effects = Vec::new();
+        for key in save_keys {
+            effects = update(&mut state, AppEvent::Key(key));
+        }
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SaveEnvironment { .. }]
+        ));
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::EnvironmentError {
+                scope: EnvScope::Global,
+                error: SafeError {
+                    message: SafeMessage::new("bad"),
+                    error_id: "env-err".into(),
+                },
+            }),
+        );
+        assert_eq!(state.environment_editor().unwrap().close_confirm(), None);
+    }
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Left));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert_eq!(state.overlay(), None);
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenEnvironment));
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::EnvironmentLoaded {
+            scope: EnvScope::Workspace,
+            entries: Vec::new(),
+            inherited: Vec::new(),
+        }),
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('A')));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('d')));
+    assert_eq!(state.overlay(), None);
+}
+
+#[test]
+fn daemon_stop_confirmation_and_decision_close_confirmation_cover_all_arms() {
+    let (workspace, session, _) = ids();
+    let mut state = AppState::home(workspace, vec![session]);
+
+    // Daemon Stop confirmation via both 'x' and Enter on Stop.
+    state.overlay = Some(Overlay::Daemon);
+    let _ = update(&mut state, AppEvent::Key(AppKey::BackTab)); // Restart -> Start
+    let _ = update(&mut state, AppEvent::Key(AppKey::BackTab)); // Start -> Stop
+    assert_eq!(state.daemon_control().selected(), DaemonAction::Stop);
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert_eq!(state.daemon_control().confirming_stop(), Some(false));
+    let _ = update(&mut state, AppEvent::Key(AppKey::PageUp)); // ignored
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter)); // [ no ] cancels
+    assert_eq!(state.daemon_control().confirming_stop(), None);
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('x')));
+    assert_eq!(state.daemon_control().confirming_stop(), Some(false));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Tab));
+    assert_eq!(state.daemon_control().confirming_stop(), Some(true));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    assert_eq!(state.daemon_control().confirming_stop(), None);
+
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('x')));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Left));
+    let effects = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::DaemonControl {
+            action: DaemonAction::Stop,
+            ..
+        }]
+    ));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+
+    // Decision editor dirty Esc close confirmation + BackTab in editor & list.
+    let mut decision = pending_decision(workspace);
+    decision.allow_comment = true;
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::Decisions {
+            workspace,
+            decisions: vec![decision],
+        }),
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::BackTab)); // toggles options/comment
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('n')));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    assert_eq!(
+        state
+            .decision_overlay()
+            .unwrap()
+            .editor()
+            .unwrap()
+            .close_confirm(),
+        Some(NoteCloseChoice::KeepEditing)
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::Left));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Right));
+    let _ = update(&mut state, AppEvent::Key(AppKey::PageUp)); // ignored
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('k')));
+    assert_eq!(
+        state
+            .decision_overlay()
+            .unwrap()
+            .editor()
+            .unwrap()
+            .close_confirm(),
+        None
+    );
+
+    // Enter on KeepEditing keeps editor open.
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert!(state.decision_overlay().unwrap().editor().is_some());
+
+    // 's' submits decision.
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let effects = update(&mut state, AppEvent::Key(AppKey::Char('s')));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::ResolveDecision { .. }]
+    ));
+
+    // Enter on Save submits decision.
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Tab)); // Save
+    let effects = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::ResolveDecision { .. }]
+    ));
+
+    // Enter on Discard closes editor back to list; BackTab toggles show_answers.
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Left)); // Discard
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+    assert!(state.decision_overlay().unwrap().editor().is_none());
+    let effects = update(&mut state, AppEvent::Key(AppKey::BackTab));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::RefreshDecisions { .. }]
+    ));
+
+    // Re-open decision editor, type comment, Escape + 'd' discards back to list.
+    let _ = update(&mut state, AppEvent::Key(AppKey::BackTab));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Tab));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('x')));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('d')));
+    assert!(state.decision_overlay().unwrap().editor().is_none());
+}
+
+#[test]
+fn create_session_backtab_live_validation_artifact_preview_and_notes_keys_work() {
+    let (workspace, session, _) = ids();
+    let mut state = AppState::home(workspace, vec![session]);
+
+    // CreateSessionForm BackTab reverse role cycle + live invalid PR/Issue validation.
+    state.role_catalog = SessionRoleCatalog {
+        default: Some(usagi_core::domain::role::RoleId::new("worker").unwrap()),
+        roles: vec![
+            RoleChoice {
+                id: usagi_core::domain::role::RoleId::new("worker").unwrap(),
+                summary: "Worker".into(),
+            },
+            RoleChoice {
+                id: usagi_core::domain::role::RoleId::new("reviewer").unwrap(),
+                summary: "Reviewer".into(),
+            },
+            RoleChoice {
+                id: usagi_core::domain::role::RoleId::new("manager").unwrap(),
+                summary: "Manager".into(),
+            },
+        ],
+    };
+    let _ = update(&mut state, AppEvent::Key(AppKey::CtrlA));
+    let initial_role = state
+        .create_session_form()
+        .unwrap()
+        .selected_role()
+        .map(|choice| choice.id.clone());
+    let _ = update(&mut state, AppEvent::Key(AppKey::BackTab));
+    assert_ne!(
+        state
+            .create_session_form()
+            .unwrap()
+            .selected_role()
+            .map(|choice| choice.id.clone()),
+        initial_role
+    );
+    for ch in "pr#0".chars() {
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char(ch)));
+    }
+    assert!(state.create_session_form().unwrap().error().is_some());
+    let _ = update(&mut state, AppEvent::Key(AppKey::Backspace));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('5')));
+    assert!(state.create_session_form().unwrap().error().is_none());
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+
+    // open_artifact_path directly opens PreviewOverlay for Root and Session without panic.
+    let effects = update(
+        &mut state,
+        AppEvent::OpenArtifact {
+            target: Target::Root(workspace),
+            path: "README.md".into(),
+        },
+    );
+    assert!(matches!(effects.as_slice(), [Effect::OpenArtifact { .. }]));
+    assert_eq!(state.overlay(), Some(Overlay::Preview));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+
+    let effects = update(
+        &mut state,
+        AppEvent::OpenArtifact {
+            target: Target::Session(session),
+            path: "notes.md".into(),
+        },
+    );
+    assert!(matches!(effects.as_slice(), [Effect::OpenArtifact { .. }]));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+
+    // Notes editor End, Delete, BackTab, and 'k' in confirmation.
+    state.selected = Selection::Target(Target::Session(session));
+    let _ = update(&mut state, AppEvent::Key(AppKey::OpenNotes));
+    let request_id = state.note_editor().unwrap().request_id();
+    let scratchpad = Scratchpad {
+        note: Some("hello".into()),
+        ..Scratchpad::default()
+    };
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::NotesLoaded {
+            request_id,
+            target: Target::Session(session),
+            scratchpad,
+        }),
+    );
+    let _ = update(&mut state, AppEvent::Key(AppKey::Home));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Delete));
+    let _ = update(&mut state, AppEvent::Key(AppKey::End));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('!')));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    let _ = update(&mut state, AppEvent::Key(AppKey::BackTab));
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('k')));
+    assert_eq!(state.overlay(), Some(Overlay::Notes));
 }

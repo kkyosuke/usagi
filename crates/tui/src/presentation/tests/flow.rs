@@ -1440,6 +1440,8 @@ fn step_config_routes_input_to_the_global_environment_editor() {
     step_config(&mut config, Key::LineEnd, &mut settings);
     step_config(&mut config, Key::LineStart, &mut settings);
     step_config(&mut config, Key::Tab, &mut settings);
+    assert!(config.is_environment_save_focused());
+    step_config(&mut config, Key::BackTab, &mut settings);
     assert!(!config.is_environment_save_focused());
     step_config(&mut config, Key::Other, &mut settings);
     step_config(
@@ -1732,6 +1734,8 @@ fn cache_cleanup_editor_steps_and_responsive_save_cover_sync_and_background() {
         &mut settings,
     ));
     let _ = step_config(&mut form, Key::Escape, &mut settings);
+    assert!(form.close_confirm().is_some());
+    let _ = step_config(&mut form, Key::Char('d'), &mut settings);
     assert!(!form.is_editing_cache_cleanup());
 
     // Valid draft with background_operations() = true returns SaveSource and paints loading frame.
@@ -1893,7 +1897,7 @@ fn workspace_config_handles_back_and_failed_save_without_leaving_drafts() {
     let keys = WORKSPACE_CONFIG_SAVE_KEYS
         .iter()
         .cloned()
-        .chain(std::iter::once(Key::Escape))
+        .chain([Key::Escape, Key::Char('d')])
         .collect::<Vec<_>>();
     let mut failed = FakeTerminal::with_keys(&keys);
     let mut failing_settings = RecordingSettingsPort {
@@ -2075,7 +2079,7 @@ fn config_save_failure_stays_on_the_screen_without_dwelling_or_returning() {
     let keys: Vec<Key> = CONFIG_SAVE_KEYS
         .iter()
         .cloned()
-        .chain([Key::Escape, Key::Quit]) // still on Config; Esc back, then quit
+        .chain([Key::Escape, Key::Char('d'), Key::Quit]) // still on Config; Esc + discard back, then quit
         .collect();
     let mut term = FakeTerminal::with_keys(&keys);
     let mut loader = FakeLoader::default();
@@ -2182,7 +2186,10 @@ fn step_new_handles_every_edit_and_exit_key() {
     assert!(matches!(step_new(&mut form, Key::Enter), NewStep::Stay));
     assert_eq!(form.notice(), Some("clone location is required"));
     assert!(matches!(step_new(&mut form, Key::Other), NewStep::Stay));
-    assert!(matches!(step_new(&mut form, Key::Escape), NewStep::Back));
+    // Dirty form opens Save / Discard / Keep editing confirmation on Esc.
+    assert!(matches!(step_new(&mut form, Key::Escape), NewStep::Stay));
+    assert!(form.close_confirm().is_some());
+    assert!(matches!(step_new(&mut form, Key::Char('d')), NewStep::Back));
     assert!(matches!(step_new(&mut form, Key::Quit), NewStep::Quit));
     assert!(matches!(step_new(&mut form, Key::CtrlQ), NewStep::Quit));
 }
@@ -3026,7 +3033,7 @@ fn open_unregister_requires_confirmation_and_only_passes_the_selected_path_to_lo
         Key::Char('o'),
         Key::Down,
         Key::CtrlX,
-        Key::Enter,
+        Key::Char('y'),
         Key::Enter,
         Key::Live(LiveTerminalAction::OpenWorkspace),
         Key::Escape,
@@ -3253,6 +3260,10 @@ fn open_key_classifier_covers_edit_selection_and_confirmation_paths() {
     let _ = step_open(&mut open, Key::Char('C'));
     assert!(matches!(step_open(&mut open, Key::Escape), OpenStep::Stay));
     let _ = step_open(&mut open, Key::Char('C'));
+    // Cleanup defaults to safe [no]; Enter cancels, Left + Enter confirms.
+    assert!(matches!(step_open(&mut open, Key::Enter), OpenStep::Stay));
+    let _ = step_open(&mut open, Key::Char('C'));
+    let _ = step_open(&mut open, Key::Left);
     assert!(matches!(
         step_open(&mut open, Key::Enter),
         OpenStep::ConfirmCleanup
@@ -4378,5 +4389,328 @@ fn missing_cleanup_uses_projects_loaded_after_returning_from_a_deck() {
         term.frames
             .iter()
             .any(|frame| frame.join("\n").contains("Workspace registration removed."))
+    );
+}
+
+#[test]
+fn config_main_form_protects_unsaved_drafts_with_close_confirm() {
+    use crate::presentation::views::config::{render, render_over};
+    use crate::usecase::application::controller::NoteCloseChoice;
+
+    let mut settings = RecordingSettingsPort::default();
+    let mut config =
+        Config::load_workspace_with_available_models(&mut settings, AvailableAgentModels::all());
+
+    assert!(!config.begin_save_dirty());
+    assert!(matches!(
+        step_config(&mut config, Key::Escape, &mut settings),
+        ConfigStep::Back
+    ));
+
+    // Forced close_confirm while clean exercises the defensive `else { Stay }` branch.
+    config.open_close_confirm();
+    assert!(matches!(
+        step_config(&mut config, Key::Char('s'), &mut settings),
+        ConfigStep::Stay
+    ));
+
+    let _ = step_config(&mut config, Key::Right, &mut settings);
+    assert!(config.is_dirty());
+    assert!(matches!(
+        step_config(&mut config, Key::Escape, &mut settings),
+        ConfigStep::Stay
+    ));
+    assert_eq!(config.close_confirm(), Some(NoteCloseChoice::KeepEditing));
+    assert!(
+        render(24, 80, &config)
+            .join("\n")
+            .contains("Save changes before closing?")
+    );
+    assert!(
+        render_over(24, 80, &vec![String::new(); 24], &config)
+            .join("\n")
+            .contains("Save changes before closing?")
+    );
+    for key in [Key::Left, Key::BackTab, Key::Right, Key::Tab, Key::PageUp] {
+        let _ = step_config(&mut config, key, &mut settings);
+    }
+    let _ = step_config(&mut config, Key::Char('k'), &mut settings);
+    assert_eq!(config.close_confirm(), None);
+
+    let _ = step_config(&mut config, Key::Escape, &mut settings);
+    let _ = step_config(&mut config, Key::Enter, &mut settings);
+    assert_eq!(config.close_confirm(), None);
+
+    let _ = step_config(&mut config, Key::Escape, &mut settings);
+    let _ = step_config(&mut config, Key::Tab, &mut settings);
+    assert!(matches!(
+        step_config(&mut config, Key::Enter, &mut settings),
+        ConfigStep::Save
+    ));
+    config.reset_save();
+
+    let _ = step_config(&mut config, Key::Escape, &mut settings);
+    let _ = step_config(&mut config, Key::Left, &mut settings);
+    assert!(matches!(
+        step_config(&mut config, Key::Enter, &mut settings),
+        ConfigStep::Back
+    ));
+    let _ = step_config(&mut config, Key::Escape, &mut settings);
+    assert!(matches!(
+        step_config(&mut config, Key::Char('d'), &mut settings),
+        ConfigStep::Back
+    ));
+}
+
+#[test]
+fn config_sub_editors_protect_unsaved_drafts_and_support_ctrl_s() {
+    for background in [false, true] {
+        let mut settings = RecordingSettingsPort {
+            background,
+            ..RecordingSettingsPort::default()
+        };
+        let mut form = Config::load_workspace_with_available_models(
+            &mut settings,
+            AvailableAgentModels::all(),
+        );
+        let expect_save = |step: ConfigStep| {
+            if background {
+                matches!(step, ConfigStep::SaveSource)
+            } else {
+                matches!(step, ConfigStep::Stay)
+            }
+        };
+
+        // Environment
+        let _ = step_config(&mut form, Key::Down, &mut settings);
+        let _ = step_config(&mut form, Key::Enter, &mut settings);
+        assert!(form.is_editing_environment());
+        let _ = step_config(&mut form, Key::Escape, &mut settings);
+        assert!(!form.is_editing_environment());
+        let _ = step_config(&mut form, Key::Enter, &mut settings);
+        let _ = step_config(&mut form, Key::Paste("A=1".into()), &mut settings);
+        let _ = step_config(&mut form, Key::Escape, &mut settings);
+        assert!(form.close_confirm().is_some());
+        assert!(expect_save(step_config(
+            &mut form,
+            Key::Char('s'),
+            &mut settings
+        )));
+        if background {
+            let _ = step_config(&mut form, Key::Escape, &mut settings);
+            let _ = step_config(&mut form, Key::Char('d'), &mut settings);
+            assert!(!form.is_editing_environment());
+        }
+
+        // Setup commands (2 Downs past DefaultBranch) & Cache cleanup (1 Down past Setup)
+        for (downs, first_paste, second_paste, check_editing) in [
+            (
+                2,
+                "cargo check",
+                "\necho hi",
+                Config::is_editing_setup_commands as fn(&Config) -> bool,
+            ),
+            (
+                1,
+                "paths = target",
+                "\nmax_age_hours = 12",
+                Config::is_editing_cache_cleanup as fn(&Config) -> bool,
+            ),
+        ] {
+            for _ in 0..downs {
+                let _ = step_config(&mut form, Key::Down, &mut settings);
+            }
+            let _ = step_config(&mut form, Key::Enter, &mut settings);
+            assert!(check_editing(&form));
+            let _ = step_config(&mut form, Key::Escape, &mut settings);
+            assert!(!check_editing(&form));
+            let _ = step_config(&mut form, Key::Enter, &mut settings);
+            let _ = step_config(&mut form, Key::Paste(first_paste.into()), &mut settings);
+            assert!(expect_save(step_config(
+                &mut form,
+                Key::Char('\u{13}'),
+                &mut settings
+            )));
+            if !background {
+                let _ = step_config(&mut form, Key::Enter, &mut settings);
+                let _ = step_config(&mut form, Key::Paste(second_paste.into()), &mut settings);
+            }
+            let _ = step_config(&mut form, Key::Escape, &mut settings);
+            assert!(expect_save(step_config(
+                &mut form,
+                Key::Char('s'),
+                &mut settings
+            )));
+            if background {
+                let _ = step_config(&mut form, Key::Escape, &mut settings);
+                let _ = step_config(&mut form, Key::Char('d'), &mut settings);
+                assert!(!check_editing(&form));
+            }
+        }
+    }
+}
+
+#[test]
+fn new_form_and_open_screen_cover_close_confirm_backtab_and_interactive_cleanup() {
+    use crate::presentation::views::new;
+    use crate::usecase::application::controller::NoteCloseChoice;
+
+    // Clean New form Escape goes Back immediately; BackTab moves focus backwards.
+    let mut form = New::default();
+    assert!(!form.is_dirty());
+    assert!(matches!(step_new(&mut form, Key::Escape), NewStep::Back));
+    let _ = step_new(&mut form, Key::Down);
+    let _ = step_new(&mut form, Key::BackTab);
+
+    // Dirty New form opens close_confirm; render paints modal; exercise all keys.
+    let _ = step_new(&mut form, Key::Down);
+    let _ = step_new(&mut form, Key::Paste("invalid".into()));
+    assert!(form.is_dirty());
+    assert!(matches!(step_new(&mut form, Key::Escape), NewStep::Stay));
+    assert_eq!(form.close_confirm(), Some(NoteCloseChoice::KeepEditing));
+    assert!(
+        new::render(24, 80, &form)
+            .join("\n")
+            .contains("Unsaved project")
+    );
+    let _ = step_new(&mut form, Key::Left);
+    let _ = step_new(&mut form, Key::BackTab);
+    let _ = step_new(&mut form, Key::Right);
+    let _ = step_new(&mut form, Key::Tab);
+    let _ = step_new(&mut form, Key::PageUp);
+    let _ = step_new(&mut form, Key::Char('k'));
+    assert_eq!(form.close_confirm(), None);
+
+    // Enter on KeepEditing keeps editing; 's' with invalid form shows notice and stays.
+    let _ = step_new(&mut form, Key::Escape);
+    let _ = step_new(&mut form, Key::Enter);
+    assert_eq!(form.close_confirm(), None);
+    let _ = step_new(&mut form, Key::Escape);
+    assert!(matches!(step_new(&mut form, Key::Char('s')), NewStep::Stay));
+
+    // Quit while confirming exits; Discard via Enter and 'd' returns Back.
+    let _ = step_new(&mut form, Key::Escape);
+    assert!(matches!(step_new(&mut form, Key::Quit), NewStep::Quit));
+    let _ = step_new(&mut form, Key::Left); // Discard
+    assert!(matches!(step_new(&mut form, Key::Enter), NewStep::Back));
+    let _ = step_new(&mut form, Key::Escape);
+    assert!(matches!(step_new(&mut form, Key::Char('d')), NewStep::Back));
+
+    // Enter on Save with valid inputs returns NewStep::Create.
+    let mut valid = New::default();
+    let _ = step_new(&mut valid, Key::Right); // Switch to Local/Directory mode
+    let _ = step_new(&mut valid, Key::Down);
+    let _ = step_new(&mut valid, Key::Paste("/tmp/demo".into()));
+    let _ = step_new(&mut valid, Key::Escape);
+    let _ = step_new(&mut valid, Key::Tab); // Save
+    assert!(matches!(
+        step_new(&mut valid, Key::Enter),
+        NewStep::Create(_)
+    ));
+
+    // Open screen: BackTab, 'y' accepts unregister from [ no ], interactive cleanup confirmation.
+    let mut open = Open::new(vec![ws("alpha"), ws("beta")]).with_missing_paths(
+        std::collections::HashSet::from([PathBuf::from("/tmp/beta")]),
+    );
+    assert!(matches!(step_open(&mut open, Key::BackTab), OpenStep::Stay));
+    assert!(matches!(step_open(&mut open, Key::BackTab), OpenStep::Stay));
+    assert!(matches!(step_open(&mut open, Key::BackTab), OpenStep::Stay));
+    open.request_unregister();
+    assert!(!open.unregister_confirm_selected());
+    assert!(matches!(
+        step_open(&mut open, Key::Char('y')),
+        OpenStep::ConfirmUnregister(ref p) if p == Path::new("/tmp/alpha")
+    ));
+
+    open.request_cleanup();
+    assert!(open.cleanup_confirming());
+    assert!(!open.cleanup_confirmation().is_confirm_selected());
+    let frame = crate::presentation::render_open(24, 80, &open, now()).join("\n");
+    assert!(frame.contains("[ yes ]"));
+    assert!(frame.contains("[ no  ]"));
+    assert!(matches!(step_open(&mut open, Key::PageUp), OpenStep::Stay));
+    assert!(matches!(step_open(&mut open, Key::Enter), OpenStep::Stay)); // [ no ] cancels
+    assert!(!open.cleanup_confirming());
+
+    open.request_cleanup();
+    assert!(matches!(step_open(&mut open, Key::BackTab), OpenStep::Stay));
+    assert!(open.cleanup_confirmation().is_confirm_selected());
+    assert!(matches!(
+        step_open(&mut open, Key::Enter),
+        OpenStep::ConfirmCleanup
+    ));
+    assert!(matches!(
+        step_open(&mut open, Key::Char('n')),
+        OpenStep::Stay
+    ));
+    assert!(!open.cleanup_confirming());
+
+    open.request_cleanup();
+    assert!(matches!(
+        step_open(&mut open, Key::Char('y')),
+        OpenStep::ConfirmCleanup
+    ));
+    assert!(matches!(step_open(&mut open, Key::Quit), OpenStep::Quit));
+}
+
+#[test]
+fn app_event_from_key_live_input_terminal_io_and_narrow_director_occlusion_work() {
+    use crate::infrastructure::live_input::passthrough_key;
+    use crate::presentation::terminal_io::key_to_terminal_bytes_for_mode;
+    use crate::usecase::terminal_input::{KeyCode, KeyEvent, KeyEventKind, LiveInput, Modifiers};
+
+    assert_eq!(
+        passthrough_key(
+            &LiveInput::Key(KeyEvent::new(
+                KeyCode::BackTab,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+                KeyEventKind::Press,
+            )),
+            b"\x1b[Z".to_vec()
+        ),
+        Key::BackTab
+    );
+    assert_eq!(
+        key_to_terminal_bytes_for_mode(Key::BackTab, false),
+        Some(b"\x1b[Z".to_vec())
+    );
+
+    for (key, expected) in [
+        (Key::BackTab, AppKey::BackTab),
+        (Key::End, AppKey::End),
+        (Key::LineEnd, AppKey::End),
+        (Key::Delete, AppKey::Delete),
+        (Key::SelectLeft, AppKey::SelectLeft),
+        (Key::SelectRight, AppKey::SelectRight),
+        (Key::SelectHome, AppKey::SelectHome),
+        (Key::SelectEnd, AppKey::SelectEnd),
+    ] {
+        assert_eq!(app_event_from_key(key), Some(AppEvent::Key(expected)));
+    }
+
+    // Narrow-width Director occludes behind-the-scenes full-height Shell on row-0 click.
+    let workspace = WorkspaceId::new();
+    let mut runtime = WorkspaceRuntime::new(workspace, Vec::new());
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleRootTerminalDrawer));
+    let _ = runtime.apply_event(AppEvent::Key(AppKey::ToggleDirectorDrawer));
+    assert_eq!(
+        runtime.state().workspace_drawer_focus(),
+        Some(crate::usecase::application::controller::WorkspaceDrawerFocus::Director)
+    );
+    // At width=80, Director is full-width (cols 0..80, rows 1..24) while Shell spans rows 0..24.
+    // Clicking row 0 (header strip above Director) must NOT pull the occluded Shell to front.
+    let focused = crate::presentation::focus_workspace_drawer_from_pointer(
+        &mut runtime,
+        &Key::Click { column: 10, row: 0 },
+        24,
+        80,
+    );
+    assert_eq!(focused, None);
+    assert_eq!(
+        runtime.state().workspace_drawer_focus(),
+        Some(crate::usecase::application::controller::WorkspaceDrawerFocus::Director)
     );
 }

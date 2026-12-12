@@ -500,6 +500,8 @@ pub enum Key {
     Backspace,
     /// Overview などの入力欄で候補を補完する（Tab）。
     Tab,
+    /// フォーカスを前のフィールドや選択肢へ戻す（Shift-Tab）。
+    BackTab,
     /// 一段戻る・取り消す（Esc）。最上位の画面では終了として扱う。
     Escape,
     /// 画面を終了する（Ctrl-C など）。

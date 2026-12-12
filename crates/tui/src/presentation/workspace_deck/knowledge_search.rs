@@ -27,9 +27,16 @@ enum Mode {
     ConfirmDelete {
         document: Document,
         return_to_read: bool,
+        confirm: bool,
         deleting: bool,
         error: Option<String>,
     },
+}
+
+enum EditOutcome {
+    Stay(Option<Request>),
+    CancelToOrigin(Option<Document>),
+    CancelOverlay,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -150,10 +157,27 @@ impl Search {
         self.mode = Mode::ConfirmDelete {
             document,
             return_to_read,
+            confirm: false,
             deleting: false,
             error: None,
         };
         self.status = format!("Delete {path}?");
+    }
+
+    fn prepare_editor_save(editor: &mut Editor) -> Option<Request> {
+        editor.close_confirm = None;
+        match editor.validate() {
+            Ok(memory) => {
+                let overwrite = editor.overwrite;
+                editor.error = None;
+                editor.saving = true;
+                Some(Request::Save { memory, overwrite })
+            }
+            Err(message) => {
+                editor.error = Some(message);
+                None
+            }
+        }
     }
 
     fn cancel_to_origin(&mut self, origin: Option<Document>) {
@@ -233,6 +257,69 @@ impl Search {
         OverlayIntent::Stay
     }
 
+    fn discard_outcome(editor: &mut Editor, close_overlay: bool) -> EditOutcome {
+        if close_overlay {
+            EditOutcome::CancelOverlay
+        } else {
+            EditOutcome::CancelToOrigin(editor.origin.take())
+        }
+    }
+
+    fn handle_edit_key(editor: &mut Editor, key: &Key) -> EditOutcome {
+        use crate::usecase::application::controller::NoteCloseChoice;
+
+        if let Some((choice, close_overlay)) = editor.close_confirm {
+            return match key {
+                Key::Left | Key::BackTab => {
+                    editor.close_confirm = Some((choice.shifted(false), close_overlay));
+                    EditOutcome::Stay(None)
+                }
+                Key::Right | Key::Tab => {
+                    editor.close_confirm = Some((choice.shifted(true), close_overlay));
+                    EditOutcome::Stay(None)
+                }
+                Key::Escape | Key::Char('k' | 'K') => {
+                    editor.close_confirm = None;
+                    EditOutcome::Stay(None)
+                }
+                Key::Char('s' | 'S') => EditOutcome::Stay(Self::prepare_editor_save(editor)),
+                Key::Char('d' | 'D') => Self::discard_outcome(editor, close_overlay),
+                Key::Enter => match choice {
+                    NoteCloseChoice::Save => EditOutcome::Stay(Self::prepare_editor_save(editor)),
+                    NoteCloseChoice::Discard => Self::discard_outcome(editor, close_overlay),
+                    NoteCloseChoice::KeepEditing => {
+                        editor.close_confirm = None;
+                        EditOutcome::Stay(None)
+                    }
+                },
+                _ => EditOutcome::Stay(None),
+            };
+        }
+        match key {
+            Key::Escape => {
+                if editor.is_dirty() {
+                    editor.close_confirm = Some((NoteCloseChoice::KeepEditing, false));
+                    EditOutcome::Stay(None)
+                } else {
+                    EditOutcome::CancelToOrigin(editor.origin.take())
+                }
+            }
+            Key::Quit => {
+                if editor.is_dirty() {
+                    editor.close_confirm = Some((NoteCloseChoice::KeepEditing, true));
+                    EditOutcome::Stay(None)
+                } else {
+                    EditOutcome::CancelOverlay
+                }
+            }
+            _ => EditOutcome::Stay(
+                (is_ctrl_s(key) || editor.handle_field_key(key))
+                    .then(|| Self::prepare_editor_save(editor))
+                    .flatten(),
+            ),
+        }
+    }
+
     pub(super) fn handle(&mut self, key: &Key) -> OverlayIntent {
         if self.is_mutating() {
             return OverlayIntent::Stay;
@@ -244,41 +331,49 @@ impl Search {
             return OverlayIntent::Stay;
         }
         match &mut self.mode {
-            Mode::Edit(editor) => match key {
-                Key::Escape => {
-                    let origin = editor.origin.take();
+            Mode::Edit(editor) => match Self::handle_edit_key(editor, key) {
+                EditOutcome::Stay(Some(request)) => {
+                    self.status = "Saving memory…".into();
+                    self.queue(request);
+                    OverlayIntent::Stay
+                }
+                EditOutcome::Stay(None) => OverlayIntent::Stay,
+                EditOutcome::CancelToOrigin(origin) => {
                     self.cancel_to_origin(origin);
                     OverlayIntent::Stay
                 }
-                Key::Quit => OverlayIntent::Cancel,
-                _ => {
-                    if is_ctrl_s(key) || editor.handle_field_key(key) {
-                        match editor.validate() {
-                            Ok(memory) => {
-                                let overwrite = editor.overwrite;
-                                editor.error = None;
-                                editor.saving = true;
-                                self.status = "Saving memory…".into();
-                                self.queue(Request::Save { memory, overwrite });
-                            }
-                            Err(message) => editor.error = Some(message),
-                        }
-                    }
-                    OverlayIntent::Stay
-                }
+                EditOutcome::CancelOverlay => OverlayIntent::Cancel,
             },
             Mode::ConfirmDelete {
                 document,
                 return_to_read,
+                confirm,
                 deleting,
                 error,
             } => match key {
-                Key::Char('y' | 'Y') | Key::Enter => {
+                Key::Left | Key::Right | Key::Tab | Key::BackTab => {
+                    *confirm = !*confirm;
+                    OverlayIntent::Stay
+                }
+                Key::Char('y' | 'Y') => {
                     let path = document.path.clone();
                     *deleting = true;
                     *error = None;
                     self.status = "Deleting memory…".into();
                     self.queue(Request::Delete(path));
+                    OverlayIntent::Stay
+                }
+                Key::Enter => {
+                    if *confirm {
+                        let path = document.path.clone();
+                        *deleting = true;
+                        *error = None;
+                        self.status = "Deleting memory…".into();
+                        self.queue(Request::Delete(path));
+                    } else {
+                        let origin = (*return_to_read).then(|| document.clone());
+                        self.cancel_to_origin(origin);
+                    }
                     OverlayIntent::Stay
                 }
                 Key::Char('n' | 'N') | Key::Escape => {
@@ -564,6 +659,7 @@ pub(super) fn render(
         }
         Mode::ConfirmDelete {
             document,
+            confirm,
             deleting,
             error,
             ..
@@ -576,15 +672,19 @@ pub(super) fn render(
                 document.title
             )));
             body.push(sanitize_presentation_line(&document.path));
-            body.push(
-                if *deleting {
-                    "Deleting memory…"
-                } else {
-                    "This removes the markdown file and updates MEMORY.md."
-                }
-                .into(),
-            );
-            body.push(modal::footer("y / Enter delete · n / Esc cancel"));
+            if *deleting {
+                body.push("Deleting memory…".into());
+            } else {
+                body.push("This removes the markdown file and updates MEMORY.md.".into());
+                body.push(String::new());
+                body.push(modal::content_line(
+                    &modal::confirm_yes_no_buttons(*confirm),
+                    inner,
+                ));
+                body.push(modal::footer(
+                    "Enter: select · y: yes · Esc/n: no · ←→/Tab: choose",
+                ));
+            }
             "Delete Memory"
         }
         Mode::List => {

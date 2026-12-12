@@ -301,6 +301,7 @@ pub(crate) fn role_identity(role: &str) -> String {
         "director" => format!("{DIRECTOR_ICON} Director"),
         "manager" => "◆ Manager".to_owned(),
         "worker" => "● Worker".to_owned(),
+        "reviewer" => "◇ Reviewer".to_owned(),
         custom => format!("• {}", widgets::clip_to_width(custom, 12)),
     }
 }
@@ -3550,12 +3551,21 @@ fn new_session_input_lines(width: usize, draft: &CreateDraft) -> Vec<String> {
     // keeps the affordance aligned with the static label.
     let input = Style::new().fg(Color::White).bold();
     let affordance = Role::Success.style().bold();
-    let caret = widgets::block_caret(&draft.name, draft.name.chars().count(), &input);
+    let caret = widgets::block_caret(&draft.name, draft.name.len(), &input);
     let caret_line = format!("  {} {caret}", affordance.paint("+ new:"));
     let mut lines = vec![widgets::pad_to_width(
         &widgets::clip_to_width(&caret_line, width),
         width,
     )];
+    if draft.name.is_empty() && draft.error.is_none() {
+        let hint = "  name, pr#<N>, issue#<N>, or URL";
+        lines.push(widgets::pad_to_width(
+            &Style::new()
+                .dim()
+                .paint(&widgets::clip_to_width(hint, width)),
+            width,
+        ));
+    }
     if let Some(error) = &draft.error {
         let danger = Role::Danger.style().bold();
         for segment in widgets::wrap_to_width(error, width) {
@@ -3571,7 +3581,13 @@ fn create_session_input_lines(
     role: Option<&str>,
 ) -> Vec<String> {
     let mut lines = new_session_input_lines(width, draft);
-    if let Some(branch) = &draft.branch {
+    let is_pr_ref = matches!(
+        usagi_core::domain::github_source::GitHubSourceRef::parse_inline(&draft.name),
+        Some(Ok(source))
+            if source.kind == usagi_core::domain::github_source::GitHubSourceKind::PullRequest
+    );
+    let show_branch = draft.branch.is_some() && !is_pr_ref;
+    if show_branch && let Some(branch) = &draft.branch {
         let branch_line = format!("  base: {branch}  (↑/↓)");
         lines.insert(
             1,
@@ -3586,7 +3602,7 @@ fn create_session_input_lines(
     if let Some(role) = role {
         let role_line = format!("  role: {role}  (Tab)");
         lines.insert(
-            1 + usize::from(draft.branch.is_some()),
+            1 + usize::from(show_branch),
             widgets::pad_to_width(
                 &Style::new()
                     .dim()
@@ -5997,6 +6013,7 @@ mod tests {
                 feedback: None,
             }),
             interrupted_detail: None,
+            interrupted_resumable: false,
             feedback: None,
             new: DirectorNewProjection::default(),
         };
@@ -6616,7 +6633,7 @@ mod tests {
         assert!(frame.contains("failed"));
         // Failed rows deliberately keep their lifecycle-specific rendering;
         // badges never turn them into an attachable ordinary row.
-        assert!(!frame.contains("• reviewer"));
+        assert!(!frame.contains("◇ Reviewer"));
 
         let child_id = SessionId::new();
         let mut available = projected_session(session_id, "alpha", "/work/alpha");
@@ -6655,7 +6672,7 @@ mod tests {
             "work",
             &[available, child],
         ));
-        assert!(frame.contains("alpha  • reviewer"));
+        assert!(frame.contains("alpha  ◇ Reviewer"));
         assert!(!frame.contains("└─ alpha"));
         assert!(frame.contains("└─ beta  ● Worker"));
     }
@@ -10551,5 +10568,46 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("∞ alpha"), "{rendered}");
+    }
+
+    #[test]
+    fn create_session_input_handles_multibyte_caret_hint_and_pr_branch_hiding() {
+        let empty = CreateDraft {
+            name: String::new(),
+            branch: Some("main".into()),
+            error: None,
+        };
+        let empty_lines =
+            strip(&super::create_session_input_lines(40, &empty, Some("worker")).join("\n"));
+        assert!(empty_lines.contains("pr#<N>, issue#<N>"));
+        assert!(empty_lines.contains("base: main"));
+        assert!(empty_lines.contains("role: worker"));
+
+        let japanese = CreateDraft {
+            name: "日本語タスク".into(),
+            branch: Some("main".into()),
+            error: None,
+        };
+        let jp_lines = strip(&super::create_session_input_lines(40, &japanese, None).join("\n"));
+        assert!(jp_lines.contains("日本語タスク"));
+        assert!(jp_lines.contains("base: main"));
+
+        let pr = CreateDraft {
+            name: "PR#42".into(),
+            branch: Some("main".into()),
+            error: None,
+        };
+        let pr_lines =
+            strip(&super::create_session_input_lines(40, &pr, Some("reviewer")).join("\n"));
+        assert!(!pr_lines.contains("base: main"));
+        assert!(pr_lines.contains("role: reviewer"));
+
+        let issue = CreateDraft {
+            name: "issue#12".into(),
+            branch: Some("main".into()),
+            error: None,
+        };
+        let issue_lines = strip(&super::create_session_input_lines(40, &issue, None).join("\n"));
+        assert!(issue_lines.contains("base: main"));
     }
 }

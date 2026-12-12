@@ -237,6 +237,12 @@ fn knowledge_search_new_memory_validates_and_preserves_draft_on_refresh() {
             .contains("reserved")
     );
     deck.handle_overlay_key(&Key::Escape);
+    assert!(
+        render_overlay(&deck, 30, 110, &[])
+            .join("\n")
+            .contains("Save changes before closing?")
+    );
+    deck.handle_overlay_key(&Key::Char('d'));
     assert!(matches!(search(&deck).mode, Mode::List));
 }
 
@@ -498,6 +504,7 @@ fn knowledge_search_delete_confirmation_handles_cancel_failure_and_success() {
             .contains("locked")
     );
 
+    deck.handle_overlay_key(&Key::Left);
     deck.handle_overlay_key(&Key::Enter);
     let (del_ok, _) = deck.take_knowledge_request().unwrap();
     assert!(deck.apply_knowledge_response(del_ok, Response::Deleted(Ok(true))));
@@ -801,4 +808,148 @@ fn knowledge_search_debounces_rapid_query_typing_but_keeps_refresh_immediate() {
         .take_knowledge_request_due(std::time::Instant::now())
         .unwrap();
     assert_eq!(immediate, Request::Search("ab".into()));
+}
+
+#[test]
+fn knowledge_search_defaults_delete_to_no_and_supports_clean_backtab() {
+    use crate::presentation::widgets::strip_ansi;
+
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let (token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(token, Response::Search(results())));
+
+    // ConfirmDelete defaults to [ no ], so Enter cancels safely; BackTab selects [ yes ].
+    deck.handle_overlay_key(&Key::CtrlX);
+    let rendered_no =
+        strip_ansi(&render_overlay(&deck, 24, 80, &vec![String::new(); 24]).join("\n"));
+    assert!(rendered_no.contains("[ no  ]"));
+    deck.handle_overlay_key(&Key::Enter);
+    assert!(matches!(search(&deck).mode, Mode::List));
+
+    deck.handle_overlay_key(&Key::CtrlX);
+    deck.handle_overlay_key(&Key::BackTab);
+    let rendered_yes =
+        strip_ansi(&render_overlay(&deck, 24, 80, &vec![String::new(); 24]).join("\n"));
+    assert!(rendered_yes.contains("[ yes ]"));
+    deck.handle_overlay_key(&Key::Enter);
+    assert!(matches!(
+        deck.take_knowledge_request(),
+        Some((_, Request::Delete(_)))
+    ));
+
+    // Clean new editor: BackTab cycles all fields backwards; Escape closes without prompt.
+    let mut deck = super::tests::deck();
+    deck.open_knowledge_search();
+    let (token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(token, Response::Search(results())));
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    for _ in 0..5 {
+        deck.handle_overlay_key(&Key::BackTab);
+    }
+    assert_eq!(deck.handle_overlay_key(&Key::Escape), OverlayIntent::Stay);
+    assert!(matches!(search(&deck).mode, Mode::List));
+
+    // Clean new editor Ctrl-C (Quit) closes overlay immediately.
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    assert_eq!(deck.handle_overlay_key(&Key::Quit), OverlayIntent::Cancel);
+    deck.close_overlay();
+}
+
+#[test]
+fn knowledge_editor_protects_unsaved_drafts_on_escape_and_quit() {
+    use crate::presentation::widgets::strip_ansi;
+
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let (token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(token, Response::Search(Results::default())));
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    deck.handle_overlay_key(&Key::Paste("note-1".into()));
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Paste("Title".into()));
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Paste("a".repeat(90)));
+    let body_frame =
+        strip_ansi(&render_overlay(&deck, 24, 70, &vec![String::new(); 24]).join("\n"));
+    assert!(body_frame.contains("Tab/Shift-Tab"));
+
+    // Dirty Escape opens close_confirm; test Left, BackTab, Right, Tab, unknown, 'k', Enter KeepEditing.
+    deck.handle_overlay_key(&Key::Escape);
+    let confirm_frame =
+        strip_ansi(&render_overlay(&deck, 24, 80, &vec![String::new(); 24]).join("\n"));
+    assert!(confirm_frame.contains("Save changes before closing?"));
+    for key in [Key::Left, Key::BackTab, Key::Right, Key::Tab, Key::PageUp] {
+        deck.handle_overlay_key(&key);
+    }
+    deck.handle_overlay_key(&Key::Char('k'));
+    assert!(matches!(search(&deck).mode, Mode::Edit(_)));
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Enter);
+    assert!(matches!(search(&deck).mode, Mode::Edit(_)));
+
+    // Dirty Escape -> 's' saves valid draft.
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Char('s'));
+    assert!(matches!(
+        deck.take_knowledge_request(),
+        Some((_, Request::Save { .. }))
+    ));
+
+    // Dirty Quit -> Enter on Discard and 'd' close entire overlay.
+    for discard_keys in [vec![Key::Left, Key::Enter], vec![Key::Char('d')]] {
+        let mut deck = super::tests::deck();
+        deck.open_knowledge_search();
+        let (token, _) = deck.take_knowledge_request().unwrap();
+        assert!(deck.apply_knowledge_response(token, Response::Search(Results::default())));
+        deck.handle_overlay_key(&Key::Char('\u{e}'));
+        deck.handle_overlay_key(&Key::Char('x'));
+        assert_eq!(deck.handle_overlay_key(&Key::Quit), OverlayIntent::Stay);
+        let mut last = OverlayIntent::Stay;
+        for key in discard_keys {
+            last = deck.handle_overlay_key(&key);
+        }
+        assert_eq!(last, OverlayIntent::Cancel);
+    }
+
+    // Existing doc edit exercises overwrite=true BackTab, Enter Save, and Escape + 'd'.
+    let mut deck = super::tests::deck();
+    deck.open_knowledge_search();
+    let (token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(token, Response::Search(results())));
+    deck.handle_overlay_key(&Key::Enter);
+    let (read_tok, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(read_tok, Response::Read(Ok(vec!["line".into()]))));
+    deck.handle_overlay_key(&Key::Char('e'));
+    let (load_tok, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(
+        load_tok,
+        Response::Loaded(Ok(EditableMemory {
+            name: "first".into(),
+            title: "First memory".into(),
+            kind: MemoryType::Project,
+            body: "Initial".into(),
+            expected_fingerprint: Some("fp".into()),
+        })),
+    ));
+    for _ in 0..4 {
+        deck.handle_overlay_key(&Key::BackTab);
+    }
+    deck.handle_overlay_key(&Key::Char('!'));
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Enter);
+    let (save_tok, req) = deck.take_knowledge_request().unwrap();
+    assert!(matches!(
+        req,
+        Request::Save {
+            overwrite: true,
+            ..
+        }
+    ));
+    assert!(deck.apply_knowledge_response(save_tok, Response::Saved(Err("fail".into()))));
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Char('d'));
+    assert!(matches!(search(&deck).mode, Mode::Read { .. }));
 }

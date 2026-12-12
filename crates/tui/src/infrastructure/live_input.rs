@@ -152,6 +152,9 @@ pub fn passthrough_key(input: &LiveInput, bytes: Vec<u8>) -> Key {
         KeyCode::Right if shift_only => return Key::SelectRight,
         KeyCode::Home if shift_only => return Key::SelectHome,
         KeyCode::End if shift_only => return Key::SelectEnd,
+        KeyCode::BackTab if shift_only || key.modifiers == Modifiers::default() => {
+            return Key::BackTab;
+        }
         _ => {}
     }
     // The live classifier has already encoded the original terminal input.
@@ -183,7 +186,6 @@ pub fn passthrough_key(input: &LiveInput, bytes: Vec<u8>) -> Key {
         KeyCode::Delete => Key::Delete,
         KeyCode::Enter => Key::Enter,
         KeyCode::Tab => Key::Tab,
-        KeyCode::BackTab => Key::Passthrough(bytes),
         KeyCode::Backspace => Key::Backspace,
         KeyCode::Escape => Key::Escape,
         KeyCode::Char(ch) => Key::Char(ch),

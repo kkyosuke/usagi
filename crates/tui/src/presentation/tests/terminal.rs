@@ -456,8 +456,8 @@ fn decision_selection_consumes_stray_gestures_and_leaves_answer_paste_to_editor(
             .is_some()
     );
     // Copying without a selection in the list also leaves the clipboard alone.
-    for _ in 0..2 {
-        let _ = runtime.handle_key(Key::Escape);
+    for key in [Key::Escape, Key::Escape, Key::Char('d')] {
+        let _ = runtime.handle_key(key);
     }
     assert!(
         runtime
@@ -598,6 +598,7 @@ fn decision_copy_and_paste_work_through_the_workspace_frame_loop() {
         Key::Tab,
         Key::Paste("Pasted note".into()),
         Key::Escape,
+        Key::Char('d'),
         Key::Escape,
         Key::CtrlQ,
         Key::Char('y'),

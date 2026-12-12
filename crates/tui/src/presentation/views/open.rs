@@ -104,6 +104,7 @@ pub struct Open {
     unite: bool,
     unite_paths: HashSet<std::path::PathBuf>,
     cleanup_confirming: bool,
+    cleanup_confirmation: ConfirmationModal,
     unregistering_path: Option<std::path::PathBuf>,
     unregister_confirmation: ConfirmationModal,
     notice: Option<String>,
@@ -154,6 +155,7 @@ impl Open {
             unite: false,
             unite_paths: HashSet::new(),
             cleanup_confirming: false,
+            cleanup_confirmation: ConfirmationModal::new(),
             unregistering_path: None,
             unregister_confirmation: ConfirmationModal::new(),
             notice: None,
@@ -415,14 +417,36 @@ impl Open {
             .collect()
     }
 
-    /// Ask for an explicit cleanup confirmation.
+    /// Shared confirmation-modal state for the pending cleanup action.
+    #[must_use]
+    pub const fn cleanup_confirmation(&self) -> ConfirmationModal {
+        self.cleanup_confirmation
+    }
+
+    /// Ask for an explicit cleanup confirmation (focused safely on `[ no ]`).
     pub fn request_cleanup(&mut self) {
         self.cleanup_confirming = self.view == OpenView::Projects;
+        self.cleanup_confirmation.select_cancel();
+    }
+
+    /// Move the cleanup modal focus between its confirm and cancel buttons.
+    pub fn toggle_cleanup_choice(&mut self) {
+        self.cleanup_confirmation.toggle();
+    }
+
+    /// Resolve Enter on the cleanup modal: returns `true` only when `[ yes ]` is focused.
+    pub fn confirm_cleanup(&mut self) -> bool {
+        if !self.cleanup_confirmation.is_confirm_selected() {
+            self.cancel_cleanup();
+            return false;
+        }
+        true
     }
 
     /// Dismiss a cleanup confirmation without mutating the registry.
     pub fn cancel_cleanup(&mut self) {
         self.cleanup_confirming = false;
+        self.cleanup_confirmation.select_cancel();
     }
 
     /// Ask for explicit confirmation before removing the selected registry entry.
@@ -434,13 +458,13 @@ impl Open {
             return;
         }
         self.unregistering_path = self.selected().map(|workspace| workspace.path.clone());
-        self.unregister_confirmation.select_confirm();
+        self.unregister_confirmation.select_cancel();
     }
 
     /// Dismiss a selected-entry unregister confirmation without mutation.
     pub fn cancel_unregister(&mut self) {
         self.unregistering_path = None;
-        self.unregister_confirmation.select_confirm();
+        self.unregister_confirmation.select_cancel();
     }
 
     /// Move the unregister modal focus between its confirm and cancel buttons.
@@ -448,13 +472,19 @@ impl Open {
         self.unregister_confirmation.toggle();
     }
 
-    /// Consume the path selected for confirmed registry removal.
+    /// Unconditionally accept a pending unregister confirmation (explicit `y`/`Y`).
+    pub fn accept_unregister(&mut self) -> Option<std::path::PathBuf> {
+        self.unregister_confirmation.select_cancel();
+        self.unregistering_path.take()
+    }
+
+    /// Consume the path selected for confirmed registry removal (`Enter`).
     pub fn confirm_unregister(&mut self) -> Option<std::path::PathBuf> {
         if !self.unregister_confirmation.is_confirm_selected() {
             self.cancel_unregister();
             return None;
         }
-        self.unregistering_path.take()
+        self.accept_unregister()
     }
 
     /// Finish a confirmed cleanup, removing the returned registry paths locally.
@@ -465,8 +495,9 @@ impl Open {
         self.missing_paths.retain(|path| !paths.contains(path));
         crate::presentation::prune_recent_paths(&mut self.history, paths);
         self.cleanup_confirming = false;
+        self.cleanup_confirmation.select_cancel();
         self.unregistering_path = None;
-        self.unregister_confirmation.select_confirm();
+        self.unregister_confirmation.select_cancel();
         self.selected_index = 0;
     }
 
@@ -1093,9 +1124,6 @@ mod tests {
 
         open.request_unregister();
         assert_eq!(open.unregistering_path(), Some(Path::new("/tmp/beta")));
-        assert!(open.unregister_confirm_selected());
-
-        open.toggle_unregister_choice();
         assert!(!open.unregister_confirm_selected());
         assert_eq!(open.confirm_unregister(), None);
         assert_eq!(open.unregistering_path(), None);
@@ -1103,6 +1131,8 @@ mod tests {
         assert_eq!(open.workspaces().len(), 2);
 
         open.request_unregister();
+        open.toggle_unregister_choice();
+        assert!(open.unregister_confirm_selected());
         let path = open.confirm_unregister().unwrap();
         assert_eq!(path, Path::new("/tmp/beta"));
         open.remove_paths(&[path]);

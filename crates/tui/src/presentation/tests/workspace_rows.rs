@@ -1010,13 +1010,8 @@ fn missing_workspace_prompt_summarizes_multiple_paths() {
 #[test]
 fn missing_workspace_prompt_keyboard_controls_are_complete() {
     let alpha = ws("alpha");
-    let mut cancel_term = FakeTerminal::with_keys(&[
-        Key::Char('o'),
-        Key::Enter,
-        Key::Right,
-        Key::Enter,
-        Key::Quit,
-    ]);
+    let mut cancel_term =
+        FakeTerminal::with_keys(&[Key::Char('o'), Key::Enter, Key::Enter, Key::Quit]);
     let mut cancel_loader = FakeLoader {
         missing: vec![alpha.path.clone()],
         ..FakeLoader::default()
@@ -1031,8 +1026,13 @@ fn missing_workspace_prompt_keyboard_controls_are_complete() {
     .unwrap();
     assert_eq!(cancel_loader.cleanup_calls, 0);
 
-    let mut enter_term =
-        FakeTerminal::with_keys(&[Key::Char('o'), Key::Enter, Key::Enter, Key::Quit]);
+    let mut enter_term = FakeTerminal::with_keys(&[
+        Key::Char('o'),
+        Key::Enter,
+        Key::Right,
+        Key::Enter,
+        Key::Quit,
+    ]);
     let mut enter_loader = FakeLoader {
         missing: vec![alpha.path.clone()],
         cleanup_removed: vec![alpha.path.clone()],
@@ -3907,7 +3907,8 @@ mod snippets_frame {
         let mut inner = FakeTerminal::with_keys(&[
             Key::Live(LiveTerminalAction::OpenSnippets),
             Key::Other,
-            Key::Char('\u{e}'), // New Snippet draft
+            Key::Char('\u{e}'), // New Snippet draft (starts on Scope)
+            Key::Tab,           // Scope -> Id
             Key::Paste("guard-snip".into()),
             Key::Live(LiveTerminalAction::OpenKnowledgeSearch),
             Key::Live(LiveTerminalAction::ActivateWorkspace(2)),

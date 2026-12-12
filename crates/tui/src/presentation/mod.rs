@@ -1217,6 +1217,7 @@ pub fn app_event_from_key(key: Key) -> Option<AppEvent> {
         Key::Backspace => AppKey::Backspace,
         Key::Paste(text) => AppKey::Paste(text),
         Key::Tab => AppKey::Tab,
+        Key::BackTab => AppKey::BackTab,
         Key::Escape => AppKey::Escape,
         // Runtime adapters preserve Ctrl-A as U+0001. `Ctrl-A` (LineStart) and
         // `Home` both mean `+ new session` here, where no text field owns focus:
@@ -1224,6 +1225,12 @@ pub fn app_event_from_key(key: Key) -> Option<AppEvent> {
         // A focused palette / create form intercepts these before the
         // reducer, so caret motion never reaches this navigation branch.
         Key::LineStart | Key::Home | Key::Char('\u{1}') => AppKey::CtrlA,
+        Key::End | Key::LineEnd => AppKey::End,
+        Key::Delete => AppKey::Delete,
+        Key::SelectLeft => AppKey::SelectLeft,
+        Key::SelectRight => AppKey::SelectRight,
+        Key::SelectHome => AppKey::SelectHome,
+        Key::SelectEnd => AppKey::SelectEnd,
         Key::Char('\u{13}') => AppKey::SaveRoles,
         Key::Char(character) => AppKey::Char(character),
         Key::Quit => AppKey::CtrlC,
@@ -1245,21 +1252,9 @@ pub fn app_event_from_key(key: Key) -> Option<AppEvent> {
             };
         }
         // Input the Home reducer never consumes: raw PTY passthrough, terminal
-        // pointer drags and clicks (a shell + `TerminalSession` concern), and the
-        // caret/selection keys that have meaning only inside a focused text field
-        // (End/Ctrl-E, Delete, Shift+arrows). Ctrl-D is terminal EOT and remains
-        // inert on management surfaces.
-        Key::Passthrough(_)
-        | Key::Pointer(_)
-        | Key::Click { .. }
-        | Key::CtrlD
-        | Key::End
-        | Key::LineEnd
-        | Key::Delete
-        | Key::SelectLeft
-        | Key::SelectRight
-        | Key::SelectHome
-        | Key::SelectEnd => {
+        // pointer drags and clicks (a shell + `TerminalSession` concern).
+        // Ctrl-D is terminal EOT and remains inert on management surfaces.
+        Key::Passthrough(_) | Key::Pointer(_) | Key::Click { .. } | Key::CtrlD => {
             return None;
         }
     };
@@ -1290,9 +1285,6 @@ fn render_open(height: usize, width: usize, open: &Open, now: DateTime<Utc>) -> 
             ),
         );
     }
-    // The cleanup prompt has no Yes/No focus toggle (y/Enter removes, n/Esc
-    // cancels), so it flows through the shared confirmation renderer as a
-    // compact, button-less variant. The state argument is unused when compact.
     if open.cleanup_confirming() {
         let title = Style::new()
             .fg(Color::White)
@@ -1306,14 +1298,13 @@ fn render_open(height: usize, width: usize, open: &Open, now: DateTime<Utc>) -> 
             height,
             width,
             &base,
-            modal::ConfirmationModal::new(),
+            open.cleanup_confirmation(),
             ConfirmationView::confirmation(
                 &title,
                 52,
                 heading,
                 "Remove missing projects from registration and history.",
-            )
-            .compact("y: remove   n/Esc: cancel"),
+            ),
         );
     }
     base
@@ -1562,11 +1553,13 @@ fn focus_workspace_drawer_from_pointer(
     };
     let shell_in_front = director_geometry.is_some_and(|geometry| geometry.full_width)
         && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Terminal);
+    let director_occludes_shell =
+        director_geometry.is_some_and(|geometry| geometry.full_width) && !shell_in_front;
     let focus = if shell_in_front && in_terminal {
         Some(WorkspaceDrawerFocus::Terminal)
     } else if in_director {
         Some(WorkspaceDrawerFocus::Director)
-    } else if in_terminal {
+    } else if in_terminal && !director_occludes_shell {
         Some(WorkspaceDrawerFocus::Terminal)
     } else {
         None
@@ -1825,7 +1818,7 @@ fn handle_interrupted_removal_confirmation(
         return false;
     };
     match key {
-        Key::Left | Key::Right | Key::Tab => {
+        Key::Left | Key::Right | Key::Tab | Key::BackTab => {
             runtime.toggle_interrupted_removal_choice();
         }
         Key::Char('y' | 'Y') => {
@@ -3187,7 +3180,7 @@ enum EntryForm {
     Welcome(Welcome),
     Open(Open),
     New(New),
-    Config(Config),
+    Config(Box<Config>),
 }
 
 fn entry_help_context(

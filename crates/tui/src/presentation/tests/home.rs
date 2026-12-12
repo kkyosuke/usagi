@@ -2988,6 +2988,16 @@ fn selecting_an_unresumable_tab_prompts_then_keeps_or_removes_exact_history() {
     ));
     assert!(runtime.interrupted_removal_confirmation().is_some());
     assert!(handle_interrupted_removal_confirmation(
+        &Key::BackTab,
+        &mut ui,
+        &mut runtime,
+    ));
+    assert!(handle_interrupted_removal_confirmation(
+        &Key::BackTab,
+        &mut ui,
+        &mut runtime,
+    ));
+    assert!(handle_interrupted_removal_confirmation(
         &Key::Enter,
         &mut ui,
         &mut runtime,

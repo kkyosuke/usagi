@@ -1537,7 +1537,7 @@ fn real_pty_roles_editor_ctrl_s_persists_workspace_catalog() {
     // has processed it — so waiting for the hint's absence would be satisfied
     // with the overlay still open, reinstating the very race this fixes. The
     // second footer is unconditional.
-    wait_for_screen_absent_since(&captured, baseline, "PageUp/PageDown: page");
+    wait_for_screen_absent_since(&captured, baseline, "PgUp/PgDn: page");
     assert!(quit_from_switch(&mut master, &mut child, &captured, baseline).success());
     drop(slave);
     drop(master);
@@ -3925,7 +3925,7 @@ fn real_pty_prompt_snippets_create_insert_into_terminal_and_delete() {
 
     send(&mut master, b"\x0e");
     wait_for_screen_since(&captured, baseline, "New Snippet");
-    send(&mut master, b"greet-hello\tGreet\tSNIPPET_BODY_77\x13");
+    send(&mut master, b"\tgreet-hello\tGreet\tSNIPPET_BODY_77\x13");
     wait_for_screen_since(&captured, baseline, "Saved snippet 'greet-hello'");
     wait_for_screen_since(&captured, baseline, "greet-hello · Greet [workspace]");
 

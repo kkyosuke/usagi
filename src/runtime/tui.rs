@@ -1170,9 +1170,18 @@ impl BackendWorkspaceCommandPort for ProductionWorkspaceCommands {
                 })
             })();
             completions.emit(AppEvent::Backend(BackendEvent::Notice(Notice::new(
-                result.unwrap_or_else(|_| {
-                    "Clean failed; inspect the daemon log for details.".to_owned()
-                }),
+                match result {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        ErrorLog::record(&tui_error_entry("Clean", &error));
+                        format!(
+                            "Clean failed: {}",
+                            usagi_core::domain::presentation_text::sanitize_presentation_line(
+                                &error
+                            )
+                        )
+                    }
+                },
             ))));
         });
     }
@@ -8709,8 +8718,11 @@ mod tests {
         assert_eq!(ctrl_x, Key::CtrlX);
         let event = usagi_tui::presentation::app_event_from_key(ctrl_x)
             .expect("Ctrl-X reaches the Home reducer");
+        assert_eq!(update(&mut state, event), [] as [Effect; 0]);
+        assert_eq!(state.overlay(), Some(Overlay::ForceRemoveConfirmation));
+        assert_eq!(state.force_remove_confirmation(), Some((session, false)));
         assert_eq!(
-            update(&mut state, event),
+            update(&mut state, AppEvent::Key(AppKey::Char('y'))),
             vec![Effect::RemoveSession {
                 workspace,
                 session,
@@ -8742,8 +8754,11 @@ mod tests {
         assert_eq!(ctrl_x, Key::CtrlX);
         let event = usagi_tui::presentation::app_event_from_key(ctrl_x)
             .expect("Ctrl-X reaches the Home reducer");
+        assert_eq!(update(&mut state, event), [] as [Effect; 0]);
+        assert_eq!(state.overlay(), Some(Overlay::ForceRemoveConfirmation));
+        assert_eq!(state.force_remove_confirmation(), Some((session, false)));
         assert_eq!(
-            update(&mut state, event),
+            update(&mut state, AppEvent::Key(AppKey::Char('y'))),
             vec![Effect::RemoveSession {
                 workspace,
                 session,

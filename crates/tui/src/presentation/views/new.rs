@@ -133,6 +133,8 @@ pub struct New {
     /// 入力欄へ反映する。
     directory_matches: Vec<String>,
     directory_match_index: usize,
+    /// Unsaved draft confirmation when pressing Esc with typed inputs.
+    close_confirm: Option<crate::usecase::application::controller::NoteCloseChoice>,
 }
 
 impl New {
@@ -178,6 +180,43 @@ impl New {
         self.name.value()
     }
 
+    /// Whether the form holds any user-entered text that closing would discard.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        !self.url.is_empty()
+            || !self.location.is_empty()
+            || !self.directory.is_empty()
+            || !self.branch.is_empty()
+            || !self.path.is_empty()
+            || !self.name.is_empty()
+    }
+
+    /// Active unsaved-draft confirmation choice, if open.
+    #[must_use]
+    pub const fn close_confirm(
+        &self,
+    ) -> Option<crate::usecase::application::controller::NoteCloseChoice> {
+        self.close_confirm
+    }
+
+    /// Open the Save / Discard / Keep editing confirmation prompt.
+    pub fn open_close_confirm(&mut self) {
+        self.close_confirm =
+            Some(crate::usecase::application::controller::NoteCloseChoice::KeepEditing);
+    }
+
+    /// Dismiss the unsaved-draft confirmation prompt.
+    pub fn dismiss_close_confirm(&mut self) {
+        self.close_confirm = None;
+    }
+
+    /// Shift the active unsaved-draft confirmation choice.
+    pub fn shift_close_confirm(&mut self, forward: bool) {
+        if let Some(choice) = self.close_confirm {
+            self.close_confirm = Some(choice.shifted(forward));
+        }
+    }
+
     /// 現在フォーカスしているフィールド。
     #[must_use]
     pub fn focus(&self) -> Field {
@@ -205,6 +244,7 @@ impl New {
     pub fn begin_create(&mut self) {
         self.creating_frame = Some(0);
         self.notice = None;
+        self.close_confirm = None;
     }
 
     /// Advance the create spinner on an entry-loop wake-up.
@@ -741,7 +781,7 @@ fn footer_hint(state: &New) -> &'static str {
 /// [`mascot_screen`] レイアウトに任せ、この関数はボディ（説明・モード切替・フィールド・通知）を組む。
 #[must_use]
 pub fn render(raw_height: usize, raw_width: usize, state: &New) -> Vec<String> {
-    mascot_screen::render(raw_height, raw_width, TITLE, footer_hint(state), |width| {
+    let base = mascot_screen::render(raw_height, raw_width, TITLE, footer_hint(state), |width| {
         let block_pad = " ".repeat(widgets::centered_padding(width, BLOCK_WIDTH));
         let mut body = vec![
             mascot_screen::centered_line(width, SUBTITLE, Style::new().dim()),
@@ -756,7 +796,19 @@ pub fn render(raw_height: usize, raw_width: usize, state: &New) -> Vec<String> {
         body.extend(fields_lines(&block_pad, state));
         body.extend(notice_lines(&block_pad, state));
         body
-    })
+    });
+    if let Some(choice) = state.close_confirm() {
+        let inner = widgets::modal::modal_inner_width(raw_width, 52);
+        return widgets::modal::render_over(
+            raw_height,
+            raw_width,
+            &base,
+            "Unsaved project",
+            inner,
+            &widgets::modal::draft_close_prompt_lines(choice, inner),
+        );
+    }
+    base
 }
 
 #[cfg(test)]
