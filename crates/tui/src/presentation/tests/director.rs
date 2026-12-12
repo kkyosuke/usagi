@@ -3585,7 +3585,7 @@ fn director_header_and_organization_reflect_daemon_snapshot_agent_phases() {
         .skip(1)
         .map(|row| row.status.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(statuses, vec!["waiting", "ready", "failed"]);
+    assert_eq!(statuses, vec!["waiting", "running", "failed"]);
 
     // Root transitioning to Waiting in the daemon snapshot moves root from running to waiting.
     ui.workspace.set_root_agent_phase(Some(AgentPhase::Waiting));

@@ -236,9 +236,10 @@ fn organization_status(
         Some(SessionLifecycle::Failed) => "failed",
         Some(SessionLifecycle::Available) | None => match (agent, agent_phase) {
             (Some(AgentStatus::Failed), _) => "failed",
-            (Some(AgentStatus::Idle), _) | (_, Some(AgentPhase::Waiting)) => "waiting",
+            (_, Some(AgentPhase::Waiting)) => "waiting",
             (Some(AgentStatus::Starting), _) => "starting",
-            (Some(AgentStatus::Running), _) => "running",
+            (Some(AgentStatus::Running), _) | (_, Some(AgentPhase::Running)) => "running",
+            (Some(AgentStatus::Idle), _) => "waiting",
             (Some(AgentStatus::Exited), _) => "stopped",
             (None, _) => "ready",
         },
