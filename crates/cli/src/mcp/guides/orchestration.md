@@ -45,7 +45,7 @@ Director は workspace root で動作する read-only の統括者である。�
 - **実装を新規委譲する**: `session_delegate_brief` に `brief`・`agent`・必要なら `name` / `role`（`hierarchical` / `flat` では `"worker"` 等）・`issue` / `base_ref` を渡す。1 回の呼び出しで worktree 作成と worker 起動が完了する。
 - **PR・差分を独立レビューさせる**: `session_delegate_brief` に `pr`（PR 番号または URL）と `role: "reviewer"`（`hierarchical` / `flat` の組み込み role、または独自 role）、レビュー観点の `brief` を渡す。PR head を基点にした隔離 worktree で reviewer が検証し、`agent_complete` で結果を返す。
 - **session だけ先に作る**: `session_create` に `name` または `pr` / `issue` を渡す。応答には受理 operation と作成した `created_session` / `session_id` / `source` が含まれる。
-- **完了した live worker へ新しい run として追指示する**: 対話的な追記だけなら `session_prompt {"name":"...","prompt":"..."}`（`mode: "live"`）を使う。新しい `run_id` と `agent_complete` 報告サイクルを回したい場合は、先に `session_sleep {"name":"..."}` で対象 session の live Agent を休止してから `session_dispatch` で再投入する。
+- **完了した live worker へ新しい run として追指示する**: 実行中 run への追指示には `session_prompt {"name":"...","prompt":"..."}`（`mode: "live"`）を使う。既に `agent_complete` / `agent_fail` / `NoReport` で完了した live worker への認証済み `live` prompt は新しい完了報告を発火できないため daemon が拒否する。新しい `run_id` と `agent_complete` 報告サイクルを回すには、先に `session_sleep {"name":"..."}` で対象 session の live Agent を休止してから `session_dispatch` で再投入する。
 
 ## observe と prompt
 
@@ -81,9 +81,10 @@ coordinator は session の生存を `session_status`、成果の統合を `sess
 `session_pr {"name":"fix-cache"}` のように対象名を明示する。name 省略時に caller credential が無ければ、
 daemon は cwd や branch から session を推測しない。
 
-`session_prompt` の `mode` は `live`（既定）/ `queue` である。`live` は live Agent の PTY へ送り、
-live Agent が無ければエラーになる。停止中の Agent を起動して実行させる場合は
-`session_dispatch` を使う。完了済みの live worker へ新しい run を割り当て直したい場合は、
+`session_prompt` の `mode` は `live`（既定）/ `queue` である。`live` は実行中の live Agent の PTY へ送り、
+live Agent が無ければエラーになる。認証済み caller が既に完了（`Completed` / `Failed` / `NoReport`）した
+delegated run の live worker へ `live` を送った場合も、二重の `agent_complete` を発火できないためエラーになる。
+停止中の Agent を起動して実行させる場合や、完了済みの live worker へ新しい run を割り当て直したい場合は、
 `session_sleep {"name":"..."}` で worktree を保ったまま Agent を停止してから `session_dispatch` を使う。
 `queue` は次回の fresh launch まで待たせることを明示的に意図した場合だけ使い、
 live Agent がいる場合はエラーになる。

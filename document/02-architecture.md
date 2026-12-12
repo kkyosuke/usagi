@@ -1002,7 +1002,8 @@ Claude の live な起動経路は、常に次の 3 層を同時に配線する�
 - **起動 argv**: 子プロセスは product ではなく launcher（`usagi` バイナリ）で、
   `usagi claude-sandbox --mode <session|root> [--writable-root <path>]… -- claude <product 引数…>` になる。
   durable な launch snapshot は素の `claude` を保ち、launcher の host path は非 durable な `SpawnProvision`
-  に留まる。
+  に留まる。外側 OS sandbox 配下の委譲済み対話 session worker に限る `--permission-mode bypassPermissions` の適用条件は
+  [5. daemon 設計](05-daemon.md#agent-ownership)（Claude 起動契約）を正本とする。
 - **`mode`**: managed session の起動は `session`、workspace root のコーディネータは `root`。
 - **起動固有 writable root**: session は own worktree に加え、linked worktree が commit に使う自分専用の Git
   管理 directory、共有 object store、`usagi/*` と `usagi-tmp/<自セッション名>/*` の branch ref / reflog namespace だけを受け取る。Git common dir

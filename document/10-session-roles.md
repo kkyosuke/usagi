@@ -126,8 +126,8 @@ Worker → Manager → Director と一段ずつ返る。`delegation` block を�
 `manager` とする。Director/Managerが実行者を委譲するときは `role = "worker"` や `role = "reviewer"` を明示し、既定値に依存しない。
 sidebar は各session名の横に `◆ Manager` / `● Worker` と階層インデントを常時表示し、Garden は `role-icon Role · parent › session` の nameplate と session 内の Agent を表すうさぎを表示する。Director drawerは `♛ Director` をrootとする親子ツリーを表示する。
 
-委譲は authenticated caller を dispatch binding に保存するため、worker の `session_complete` / `agent_complete` / `agent_fail` と未報告終了（`NoReport`）は直近の親 inbox だけへ届く。
-子の inbox commit 後は、まず exact `AgentId` の live runtime へ通知を送る。root Director（`session_id: None`）の停止中は共有の root next-launch queue へ書き込まず他の Director へのクロストークを防ぎ、該当 Director が exact resume で復帰した後に未読 child report のリマインダーを exact `AgentId` へ配送する。cross-session の Manager では停止時に next-launch queue へ永続化する。また、アクティブな子 run を待機中の Director / Manager は idle sleep と容量 eviction の対象から保護し、容量逼迫時は root Director より先に idle な session worker を sleep する。
+委譲は authenticated caller を dispatch binding に保存するため、worker の `session_complete` / `agent_complete` / `agent_fail` と未報告終了（`NoReport`）は直近の親 inbox だけへ届く。対話 worker が報告を忘れてターンを終えた（`AgentPhase::Ended`）場合は、アクティブな子 run や未読の子報告を持たない限り 1 回目に報告リマインダーを送り、2 回目の未報告 `Ended` で `NoReport` を確定して親を起こす。
+子の inbox commit 後は、まず exact `AgentId` の live runtime へ phase-gated で通知を送る（caller が `Running` / `Waiting` の間や、exact resume 直後の Claude / Codex が `SessionStart` の `Ready` に到達する前は PTY へ衝突送信せず、`Ready` / `Ended` 到達時に即時配送する）。root Director（`session_id: None`）の停止中は共有の root next-launch queue へ書き込まず他の Director へのクロストークを防ぎ、該当 Director が exact resume で復帰した後に未読 child report のリマインダーを exact `AgentId` へ配送する。cross-session の Manager では停止時に next-launch queue へ永続化する。また、アクティブな子 run を待機中の Director / Manager は idle sleep と容量 eviction の対象から保護し、容量逼迫時は root Director より先に idle な session worker を sleep する。
 `max_concurrency` は同じ親 session の実行中の子を予約枠として数える。
 root Agent からの委譲は workspace の root scope を1つの親として数え、Agent の runtime/model を変更しても
 同じ親の利用数と絶対深度を引き継ぐ。上限判定と一時枠の取得は dispatch store の同じ lock 内で行い、session
@@ -150,7 +150,8 @@ usagi session create implementation --role worker
 `roles workspace` または `roles global` で同じ ID の session-scope role を定義する。
 
 MCP の `session_create` / `session_delegate_brief` は top-level `role`、`session_dispatch` は
-`session.role` を受け取る。wire に送るのは role ID だけで、instruction は送らない。
+`session.role` を受け取る。wire に送るのは role ID だけで、instruction は送らない。`tools/list` と
+`initialize.instructions` は接続時点で有効な session-scope role ID 一覧（未設定時は省略案内）を動的に提示する。
 
 | 対象 | selector 省略 | selector 指定 |
 |---|---|---|

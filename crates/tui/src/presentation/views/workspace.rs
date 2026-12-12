@@ -487,8 +487,31 @@ pub struct HomeProjection {
     /// Director Organization projection and optional
     /// Console terminal.
     director_drawer: Option<DirectorDrawerProjection>,
+    /// Background activity and attention counts surfaced on the `[ ♛ Director ]`
+    /// Home header button even while the drawer is closed.
+    director_header_status: DirectorHeaderStatus,
     /// Frontmost bottom-anchored workspace-root generic terminal drawer.
     root_terminal_drawer: Option<RootTerminalDrawerProjection>,
+}
+
+/// Compact background-activity and attention counts rendered on the Home
+/// header's `[ ♛ Director ]` drawer button.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectorHeaderStatus {
+    /// Active root Director and/or delegated child sessions currently running/starting.
+    pub running: usize,
+    /// Root Director or delegated child sessions waiting for input/permission.
+    pub waiting: usize,
+    /// Delegated child sessions in a failed lifecycle or failed agent state.
+    pub failed: usize,
+}
+
+impl DirectorHeaderStatus {
+    /// Total count requiring user attention (`waiting + failed`).
+    #[must_use]
+    pub const fn attention(self) -> usize {
+        self.waiting.saturating_add(self.failed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -934,6 +957,7 @@ impl HomeProjection {
             // through the daemon transport, not `AppState`.
             create_pending: None,
             director_drawer,
+            director_header_status: DirectorHeaderStatus::default(),
             root_terminal_drawer,
         }
     }
@@ -1389,6 +1413,14 @@ impl HomeProjection {
     #[must_use]
     pub const fn director_drawer(&self) -> Option<&DirectorDrawerProjection> {
         self.director_drawer.as_ref()
+    }
+
+    /// Attach background Director/worker activity counts for the Home header
+    /// `[ ♛ Director ]` button without changing drawer open/focus state.
+    #[must_use]
+    pub const fn with_director_header_status(mut self, status: DirectorHeaderStatus) -> Self {
+        self.director_header_status = status;
+        self
     }
 
     /// Replace the open root-terminal drawer's presentation material without
@@ -1896,6 +1928,26 @@ fn header_drawer_button(icon: char, label: &str, focused: bool) -> String {
     }
 }
 
+fn director_header_button(status: DirectorHeaderStatus, focused: bool) -> String {
+    let attention = status.attention();
+    let text = if attention > 0 {
+        format!("[ {DIRECTOR_ICON} Director !{attention} ]")
+    } else if status.running > 0 {
+        format!("[ {DIRECTOR_ICON} Director ·{} ]", status.running)
+    } else {
+        format!("[ {DIRECTOR_ICON} Director ]")
+    };
+    if focused {
+        Role::Accent.style().bold().reverse().paint(&text)
+    } else if attention > 0 {
+        Role::Warning.style().bold().paint(&text)
+    } else if status.running > 0 {
+        Role::Accent.style().paint(&text)
+    } else {
+        Style::new().dim().paint(&text)
+    }
+}
+
 fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     let icons = icon_set(home.icon_mode);
     let mode = match home.mode {
@@ -1905,11 +1957,11 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     // The drawer button reads as one more entry in the same right-hand strip as
     // the mode toggle, so it follows the toggle's active/inactive contrast: the
     // accent belongs to whatever is currently in front. A closed or unfocused
-    // drawer is dim like an unselected mode; only the focused drawer takes the
-    // accent plus reverse so input ownership is unambiguous.
-    let director = header_drawer_button(
-        DIRECTOR_ICON,
-        "Director",
+    // drawer is dim like an unselected mode when idle, surfaces subtle accent /
+    // warning counts when Director or delegated children are active or need
+    // attention, and takes accent plus reverse when focused.
+    let director = director_header_button(
+        home.director_header_status,
         home.director_drawer
             .as_ref()
             .is_some_and(|drawer| drawer.focused),
@@ -5570,6 +5622,69 @@ mod tests {
         let clipped = home_header_layout(10, &closed).line;
         assert!(clipped.starts_with("\u{1b}[2m"));
         assert!(!clipped.contains("36"));
+    }
+
+    #[test]
+    fn home_header_director_button_surfaces_running_and_attention_counts_and_keeps_hit_testing() {
+        let workspace = WorkspaceId::new();
+        let mut state = AppState::home(workspace, Vec::new());
+
+        // Active running count -> Accent styling + `·N` suffix while closed.
+        let running = super::DirectorHeaderStatus {
+            running: 2,
+            waiting: 0,
+            failed: 0,
+        };
+        let running_closed =
+            HomeProjection::from_state(&state, "atlas", &[]).with_director_header_status(running);
+        let running_button = Role::Accent
+            .style()
+            .paint(&format!("[ {DIRECTOR_ICON} Director ·2 ]"));
+        let running_layout = home_header_layout(80, &running_closed);
+        assert!(running_layout.line.ends_with(&running_button));
+
+        // Waiting + failed -> Warning+bold styling + `!N` suffix, taking priority over running.
+        let attention = super::DirectorHeaderStatus {
+            running: 3,
+            waiting: 1,
+            failed: 2,
+        };
+        assert_eq!(attention.attention(), 3);
+        let attention_closed =
+            HomeProjection::from_state(&state, "atlas", &[]).with_director_header_status(attention);
+        let warning_button = Role::Warning
+            .style()
+            .bold()
+            .paint(&format!("[ {DIRECTOR_ICON} Director !3 ]"));
+        let attention_layout = home_header_layout(80, &attention_closed);
+        assert!(attention_layout.line.ends_with(&warning_button));
+
+        // Wider `[ ♛ Director !3 ]` button remains fully hit-testable at row 0.
+        let director_cols: Vec<u16> = (0u16..80)
+            .filter(|col| {
+                home_header_action_at(80, &attention_closed, *col, 0)
+                    == Some(HomeHeaderAction::Director)
+            })
+            .collect();
+        assert_eq!(
+            director_cols.len(),
+            display_width(&format!("[ {DIRECTOR_ICON} Director !3 ]"))
+        );
+
+        // Focused drawer keeps Accent+bold+reverse styling with the compact badge text.
+        let _ = update(&mut state, AppEvent::Key(AppKey::ToggleDirectorDrawer));
+        let attention_open =
+            HomeProjection::from_state(&state, "atlas", &[]).with_director_header_status(attention);
+        let focused_button = Role::Accent
+            .style()
+            .bold()
+            .reverse()
+            .paint(&format!("[ {DIRECTOR_ICON} Director !3 ]"));
+        assert!(
+            home_header_layout(80, &attention_open)
+                .line
+                .ends_with(&focused_button)
+        );
     }
 
     fn pending_confirm_decision(

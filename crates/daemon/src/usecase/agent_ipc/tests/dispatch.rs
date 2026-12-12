@@ -635,6 +635,9 @@ fn missing_dispatch_binding_is_a_safe_noop_for_report_and_observer_exit() {
         ErrorCode::OwnershipUnknown
     );
     runtime
+        .report_agent_phase("missing-binding", AgentPhase::Ended)
+        .unwrap();
+    runtime
         .report(
             &runtime_ref,
             &fence,
@@ -1910,7 +1913,7 @@ fn root_director_wakes_only_exact_owner_without_crosstalk_or_shared_queue_and_no
     runtime.exit(&w2.terminal, 1).unwrap();
     assert_eq!(pty(&runtime).selected, Some(dir_a.terminal.clone()));
     let no_report_text = String::from_utf8_lossy(&pty(&runtime).writes).into_owned();
-    assert!(no_report_text.contains("exited without reporting"));
+    assert!(no_report_text.contains("stopped without reporting"));
     assert!(no_report_text.contains("report to the user"));
     assert_eq!(
         runtime.dispatch_store().inbox(&ctx_a.caller).unwrap().len(),
@@ -1984,7 +1987,8 @@ fn root_director_wakes_only_exact_owner_without_crosstalk_or_shared_queue_and_no
             .is_none()
     );
 
-    // Exact-resume Director A and run unread-inbox reminder maintenance.
+    // Exact-resume Director A: before SessionStart (`Ready`) fires, periodic wake
+    // maintenance must NOT blast the booting Claude PTY.
     let target_a = runtime
         .inventory(workspace)
         .resumable
@@ -1999,13 +2003,28 @@ fn root_director_wakes_only_exact_owner_without_crosstalk_or_shared_queue_and_no
             &FakeScope(Ok(root_scope)),
         )
         .unwrap();
+    let cred_resumed_a = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == resumed_a.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
     let t0 = std::time::Instant::now();
     pty_mut(&mut runtime).writes.clear();
     pty_mut(&mut runtime).selected = None;
-    // Transient PTY write failure must NOT record notification so the next pass retries immediately.
+    runtime.notify_unread_inbox_reports(t0);
+    assert_eq!(
+        pty(&runtime).writes,
+        [] as [u8; 0],
+        "resumed Claude Director must wait for SessionStart Ready before receiving unread wake"
+    );
+
+    // Transient PTY write failure on Ready must NOT record notification so the next pass retries immediately.
     let notified_before = runtime.inbox_wake_notified.clone();
     pty_mut(&mut runtime).write_failure = true;
-    runtime.notify_unread_inbox_reports(t0);
+    runtime
+        .report_agent_phase(&cred_resumed_a, AgentPhase::Ready)
+        .unwrap();
     assert_eq!(runtime.inbox_wake_notified, notified_before);
     pty_mut(&mut runtime).write_failure = false;
     runtime.notify_unread_inbox_reports(t0);
@@ -2439,4 +2458,712 @@ fn prompt_with_caller_queues_delegated_prompt_and_live_cross_session_redispatch_
             .unwrap(),
         usagi_core::infrastructure::store::dispatch::DelegationReservationOutcome::AlreadyAdmitted
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercises 1st reminder + write failure + report clear, 2nd-end NoReport escalation + exit idempotency, and active-Manager deferral in one lifecycle.
+fn unreported_delegated_turn_end_reminds_once_escalates_on_second_end_and_skips_active_managers() {
+    let mut runtime = structured_claude_runtime();
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(fixture.path().join("claude"), "fixture").unwrap();
+    runtime.locator = Box::new(FixtureLocator(fixture.path().to_path_buf()));
+    let worktree = tempfile::tempdir().unwrap();
+    let workspace = WorkspaceId::new();
+    let root_scope = configured_scope(worktree.path());
+
+    let dir = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(root_scope)),
+        )
+        .unwrap();
+    let dir_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == dir.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let dir_ctx = runtime.mcp_dispatch_context(&dir_cred).unwrap();
+
+    // Self-bound Director ending a turn must never trigger a reminder or self NoReport.
+    pty_mut(&mut runtime).writes.clear();
+    runtime
+        .report_agent_phase(&dir_cred, AgentPhase::Ended)
+        .unwrap();
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    assert_eq!(
+        runtime.dispatch_store().inbox(&dir_ctx.caller).unwrap(),
+        Vec::new()
+    );
+
+    let dispatch_from = |caller: &CallerRef, name: &str| DispatchIntent {
+        workspace,
+        session_name: name.into(),
+        caller: caller.clone(),
+        agent: DispatchAgentIntent::New {
+            runtime: AgentProfileId::new("claude").unwrap(),
+            model: ModelSelector::new("test").unwrap(),
+        },
+        prompt: format!("work-{name}"),
+    };
+
+    // 1. Worker A: write failure on 1st Ended must NOT mark reminded; succeeding 1st Ended nudges once;
+    // calling agent_complete clears reminder and a post-completion Ended does nothing.
+    let reminded_session = SessionId::new();
+    let reminded_op = OperationId::new();
+    let reminded_worker = runtime
+        .dispatch(
+            &reminded_op.to_string(),
+            &dispatch_from(&dir_ctx.caller, "wa"),
+            reminded_session,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let reminded_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == reminded_worker.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+
+    pty_mut(&mut runtime).writes.clear();
+    pty_mut(&mut runtime).write_failure = true;
+    runtime
+        .report_agent_phase(&reminded_cred, AgentPhase::Ended)
+        .unwrap();
+    assert!(!runtime.unreported_end_reminded.contains(&reminded_op));
+    pty_mut(&mut runtime).write_failure = false;
+
+    runtime
+        .report_agent_phase(&reminded_cred, AgentPhase::Ended)
+        .unwrap();
+    assert!(runtime.unreported_end_reminded.contains(&reminded_op));
+    assert_eq!(
+        pty(&runtime).selected,
+        Some(reminded_worker.terminal.clone())
+    );
+    let nudge = String::from_utf8_lossy(&pty(&runtime).writes).into_owned();
+    assert!(nudge.contains("agent_complete"));
+    assert!(nudge.contains("agent_fail"));
+    assert_eq!(
+        runtime.dispatch_store().inbox(&dir_ctx.caller).unwrap(),
+        Vec::new()
+    );
+
+    runtime
+        .report_from_mcp(
+            &reminded_cred,
+            None,
+            InboxKind::Completed,
+            "wa-done".into(),
+            None,
+        )
+        .unwrap();
+    assert!(!runtime.unreported_end_reminded.contains(&reminded_op));
+
+    // A later Ended after completion is a no-op.
+    pty_mut(&mut runtime).writes.clear();
+    runtime
+        .report_agent_phase(&reminded_cred, AgentPhase::Ended)
+        .unwrap();
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+
+    // 2. Worker B: 1st Ended reminds; 2nd unreported Ended commits NoReport, transitions run to NoReport
+    // and agent to Idle, wakes Director, and later process exit does NOT duplicate NoReport.
+    let silent_session = SessionId::new();
+    let silent_op = OperationId::new();
+    let silent_worker = runtime
+        .dispatch(
+            &silent_op.to_string(),
+            &dispatch_from(&dir_ctx.caller, "wb"),
+            silent_session,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let silent_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == silent_worker.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let silent_ctx = runtime.mcp_dispatch_context(&silent_cred).unwrap();
+
+    pty_mut(&mut runtime).writes.clear();
+    runtime
+        .report_agent_phase(&silent_cred, AgentPhase::Ended)
+        .unwrap();
+    assert!(runtime.unreported_end_reminded.contains(&silent_op));
+
+    pty_mut(&mut runtime).writes.clear();
+    pty_mut(&mut runtime).selected = None;
+    runtime
+        .report_agent_phase(&silent_cred, AgentPhase::Ended)
+        .unwrap();
+    assert!(!runtime.unreported_end_reminded.contains(&silent_op));
+    assert_eq!(
+        runtime
+            .dispatch_store()
+            .run(silent_op)
+            .unwrap()
+            .unwrap()
+            .status,
+        RunStatus::NoReport
+    );
+    assert_eq!(
+        runtime
+            .dispatch_store()
+            .agent_in_workspace(workspace, silent_ctx.caller.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Idle
+    );
+    let inbox = runtime.dispatch_store().inbox(&dir_ctx.caller).unwrap();
+    assert_eq!(inbox.len(), 2);
+    assert_eq!(inbox[1].run_id, silent_op);
+    assert_eq!(inbox[1].kind, InboxKind::NoReport);
+    assert_eq!(
+        inbox[1].summary,
+        "worker ended its turn without a completion report"
+    );
+    assert_eq!(pty(&runtime).selected, Some(dir.terminal.clone()));
+    assert!(String::from_utf8_lossy(&pty(&runtime).writes).contains("stopped without reporting"));
+
+    // Exiting Worker B later must not append a duplicate NoReport.
+    runtime.exit(&silent_worker.terminal, 0).unwrap();
+    assert_eq!(
+        runtime
+            .dispatch_store()
+            .inbox(&dir_ctx.caller)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 3. Hierarchical Manager with an active child OR unread child report must NOT be reminded or escalated.
+    let manager_session = SessionId::new();
+    let mgr_op = OperationId::new();
+    let mgr = runtime
+        .dispatch(
+            &mgr_op.to_string(),
+            &dispatch_from(&dir_ctx.caller, "mgr"),
+            manager_session,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let cred_mgr = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == mgr.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let mgr_ctx = runtime.mcp_dispatch_context(&cred_mgr).unwrap();
+
+    // Manager is mid-turn, delegates a leaf worker, then ends its turn to wait for leaf.
+    runtime
+        .report_agent_phase(&cred_mgr, AgentPhase::Running)
+        .unwrap();
+    let leaf_session = SessionId::new();
+    let leaf = runtime
+        .dispatch(
+            &OperationId::new().to_string(),
+            &dispatch_from(&mgr_ctx.caller, "leaf"),
+            leaf_session,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let cred_leaf = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == leaf.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+
+    // Even if Manager had a stale reminder, active child clears it and suppresses nudging.
+    runtime.unreported_end_reminded.insert(mgr_op);
+    pty_mut(&mut runtime).writes.clear();
+    runtime
+        .report_agent_phase(&cred_mgr, AgentPhase::Ended)
+        .unwrap();
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    assert!(!runtime.unreported_end_reminded.contains(&mgr_op));
+
+    // Manager goes Running again; leaf completes while Manager is busy -> deferred in inbox.
+    // When Manager ends its turn, unread child report suppresses the unreported-end nudge AND wakes Manager immediately.
+    runtime
+        .report_agent_phase(&cred_mgr, AgentPhase::Running)
+        .unwrap();
+    pty_mut(&mut runtime).writes.clear();
+    runtime
+        .report_from_mcp(
+            &cred_leaf,
+            None,
+            InboxKind::Completed,
+            "leaf-ok".into(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+
+    runtime
+        .report_agent_phase(&cred_mgr, AgentPhase::Ended)
+        .unwrap();
+    assert!(!runtime.unreported_end_reminded.contains(&mgr_op));
+    let mgr_wake = String::from_utf8_lossy(&pty(&runtime).writes).into_owned();
+    assert!(mgr_wake.contains("leaf-ok"));
+    assert!(!mgr_wake.contains("Your turn ended without reporting"));
+
+    // Once Manager acknowledges leaf's report (read=true) with no active children left,
+    // ending a turn without reporting to Director must now trigger the 1-shot reminder.
+    let mgr_page = runtime
+        .dispatch_store()
+        .inbox_page(&mgr_ctx.caller, None, 10, true, None)
+        .unwrap();
+    runtime
+        .dispatch_store()
+        .ack_inbox(&mgr_ctx.caller, mgr_page.next_cursor)
+        .unwrap();
+    pty_mut(&mut runtime).writes.clear();
+    runtime
+        .report_agent_phase(&cred_mgr, AgentPhase::Ended)
+        .unwrap();
+    assert!(runtime.unreported_end_reminded.contains(&mgr_op));
+    assert!(
+        String::from_utf8_lossy(&pty(&runtime).writes).contains("agent_complete"),
+        "Manager with only read child reports and no active children must be reminded to report"
+    );
+
+    // 4. Partial-commit recovery: if an inbox report for `precommitted_op` is already committed while
+    // the run record is still Running, `Ended` must NOT remind or append a duplicate NoReport.
+    let precommitted_session = SessionId::new();
+    let precommitted_op = OperationId::new();
+    let precommitted_worker = runtime
+        .dispatch(
+            &precommitted_op.to_string(),
+            &dispatch_from(&dir_ctx.caller, "wc"),
+            precommitted_session,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let precommitted_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == precommitted_worker.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let precommitted_ctx = runtime.mcp_dispatch_context(&precommitted_cred).unwrap();
+    runtime
+        .dispatch_store()
+        .append_inbox(
+            &dir_ctx.caller,
+            usagi_core::domain::agent::InboxMessage {
+                run_id: precommitted_op,
+                from: usagi_core::domain::agent::WorkerRef {
+                    session_id: Some(precommitted_session),
+                    agent_id: precommitted_ctx.caller.agent_id,
+                },
+                kind: InboxKind::Completed,
+                summary: "pre-committed-before-run-transition".into(),
+                result: None,
+                created_at: Utc::now(),
+                read: false,
+            },
+        )
+        .unwrap();
+    pty_mut(&mut runtime).writes.clear();
+    runtime
+        .report_agent_phase(&precommitted_cred, AgentPhase::Ended)
+        .unwrap();
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    assert!(!runtime.unreported_end_reminded.contains(&precommitted_op));
+}
+
+#[test]
+fn authenticated_live_prompt_rejects_terminal_delegated_runs_while_allowing_running_and_manual() {
+    let mut runtime = structured_claude_runtime();
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(fixture.path().join("claude"), "fixture").unwrap();
+    runtime.locator = Box::new(FixtureLocator(fixture.path().to_path_buf()));
+    let worktree = tempfile::tempdir().unwrap();
+    let workspace = WorkspaceId::new();
+
+    let dir = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let dir_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == dir.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let dir_ctx = runtime.mcp_dispatch_context(&dir_cred).unwrap();
+
+    let session = SessionId::new();
+    let worker = runtime
+        .dispatch(
+            &OperationId::new().to_string(),
+            &DispatchIntent {
+                workspace,
+                session_name: "impl".into(),
+                caller: dir_ctx.caller.clone(),
+                agent: DispatchAgentIntent::New {
+                    runtime: AgentProfileId::new("claude").unwrap(),
+                    model: ModelSelector::new("test").unwrap(),
+                },
+                prompt: "initial".into(),
+            },
+            session,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let worker_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == worker.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+
+    // Mid-task authenticated live prompt (run still Running) succeeds.
+    pty_mut(&mut runtime).writes.clear();
+    let mid_task = runtime
+        .prompt_with_caller(
+            workspace,
+            Some(session),
+            "also add edge-case tests",
+            PromptMode::Live,
+            Some((dir_ctx.caller.clone(), OperationId::new())),
+        )
+        .unwrap();
+    assert!(!mid_task.queued);
+    assert!(String::from_utf8_lossy(&pty(&runtime).writes).contains("also add edge-case tests"));
+
+    // Worker finishes its delegated run (still live in PTY).
+    runtime
+        .report_from_mcp(
+            &worker_cred,
+            None,
+            InboxKind::Completed,
+            "finished-v1".into(),
+            None,
+        )
+        .unwrap();
+
+    // Authenticated live prompt on the completed delegated run must fail closed with guidance to sleep + dispatch.
+    let err = runtime
+        .prompt_with_caller(
+            workspace,
+            Some(session),
+            "start second task without sleeping",
+            PromptMode::Live,
+            Some((dir_ctx.caller.clone(), OperationId::new())),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RevisionConflict);
+    assert!(err.message.contains("session_sleep"));
+    assert!(err.message.contains("session_dispatch"));
+
+    // Manual operator live prompt (delegation = None) on the same live PTY remains allowed.
+    pty_mut(&mut runtime).writes.clear();
+    let manual = runtime
+        .prompt_with_caller(
+            workspace,
+            Some(session),
+            "manual operator note",
+            PromptMode::Live,
+            None,
+        )
+        .unwrap();
+    assert!(!manual.queued);
+    assert!(String::from_utf8_lossy(&pty(&runtime).writes).contains("manual operator note"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Verifies busy/waiting deferral, immediate flush on Ended/Ready, and AGY non-SessionStart compatibility.
+fn wake_delivery_defers_while_caller_is_busy_or_booting_and_flushes_on_ended_or_ready() {
+    let mut runtime = structured_claude_runtime();
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(fixture.path().join("claude"), "fixture").unwrap();
+    runtime.locator = Box::new(FixtureLocator(fixture.path().to_path_buf()));
+    let worktree = tempfile::tempdir().unwrap();
+    let workspace = WorkspaceId::new();
+    let root_scope = configured_scope(worktree.path());
+
+    let dir = runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(root_scope.clone())),
+        )
+        .unwrap();
+    let dir_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == dir.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let dir_ctx = runtime.mcp_dispatch_context(&dir_cred).unwrap();
+    let session_id = ProviderSessionId::new("claude-root-phase-gate").unwrap();
+    runtime
+        .report_agent_phase_with_session(&dir_cred, AgentPhase::Ready, Some(session_id))
+        .unwrap();
+
+    // Director enters Running (mid-turn) and delegates child W1.
+    runtime
+        .report_agent_phase(&dir_cred, AgentPhase::Running)
+        .unwrap();
+    let s1 = SessionId::new();
+    let w1_op = OperationId::new();
+    let w1 = runtime
+        .dispatch(
+            &w1_op.to_string(),
+            &DispatchIntent {
+                workspace,
+                session_name: "w1".into(),
+                caller: dir_ctx.caller.clone(),
+                agent: DispatchAgentIntent::New {
+                    runtime: AgentProfileId::new("claude").unwrap(),
+                    model: ModelSelector::new("test").unwrap(),
+                },
+                prompt: "task-1".into(),
+            },
+            s1,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let cred_w1 = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == w1.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+
+    // W1 finishes while Director is Running -> must defer (no PTY write, not marked notified).
+    pty_mut(&mut runtime).writes.clear();
+    runtime
+        .report_from_mcp(&cred_w1, None, InboxKind::Completed, "done-w1".into(), None)
+        .unwrap();
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    assert!(!runtime.inbox_wake_notified.contains_key(&w1_op));
+
+    // Director enters Waiting -> periodic maintenance must STILL defer.
+    runtime
+        .report_agent_phase(&dir_cred, AgentPhase::Waiting)
+        .unwrap();
+    runtime.notify_unread_inbox_reports(std::time::Instant::now());
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+
+    // Director finishes its turn (Ended) -> unread report flushes immediately.
+    runtime
+        .report_agent_phase(&dir_cred, AgentPhase::Ended)
+        .unwrap();
+    assert_eq!(pty(&runtime).selected, Some(dir.terminal.clone()));
+    assert!(String::from_utf8_lossy(&pty(&runtime).writes).contains("done-w1"));
+
+    // Ack W1, launch W2, stop & exact-resume Director while W2 is still running, then complete W2 BEFORE Ready.
+    let page = runtime
+        .dispatch_store()
+        .inbox_page(&dir_ctx.caller, None, 10, true, None)
+        .unwrap();
+    runtime
+        .dispatch_store()
+        .ack_inbox(&dir_ctx.caller, page.next_cursor)
+        .unwrap();
+    let s2 = SessionId::new();
+    let w2 = runtime
+        .dispatch(
+            &OperationId::new().to_string(),
+            &DispatchIntent {
+                workspace,
+                session_name: "w2".into(),
+                caller: dir_ctx.caller.clone(),
+                agent: DispatchAgentIntent::New {
+                    runtime: AgentProfileId::new("claude").unwrap(),
+                    model: ModelSelector::new("test").unwrap(),
+                },
+                prompt: "task-2".into(),
+            },
+            s2,
+            &FakeScope(Ok(configured_scope(worktree.path()))),
+        )
+        .unwrap();
+    let cred_w2 = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == w2.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    runtime.exit(&dir.terminal, 0).unwrap();
+    let target = runtime
+        .inventory(workspace)
+        .resumable
+        .into_iter()
+        .find(|item| item.available && item.target.is_some())
+        .and_then(|item| item.target)
+        .unwrap();
+    let resumed = runtime
+        .resume_exact(
+            &OperationId::new().to_string(),
+            &target,
+            &FakeScope(Ok(root_scope)),
+        )
+        .unwrap();
+    let resumed_cred = runtime
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == resumed.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+
+    // W2 completes while resumed Claude Director has not yet reported Ready -> wake_caller_for_report defers cleanly.
+    pty_mut(&mut runtime).writes.clear();
+    runtime
+        .report_from_mcp(&cred_w2, None, InboxKind::Completed, "done-w2".into(), None)
+        .unwrap();
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+
+    // Ready arrives -> W2's report is immediately delivered to resumed Director.
+    runtime
+        .report_agent_phase(&resumed_cred, AgentPhase::Ready)
+        .unwrap();
+    assert_eq!(pty(&runtime).selected, Some(resumed.terminal));
+    assert!(String::from_utf8_lossy(&pty(&runtime).writes).contains("done-w2"));
+
+    // AGY has no SessionStart hook (`Ready`): even alongside a live Claude child worker in
+    // the same daemon (which DOES report SessionStart), notify_unread_inbox_reports must resolve
+    // the exact AGY runtime_id and deliver when phase == None, while deferring during `Running`
+    // until `Ended`.
+    let mut mixed_registry = claude_registry();
+    let agy_adapter = AgyAdapter::new(FakeAgentAgyProvisioner);
+    mixed_registry
+        .register(agy_adapter.profile().clone(), Box::new(agy_adapter))
+        .unwrap();
+    let mut agy = AgentRuntime::with_dispatch_and_locator(
+        DaemonGeneration::new(),
+        mixed_registry,
+        Store::default(),
+        Journal::default(),
+        Pty::default(),
+        AgentProfileId::new("agy").unwrap(),
+        Geometry { cols: 80, rows: 24 },
+        DispatchStore::new(tempfile::tempdir().unwrap().keep()),
+        PathExecutableLocator,
+    );
+    let agy_fixture = tempfile::tempdir().unwrap();
+    std::fs::write(agy_fixture.path().join("agy"), "fixture").unwrap();
+    std::fs::write(agy_fixture.path().join("claude"), "fixture").unwrap();
+    agy.locator = Box::new(FixtureLocator(agy_fixture.path().to_path_buf()));
+    let agy_ws = WorkspaceId::new();
+    let agy_worktree = tempfile::tempdir().unwrap();
+    let agy_scope = || ResolvedAgentScope {
+        worktree_id: WorktreeId::new(),
+        working_directory: agy_worktree.path().to_path_buf(),
+    };
+    let agy_dir = agy
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace: agy_ws,
+                session: None,
+                profile: Some(AgentProfileId::new("agy").unwrap()),
+                model: None,
+            },
+            &FakeScope(Ok(agy_scope())),
+        )
+        .unwrap();
+    let agy_cred = agy
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == agy_dir.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+    let agy_ctx = agy.mcp_dispatch_context(&agy_cred).unwrap();
+    let agy_child_session = SessionId::new();
+    let agy_child = agy
+        .dispatch(
+            &OperationId::new().to_string(),
+            &DispatchIntent {
+                workspace: agy_ws,
+                session_name: "claude-under-agy".into(),
+                caller: agy_ctx.caller.clone(),
+                agent: DispatchAgentIntent::New {
+                    runtime: AgentProfileId::new("claude").unwrap(),
+                    model: ModelSelector::new("default").unwrap(),
+                },
+                prompt: "mixed-provider-work".into(),
+            },
+            agy_child_session,
+            &FakeScope(Ok(agy_scope())),
+        )
+        .unwrap();
+    let agy_child_cred = agy
+        .mcp_callers
+        .iter()
+        .find(|(_, caller)| caller.runtime.terminal == agy_child.terminal)
+        .map(|(cred, _)| cred.clone())
+        .unwrap();
+
+    // Seed an unread report directly while AGY has reported_phases == None (no SessionStart hook):
+    // notify_unread_inbox_reports delivers without deadlocking on Ready.
+    let synthetic_run = OperationId::new();
+    agy.dispatch_store()
+        .append_inbox(
+            &agy_ctx.caller,
+            usagi_core::domain::agent::InboxMessage {
+                run_id: synthetic_run,
+                from: usagi_core::domain::agent::WorkerRef {
+                    session_id: Some(agy_child_session),
+                    agent_id: agy
+                        .mcp_dispatch_context(&agy_child_cred)
+                        .unwrap()
+                        .caller
+                        .agent_id,
+                },
+                kind: InboxKind::Completed,
+                summary: "agy-without-session-start".into(),
+                result: None,
+                created_at: Utc::now(),
+                read: false,
+            },
+        )
+        .unwrap();
+    pty_mut(&mut agy).writes.clear();
+    agy.notify_unread_inbox_reports(std::time::Instant::now());
+    assert!(String::from_utf8_lossy(&pty(&agy).writes).contains("agy-without-session-start"));
+
+    // When AGY IS mid-turn (`Running`), child completion defers until AGY reports `Ended`.
+    agy.report_agent_phase(&agy_cred, AgentPhase::Running)
+        .unwrap();
+    pty_mut(&mut agy).writes.clear();
+    agy.report_from_mcp(
+        &agy_child_cred,
+        None,
+        InboxKind::Completed,
+        "agy-deferred".into(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(pty(&agy).writes, [] as [u8; 0]);
+    agy.report_agent_phase(&agy_cred, AgentPhase::Ended)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&pty(&agy).writes).contains("agy-deferred"));
 }

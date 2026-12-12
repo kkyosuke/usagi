@@ -937,10 +937,14 @@ mode toggle、pending decision の notice badge、button は 1 つの
 header layout が表示幅と click range を同時に計算する。そのため notice の有無や狭幅での clip があっても、
 描画された button / badge と hit-test は同じ terminal cell を指す。
 
-button の強調は mode toggle と同じ「入力 focus を持つ面がアクセント」の対比に従う。drawer が閉じているときは
-選択されていない mode chip と同じ dim で描き、Switch / Closeup のどちらでも accent を持たない。drawer を開いた
-うち Director が focus を持つ frame だけ accent + reverse になり、入力先が一意に読める。狭幅で mode toggle を落として button だけを
-clip する場合も、この対比は変わらない。
+button の強調は mode toggle と同じ「入力 focus を持つ面がアクセント」の対比を基本としつつ、drawer を閉じている間も
+バックグラウンドの委譲状況を見落とさないよう状態件数を compact に示す。root Director および Director 起点の委譲子孫 session
+（人間が手動作成した session や `Deleting` 中の session は除く）に稼働中・待機中・失敗が無いときは `[ ♛ Director ]` を
+選択されていない mode chip と同じ dim で描き、Switch / Closeup のどちらでも accent を持たない。稼働中（running / starting / creating /
+initializing）があるときは `[ ♛ Director ·N ]` を accent で、応答待ち（waiting）または失敗（failed）があるときは
+`[ ♛ Director !N ]`（`waiting + failed` 件数）を warning + bold で優先表示する。drawer を開いたうち Director が focus を持つ
+frame では件数付きラベルのまま accent + reverse になり、入力先が一意に読める。狭幅で mode toggle を落として button だけを
+clip する場合も、描画幅と hit-test は同じ header layout を共有する。
 
 button または `Ctrl-O g`（`Ctrl-O Ctrl-G`）は、Switch、managed-session Closeup、live pane のいずれからも同じ
 指示モードの open/closed state を toggle し、close 中も Director route を保持する。drawer の通常幅は端末幅の 60% とし、

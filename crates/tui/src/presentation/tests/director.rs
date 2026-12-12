@@ -3259,3 +3259,224 @@ fn director_three_tab_navigation_wraps_in_both_directions() {
     ));
     assert_eq!(runtime.director_terminal(), Some(tabs[2].clone()));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // Covers root phases, delegated hierarchy, lifecycle/agent failures, deleting exclusion, human exclusion, and WorkspaceRuntime::render wiring.
+fn director_header_status_aggregates_root_and_delegated_hierarchy_without_human_sessions() {
+    use crate::presentation::director_header_status;
+    use crate::presentation::views::workspace::DirectorHeaderStatus;
+    use crate::usecase::application::controller::SessionRoleProjection;
+    use usagi_core::domain::agent::AgentStatus;
+    use usagi_core::domain::id::AgentRuntimeRef;
+    use usagi_core::domain::session_lifecycle::{
+        AgentPhase, SessionLifecycle, SessionLifecycleProjection,
+    };
+
+    let workspace = WorkspaceId::new();
+    let director = AgentContinuationRef::new();
+    let id_human = SessionId::new();
+    let id_mgr = SessionId::new();
+    let id_leaf_wait = SessionId::new();
+    let id_creating = SessionId::new();
+    let id_starting = SessionId::new();
+    let id_phase_run = SessionId::new();
+    let id_failed_lc = SessionId::new();
+    let id_failed_agent = SessionId::new();
+    let id_deleting = SessionId::new();
+    let id_idle = SessionId::new();
+    let id_idle_2 = SessionId::new();
+    let id_great_grandchild = SessionId::new();
+    let all_ids = vec![
+        id_human,
+        id_mgr,
+        id_leaf_wait,
+        id_creating,
+        id_starting,
+        id_phase_run,
+        id_failed_lc,
+        id_failed_agent,
+        id_deleting,
+        id_idle,
+        id_idle_2,
+        id_great_grandchild,
+    ];
+    let names = [
+        "human",
+        "mgr",
+        "leaf-wait",
+        "creating",
+        "starting",
+        "phase-run",
+        "failed-lc",
+        "failed-agent",
+        "deleting",
+        "idle",
+        "idle-2",
+        "great-grandchild",
+    ];
+    let mut workspace_state = state("demo");
+    let template = workspace_state.sessions[0].clone();
+    workspace_state.sessions = names
+        .iter()
+        .map(|name| SessionRecord {
+            name: (*name).to_owned(),
+            ..template.clone()
+        })
+        .collect();
+    let mut view = WorkspaceView::with_runtime_ids(ws("demo"), workspace_state, all_ids.clone());
+
+    let role = |parent_session_id, director_continuation, creator_continuation, agent_status| {
+        SessionRoleProjection {
+            creator_continuation,
+            director_continuation,
+            parent_session_id,
+            role_id: None,
+            role_summary: None,
+            agent_status,
+        }
+    };
+    view.set_session_roles(BTreeMap::from([
+        // Human session with a Running agent must NOT be counted in Director badge.
+        (id_human, role(None, None, None, Some(AgentStatus::Running))),
+        // Direct Director child (Manager) running via AgentStatus::Running.
+        (
+            id_mgr,
+            role(None, Some(director), None, Some(AgentStatus::Running)),
+        ),
+        // Grandchild via parent_session_id (no direct director_continuation) waiting on input.
+        (
+            id_leaf_wait,
+            role(Some(id_mgr), None, None, Some(AgentStatus::Idle)),
+        ),
+        // Great-grandchild (2nd fixed-point hop) running via AgentStatus::Running.
+        (
+            id_great_grandchild,
+            role(Some(id_leaf_wait), None, None, Some(AgentStatus::Running)),
+        ),
+        // Delegated child via creator_continuation still Creating.
+        (id_creating, role(None, None, Some(director), None)),
+        // Direct child with AgentStatus::Starting.
+        (
+            id_starting,
+            role(None, Some(director), None, Some(AgentStatus::Starting)),
+        ),
+        // Direct child running only via live TargetPhase::Running.
+        (id_phase_run, role(None, Some(director), None, None)),
+        // Direct child whose lifecycle is Failed.
+        (
+            id_failed_lc,
+            role(None, Some(director), None, Some(AgentStatus::Idle)),
+        ),
+        // Direct child whose agent_status is Failed.
+        (
+            id_failed_agent,
+            role(None, Some(director), None, Some(AgentStatus::Failed)),
+        ),
+        // Deleting child with stale Running status must be skipped.
+        (
+            id_deleting,
+            role(None, Some(director), None, Some(AgentStatus::Running)),
+        ),
+        // Two idle/exited children contribute 0 (prevents +1/-1 algebraic cancellation).
+        (
+            id_idle,
+            role(None, Some(director), None, Some(AgentStatus::Exited)),
+        ),
+        (
+            id_idle_2,
+            role(None, Some(director), None, Some(AgentStatus::Idle)),
+        ),
+    ]));
+    view.set_session_lifecycles(BTreeMap::from([
+        (
+            id_creating,
+            SessionLifecycleProjection {
+                lifecycle: SessionLifecycle::Creating,
+                failure_stage: None,
+                failure_summary: None,
+            },
+        ),
+        (
+            id_failed_lc,
+            SessionLifecycleProjection {
+                lifecycle: SessionLifecycle::Failed,
+                failure_stage: None,
+                failure_summary: Some("worktree failed".into()),
+            },
+        ),
+        (
+            id_deleting,
+            SessionLifecycleProjection {
+                lifecycle: SessionLifecycle::Deleting,
+                failure_stage: None,
+                failure_summary: None,
+            },
+        ),
+    ]));
+    let ui = io_runtime(view, Box::new(UnavailableSessionCommandPort));
+
+    let runtime_ref = |session_id: Option<SessionId>| AgentRuntimeRef {
+        agent_runtime_id: usagi_core::domain::id::AgentRuntimeId::new(),
+        session_id,
+        terminal: scoped_terminal_ref(workspace, session_id),
+    };
+    let mut runtime = WorkspaceRuntime::new(workspace, all_ids);
+    let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::RuntimePhase {
+        runtime: runtime_ref(Some(id_leaf_wait)),
+        phase: AgentPhase::Waiting,
+    }));
+    let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::RuntimePhase {
+        runtime: runtime_ref(Some(id_phase_run)),
+        phase: AgentPhase::Running,
+    }));
+
+    // Root absent: running = mgr + great_grandchild + creating + starting + phase_run (5), waiting = leaf_wait (1), failed = failed_lc + failed_agent (2).
+    assert_eq!(
+        director_header_status(&ui, runtime.state()),
+        DirectorHeaderStatus {
+            running: 5,
+            waiting: 1,
+            failed: 2,
+        }
+    );
+
+    // Root Director Running adds 1 to running.
+    let root_rt = runtime_ref(None);
+    let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::RuntimePhase {
+        runtime: root_rt.clone(),
+        phase: AgentPhase::Running,
+    }));
+    assert_eq!(
+        director_header_status(&ui, runtime.state()),
+        DirectorHeaderStatus {
+            running: 6,
+            waiting: 1,
+            failed: 2,
+        }
+    );
+
+    // Root Director Waiting adds 1 to waiting instead of running.
+    let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::RuntimePhase {
+        runtime: root_rt,
+        phase: AgentPhase::Waiting,
+    }));
+    let status = director_header_status(&ui, runtime.state());
+    assert_eq!(
+        status,
+        DirectorHeaderStatus {
+            running: 5,
+            waiting: 2,
+            failed: 2,
+        }
+    );
+
+    // Wiring through WorkspaceRuntime::set_director_header_status renders `[ ♛ Director !4 ]` in row 0.
+    runtime.set_director_header_status(status);
+    assert_eq!(runtime.director_header_status(), status);
+    let frame = runtime.render(24, 100, "demo", &[], None, &BTreeMap::new(), None);
+    let header = widgets::strip_ansi(&frame[0]);
+    assert!(
+        header.contains("[ ♛ Director !4 ]"),
+        "expected Director attention badge in Home header: {header}"
+    );
+}

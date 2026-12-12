@@ -358,7 +358,8 @@ pub(super) fn dispatch_session_action(
             reply(serde_json::json!({
                 "session_id": scope.session_id,
                 "reported_to": delivery.delivered_to,
-                "delivered_to": "inbox"
+                "delivered_to": "inbox",
+                "already_reported": !delivery.accepted,
             }))
         }
         SessionAction::Pr => {
@@ -890,7 +891,7 @@ fn delegate_brief(
         super::github_source::CreateSourceRequest::Named(name)
     };
     let prompt = format!(
-        "このセッションの worktree 内で次の依頼を実行してください。リポジトリの規約に従い、完了または失敗時は結果を報告してください。\n\n{brief}"
+        "このセッションの worktree 内で次の依頼を実行してください。リポジトリの規約に従い、作業が完了したら必ず MCP ツール `agent_complete`（失敗・中断時は `agent_fail`）を呼んで呼び出し元へ結果を報告してください。\n\n{brief}"
     );
     let (runtime, model) = new_agent_selector(payload.get("agent"))?;
 

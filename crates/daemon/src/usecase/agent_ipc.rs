@@ -495,6 +495,10 @@ pub struct AgentRuntime {
     /// wake for a specific caller run, avoiding duplicate wake spam while still
     /// delivering once after exact resume or after the retry grace period.
     inbox_wake_notified: BTreeMap<OperationId, (OperationId, std::time::Instant)>,
+    /// Tracks delegated runs that already received one live PTY reminder after
+    /// ending a turn (`AgentPhase::Ended`) without calling `agent_complete` /
+    /// `agent_fail`, so a second unreported turn-end escalates to `NoReport`.
+    unreported_end_reminded: BTreeSet<OperationId>,
 }
 
 /// A daemon-restart stop that failed, including the exact subset already
@@ -811,6 +815,7 @@ impl AgentRuntime {
             reported_phases: BTreeMap::new(),
             last_activity_ms: BTreeMap::new(),
             inbox_wake_notified: BTreeMap::new(),
+            unreported_end_reminded: BTreeSet::new(),
         }
     }
 
@@ -902,6 +907,7 @@ impl AgentRuntime {
             reported_phases: BTreeMap::new(),
             last_activity_ms: BTreeMap::new(),
             inbox_wake_notified: BTreeMap::new(),
+            unreported_end_reminded: BTreeSet::new(),
         })
     }
 

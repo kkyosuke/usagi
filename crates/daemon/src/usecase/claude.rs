@@ -234,6 +234,19 @@ fn render_plan(
     if request.mode == LaunchMode::Headless {
         argv.push("--print".into());
     }
+    // Autonomous delegated session workers run unattended behind usagi's
+    // mandatory outer OS sandbox and `guard-workspace` PreToolUse hook.
+    // Match Codex (`--ask-for-approval never`) and AGY (`--dangerously-skip-permissions`)
+    // only for sandboxed delegated session launches with an initial prompt;
+    // root Directors and manual interactive sessions keep Claude's normal
+    // permission prompts.
+    if request.mode == LaunchMode::Interactive
+        && request.scope.session_id.is_some()
+        && request.initial_prompt.is_some()
+        && provision.spawn.sandbox_launcher().is_some()
+    {
+        argv.extend(["--permission-mode".into(), "bypassPermissions".into()]);
+    }
     if let Some(model) = &request.model {
         argv.extend(["--model".into(), model.as_str().into()]);
     }
@@ -710,6 +723,101 @@ mod tests {
         assert_eq!(
             adapter.validate_snapshot(&snapshot).unwrap(),
             adapter.profile().clone()
+        );
+    }
+
+    #[test]
+    fn delegated_sandboxed_interactive_session_passes_bypass_permissions_only_when_all_guards_hold()
+    {
+        let sandboxed_provision = || {
+            let mut p = provision();
+            p.spawn
+                .set_sandbox_launcher(crate::usecase::runtime::SandboxLauncher {
+                    program: "/opt/usagi/bin/usagi".into(),
+                    prefix: vec!["claude-sandbox".into(), "--".into()],
+                });
+            p
+        };
+
+        // 1. Sandboxed interactive delegated session (all 4 guards true) -> passes --permission-mode bypassPermissions.
+        let mut delegated = request();
+        delegated.mode = LaunchMode::Interactive;
+        let mut adapter =
+            ClaudeAdapter::new(FakeClaudeProvisioner(Some(Ok(sandboxed_provision()))));
+        let resolved = adapter.resolve(&delegated).unwrap();
+        assert_eq!(
+            resolved.snapshot.plan.argv,
+            [
+                "--permission-mode",
+                "bypassPermissions",
+                "--model",
+                "sonnet",
+                "--",
+                "inspect this workspace",
+            ]
+        );
+
+        // 2. Root interactive launch (session_id: None) -> omits --permission-mode.
+        let mut root_launch = delegated.clone();
+        root_launch.scope.session_id = None;
+        let mut adapter =
+            ClaudeAdapter::new(FakeClaudeProvisioner(Some(Ok(sandboxed_provision()))));
+        let resolved = adapter.resolve(&root_launch).unwrap();
+        assert!(
+            !resolved
+                .snapshot
+                .plan
+                .argv
+                .iter()
+                .any(|arg| arg == "--permission-mode"),
+            "root launch must keep normal permission prompts: {:?}",
+            resolved.snapshot.plan.argv
+        );
+
+        // 3. Manual interactive session (initial_prompt: None) -> omits --permission-mode.
+        let mut manual = delegated.clone();
+        manual.initial_prompt = None;
+        let mut adapter =
+            ClaudeAdapter::new(FakeClaudeProvisioner(Some(Ok(sandboxed_provision()))));
+        let resolved = adapter.resolve(&manual).unwrap();
+        assert!(
+            !resolved
+                .snapshot
+                .plan
+                .argv
+                .iter()
+                .any(|arg| arg == "--permission-mode"),
+            "manual interactive session must keep normal permission prompts: {:?}",
+            resolved.snapshot.plan.argv
+        );
+
+        // 4. Headless launch -> omits --permission-mode (headless uses --print).
+        let mut adapter =
+            ClaudeAdapter::new(FakeClaudeProvisioner(Some(Ok(sandboxed_provision()))));
+        let resolved = adapter.resolve(&request()).unwrap();
+        assert!(
+            !resolved
+                .snapshot
+                .plan
+                .argv
+                .iter()
+                .any(|arg| arg == "--permission-mode"),
+            "headless launch must not emit interactive permission mode: {:?}",
+            resolved.snapshot.plan.argv
+        );
+
+        // 5. Unsandboxed interactive delegated session -> omits --permission-mode.
+        let mut adapter = ClaudeAdapter::new(FakeClaudeProvisioner(Some(Ok(provision()))));
+        let resolved = adapter.resolve(&delegated).unwrap();
+        assert!(
+            !resolved
+                .snapshot
+                .plan
+                .argv
+                .iter()
+                .any(|arg| arg == "--permission-mode"),
+            "unsandboxed launch must not bypass permissions: {:?}",
+            resolved.snapshot.plan.argv
         );
     }
 }

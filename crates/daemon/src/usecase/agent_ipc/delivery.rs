@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::{
-    AgentId, AgentPhase, AgentRuntime, AgentRuntimeRef, AgentStatus, CallerRef, CompletionFence,
-    DispatchBinding, ErrorCode, InboxKind, InboxMessage, OperationId, PromptDelivery, PromptMode,
-    ProtocolError, ProviderKind, ProviderSessionId, ReportDelivery, RunStatus, SessionId,
-    TerminalRef, Utc, WorkerRef, WorkspaceId, dispatch_agent_not_found,
+    AgentId, AgentPhase, AgentRuntime, AgentRuntimeId, AgentRuntimeRef, AgentStatus, CallerRef,
+    CompletionFence, DispatchBinding, ErrorCode, InboxKind, InboxMessage, McpCaller, OperationId,
+    PromptDelivery, PromptMode, ProtocolError, ProviderKind, ProviderSessionId, ReportDelivery,
+    RunStatus, SessionId, TerminalRef, Utc, WorkerRef, WorkspaceId, dispatch_agent_not_found,
     dispatch_binding_unavailable, durable_provider_phase, map_dispatch_storage_error,
     map_runtime_error, provider_for_profile, unknown_caller_provenance,
 };
@@ -100,6 +100,15 @@ impl AgentRuntime {
         self.reported_phases
             .insert(caller.runtime.agent_runtime_id, phase);
         self.note_activity(caller.runtime.agent_runtime_id);
+        if phase == AgentPhase::Ended {
+            self.handle_delegated_turn_ended(&caller)?;
+        }
+        if matches!(phase, AgentPhase::Ready | AgentPhase::Ended) {
+            self.notify_unread_inbox_reports_for(
+                Some(caller.runtime.agent_runtime_id),
+                Instant::now(),
+            );
+        }
         Ok(())
     }
 
@@ -148,7 +157,7 @@ impl AgentRuntime {
                 "prompt must not be empty",
             ));
         }
-        let live_terminal = self
+        let live_target = self
             .coordinator
             .records()
             .find(|record| {
@@ -156,20 +165,42 @@ impl AgentRuntime {
                     && record.runtime.session_id == session
                     && record.state == crate::usecase::runtime::RuntimeState::Running
             })
-            .map(|record| record.runtime.terminal.clone());
-        if matches!(mode, PromptMode::Live) && live_terminal.is_none() {
+            .map(|record| {
+                (
+                    record.runtime.terminal.clone(),
+                    record.operation.operation_id,
+                )
+            });
+        if matches!(mode, PromptMode::Live) && live_target.is_none() {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
                 "target session has no live agent; use session_dispatch to start it or mode=queue for intentional deferred delivery",
             ));
         }
-        if matches!(mode, PromptMode::Queue) && live_terminal.is_some() {
+        if matches!(mode, PromptMode::Queue) && live_target.is_some() {
             return Err(ProtocolError::new(
                 ErrorCode::InvalidArgument,
                 "target session already has a live agent; use mode=live",
             ));
         }
-        if let Some(terminal) = live_terminal {
+        if let Some((terminal, live_run_id)) = live_target {
+            if delegation.is_some()
+                && self
+                    .dispatch
+                    .run(live_run_id)
+                    .map_err(map_dispatch_storage_error)?
+                    .is_some_and(|run| {
+                        matches!(
+                            run.status,
+                            RunStatus::Completed | RunStatus::Failed | RunStatus::NoReport
+                        )
+                    })
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::RevisionConflict,
+                    "target worker already finished its delegated run; live session_prompt cannot emit a second agent_complete report. Call session_sleep and then session_dispatch to start a new tracked run",
+                ));
+            }
             self.submit_live_prompt(&terminal, prompt)?;
             return Ok(PromptDelivery {
                 delivered_to: "live",
@@ -318,6 +349,7 @@ impl AgentRuntime {
             .operation
             .clone();
         let run_id = fence.operation_id;
+        self.unreported_end_reminded.remove(&run_id);
         let Some(binding) = self
             .dispatch
             .binding(run_id)
@@ -522,6 +554,9 @@ impl AgentRuntime {
         // Inbox commit is the durable fact. The wake is only a notification:
         // a live waiting Director or Manager receives it immediately on its
         // exact PTY. Failure here never rolls back or redirects the report.
+        if accepted {
+            self.unreported_end_reminded.remove(&caller.operation);
+        }
         if accepted && let Some(message) = committed.as_ref() {
             self.wake_caller_for_report(
                 &delivered_to,
@@ -539,6 +574,159 @@ impl AgentRuntime {
         })
     }
 
+    /// Guards interactive delegated workers against finishing a turn (`Stop` ->
+    /// `AgentPhase::Ended`) without calling `agent_complete` / `agent_fail`.
+    ///
+    /// Interactive CLIs stay alive after printing their final reply, so exit-only
+    /// `NoReport` synthesis never fires. On the first unreported `Ended`, nudge
+    /// the worker once to report; if it ends a second turn still unreported,
+    /// commit `NoReport` and wake the caller instead of stalling forever.
+    fn handle_delegated_turn_ended(&mut self, caller: &McpCaller) -> Result<(), ProtocolError> {
+        let run_id = caller.operation;
+        let Some(binding) = self
+            .dispatch
+            .binding(run_id)
+            .map_err(map_dispatch_storage_error)?
+        else {
+            return Ok(());
+        };
+        if binding.caller.agent_id == binding.worker.agent_id {
+            return Ok(());
+        }
+        let active_run = self
+            .dispatch
+            .run(run_id)
+            .map_err(map_dispatch_storage_error)?
+            .is_some_and(|run| matches!(run.status, RunStatus::Preparing | RunStatus::Running));
+        if !active_run {
+            return Ok(());
+        }
+        let already_reported = self
+            .dispatch
+            .inbox(&binding.caller)
+            .map_err(map_dispatch_storage_error)?
+            .iter()
+            .any(|message| message.run_id == run_id);
+        if already_reported {
+            return Ok(());
+        }
+        let active_parents = self
+            .dispatch
+            .active_delegation_parents()
+            .map_err(map_dispatch_storage_error)?;
+        if active_parents.contains(&binding.worker.agent_id) {
+            self.unreported_end_reminded.remove(&run_id);
+            return Ok(());
+        }
+        let worker_caller = CallerRef {
+            session_id: binding.worker.session_id,
+            agent_id: binding.worker.agent_id,
+        };
+        let has_unread_child_reports = self
+            .dispatch
+            .inbox(&worker_caller)
+            .map_err(map_dispatch_storage_error)?
+            .iter()
+            .any(|message| !message.read && message.from.agent_id != binding.worker.agent_id);
+        if has_unread_child_reports {
+            self.unreported_end_reminded.remove(&run_id);
+            return Ok(());
+        }
+        if !self.unreported_end_reminded.contains(&run_id) {
+            if self
+                .prompt_run_without_activity(
+                    run_id,
+                    "Your turn ended without reporting back to your caller. If the delegated task is finished, call agent_complete with a summary (or agent_fail if blocked/failed). If you still need to work, continue and report when done.",
+                )
+                .is_ok()
+            {
+                self.unreported_end_reminded.insert(run_id);
+            }
+            return Ok(());
+        }
+        self.unreported_end_reminded.remove(&run_id);
+        let summary = "worker ended its turn without a completion report";
+        self.dispatch
+            .append_inbox(
+                &binding.caller,
+                InboxMessage {
+                    run_id,
+                    from: binding.worker.clone(),
+                    kind: InboxKind::NoReport,
+                    summary: summary.into(),
+                    result: None,
+                    created_at: Utc::now(),
+                    read: false,
+                },
+            )
+            .map_err(map_dispatch_storage_error)?;
+        self.dispatch
+            .transition_run(run_id, RunStatus::NoReport, Some(Utc::now()))
+            .map_err(map_dispatch_storage_error)?;
+        self.dispatch
+            .transition_agent(binding.worker.agent_id, AgentStatus::Idle, None)
+            .map_err(map_dispatch_storage_error)?;
+        self.wake_caller_for_report(
+            &binding.caller,
+            &binding.worker,
+            run_id,
+            InboxKind::NoReport,
+            summary,
+        );
+        Ok(())
+    }
+
+    fn runtime_reports_session_start(&self, runtime_id: AgentRuntimeId) -> bool {
+        self.coordinator
+            .records()
+            .find(|record| record.runtime.agent_runtime_id == runtime_id)
+            .is_some_and(|record| {
+                matches!(
+                    provider_for_profile(&record.launch.plan.profile_id),
+                    Some(ProviderKind::Claude | ProviderKind::Codex)
+                )
+            })
+    }
+
+    fn runtime_ready_for_wake(
+        &self,
+        runtime_id: AgentRuntimeId,
+        require_session_start: bool,
+    ) -> bool {
+        match self.reported_phases.get(&runtime_id).copied() {
+            Some(AgentPhase::Ready | AgentPhase::Ended) => true,
+            Some(_) => false,
+            None => !require_session_start || !self.runtime_reports_session_start(runtime_id),
+        }
+    }
+
+    fn live_caller_runtime(
+        &self,
+        workspace: WorkspaceId,
+        session: Option<SessionId>,
+        agent_id: AgentId,
+    ) -> Option<(AgentRuntimeId, bool)> {
+        let worker = self
+            .dispatch
+            .agent_in_workspace(workspace, agent_id)
+            .ok()
+            .flatten()
+            .filter(|agent| agent.session_id == session)?;
+        let run = worker.current_run?;
+        self.coordinator
+            .records()
+            .find(|record| {
+                record.operation.operation_id == run
+                    && record.state == crate::usecase::runtime::RuntimeState::Running
+            })
+            .map(|record| {
+                (
+                    record.runtime.agent_runtime_id,
+                    record.launch.request.resume,
+                )
+            })
+    }
+
     fn child_report_wake_notice(
         delivered_to: &CallerRef,
         run_id: OperationId,
@@ -547,13 +735,13 @@ impl AgentRuntime {
     ) -> String {
         match (delivered_to.session_id.is_none(), kind) {
             (true, InboxKind::NoReport) => format!(
-                "A delegated child exited without reporting (run {run_id}). Read agent_inbox, inspect the session status, acknowledge with agent_inbox_ack, and decide whether to retry or report to the user."
+                "A delegated child stopped without reporting (run {run_id}). Read agent_inbox, inspect the session status, acknowledge with agent_inbox_ack, and decide whether to retry or report to the user."
             ),
             (true, InboxKind::Completed | InboxKind::Failed) => format!(
                 "A child report is ready (run {run_id}). Read agent_inbox, verify and integrate the result, acknowledge with agent_inbox_ack, and report to the user. Summary: {summary}"
             ),
             (false, InboxKind::NoReport) => format!(
-                "A delegated child exited without reporting (run {run_id}). Read your session inbox, inspect the child session, and decide whether to retry or report to your caller."
+                "A delegated child stopped without reporting (run {run_id}). Read your session inbox, inspect the child session, and decide whether to retry or report to your caller."
             ),
             (false, InboxKind::Completed | InboxKind::Failed) => format!(
                 "A child report is ready (run {run_id}). Read your session inbox, verify the result, aggregate all required children, then report only to your caller. Summary: {summary}"
@@ -578,6 +766,15 @@ impl AgentRuntime {
             .ok()
             .flatten()
         {
+            if let Some((caller_runtime_id, is_resume)) =
+                self.live_caller_runtime(workspace, delivered_to.session_id, delivered_to.agent_id)
+                && !self.runtime_ready_for_wake(caller_runtime_id, is_resume)
+            {
+                // Caller is live but mid-turn (`Running`/`Waiting`) or still
+                // booting after exact resume. Keep the report durable in inbox
+                // and deliver immediately when it transitions to `Ready`/`Ended`.
+                return;
+            }
             let notice = Self::child_report_wake_notice(delivered_to, run_id, kind, summary);
             if let Ok(caller_run) = self.prompt_agent(
                 workspace,
@@ -613,18 +810,35 @@ impl AgentRuntime {
     }
 
     /// Delivers unread child-report reminders to exact live Agents (including
-    /// Directors and Managers resumed after a child completed while stopped),
-    /// without resetting idle-sleep timers or cross-talking across Directors.
+    /// Directors and Managers resumed after a child completed while stopped)
+    /// once they reach `Ready` or `Ended`, without resetting idle-sleep timers
+    /// or cross-talking across Directors.
     pub fn notify_unread_inbox_reports(&mut self, now: Instant) {
+        self.notify_unread_inbox_reports_for(None, now);
+    }
+
+    fn notify_unread_inbox_reports_for(
+        &mut self,
+        only_runtime: Option<AgentRuntimeId>,
+        now: Instant,
+    ) {
         const RETRY_AFTER: Duration = Duration::from_secs(300);
 
         let mut unread_runs = std::collections::BTreeSet::new();
         let mut deliveries = Vec::new();
-        for context in self
+        let callers: Vec<_> = self
             .mcp_callers
-            .keys()
-            .filter_map(|credential| self.mcp_dispatch_context(credential))
-        {
+            .iter()
+            .filter_map(|(credential, caller)| {
+                let runtime_id = caller.runtime.agent_runtime_id;
+                if only_runtime.is_some_and(|target| target != runtime_id) {
+                    return None;
+                }
+                self.mcp_dispatch_context(credential)
+                    .map(|context| (runtime_id, context))
+            })
+            .collect();
+        for (runtime_id, context) in callers {
             let unread: Vec<InboxMessage> = self
                 .dispatch
                 .inbox(&context.caller)
@@ -634,6 +848,9 @@ impl AgentRuntime {
                 .collect();
             for message in &unread {
                 unread_runs.insert(message.run_id);
+            }
+            if !self.runtime_ready_for_wake(runtime_id, true) {
+                continue;
             }
             let pending: Vec<&InboxMessage> = unread
                 .iter()
@@ -658,8 +875,10 @@ impl AgentRuntime {
             let run_ids: Vec<OperationId> = pending.iter().map(|message| message.run_id).collect();
             deliveries.push((context.run_id, run_ids, notice));
         }
-        self.inbox_wake_notified
-            .retain(|run_id, _| unread_runs.contains(run_id));
+        if only_runtime.is_none() {
+            self.inbox_wake_notified
+                .retain(|run_id, _| unread_runs.contains(run_id));
+        }
         for (caller_run, run_ids, notice) in deliveries {
             if self
                 .prompt_run_without_activity(caller_run, &notice)

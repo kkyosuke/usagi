@@ -821,7 +821,10 @@ pub(super) fn dispatch_agent_tool(
 
                 Ok((
                     ResponseOutcome::Ok,
-                    serde_json::json!({"delivered_to": delivery.delivered_to}),
+                    serde_json::json!({
+                        "delivered_to": delivery.delivered_to,
+                        "already_reported": !delivery.accepted,
+                    }),
                 ))
             }
             DispatchToolAction::AgentInbox => {

@@ -27,7 +27,7 @@ use super::{
     adopt_session_command_lane, apply_drawer_header_while_director_open, apply_restore_completion,
     begin_session_command, begin_session_rename, close_exited_panes, closes_workspace_help,
     compose_workspace_shell_frame, controller_terminal_view, deliver_carried_outcome,
-    director_drawer_projection, dismiss_pr_modal_on_project_bar_click,
+    director_drawer_projection, director_header_status, dismiss_pr_modal_on_project_bar_click,
     drain_pane_completions_into_runtime, drain_pane_launches, drain_session_completions,
     drain_session_refresh, enqueue_pane_launch, enter_workspace, enter_workspace_deck,
     entry_help_context, fail_terminal_launch, focus_workspace_drawer_from_pointer,
@@ -227,6 +227,7 @@ pub(super) fn home_frame_material_shared(
         .with_shared_terminal_view(managed_terminal_view)
         .with_interrupted_history(runtime.preview_interrupted_history())
         .with_director_drawer(runtime.director_projection().clone())
+        .with_director_header_status(runtime.director_header_status())
         .with_root_terminal_drawer(root_terminal_projection)
         .with_create_pending(create_pending.map(str::to_owned))
         .with_overlay_modals(
@@ -1460,12 +1461,14 @@ pub(super) fn drive_workspace_controller(
         let next_director_key = (
             runtime.material_key(),
             ui.material_revision,
+            ui.workspace.material_revision(),
             director_terminal_generation,
         );
         if director_material_key != Some(next_director_key) {
             let drawer_projection =
                 director_drawer_projection(&ui, &runtime, director_terminal_view.as_deref());
             runtime.set_director_projection(drawer_projection);
+            runtime.set_director_header_status(director_header_status(&ui, runtime.state()));
             director_material_key = Some(next_director_key);
         }
         if ui.take_terminal_reconnected() {

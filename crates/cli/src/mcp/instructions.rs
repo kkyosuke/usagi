@@ -23,13 +23,15 @@ pub enum CallerMode {
 
 /// 1 接続の `initialize` 応答に載せる `instructions` を決める不変コンテキスト。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InstructionsContext {
+pub struct InstructionsContext<'a> {
     /// `tools/list` と同じ有効 tool 系統スナップショット。
     pub families: McpToolFamilies,
     /// 実行可能な runtime/model があり `session_delegate_brief` を公開しているか。
     pub can_create_agent: bool,
     /// daemon-provisioned Agent 接続か手動接続か。
     pub caller_mode: CallerMode,
+    /// 接続時点で有効な session scope の role ID 一覧（昇順、未設定なら空）。
+    pub session_roles: &'a [String],
 }
 
 const INTRO: &str = "\
@@ -42,7 +44,7 @@ const MANUAL_SCOPE_LINE: &str =
     "この接続は daemon が起動した Agent 用の caller credential を持たない手動接続です。";
 
 const AUTHENTICATED_SESSION_LINE: &str = "\
-- session 管理: `session_create`（`name` または GitHub の `pr` / `issue` で作成し worktree 作成まで同期完了）/ `session_list` / `session_status` / `session_pr`（managed session 内なら `name` 省略で自 session）/ `session_prompt`（稼働中への `live` 送信または次回起動向け `queue`）/ `session_sleep`（worktree を保持したまま対象 session の live Agent を停止し `session_dispatch` 再投入に備える）/ `session_remove`（非同期削除を受理・完了は `session_list` で観測）";
+- session 管理: `session_create`（`name` または GitHub の `pr` / `issue` で作成し worktree 作成まで同期完了）/ `session_list` / `session_status` / `session_pr`（managed session 内なら `name` 省略で自 session）/ `session_prompt`（実行中 run への `live` 追指示または停止中 session の次回起動向け `queue`。完了済み live worker への新規タスクは先に `session_sleep` してから `session_dispatch` を使う）/ `session_sleep`（worktree を保持したまま対象 session の live Agent を停止し `session_dispatch` 再投入に備える）/ `session_remove`（非同期削除を受理・完了は `session_list` で観測）";
 
 const DELEGATION_WITH_BRIEF_PREFIX: &str = "\
 - 委譲と完了報告: 新規タスクの即時委譲は `session_delegate_brief`（新規 session 作成と worker 起動を不可分実行、任意の `pr` / `issue` / `base_ref` 指定可、既存 agent の `id` は指定不可）、既存 session や既存 worker 再利用は `session_dispatch`、";
@@ -80,9 +82,26 @@ const MANUAL_MEMORY_LINE: &str = "\
 const MANUAL_AUTH_BOUNDARY_LINE: &str = "\
 - 認証が必要な操作: 委譲・Agent 観測と完了報告・同一 session 内協調・scratchpad・人への確認依頼・terminal 観測・Artifact 公開・`name` 省略の `session_pr` は、daemon が起動した Agent 内からのみ利用でき、手動接続では拒否される";
 
+fn push_session_role_line(text: &mut String, session_roles: &[String], manual: bool) {
+    text.push('\n');
+    if !session_roles.is_empty() {
+        text.push_str("- session role: 有効な `role` は ");
+        text.push_str(&session_roles.join(", "));
+        text.push_str("（省略時はデフォルト role）");
+    } else if manual {
+        text.push_str(
+            "- session role: 現在ロールカタログは未設定のため、`session_create` では `role` を省略する",
+        );
+    } else {
+        text.push_str(
+            "- session role: 現在ロールカタログは未設定のため、session 作成・委譲時は `role` を省略する",
+        );
+    }
+}
+
 /// 接続時の実効 capability に整合した `InitializeResult.instructions` を返す。
 #[must_use]
-pub fn build(context: InstructionsContext) -> String {
+pub fn build(context: InstructionsContext<'_>) -> String {
     let mut text = String::from(INTRO);
     text.push('\n');
     match context.caller_mode {
@@ -97,6 +116,7 @@ pub fn build(context: InstructionsContext) -> String {
                 DELEGATION_WITHOUT_BRIEF_PREFIX
             });
             text.push_str(DELEGATION_COMMON_SUFFIX);
+            push_session_role_line(&mut text, context.session_roles, false);
             text.push('\n');
             text.push_str(PEER_COLLABORATION_LINE);
             text.push('\n');
@@ -116,6 +136,7 @@ pub fn build(context: InstructionsContext) -> String {
             text.push_str(MANUAL_SCOPE_LINE);
             text.push_str("\n\nこの接続で利用できる主な操作:\n");
             text.push_str(MANUAL_SESSION_LINE);
+            push_session_role_line(&mut text, context.session_roles, true);
             if context.families.memory {
                 text.push('\n');
                 text.push_str(MANUAL_MEMORY_LINE);
@@ -160,6 +181,7 @@ mod tests {
         "source",
         "purpose",
         "assets",
+        "role",
     ];
 
     fn backticked_tokens(text: &str) -> Vec<&str> {
@@ -173,23 +195,26 @@ mod tests {
         tokens
     }
 
-    fn all_contexts() -> Vec<InstructionsContext> {
+    fn all_contexts(configured_roles: &[String]) -> Vec<InstructionsContext<'_>> {
         let mut contexts = Vec::new();
         for caller_mode in [CallerMode::Manual, CallerMode::AuthenticatedAgent] {
             for can_create_agent in [false, true] {
                 for memory in [false, true] {
-                    contexts.push(InstructionsContext {
-                        families: McpToolFamilies { memory },
-                        can_create_agent,
-                        caller_mode,
-                    });
+                    for session_roles in [&[][..], configured_roles] {
+                        contexts.push(InstructionsContext {
+                            families: McpToolFamilies { memory },
+                            can_create_agent,
+                            caller_mode,
+                            session_roles,
+                        });
+                    }
                 }
             }
         }
         contexts
     }
 
-    fn advertised_tool_names(context: InstructionsContext) -> BTreeSet<&'static str> {
+    fn advertised_tool_names(context: InstructionsContext<'_>) -> BTreeSet<&'static str> {
         registry_with_families(context.families)
             .into_iter()
             .filter(|tool| {
@@ -235,8 +260,13 @@ mod tests {
         assert!(known_resources.contains(ORCHESTRATION_GUIDE_URI));
 
         let non_tools: BTreeSet<&str> = NON_TOOL_TOKENS.iter().copied().collect();
+        let configured_roles = vec![
+            "manager".to_owned(),
+            "reviewer".to_owned(),
+            "worker".to_owned(),
+        ];
 
-        let contexts = all_contexts();
+        let contexts = all_contexts(&configured_roles);
         assert_ne!(contexts[0], contexts[1]);
         for context in contexts {
             assert_ne!(format!("{context:?}"), "");
@@ -296,6 +326,7 @@ mod tests {
                     families: McpToolFamilies { memory: false },
                     can_create_agent,
                     caller_mode,
+                    session_roles: &[],
                 });
                 assert!(
                     !without_memory.contains("memory"),
@@ -310,6 +341,7 @@ mod tests {
                     families: McpToolFamilies { memory: true },
                     can_create_agent,
                     caller_mode,
+                    session_roles: &[],
                 });
                 assert!(with_memory.contains("`memory_search`"));
                 assert!(with_memory.contains("`memory_save`"));
@@ -319,7 +351,8 @@ mod tests {
 
     #[test]
     fn delegate_brief_appears_only_for_authenticated_agents_with_executable_runtimes() {
-        for context in all_contexts() {
+        let configured_roles = vec!["worker".to_owned()];
+        for context in all_contexts(&configured_roles) {
             let text = build(context);
             let expected =
                 context.caller_mode == CallerMode::AuthenticatedAgent && context.can_create_agent;
@@ -333,13 +366,20 @@ mod tests {
 
     #[test]
     fn authenticated_and_manual_modes_describe_their_distinct_boundaries() {
+        let configured_roles = vec![
+            "manager".to_owned(),
+            "reviewer".to_owned(),
+            "worker".to_owned(),
+        ];
         let authenticated = build(InstructionsContext {
             families: McpToolFamilies::all(),
             can_create_agent: true,
             caller_mode: CallerMode::AuthenticatedAgent,
+            session_roles: &configured_roles,
         });
         assert!(authenticated.contains("自身が作成した直下 session"));
         assert!(authenticated.contains("managed session 専用"));
+        assert!(authenticated.contains("有効な `role` は manager, reviewer, worker"));
         assert!(authenticated.contains("`user_decision_request`"));
         assert!(authenticated.contains("`user_decision_ack`"));
         assert!(authenticated.contains("`artifact_publish`"));
@@ -355,22 +395,34 @@ mod tests {
             families: McpToolFamilies::all(),
             can_create_agent: false,
             caller_mode: CallerMode::AuthenticatedAgent,
+            session_roles: &[],
         });
         assert!(authenticated_no_runtime.contains("既存 worker（`id` 指定）の再利用"));
+        assert!(authenticated_no_runtime.contains("session 作成・委譲時は `role` を省略する"));
         assert!(!authenticated_no_runtime.contains("session_delegate_brief"));
 
         let manual = build(InstructionsContext {
             families: McpToolFamilies::all(),
             can_create_agent: true,
             caller_mode: CallerMode::Manual,
+            session_roles: &[],
         });
         assert!(manual.contains("手動接続"));
         assert!(manual.contains("対象 `name` の明示が必要"));
+        assert!(manual.contains("`session_create` では `role` を省略する"));
         assert!(manual.contains("`agent_resume_inventory`"));
         assert!(manual.contains("`session_resume`"));
         assert!(manual.contains("daemon が起動した Agent 内からのみ利用でき"));
         assert!(manual.contains("手動接続では拒否される"));
         assert!(!manual.contains("`session_complete`"));
         assert!(!manual.contains("`session_note_get`"));
+
+        let manual_with_roles = build(InstructionsContext {
+            families: McpToolFamilies::all(),
+            can_create_agent: true,
+            caller_mode: CallerMode::Manual,
+            session_roles: &configured_roles,
+        });
+        assert!(manual_with_roles.contains("有効な `role` は manager, reviewer, worker"));
     }
 }
