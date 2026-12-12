@@ -77,6 +77,8 @@ pub struct DirectorDrawerProjection {
     pub terminal_view: Option<TerminalViewProjection>,
     /// Safe reason for a selected interrupted conversation, outside PTY output.
     pub interrupted_detail: Option<String>,
+    /// Whether the selected interrupted conversation can actually be resumed via Ctrl-O r.
+    pub interrupted_resumable: bool,
     /// Drawer feedback used when the selected conversation has no live terminal.
     pub feedback: Option<String>,
     pub new: DirectorNewProjection,
@@ -176,16 +178,19 @@ pub fn new_button_region_at(
     launching: bool,
 ) -> bool {
     let drawer = geometry(raw_height, raw_width);
-    if usize::from(row) != drawer.top.saturating_add(2) {
+    if drawer.width < 4 || usize::from(row) != drawer.top.saturating_add(2) {
         return false;
     }
+    let inner_left = drawer.left.saturating_add(2);
     let right = drawer.left.saturating_add(drawer.width).saturating_sub(2);
     let label = if launching {
         "[ Starting… ]"
     } else {
         "[ New ]"
     };
-    let left = right.saturating_sub(widgets::display_width(label));
+    let left = right
+        .saturating_sub(widgets::display_width(label))
+        .max(inner_left);
     (left..right).contains(&usize::from(column))
 }
 
@@ -337,7 +342,7 @@ fn drawer_body(width: usize, height: usize, projection: &DirectorDrawerProjectio
                     "Ctrl-O b: Organization · Ctrl-O g: close",
                 );
             }
-            let footer = if projection.interrupted_detail.is_some() {
+            let footer = if projection.interrupted_resumable {
                 "Ctrl-O r resume · Ctrl-O b Org · Ctrl-O g close"
             } else {
                 "Ctrl-O b: Organization · Ctrl-O g: close"
@@ -402,13 +407,69 @@ fn organization_layout(
     })
 }
 
+fn focused_organization_session(projection: &DirectorDrawerProjection) -> Option<SessionId> {
+    let selected_conversation = projection
+        .conversations
+        .iter()
+        .any(|conversation| conversation.selected);
+    selected_conversation
+        .then(|| {
+            projection
+                .organization
+                .len()
+                .checked_sub(1)
+                .and_then(|last| {
+                    projection
+                        .organization
+                        .get(projection.organization_cursor.min(last))
+                })
+                .and_then(|row| row.session_id)
+        })
+        .flatten()
+}
+
+fn format_organization_member(
+    index: usize,
+    cursor: usize,
+    member_focused: bool,
+    member: &DirectorOrganizationRow,
+) -> String {
+    let marker = if index == cursor && member_focused {
+        "› "
+    } else {
+        "  "
+    };
+    let branch = if member.depth == 0 { "" } else { "└─ " };
+    let label = if index == cursor {
+        Role::Accent.style().bold().paint(&member.label)
+    } else {
+        member.label.clone()
+    };
+    format!(
+        "{marker}{}{}{}  {}",
+        "  ".repeat(member.depth),
+        branch,
+        label,
+        Style::new().dim().paint(&member.status)
+    )
+}
+
 fn organization_body(
     width: usize,
     height: usize,
     mut rows: Vec<String>,
     projection: &DirectorDrawerProjection,
 ) -> Vec<String> {
-    let mut footer_hint = "Ctrl-O n New · Enter Console · Esc close";
+    let selected_conversation = projection
+        .conversations
+        .iter()
+        .any(|conversation| conversation.selected);
+    let member_focused = focused_organization_session(projection).is_some();
+    let mut footer_hint = if member_focused {
+        "Ctrl-O n New · Enter Session · Esc close"
+    } else {
+        "Ctrl-O n New · Enter Console · Esc close"
+    };
     let content_capacity = height.saturating_sub(rows.len() + 1);
     if !projection.conversations.is_empty() {
         let selected = projection
@@ -426,7 +487,13 @@ fn organization_body(
             .conversations
             .iter()
             .map(|conversation| {
-                let marker = if conversation.selected { "›" } else { " " };
+                let marker = if !conversation.selected {
+                    " "
+                } else if member_focused {
+                    "·"
+                } else {
+                    "›"
+                };
                 format!("{marker} {}", conversation.label)
             })
             .collect::<Vec<_>>();
@@ -439,10 +506,6 @@ fn organization_body(
             rows.push(String::new());
         }
     }
-    let selected_conversation = projection
-        .conversations
-        .iter()
-        .any(|conversation| conversation.selected);
     if selected_conversation && !projection.organization.is_empty() {
         let cursor = projection
             .organization_cursor
@@ -459,20 +522,7 @@ fn organization_body(
             .iter()
             .enumerate()
             .map(|(index, member)| {
-                let marker = if index == cursor { "› " } else { "  " };
-                let branch = if member.depth == 0 { "" } else { "└─ " };
-                let label = if index == cursor {
-                    Role::Accent.style().bold().paint(&member.label)
-                } else {
-                    member.label.clone()
-                };
-                format!(
-                    "{marker}{}{}{}  {}",
-                    "  ".repeat(member.depth),
-                    branch,
-                    label,
-                    Style::new().dim().paint(&member.status)
-                )
+                format_organization_member(index, cursor, member_focused, member)
             })
             .collect::<Vec<_>>();
         let capacity = height.saturating_sub(rows.len() + 1);
@@ -984,10 +1034,23 @@ mod tests {
 
     #[test]
     fn interrupted_console_shows_its_detail_and_recovery_feedback() {
-        for feedback in [None, Some("Resume was refused".to_owned())] {
+        for (resumable, feedback, expected_footer) in [
+            (
+                true,
+                None,
+                "Ctrl-O r resume · Ctrl-O b Org · Ctrl-O g close",
+            ),
+            (false, None, "Ctrl-O b: Organization · Ctrl-O g: close"),
+            (
+                true,
+                Some("Resume was refused".to_owned()),
+                "Resume was refused",
+            ),
+        ] {
             let projection = DirectorDrawerProjection {
                 route: DirectorRoute::Console,
                 interrupted_detail: Some("This Agent is interrupted".to_owned()),
+                interrupted_resumable: resumable,
                 feedback: feedback.clone(),
                 ..DirectorDrawerProjection::default()
             };
@@ -999,13 +1062,10 @@ mod tests {
                 .join("\n");
             assert!(text.contains("Director / Organization / Console"));
             assert!(text.contains("This Agent is interrupted"));
-            assert!(
-                text.contains(
-                    feedback
-                        .as_deref()
-                        .unwrap_or("Ctrl-O r resume · Ctrl-O b Org · Ctrl-O g close")
-                )
-            );
+            assert!(text.contains(expected_footer));
+            if !resumable {
+                assert!(!text.contains("Ctrl-O r resume"));
+            }
             assert!(frame.iter().all(|line| display_width(line) == 80));
         }
     }
@@ -1446,5 +1506,40 @@ mod tests {
             organization_session_at(18, 100, &projection, col, target_row),
             Some(ids[14])
         );
+    }
+
+    #[test]
+    fn narrow_drawer_clamps_new_button_and_organization_shows_single_active_cursor() {
+        assert!(!new_button_region_at(12, 3, 0, 2, false));
+
+        let child = SessionId::new();
+        let projection = DirectorDrawerProjection {
+            route: DirectorRoute::Organization,
+            conversations: vec![DirectorConversation {
+                label: "Director #1".into(),
+                selected: true,
+            }],
+            organization: vec![
+                DirectorOrganizationRow {
+                    depth: 0,
+                    label: "Director".into(),
+                    status: "active".into(),
+                    session_id: None,
+                },
+                DirectorOrganizationRow {
+                    depth: 1,
+                    label: "worker-a".into(),
+                    status: "running".into(),
+                    session_id: Some(child),
+                },
+            ],
+            organization_cursor: 1,
+            ..DirectorDrawerProjection::default()
+        };
+        let frame = strip_ansi(&render_over(16, 80, &[], &projection).join("\n"));
+        assert!(frame.contains("· Director #1"));
+        assert!(frame.contains("›   └─ worker-a"));
+        assert!(frame.contains("Enter Session"));
+        assert_eq!(frame.matches('›').count(), 1);
     }
 }

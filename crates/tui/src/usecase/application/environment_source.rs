@@ -54,10 +54,8 @@ impl EnvironmentSourceEditor {
         self.vertical_column = None;
     }
 
-    pub fn toggle_save_focus(&mut self, enabled: bool) {
-        if enabled {
-            self.save_focused = !self.save_focused;
-        }
+    pub fn toggle_save_focus(&mut self) {
+        self.save_focused = !self.save_focused;
     }
 
     pub fn insert(&mut self, text: &str) {
@@ -292,7 +290,7 @@ mod tests {
     #[test]
     fn save_focus_blocks_source_edits() {
         let mut editor = EnvironmentSourceEditor::new("A=1");
-        editor.toggle_save_focus(true);
+        editor.toggle_save_focus();
         editor.insert("x");
         editor.backspace();
         editor.move_vertical(false);

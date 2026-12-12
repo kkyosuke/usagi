@@ -88,6 +88,7 @@ pub(super) fn key_to_terminal_bytes_for_mode(key: Key, bracketed_paste: bool) ->
         Key::Enter => b"\r".to_vec(),
         Key::Backspace => b"\x7f".to_vec(),
         Key::Tab => b"\t".to_vec(),
+        Key::BackTab => b"\x1b[Z".to_vec(),
         Key::Escape => b"\x1b".to_vec(),
         Key::Up => b"\x1b[A".to_vec(),
         Key::Down => b"\x1b[B".to_vec(),

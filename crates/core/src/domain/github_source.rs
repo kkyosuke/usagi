@@ -123,15 +123,16 @@ impl GitHubSourceRef {
     #[must_use]
     pub fn parse_inline(raw: &str) -> Option<Result<Self, GitHubSourceParseError>> {
         let trimmed = raw.trim();
-        if let Some(rest) = trimmed.strip_prefix("pr#") {
-            return Some(parse_positive_number(rest).map(|number| Self {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("pr#") {
+            return Some(parse_positive_number(&trimmed[3..]).map(|number| Self {
                 kind: GitHubSourceKind::PullRequest,
                 number,
                 repository: None,
             }));
         }
-        if let Some(rest) = trimmed.strip_prefix("issue#") {
-            return Some(parse_positive_number(rest).map(|number| Self {
+        if lower.starts_with("issue#") {
+            return Some(parse_positive_number(&trimmed[6..]).map(|number| Self {
                 kind: GitHubSourceKind::Issue,
                 number,
                 repository: None,
@@ -731,6 +732,34 @@ mod tests {
         assert_eq!(
             derive_session_name(GitHubSourceKind::Issue, 8, "Fix\x1b[31"),
             "issue-8-fix"
+        );
+    }
+
+    #[test]
+    fn parse_inline_accepts_case_insensitive_pr_and_issue_prefixes() {
+        assert_eq!(
+            GitHubSourceRef::parse_inline("PR#42"),
+            Some(Ok(GitHubSourceRef {
+                kind: GitHubSourceKind::PullRequest,
+                number: 42,
+                repository: None,
+            }))
+        );
+        assert_eq!(
+            GitHubSourceRef::parse_inline("Pr#7"),
+            Some(Ok(GitHubSourceRef {
+                kind: GitHubSourceKind::PullRequest,
+                number: 7,
+                repository: None,
+            }))
+        );
+        assert_eq!(
+            GitHubSourceRef::parse_inline("ISSUE#19"),
+            Some(Ok(GitHubSourceRef {
+                kind: GitHubSourceKind::Issue,
+                number: 19,
+                repository: None,
+            }))
         );
     }
 }

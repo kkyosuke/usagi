@@ -162,7 +162,9 @@ impl Search {
             self.change_scope(slots, false);
             return OverlayIntent::Stay;
         }
-        if matches!(key, Key::Passthrough(bytes) if bytes == b"\x1b[Z") {
+        if matches!(key, Key::BackTab)
+            || matches!(key, Key::Passthrough(bytes) if bytes == b"\x1b[Z")
+        {
             self.change_scope(slots, true);
             return OverlayIntent::Stay;
         }

@@ -542,7 +542,10 @@ fn create_session_form_accepts_inline_github_pr_and_issue_refs() {
 
     let mut bad_form = CreateSessionForm::new(Vec::new());
     bad_form.paste("pr#abc");
-    assert!(bad_form.error().is_none());
+    assert_eq!(
+        bad_form.error().map(|error| error.message.as_str()),
+        Some("invalid PR/Issue ref")
+    );
     assert_eq!(
         bad_form.request().unwrap_err().message,
         "invalid PR/Issue ref"
@@ -1123,6 +1126,12 @@ fn switch_ctrl_x_force_removes_and_plain_x_is_inert() {
 
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::CtrlX)),
+        [] as [Effect; 0]
+    );
+    assert_eq!(state.overlay(), Some(Overlay::ForceRemoveConfirmation));
+    assert_eq!(state.force_remove_confirmation(), Some((first, false)));
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('y'))),
         vec![Effect::RemoveSession {
             workspace,
             session: first,
@@ -1139,6 +1148,10 @@ fn switch_ctrl_x_force_removes_and_plain_x_is_inert() {
     }
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::CtrlX)),
+        [] as [Effect; 0]
+    );
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('y'))),
         vec![Effect::RemoveSession {
             workspace,
             session: second,
@@ -1159,10 +1172,18 @@ fn switch_ctrl_x_force_removes_regular_sessions_and_purges_integrity_orphans() {
         "a non-session selection must not become a purge target"
     );
 
+    let confirm_force_remove = |state: &mut AppState| {
+        assert_eq!(
+            update(state, AppEvent::Key(AppKey::CtrlX)),
+            [] as [Effect; 0]
+        );
+        update(state, AppEvent::Key(AppKey::Char('y')))
+    };
+
     let mut state = AppState::home(workspace, vec![session]);
 
     assert_eq!(
-        update(&mut state, AppEvent::Key(AppKey::CtrlX)),
+        confirm_force_remove(&mut state),
         vec![Effect::RemoveSession {
             workspace,
             session,
@@ -1184,7 +1205,7 @@ fn switch_ctrl_x_force_removes_regular_sessions_and_purges_integrity_orphans() {
         )]))),
     );
     assert_eq!(
-        update(&mut state, AppEvent::Key(AppKey::CtrlX)),
+        confirm_force_remove(&mut state),
         vec![Effect::RemoveSession {
             workspace,
             session,
@@ -1207,7 +1228,7 @@ fn switch_ctrl_x_force_removes_regular_sessions_and_purges_integrity_orphans() {
         )]))),
     );
     assert_eq!(
-        update(&mut state, AppEvent::Key(AppKey::CtrlX)),
+        confirm_force_remove(&mut state),
         vec![Effect::RemoveSession {
             workspace,
             session,
@@ -1233,7 +1254,7 @@ fn switch_ctrl_x_force_removes_regular_sessions_and_purges_integrity_orphans() {
         },
     );
     assert_eq!(
-        update(&mut state, AppEvent::Key(AppKey::CtrlX)),
+        confirm_force_remove(&mut state),
         vec![Effect::RemoveSession {
             workspace,
             session,
@@ -1324,10 +1345,14 @@ fn failed_session_is_not_normally_attachable_but_retained_panes_are_reachable() 
     assert_eq!(state.active(), Some(session));
     assert!(matches!(state.route(), Route::Home(HomeMode::Closeup)));
 
-    // Removal is still offered (`can_remove=true`).
+    // Removal is still offered (`can_remove=true`) through confirmation.
     let _ = update(&mut state, AppEvent::Key(AppKey::CtrlO));
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::CtrlX)),
+        [] as [Effect; 0]
+    );
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::Char('y'))),
         vec![Effect::RemoveSession {
             workspace,
             session,
@@ -1359,7 +1384,7 @@ fn force_remove_confirmation_handles_no_and_unsupported_keys_and_a_missing_targe
         update(&mut state, AppEvent::Key(AppKey::Home)),
         [] as [Effect; 0]
     );
-    assert_eq!(state.force_remove_confirmation(), Some((session, true)));
+    assert_eq!(state.force_remove_confirmation(), Some((session, false)));
     assert!(
         update(&mut state, AppEvent::Key(AppKey::Char('n'))).is_empty(),
         "No closes the prompt without removing the session"
@@ -1407,7 +1432,7 @@ fn force_remove_confirmation_reconciles_a_changed_failure_without_clobbering_an_
             },
         )]))),
     );
-    assert_eq!(state.force_remove_confirmation(), Some((session, true)));
+    assert_eq!(state.force_remove_confirmation(), Some((session, false)));
     state.overlay = Some(Overlay::Daemon);
 
     let _ = update(
