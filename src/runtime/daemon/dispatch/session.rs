@@ -198,11 +198,20 @@ pub(super) fn dispatch_session_action(
                 .lock()
                 .map_err(|_| SessionRuntimeError::Storage)?
                 .session_conversations()?;
-            let agent_observations = agent
-                .lock()
-                .map_err(|_| SessionRuntimeError::Storage)?
-                .session_observations(workspace)
-                .map_err(|_| SessionRuntimeError::Storage)?;
+            let (agent_observations, root_agent_phase) = {
+                let Ok(guard) = agent.lock() else {
+                    return Err(SessionRuntimeError::Storage);
+                };
+                let Ok(observations) = guard.session_observations(workspace) else {
+                    return Err(SessionRuntimeError::Storage);
+                };
+                let root_phase = if visible.is_none() {
+                    Some(guard.root_phase(workspace))
+                } else {
+                    None
+                };
+                (observations, root_phase)
+            };
             let runtime_observation = |id, names: &_, parents: &_| {
                 use usagi_core::infrastructure::session_snapshot::SessionRuntimeObservation;
 
@@ -260,6 +269,7 @@ pub(super) fn dispatch_session_action(
                         root_worktree_id: snapshot.root_worktree_id,
                         revision: snapshot.revision,
                         sessions,
+                        root_agent_phase,
                     })
                     .map_err(|_| SessionRuntimeError::Storage)?
                 }

@@ -164,26 +164,20 @@ mod action_io {
                             };
                         if let Some(claim) = claim {
                             if let Some(store_root) = claim.store_root {
-                                if let Some(memory_root) = claim.memory_root {
-                                    usagi_cli::mcp::serve_with_client_and_caller_at_roots(
-                                        stdin.lock(),
-                                        out,
-                                        info.version,
-                                        &mut *client,
-                                        &claim.credential,
-                                        &store_root,
-                                        &memory_root,
-                                    )
-                                } else {
-                                    usagi_cli::mcp::serve_with_client_and_caller_at(
-                                        stdin.lock(),
-                                        out,
-                                        info.version,
-                                        &mut *client,
-                                        &claim.credential,
-                                        &store_root,
-                                    )
-                                }
+                                let memory_root =
+                                    claim.memory_root.as_deref().unwrap_or(&store_root);
+                                usagi_cli::mcp::serve_with_client_and_caller_at_roots(
+                                    stdin.lock(),
+                                    out,
+                                    info.version,
+                                    &mut *client,
+                                    usagi_cli::mcp::ClaimedMcpCaller {
+                                        credential: &claim.credential,
+                                        store_root: &store_root,
+                                        memory_root,
+                                        is_root: claim.is_root,
+                                    },
+                                )
                             } else {
                                 // A compatible older daemon returns only the
                                 // credential. Preserve that inter-version path
@@ -679,6 +673,7 @@ struct McpCallerClaim {
     credential: String,
     store_root: Option<PathBuf>,
     memory_root: Option<PathBuf>,
+    is_root: Option<bool>,
 }
 
 fn non_empty_string_field(body: &serde_json::Value, key: &str) -> Option<String> {
@@ -695,6 +690,7 @@ fn resolve_mcp_child_claim(
                 credential,
                 store_root: non_empty_string_field(&body, "store_root").map(PathBuf::from),
                 memory_root: non_empty_string_field(&body, "memory_root").map(PathBuf::from),
+                is_root: body.get("is_root").and_then(serde_json::Value::as_bool),
             })),
             None => Err("mcp claim failed: daemon did not issue a caller credential".to_owned()),
         },
@@ -1547,6 +1543,7 @@ mod tests {
             "credential": "secret-token",
             "store_root": "/tmp/store",
             "memory_root": "/tmp/memory",
+            "is_root": true,
         }))))
         .unwrap();
         assert_eq!(
@@ -1555,6 +1552,22 @@ mod tests {
                 credential: "secret-token".to_owned(),
                 store_root: Some(PathBuf::from("/tmp/store")),
                 memory_root: Some(PathBuf::from("/tmp/memory")),
+                is_root: Some(true),
+            })
+        );
+
+        let compat_claimed = resolve_mcp_child_claim(Ok(DaemonReply::Ok(serde_json::json!({
+            "credential": "compat-token",
+            "store_root": "/tmp/store",
+        }))))
+        .unwrap();
+        assert_eq!(
+            compat_claimed,
+            Some(McpCallerClaim {
+                credential: "compat-token".to_owned(),
+                store_root: Some(PathBuf::from("/tmp/store")),
+                memory_root: None,
+                is_root: None,
             })
         );
 

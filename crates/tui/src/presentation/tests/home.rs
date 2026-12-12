@@ -598,6 +598,7 @@ fn a_failed_lifecycle_flows_to_the_sidebar_rows_and_the_reducer() {
         role_summary: Some("Reviewer".into()),
         parent_session_id: None,
         agent_status: None,
+        agent_phase: None,
     };
     view.set_session_roles(BTreeMap::from([(session, role.clone())]));
     let ui = io_runtime(view, Box::new(UnavailableSessionCommandPort));
@@ -685,6 +686,7 @@ fn sidebar_groups_children_and_navigation_survives_snapshot_refresh() {
                 role_summary: None,
                 parent_session_id: Some(parent),
                 agent_status: None,
+                agent_phase: None,
             },
         )
     }));
@@ -1232,6 +1234,7 @@ fn refresh_requests_coalesce_onto_one_published_snapshot() {
             agent_resumes: None,
             session_lifecycles: None,
             session_roles: None,
+            root_agent_phase: None,
             session_keep_alives: None,
             revision: Some(7),
             notes_updated_at: None,
@@ -1286,6 +1289,7 @@ fn refresh_requests_coalesce_onto_one_published_snapshot() {
             agent_resumes: None,
             session_lifecycles: None,
             session_roles: None,
+            root_agent_phase: None,
             session_keep_alives: None,
             revision: Some(8),
             notes_updated_at: None,
@@ -1324,6 +1328,7 @@ fn a_failed_or_stale_lane_observation_never_rewrites_the_adopted_snapshot() {
                 agent_resumes: None,
                 session_lifecycles: None,
                 session_roles: None,
+                root_agent_phase: None,
                 session_keep_alives: None,
                 revision: Some(3),
                 notes_updated_at: None,

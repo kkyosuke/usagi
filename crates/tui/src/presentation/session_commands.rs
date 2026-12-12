@@ -586,6 +586,9 @@ pub(super) fn adopt_session_snapshot(
             result.session_roles,
             result.session_keep_alives,
         );
+        if let Some(root_phase) = result.root_agent_phase {
+            ui.workspace.set_root_agent_phase(Some(root_phase));
+        }
         // An external Agent can start after its session was first observed
         // without changing the lifecycle revision. Use accepted snapshots as
         // the cadence for coherent inventory refresh, including equal revisions.

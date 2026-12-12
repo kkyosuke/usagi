@@ -72,6 +72,12 @@ impl ErrorLog {
         Self::record_opened(&Self::open_default(), message);
     }
 
+    /// Best-effort: append `message` to today's log file under
+    /// `<data_home>/logs/`, pruning old log files once per process.
+    pub fn record_in(data_home: &Path, message: &str) {
+        Self::record_opened(&Ok(Self::new(data_home.join(LOGS_DIR_NAME))), message);
+    }
+
     fn record_opened(log: &Result<Self>, message: &str) {
         if let Ok(log) = log {
             let now = Local::now();
@@ -444,5 +450,19 @@ mod tests {
         unsafe {
             std::env::remove_var(crate::infrastructure::paths::DATA_DIR_ENV);
         }
+    }
+
+    #[test]
+    fn record_in_writes_under_the_explicit_data_home() {
+        let home = tempfile::tempdir().expect("failed to create temp dir");
+        ErrorLog::record_in(home.path(), "explicit data home diagnostic");
+        let logs = home.path().join("logs");
+        let entry = fs::read_dir(&logs)
+            .expect("logs dir exists")
+            .next()
+            .expect("a log file was written")
+            .expect("readable entry");
+        let contents = fs::read_to_string(entry.path()).unwrap();
+        assert!(contents.contains("explicit data home diagnostic"));
     }
 }

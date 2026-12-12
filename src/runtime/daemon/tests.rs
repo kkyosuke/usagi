@@ -7967,18 +7967,21 @@ fn agent_writable_roots_gates_memory_store_on_enabled_workspace() {
         "cred-1",
         Path::new("/workspace"),
         Some(&memory_root),
+        true,
     );
     assert_eq!(with_claim["credential"], "cred-1");
     assert_eq!(with_claim["store_root"], "/workspace");
+    assert_eq!(with_claim["is_root"], true);
     assert_eq!(
         with_claim["memory_root"],
         paths::wire_workspace_root(&memory_root)
     );
 
     let without_claim =
-        super::dispatch::mcp_claim_response_body("cred-2", Path::new("/workspace"), None);
+        super::dispatch::mcp_claim_response_body("cred-2", Path::new("/workspace"), None, false);
     assert_eq!(without_claim["credential"], "cred-2");
     assert_eq!(without_claim["store_root"], "/workspace");
+    assert_eq!(without_claim["is_root"], false);
     assert!(without_claim.get("memory_root").is_none());
 }
 
@@ -14403,4 +14406,138 @@ fn restore_plan_dispatch_and_screen_checkpoint_runtime_cover_live_and_error_path
             PtyObservation::Exited(_, _, _) | PtyObservation::Shutdown => break,
         }
     }
+}
+
+#[test]
+fn resolve_effective_role_from_catalog_logs_actionable_diagnostics_on_malformed_or_invalid_roles() {
+    use usagi_core::domain::role::{RoleId, RoleScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let data_home = root.path().join("data");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&data_home).unwrap();
+    std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+
+    // Valid custom catalog resolves explicit session role and root default.
+    std::fs::write(
+        workspace.join(".usagi/roles.toml"),
+        concat!(
+            "version = 1\n",
+            "[defaults]\nroot = \"lead\"\nsession = \"worker\"\n",
+            "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"lead-inst\"\n",
+            "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"worker-inst\"\n",
+        ),
+    )
+    .unwrap();
+    let worker_id = RoleId::new("worker").unwrap();
+    let lead_id = RoleId::new("lead").unwrap();
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            Some(&worker_id),
+            RoleScope::Session,
+        ),
+        Ok(Some((worker_id.clone(), "worker-inst".to_owned())))
+    );
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            None,
+            RoleScope::Root,
+        ),
+        Ok(Some((lead_id.clone(), "lead-inst".to_owned())))
+    );
+    // Legacy session with no assigned role stays generic even when a catalog exists.
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            None,
+            RoleScope::Session,
+        ),
+        Ok(None)
+    );
+
+    // Scope mismatch and unknown role fail resolution and log diagnostics under `data_home/logs`.
+    let missing_id = RoleId::new("missing").unwrap();
+    for bad in [&lead_id, &missing_id] {
+        assert_eq!(
+            agent_provisioning::resolve_effective_role_from_catalog(
+                &data_home,
+                &workspace,
+                Some(bad),
+                RoleScope::Session,
+            ),
+            Err(())
+        );
+    }
+    let log_contents = std::fs::read_dir(data_home.join("logs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect::<String>();
+    assert!(
+        log_contents.contains("agent role resolution failed for scope Session: role \"lead\""),
+        "{log_contents}"
+    );
+    assert!(
+        log_contents
+            .contains("agent role resolution failed for scope Session: unknown role \"missing\""),
+        "{log_contents}"
+    );
+}
+
+#[test]
+fn resolve_effective_role_from_catalog_logs_safe_diagnostics_without_leaking_instructions() {
+    use usagi_core::domain::role::{RoleId, RoleScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let data_home = root.path().join("data");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&data_home).unwrap();
+    std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+    let worker_id = RoleId::new("worker").unwrap();
+    let sentinel = "ROLE_SECRET_DO_NOT_LOG";
+
+    for bad_toml in [
+        format!(
+            "version = 1\n[roles.worker]\nsummary = \"W\"\nscopes = [\"session\"]\ninstructions = \"{sentinel}\\q\"\n"
+        ),
+        format!(
+            "version = 1\n[roles.worker]\nsummary = \"W\"\nscopes = [\"session\"]\ninstructions = \"{sentinel}\"\nextra = \"{sentinel}\"\n"
+        ),
+        "version = 99\n".to_owned(),
+    ] {
+        std::fs::write(workspace.join(".usagi/roles.toml"), bad_toml).unwrap();
+        assert_eq!(
+            agent_provisioning::resolve_effective_role_from_catalog(
+                &data_home,
+                &workspace,
+                Some(&worker_id),
+                RoleScope::Session,
+            ),
+            Err(())
+        );
+    }
+
+    let log_contents = std::fs::read_dir(data_home.join("logs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect::<String>();
+    assert!(
+        log_contents.contains(
+            "agent role catalog unavailable during pre-spawn setup: malformed role catalog"
+        ),
+        "{log_contents}"
+    );
+    assert!(
+        log_contents.contains(
+            "agent role catalog unavailable during pre-spawn setup: unsupported role catalog version 99"
+        ),
+        "{log_contents}"
+    );
+    assert!(!log_contents.contains(sentinel), "{log_contents}");
 }

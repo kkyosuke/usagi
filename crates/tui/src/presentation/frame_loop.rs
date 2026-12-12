@@ -823,6 +823,8 @@ pub(super) fn drive_workspace_controller(
     let agent_resumes = snapshot.agent_resumes.clone();
     let session_lifecycles = snapshot.session_lifecycles.clone();
     let session_keep_alives = snapshot.session_keep_alives.clone();
+    let session_roles = snapshot.session_roles.clone();
+    let root_agent_phase = snapshot.root_agent_phase;
     let configured_agent_models = snapshot.configured_agent_models.clone();
     let garden_reduced_motion = backend_factory.garden_reduced_motion();
     let (host, host_rx) = ControllerHost::channel();
@@ -864,6 +866,8 @@ pub(super) fn drive_workspace_controller(
     let mut workspace =
         WorkspaceView::with_runtime_ids(snapshot.workspace, snapshot.state, session_ids.clone());
     workspace.set_session_lifecycles(session_lifecycles);
+    workspace.set_session_roles(session_roles);
+    workspace.set_root_agent_phase(root_agent_phase);
     workspace.set_session_keep_alives(session_keep_alives);
     let mut ui = WorkspaceIoRuntime::new(workspace, composition.session_commands, lane.sender())
         .with_agent_resumes(agent_resumes)

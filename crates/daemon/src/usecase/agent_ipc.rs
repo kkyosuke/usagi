@@ -1548,6 +1548,41 @@ impl AgentRuntime {
         Ok(observations)
     }
 
+    /// Returns the highest-priority live phase across root runtimes in
+    /// `workspace`, prioritizing `Waiting` > `Running` > `Ready` > `Ended`
+    /// so an active or attention-needing Director conversation is never masked
+    /// by an older ended conversation.
+    #[must_use]
+    pub fn root_phase(&self, workspace: WorkspaceId) -> AgentPhase {
+        self.coordinator
+            .records()
+            .filter(|record| {
+                record.runtime.terminal.workspace_id == workspace
+                    && record.runtime.session_id.is_none()
+                    && record.state == super::runtime::RuntimeState::Running
+            })
+            .map(|record| {
+                let phase = self
+                    .reported_phases
+                    .get(&record.runtime.agent_runtime_id)
+                    .copied()
+                    .unwrap_or(AgentPhase::Ready);
+                let priority = match phase {
+                    AgentPhase::Waiting => 4u8,
+                    AgentPhase::Running => 3,
+                    AgentPhase::Ready => 2,
+                    AgentPhase::Ended => 1,
+                    AgentPhase::Absent
+                    | AgentPhase::Sleeping
+                    | AgentPhase::Exited
+                    | AgentPhase::Interrupted => 0,
+                };
+                (priority, phase)
+            })
+            .max_by_key(|(priority, _)| *priority)
+            .map_or(AgentPhase::Absent, |(_, phase)| phase)
+    }
+
     fn record_phase(
         &self,
         record: &super::runtime::DurableRuntimeRecord,

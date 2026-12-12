@@ -1876,10 +1876,12 @@ pub(super) fn mcp_claim_response_body(
     credential: &str,
     store_root: &Path,
     memory_root: Option<&Path>,
+    is_root: bool,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
         "credential": credential,
         "store_root": paths::wire_workspace_root(store_root),
+        "is_root": is_root,
     });
     if let Some(memory_root) = memory_root {
         body["memory_root"] = serde_json::Value::String(paths::wire_workspace_root(memory_root));
@@ -1972,14 +1974,14 @@ pub(super) fn dispatch_mcp_child_claim(
         } else {
             None
         };
-        Ok((credential, store_root, memory_root))
+        Ok((credential, store_root, memory_root, session_id.is_none()))
     })();
     match result {
-        Ok((credential, store_root, memory_root)) => envelope(
+        Ok((credential, store_root, memory_root, is_root)) => envelope(
             hello,
             request_id,
             ResponseOutcome::Ok,
-            mcp_claim_response_body(&credential, &store_root, memory_root.as_deref()),
+            mcp_claim_response_body(&credential, &store_root, memory_root.as_deref(), is_root),
         ),
         Err(error) => envelope(
             hello,

@@ -111,6 +111,7 @@ block 内で省略した場合は `enabled = false`、`child_roles = []`、`max_
 1ファイルは最大1 MiB、role IDは1–64 byteの小文字ASCII kebab-case、roleごとの`instructions`は最大16 KiBである。
 未知field、空の`scopes`、未知scope、NUL、対応scopeを持たないdefaultは保存時または次のlaunch admissionで拒否する。
 workspace layerで同じrole IDを定義するとglobalまたはbuilt-inの定義全体を置換するため、必要なfieldをすべて書く。
+組み込みの `hierarchical` / `flat` チームが有効で `[roles.director]` を明示上書きしていない場合は、global / workspace の `roles.toml` で追加した `session` scope を持つ独自 role を組み込み `director.delegation.child_roles` へ自動的に含める。`pipeline` チームの厳格な段階制限と、明示的に上書きされた `[roles.director]` の `child_roles` はそのまま維持する。
 
 role は組織上の責務を prompt として与える。階層型チームで Director が小さいタスクを Worker へ直接 dispatch
 する場合は 2 層、大きいタスクを Manager へ dispatch し、その Manager が Worker session を作る場合は
