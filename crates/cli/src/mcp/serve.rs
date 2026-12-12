@@ -76,11 +76,21 @@ struct ServerCapabilities<'a> {
 struct ServerTools<'a> {
     runtime_models: &'a RuntimeModelSnapshot,
     families: McpToolFamilies,
+    session_roles: Vec<String>,
     entries: Vec<RegisteredTool>,
 }
 
 impl<'a> ServerTools<'a> {
+    #[cfg(test)]
     fn new(runtime_models: &'a RuntimeModelSnapshot, families: McpToolFamilies) -> Self {
+        Self::new_with_roles(runtime_models, families, Vec::new())
+    }
+
+    fn new_with_roles(
+        runtime_models: &'a RuntimeModelSnapshot,
+        families: McpToolFamilies,
+        session_roles: Vec<String>,
+    ) -> Self {
         let mut entries = tools::registry_with_families(families);
         for tool in &mut entries {
             if let Some(agent) = agent_selector_schema(runtime_models, tool.descriptor.route()) {
@@ -93,25 +103,47 @@ impl<'a> ServerTools<'a> {
         Self {
             runtime_models,
             families,
+            session_roles,
             entries,
         }
     }
 }
 
+/// Loads effective session-scoped role IDs in deterministic ascending order.
+///
+/// A malformed `roles.toml` degrades to an empty advertisement here rather than
+/// blocking MCP startup; the daemon remains the live fail-closed authority on
+/// every mutating tool call.
+fn load_session_roles(data_home: &Path, workspace_root: &Path) -> Vec<String> {
+    let Ok(catalog) =
+        usagi_core::infrastructure::role_catalog::load_effective(data_home, workspace_root)
+    else {
+        return Vec::new();
+    };
+    catalog
+        .roles
+        .iter()
+        .filter(|(_, role)| {
+            role.scopes
+                .contains(&usagi_core::domain::role::RoleScope::Session)
+        })
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect()
+}
+
 #[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=mcp_e2e
 fn load_runtime_configuration(
     workspace_root: &Path,
-) -> io::Result<(RuntimeModelSnapshot, McpToolFamilies)> {
-    let global = Storage::open_default()
-        .map_err(configuration_io_error)?
-        .load_settings()
-        .map_err(configuration_io_error)?;
+) -> io::Result<(RuntimeModelSnapshot, McpToolFamilies, Vec<String>)> {
+    let storage = Storage::open_default().map_err(configuration_io_error)?;
+    let global = storage.load_settings().map_err(configuration_io_error)?;
     let local = WorkspaceSettingsStore::new(workspace_root)
         .load()
         .map_err(configuration_io_error)?;
     let families = McpToolFamilies::from_settings(&global.with_local(&local));
     let snapshot = runtime_model_snapshot(workspace_root, &PathExecutableLocator);
-    Ok((snapshot, families))
+    let session_roles = load_session_roles(storage.dir(), workspace_root);
+    Ok((snapshot, families, session_roles))
 }
 
 #[allow(clippy::needless_pass_by_value)] // Result::map_err transfers ownership to this function pointer.
@@ -160,14 +192,14 @@ pub fn serve_with_client(
         store_root.clone(),
         std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
     );
-    let (snapshot, families) = load_runtime_configuration(&workspace_root)?;
+    let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root)?;
     serve_with_client_and_capabilities(
         input,
         out,
         version,
         client,
         ServerCapabilities {
-            tools: &ServerTools::new(&snapshot, families),
+            tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
             caller_credential: None,
             memory_root: &store_root,
         },
@@ -194,14 +226,14 @@ pub fn serve_with_client_and_caller(
         store_root.clone(),
         std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
     );
-    let (snapshot, families) = load_runtime_configuration(&workspace_root)?;
+    let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root)?;
     serve_with_client_and_capabilities(
         input,
         out,
         version,
         client,
         ServerCapabilities {
-            tools: &ServerTools::new(&snapshot, families),
+            tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
             caller_credential: Some(caller_credential),
             memory_root: &store_root,
         },
@@ -257,14 +289,14 @@ pub fn serve_with_client_and_caller_at_roots(
         store_root.to_path_buf(),
         std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
     );
-    let (snapshot, families) = load_runtime_configuration(&workspace_root)?;
+    let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root)?;
     serve_with_client_and_capabilities(
         input,
         out,
         version,
         client,
         ServerCapabilities {
-            tools: &ServerTools::new(&snapshot, families),
+            tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
             caller_credential: Some(caller_credential),
             memory_root,
         },
@@ -560,6 +592,7 @@ fn initialize_result(
         families: capabilities.tools.families,
         can_create_agent: capabilities.tools.runtime_models.can_create_agent(),
         caller_mode,
+        session_roles: &capabilities.tools.session_roles,
     });
     Ok(json!({
         "protocolVersion": negotiated,
@@ -569,6 +602,42 @@ fn initialize_result(
     }))
 }
 
+/// Enriches the advertised `role` field on `tools/list` with the live effective
+/// session role catalog (or omission guidance when no catalog is configured).
+///
+/// Validation on `tools/call` keeps the static string schema so edits to
+/// `roles.toml` take effect immediately on daemon calls without requiring an
+/// MCP reconnect.
+fn apply_session_role_schema(schema: &mut Value, route: ToolRoute, session_roles: &[String]) {
+    let pointer = match route {
+        ToolRoute::Session(SessionAction::Create | SessionAction::DelegateBrief) => {
+            "/properties/role"
+        }
+        ToolRoute::Dispatch(DispatchToolAction::Dispatch) => "/properties/session/properties/role",
+        _ => return,
+    };
+    let Some(role_schema) = schema.pointer_mut(pointer).and_then(Value::as_object_mut) else {
+        return;
+    };
+    if session_roles.is_empty() {
+        role_schema.insert(
+            "description".to_owned(),
+            json!(
+                "Optional session role ID. No session roles are currently configured in the role catalog; omit this field unless a role is added."
+            ),
+        );
+    } else {
+        role_schema.insert("enum".to_owned(), json!(session_roles));
+        role_schema.insert(
+            "description".to_owned(),
+            json!(format!(
+                "Optional session role ID from the active role catalog ({}). Omit to use the default session role.",
+                session_roles.join(", ")
+            )),
+        );
+    }
+}
+
 /// `tools/list` の結果（全 tool の name / description / inputSchema）。
 fn tools_list_result(tools: &ServerTools<'_>) -> Value {
     let listed: Vec<Value> = tools
@@ -576,10 +645,12 @@ fn tools_list_result(tools: &ServerTools<'_>) -> Value {
         .iter()
         .filter(|tool| tool_is_available(tools.runtime_models, tool.descriptor.route()))
         .map(|tool| {
+            let mut schema = tool.schema.clone();
+            apply_session_role_schema(&mut schema, tool.descriptor.route(), &tools.session_roles);
             json!({
                 "name": tool.descriptor.name(),
                 "description": tool.descriptor.description(),
-                "inputSchema": tool.schema,
+                "inputSchema": schema,
             })
         })
         .collect();
@@ -2866,5 +2937,136 @@ mod tests {
         });
         apply_caller_policy(CallerPolicy::SessionCredential, &mut spoofed, None);
         assert!(spoofed.get("_caller_credential").is_none());
+    }
+
+    #[test]
+    fn load_session_roles_reads_effective_session_roles_and_degrades_on_malformed_catalog() {
+        let root = tempdir().unwrap();
+        let data_home = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&data_home).unwrap();
+        std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+
+        // Default TeamTemplate::None -> empty list.
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace),
+            Vec::<String>::new()
+        );
+
+        // Workspace/global settings selecting hierarchical template -> session roles only (excludes root-only `director`).
+        let mut settings = usagi_core::domain::settings::Settings::default();
+        settings.team_template = usagi_core::domain::settings::TeamTemplate::Hierarchical;
+        usagi_core::infrastructure::store::workspace::Storage::new(&data_home)
+            .save_settings(&settings)
+            .unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace),
+            vec!["manager", "reviewer", "worker"]
+        );
+
+        // Malformed workspace roles.toml -> degrades to empty without failing MCP startup.
+        std::fs::write(workspace.join(".usagi/roles.toml"), "version = 99\n").unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn tools_list_and_initialize_advertise_configured_and_empty_session_roles() {
+        let snapshot = RuntimeModelSnapshot::capture(
+            &WorkspaceAgentConfig::from_runtime_allowlists([("claude", vec!["sonnet".into()])]),
+            &FakeServeLocator(&["claude"]),
+        );
+        let roles = vec![
+            "manager".to_owned(),
+            "reviewer".to_owned(),
+            "worker".to_owned(),
+        ];
+        let tools_with_roles =
+            ServerTools::new_with_roles(&snapshot, McpToolFamilies::all(), roles.clone());
+        let listed = tools_list_result(&tools_with_roles);
+        let entries = listed["tools"].as_array().unwrap();
+
+        for (name, pointer) in [
+            ("session_create", "/inputSchema/properties/role"),
+            ("session_delegate_brief", "/inputSchema/properties/role"),
+            (
+                "session_dispatch",
+                "/inputSchema/properties/session/properties/role",
+            ),
+        ] {
+            let tool = entries.iter().find(|entry| entry["name"] == name).unwrap();
+            let role_schema = tool.pointer(pointer).unwrap();
+            assert_eq!(role_schema["enum"], serde_json::json!(roles), "{name}");
+            assert!(
+                role_schema["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("manager, reviewer, worker"),
+                "{name}"
+            );
+        }
+
+        let tools_without_roles = ServerTools::new(&snapshot, McpToolFamilies::all());
+        let listed_empty = tools_list_result(&tools_without_roles);
+        let empty_entries = listed_empty["tools"].as_array().unwrap();
+        for (name, pointer) in [
+            ("session_create", "/inputSchema/properties/role"),
+            ("session_delegate_brief", "/inputSchema/properties/role"),
+            (
+                "session_dispatch",
+                "/inputSchema/properties/session/properties/role",
+            ),
+        ] {
+            let tool = empty_entries
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap();
+            let role_schema = tool.pointer(pointer).unwrap();
+            assert!(role_schema.get("enum").is_none(), "{name}");
+            assert!(
+                role_schema["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("No session roles are currently configured"),
+                "{name}"
+            );
+        }
+
+        // Defensive guard when a schema object lacks the role pointer.
+        let mut bare = serde_json::json!({});
+        super::apply_session_role_schema(
+            &mut bare,
+            ToolRoute::Session(usagi_core::infrastructure::ipc::SessionAction::Create),
+            &roles,
+        );
+        assert_eq!(bare, serde_json::json!({}));
+
+        // initialize.instructions reflects configured session roles via ServerCapabilities.
+        let mut state = ServerState::AwaitingInitialize;
+        let mut client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({}))),
+            requests: vec![],
+        };
+        let init_reply = handle_line_with_client(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "9.9.9",
+            &mut client,
+            ServerCapabilities {
+                tools: &tools_with_roles,
+                caller_credential: Some("cred"),
+                memory_root: Path::new("."),
+            },
+            &mut state,
+        )
+        .unwrap();
+        let init_json: Value = serde_json::from_str(&init_reply).unwrap();
+        assert!(
+            init_json["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("manager, reviewer, worker")
+        );
     }
 }

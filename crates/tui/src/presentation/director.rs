@@ -244,6 +244,78 @@ fn organization_status(
     }
 }
 
+/// Computes compact background-activity and attention counts for the Home
+/// header's `[ ♛ Director ]` button from the root Director phase and every
+/// session descended from a Director conversation.
+pub(super) fn director_header_status(
+    ui: &WorkspaceIoRuntime,
+    state: &crate::usecase::application::controller::AppState,
+) -> super::views::workspace::DirectorHeaderStatus {
+    use crate::usecase::application::controller::TargetPhase;
+    use usagi_core::domain::agent::AgentStatus;
+    use usagi_core::domain::session_lifecycle::SessionLifecycle;
+
+    let mut status = super::views::workspace::DirectorHeaderStatus::default();
+    match state.phase_for(Target::Root(state.workspace())) {
+        TargetPhase::Waiting => status.waiting = status.waiting.saturating_add(1),
+        TargetPhase::Running => status.running = status.running.saturating_add(1),
+        TargetPhase::Absent | TargetPhase::Ready | TargetPhase::Done => {}
+    }
+
+    let roles = ui.workspace.session_roles();
+    let mut included = roles
+        .iter()
+        .filter_map(|(id, role)| {
+            (role.director_continuation.is_some()
+                || (role.parent_session_id.is_none() && role.creator_continuation.is_some()))
+            .then_some(*id)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    loop {
+        let before = included.len();
+        for (id, role) in roles {
+            if role
+                .parent_session_id
+                .is_some_and(|parent| included.contains(&parent))
+            {
+                included.insert(*id);
+            }
+        }
+        if included.len() == before {
+            break;
+        }
+    }
+
+    let lifecycles = ui.workspace.session_lifecycles();
+    for session_id in ui.workspace.session_ids() {
+        if !included.contains(session_id) {
+            continue;
+        }
+        let lifecycle = lifecycles
+            .get(session_id)
+            .map(|projection| projection.lifecycle);
+        if lifecycle == Some(SessionLifecycle::Deleting) {
+            continue;
+        }
+        let agent = roles.get(session_id).and_then(|role| role.agent_status);
+        let phase = state.phase_for(Target::Session(*session_id));
+        if lifecycle == Some(SessionLifecycle::Failed) || agent == Some(AgentStatus::Failed) {
+            status.failed = status.failed.saturating_add(1);
+        } else if phase == TargetPhase::Waiting {
+            status.waiting = status.waiting.saturating_add(1);
+        } else if phase == TargetPhase::Running
+            || matches!(agent, Some(AgentStatus::Starting | AgentStatus::Running))
+            || matches!(
+                lifecycle,
+                Some(SessionLifecycle::Creating | SessionLifecycle::Initializing)
+            )
+        {
+            status.running = status.running.saturating_add(1);
+        }
+    }
+    status
+}
+
 pub(super) fn director_organization(
     ui: &WorkspaceIoRuntime,
     continuation: Option<usagi_core::domain::id::AgentContinuationRef>,

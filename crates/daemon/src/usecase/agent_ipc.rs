@@ -495,6 +495,10 @@ pub struct AgentRuntime {
     /// wake for a specific caller run, avoiding duplicate wake spam while still
     /// delivering once after exact resume or after the retry grace period.
     inbox_wake_notified: BTreeMap<OperationId, (OperationId, std::time::Instant)>,
+    /// Tracks delegated runs that already received one live PTY reminder after
+    /// ending a turn (`AgentPhase::Ended`) without calling `agent_complete` /
+    /// `agent_fail`, so a second unreported turn-end escalates to `NoReport`.
+    unreported_end_reminded: BTreeSet<OperationId>,
 }
 
 /// A daemon-restart stop that failed, including the exact subset already
@@ -547,6 +551,11 @@ impl AgentRuntime {
             .collect::<BTreeSet<_>>();
         self.operations
             .retain(|operation, _| !operation_ids.contains(operation));
+        for caller in self.mcp_callers.values() {
+            if runtime_ids.contains(&caller.runtime.agent_runtime_id) {
+                self.unreported_end_reminded.remove(&caller.operation);
+            }
+        }
         self.mcp_callers
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id));
         self.reported_phases
@@ -811,6 +820,7 @@ impl AgentRuntime {
             reported_phases: BTreeMap::new(),
             last_activity_ms: BTreeMap::new(),
             inbox_wake_notified: BTreeMap::new(),
+            unreported_end_reminded: BTreeSet::new(),
         }
     }
 
@@ -902,6 +912,7 @@ impl AgentRuntime {
             reported_phases: BTreeMap::new(),
             last_activity_ms: BTreeMap::new(),
             inbox_wake_notified: BTreeMap::new(),
+            unreported_end_reminded: BTreeSet::new(),
         })
     }
 
@@ -1337,6 +1348,11 @@ impl AgentRuntime {
     }
 
     pub(super) fn clear_runtime_tracking(&mut self, runtime_ids: &BTreeSet<String>) {
+        for caller in self.mcp_callers.values() {
+            if runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()) {
+                self.unreported_end_reminded.remove(&caller.operation);
+            }
+        }
         self.mcp_callers
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()));
         self.reported_phases

@@ -3419,19 +3419,45 @@ fn production_root_director_end_to_end_session_create_impl_review_and_sleep_redi
     let caller_credential = mcp.launch_root_caller();
     mcp.restart_with_credential(&caller_credential);
 
-    // Root Director initialize instructions & tool list advertise orchestration tools including session_sleep.
+    // Root Director initialize instructions & tool list advertise orchestration tools including session_sleep
+    // and the effective hierarchical session roles (`manager`, `reviewer`, `worker`).
     let instructions = mcp.initialize_result()["instructions"]
         .as_str()
         .expect("root Director receives instructions");
     assert!(instructions.contains("`session_delegate_brief`"));
     assert!(instructions.contains("`session_sleep`"));
-    let tool_names: std::collections::HashSet<String> = mcp
-        .tools()
-        .into_iter()
+    assert!(
+        instructions.contains("manager, reviewer, worker"),
+        "instructions must list effective hierarchical roles: {instructions}"
+    );
+    let tools = mcp.tools();
+    let tool_names: std::collections::HashSet<String> = tools
+        .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect();
     assert!(tool_names.contains("session_sleep"));
     assert!(tool_names.contains("session_delegate_brief"));
+    for (name, pointer) in [
+        ("session_create", "/inputSchema/properties/role/enum"),
+        (
+            "session_delegate_brief",
+            "/inputSchema/properties/role/enum",
+        ),
+        (
+            "session_dispatch",
+            "/inputSchema/properties/session/properties/role/enum",
+        ),
+    ] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .expect("tool listed");
+        assert_eq!(
+            tool.pointer(pointer),
+            Some(&json!(["manager", "reviewer", "worker"])),
+            "{name} must advertise effective session roles"
+        );
+    }
 
     // 1. Direct session_create returns structured created_session & session_id alongside accepted operation line.
     let created = mcp.tool(
@@ -3465,7 +3491,8 @@ fn production_root_director_end_to_end_session_create_impl_review_and_sleep_redi
 
     // 2. Delegate implementation worker (`claude`) that completes, tries unauthorized
     // `session_create` (must be rejected under worker delegation.enabled=false),
-    // and stays alive so we can verify live re-dispatch refusal + `session_sleep` + re-dispatch.
+    // and stays alive so we can verify live re-dispatch refusal + completed-run live
+    // `session_prompt` refusal + `session_sleep` + re-dispatch.
     mcp.replace_fixture_agent(
         "claude",
         r#"#!/bin/sh
@@ -3518,8 +3545,33 @@ while IFS= read -r _line; do :; done
     );
     assert!(!mcp.workspace().join(".usagi/sessions/rogue-child").exists());
 
-    // 3. Re-dispatching the still-live worker must guide to `session_prompt` / `session_sleep`,
-    // then `session_sleep` stops it and `session_dispatch` (omitting role!) re-runs it cleanly.
+    // 3. Re-dispatching or sending an authenticated live `session_prompt` to the already-completed
+    // live worker must guide to `session_sleep` + `session_dispatch`, then `session_sleep` stops it
+    // and `session_dispatch` (omitting role!) re-runs it cleanly.
+    let live_prompt_after_complete = mcp.tool(
+        "session_prompt",
+        &json!({
+            "name": "impl-brief",
+            "mode": "live",
+            "prompt": "start second task without sleeping"
+        }),
+    );
+    let completed_prompt_err = live_prompt_after_complete["error"]["message"]
+        .as_str()
+        .expect("live session_prompt on completed delegated run must fail");
+    assert!(
+        completed_prompt_err.contains("RevisionConflict"),
+        "{completed_prompt_err}"
+    );
+    assert!(
+        completed_prompt_err.contains("session_sleep"),
+        "{completed_prompt_err}"
+    );
+    assert!(
+        completed_prompt_err.contains("session_dispatch"),
+        "{completed_prompt_err}"
+    );
+
     let live_redispatch = mcp.tool(
         "session_dispatch",
         &json!({
@@ -3662,11 +3714,23 @@ printf '%s\n%s\n%s\n' \
     let caller_credential = mcp.launch_root_caller();
     mcp.restart_with_credential(&caller_credential);
 
-    // Grandchild MCP child authenticated AND `[session]`-only config preserves default allowlist.
+    // Grandchild MCP child authenticated, `[session]`-only config preserves default allowlist,
+    // and unconfigured role catalog omits `role` enum while advising omission.
     let tools = mcp.tools();
+    let brief_tool = tools
+        .iter()
+        .find(|t| t["name"] == "session_delegate_brief")
+        .expect("default allowlist must remain active when [agents] is omitted");
     assert!(
-        tools.iter().any(|t| t["name"] == "session_delegate_brief"),
-        "default allowlist must remain active when [agents] is omitted"
+        brief_tool
+            .pointer("/inputSchema/properties/role/enum")
+            .is_none()
+    );
+    assert!(
+        brief_tool
+            .pointer("/inputSchema/properties/role/description")
+            .and_then(|v| v.as_str())
+            .is_some_and(|desc| desc.contains("No session roles are currently configured"))
     );
 
     let delegated = tool_text(&mcp.tool(
@@ -3686,6 +3750,118 @@ printf '%s\n%s\n%s\n' \
                 .is_some_and(|msgs| {
                     msgs.iter().any(|msg| {
                         msg["run_id"] == delegated["run_id"] && msg["summary"] == "session-only ok"
+                    })
+                })
+    });
+}
+
+#[test]
+fn production_director_autonomy_unreported_turn_end_and_duplicate_report_signaling() {
+    let mut mcp = McpHarness::start();
+    let caller_credential = mcp.launch_root_caller();
+    mcp.restart_with_credential(&caller_credential);
+
+    // 1. Worker ends its 1st turn (`agent-phase ended`) without reporting, receives daemon's
+    // PTY auto-reminder mentioning `agent_complete`, then calls `agent_complete` twice to verify
+    // `already_reported: false` then `already_reported: true`. Also verifies delegate_brief
+    // prompt wrapper explicitly names `agent_complete` / `agent_fail`.
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+printf 'ARGV:%s\n' "$*" >> "$USAGI_MCP_FIXTURE_LOG"
+printf '%s' '{"hook_event_name":"Stop"}' | "$USAGI_E2E_USAGI" agent-phase ended || exit 8
+while IFS= read -r line; do
+  case "$line" in
+    *agent_complete*)
+      printf '%s\n%s\n%s\n%s\n' \
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"reminded-worker","version":"1"}}}' \
+        '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+        '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"reported after reminder"}}}' \
+        '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"duplicate report"}}}' \
+        | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
+      break
+      ;;
+  esac
+done
+"#,
+    );
+    let reminded = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "reminded-worker",
+            "brief": "verify auto-reminder",
+            "agent": {"runtime": "claude", "model": "fixture-claude"}
+        }),
+    ));
+    wait_until(|| {
+        let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
+        inbox.get("error").is_none()
+            && tool_text(&inbox)["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["run_id"] == reminded["run_id"]
+                            && msg["kind"] == "completed"
+                            && msg["summary"] == "reported after reminder"
+                    })
+                })
+    });
+    wait_until(|| {
+        let log = fs::read_to_string(mcp.fixture_log()).unwrap_or_default();
+        log.contains(r#"\"already_reported\":true"#)
+    });
+    let log = fs::read_to_string(mcp.fixture_log()).unwrap();
+    assert!(
+        log.contains("--permission-mode bypassPermissions"),
+        "sandboxed delegated Claude worker must receive --permission-mode bypassPermissions: {log}"
+    );
+    assert!(
+        log.contains("`agent_complete`") && log.contains("`agent_fail`"),
+        "delegate_brief prompt wrapper must explicitly instruct agent_complete/agent_fail: {log}"
+    );
+    assert!(
+        log.contains(r#"\"already_reported\":false"#)
+            && log.contains(r#"\"already_reported\":true"#),
+        "duplicate agent_complete must signal already_reported=true after already_reported=false: {log}"
+    );
+
+    // 2. Worker ignores the 1st reminder and emits a 2nd unreported `agent-phase ended` while staying alive:
+    // daemon must commit `no_report` into Director's inbox so Director never stalls indefinitely.
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+printf '%s' '{"hook_event_name":"Stop"}' | "$USAGI_E2E_USAGI" agent-phase ended || exit 8
+while IFS= read -r line; do
+  case "$line" in
+    *agent_complete*)
+      printf '%s' '{"hook_event_name":"Stop"}' | "$USAGI_E2E_USAGI" agent-phase ended || exit 9
+      break
+      ;;
+  esac
+done
+while IFS= read -r _line; do :; done
+"#,
+    );
+    let silent = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "silent-worker",
+            "brief": "ignore reporting reminder",
+            "agent": {"runtime": "claude", "model": "fixture-claude"}
+        }),
+    ));
+    wait_until(|| {
+        let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
+        inbox.get("error").is_none()
+            && tool_text(&inbox)["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["run_id"] == silent["run_id"]
+                            && msg["kind"] == "no_report"
+                            && msg["summary"] == "worker ended its turn without a completion report"
                     })
                 })
     });

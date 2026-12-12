@@ -2328,8 +2328,11 @@ public launch plan、durable snapshot、IPC response に残らない。注入し
 `mcp_servers.usagi.default_tools_approval_mode = "approve"` で注入した `usagi` server を事前許可する。子 server には
 daemon 接続に必要な環境だけを forward する。
 詳細な MCP caller contract は [7. MCP サーバ](07-mcp.md#起動と経路) を正本とする。Claude も
-`--allowedTools mcp__usagi` で同じ server のツールを事前許可する。Claude はそれ以外の MCP server・shell・
-ファイル編集・network の通常の permission model を維持する。Codex は CLI の承認を `never` とし、production の
+`--allowedTools mcp__usagi` で同じ server のツールを事前許可する。root 起動と手動対話 session の Claude はそれ以外の MCP server・shell・
+ファイル編集・network の通常の permission model を維持する一方、外側 OS sandbox を伴う委譲済み対話 session worker
+（`LaunchMode::Interactive` かつ `session_id`・`initial_prompt`・sandbox launcher がすべて揃う起動）には
+`--permission-mode bypassPermissions` を渡し、Codex（`--ask-for-approval never`）や Antigravity（`--dangerously-skip-permissions`）と
+同様に外側 OS sandbox 内で自律実行できるようにする。Codex は CLI の承認を `never` とし、production の
 managed launch では filesystem 境界を daemon の外側 OS sandbox が強制する。内側 sandbox の起動 flag と
 launcher が無い構成での挙動は [Claude 起動の多層防御](02-architecture.md#claude-起動の多層防御) を参照する。
 daemon が Agent launch に追加する MCP server はこの `usagi` server だけである。
@@ -2358,7 +2361,7 @@ caller credential を受け取る。claim は kernel 由来の peer PID / 親 PI
 後続 request 以外へ公開せず、durable snapshot、TUI、terminal journal、argv、log、safe error に保存・公開しない。
 この事前許可も spawn 時 argv に限り、durable snapshot や IPC response には残らない。
 
-[`dispatch` request](04-ipc.md#dispatch-request) はこの launch 経路を再実装せずに合成する。daemon は session を lifecycle 経由で upsert し、worker Agent と `DispatchRun` / caller↔worker binding を durable registry に保存してから同じ runtime で prompt を起動する。PTY exit の durable commit 後、Completed / Failed inbox delivery が無ければ caller inbox に NoReport を一度だけ配送する。completion と exit は同じ `CompletionFence` を照合するため、late と wrong-generation は state や inbox を変更しない。duplicate completion は inbox を増やさず、最初に確定した message の kind を権威として run / agent status の冪等な遷移だけを再実行する。run と agent の遷移は同じ dispatch registry lock 内で行い、agent は `current_run` が報告対象 run と一致する場合だけ解放するため、同じ Agent identity を再利用した後続 run を旧 report が上書きしない。これにより inbox 保存後の registry 保存失敗を同じ report の再送で収束させ、再送 payload による outcome の差し替えは許さない。
+[`dispatch` request](04-ipc.md#dispatch-request) はこの launch 経路を再実装せずに合成する。daemon は session を lifecycle 経由で upsert し、worker Agent と `DispatchRun` / caller↔worker binding を durable registry に保存してから同じ runtime で prompt を起動する。PTY exit の durable commit 後、Completed / Failed inbox delivery が無ければ caller inbox に NoReport を一度だけ配送する。対話 CLI はターン終了後もプロセスが生き続けるため、委譲済み worker が未報告のまま `Stop`（`AgentPhase::Ended`）を報告した場合も保護する: 自身がアクティブな子 run や未読の子報告を持たない限り、1 回目の未報告 `Ended` で当該 worker PTY へ `agent_complete` / `agent_fail` を促すリマインダーを 1 度だけ送り（書き込み失敗時は既送信にしない）、2 回目の未報告 `Ended` で `InboxKind::NoReport` を確定し run を `NoReport`・agent を `Idle` へ遷移させて caller を起こす。完了・失敗・`NoReport` の caller 通知は phase-gated で行い、live caller が `Running` / `Waiting` の間や、exact resume 直後の Claude / Codex が `SessionStart`（`Ready`）を報告する前は PTY へ衝突送信せず inbox に保持し、`Ready` / `Ended` 到達時に即時配送する（`SessionStart` フックを持たない Antigravity は `None` phase でも未読通知をブロックしない）。completion と exit は同じ `CompletionFence` を照合するため、late と wrong-generation は state や inbox を変更しない。duplicate completion は inbox を増やさず、最初に確定した message の kind を権威として run / agent status の冪等な遷移だけを再実行する。run と agent の遷移は同じ dispatch registry lock 内で行い、agent は `current_run` が報告対象 run と一致する場合だけ解放するため、同じ Agent identity を再利用した後続 run を旧 report が上書きしない。これにより inbox 保存後の registry 保存失敗を同じ report の再送で収束させ、再送 payload による outcome の差し替えは許さない。
 
 Agent の workspace ownership と新しい prompt queue は `dispatch-workspaces.json` に保存する。`dispatch.json` の schema を
 変えないため、planned rollover 中に旧 draining generation が Agent exit を whole-snapshot 保存しても ownership を消さない。
