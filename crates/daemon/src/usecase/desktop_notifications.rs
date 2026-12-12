@@ -139,6 +139,22 @@ pub fn deliver(
     store: &dyn NotificationStore,
     notifier: &mut dyn DesktopNotifier,
 ) -> Result<usize> {
+    deliver_with_completeness(observations, true, store, notifier)
+}
+
+/// Reconcile one snapshot and deliver a bounded batch. When `complete` is
+/// `false` (for example, another workspace's lifecycle or decisions store was
+/// unreadable), unseen checkpoint keys are retained instead of pruned so
+/// recovering that workspace never triggers duplicate notifications.
+///
+/// # Errors
+/// Returns an error without delivering when observation or persistence is invalid.
+pub fn deliver_with_completeness(
+    observations: &[Observation],
+    complete: bool,
+    store: &dyn NotificationStore,
+    notifier: &mut dyn DesktopNotifier,
+) -> Result<usize> {
     let previous = store.load()?;
     if previous.version != 1 || previous.subjects.len() > MAX_SUBJECTS {
         bail!("unsupported notification ledger");
@@ -148,11 +164,16 @@ pub fn deliver(
         bail!("invalid notification snapshot");
     }
     let mut next = previous.clone();
-    next.subjects.retain(|key, _| keys.contains(key.as_str()));
+    if complete {
+        next.subjects.retain(|key, _| keys.contains(key.as_str()));
+    }
     let mut notifications = Vec::new();
     for item in observations {
         let Some(state) = &item.state else { continue };
         if next.subjects.get(&item.key) == Some(state) {
+            continue;
+        }
+        if !next.subjects.contains_key(&item.key) && next.subjects.len() >= MAX_SUBJECTS {
             continue;
         }
         if let Some(notification) = &item.notification {
@@ -399,5 +420,72 @@ mod tests {
         let store = Store::default();
         let item = Observation::decision(WorkspaceId::new(), UserDecisionId::new(), "project");
         deliver(&[item], &store, &mut CheckingNotifier(&store)).unwrap();
+    }
+
+    #[test]
+    fn partial_snapshot_preserves_unseen_checkpoints_and_enforces_subject_capacity() {
+        let store = Store::default();
+        let mut notifier = Notifier::default();
+        let ws_a = WorkspaceId::new();
+        let ws_b = WorkspaceId::new();
+        let item_a = Observation::decision(ws_a, UserDecisionId::new(), "ws-a");
+        let item_b = Observation::decision(ws_b, UserDecisionId::new(), "ws-b");
+
+        // Initial complete pass records both workspaces.
+        assert_eq!(
+            deliver(&[item_a.clone(), item_b.clone()], &store, &mut notifier).unwrap(),
+            0
+        );
+        assert_eq!(notifier.sent.len(), 2);
+
+        // Partial pass (ws_b unreadable) must keep ws_b's checkpoint while
+        // still delivering new notifications for healthy ws_a.
+        let item_a_new = Observation::decision(ws_a, UserDecisionId::new(), "ws-a-2");
+        assert_eq!(
+            deliver_with_completeness(
+                &[item_a.clone(), item_a_new.clone()],
+                false,
+                &store,
+                &mut notifier
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(notifier.sent.len(), 3);
+        assert!(store.ledger.borrow().subjects.contains_key(&item_b.key));
+
+        // When ws_b recovers, its preserved checkpoint prevents a duplicate notification.
+        assert_eq!(
+            deliver(&[item_a, item_a_new, item_b], &store, &mut notifier).unwrap(),
+            0
+        );
+        assert_eq!(notifier.sent.len(), 3);
+
+        // At MAX_SUBJECTS capacity, a partial snapshot skips inserting new keys
+        // rather than exceeding the ledger ceiling.
+        let full_store = Store::default();
+        full_store.ledger.borrow_mut().subjects = (0..MAX_SUBJECTS)
+            .map(|n| (format!("existing:{n}"), State::Quiet))
+            .collect();
+        let overflow = Observation::decision(ws_a, UserDecisionId::new(), "overflow");
+        let sent_before = notifier.sent.len();
+        assert_eq!(
+            deliver_with_completeness(
+                std::slice::from_ref(&overflow),
+                false,
+                &full_store,
+                &mut notifier
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(notifier.sent.len(), sent_before);
+        assert!(
+            !full_store
+                .ledger
+                .borrow()
+                .subjects
+                .contains_key(&overflow.key)
+        );
     }
 }

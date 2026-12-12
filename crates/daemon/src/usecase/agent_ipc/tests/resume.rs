@@ -203,6 +203,20 @@ fn headless_resume_refuses_other_providers_before_spawn() {
     assert_eq!(runtime.coordinator.snapshot(), before);
 }
 
+struct KeepAliveScope(Option<std::collections::BTreeSet<SessionId>>);
+impl SessionScopeResolver for KeepAliveScope {
+    fn resolve_available_scope(
+        &self,
+        _: WorkspaceId,
+        _: Option<SessionId>,
+    ) -> Result<ResolvedAgentScope, ScopeResolveError> {
+        Ok(scope())
+    }
+    fn kept_alive_sessions(&self) -> Option<std::collections::BTreeSet<SessionId>> {
+        self.0.clone()
+    }
+}
+
 #[test]
 fn completion_report_does_not_make_an_active_turn_safe_to_sleep() {
     for phase in [AgentPhase::Running, AgentPhase::Waiting] {
@@ -238,7 +252,13 @@ fn completion_report_does_not_make_an_active_turn_safe_to_sleep() {
 
         // Completion is an MCP tool call inside the provider's active turn.
         // Only its lifecycle Stop report makes that turn safe to sleep.
-        assert_eq!(agent.sleep_one_for_capacity(), Ok(false));
+        let empty = KeepAliveScope(Some(std::collections::BTreeSet::new()));
+        assert!(
+            empty
+                .resolve_available_scope(launch_intent.workspace, Some(session))
+                .is_ok()
+        );
+        assert_eq!(agent.sleep_one_for_capacity(&empty), Ok(false));
         assert_eq!(
             agent.sleep_session(session).unwrap_err().code,
             ErrorCode::Busy
@@ -269,7 +289,15 @@ fn completion_report_does_not_make_an_active_turn_safe_to_sleep() {
                 .unwrap()[&session],
             AgentStatus::Idle
         );
-        assert_eq!(agent.sleep_one_for_capacity(), Ok(true));
+        // Fail closed when keep_alive inspection is unavailable (`None`) or
+        // when the session itself is marked `keep_alive`.
+        assert_eq!(
+            agent.sleep_one_for_capacity(&KeepAliveScope(None)),
+            Ok(false)
+        );
+        let protected = KeepAliveScope(Some(std::collections::BTreeSet::from([session])));
+        assert_eq!(agent.sleep_one_for_capacity(&protected), Ok(false));
+        assert_eq!(agent.sleep_one_for_capacity(&empty), Ok(true));
     }
 }
 
@@ -330,7 +358,10 @@ fn saturated_capacity_selection_compares_every_completed_resume_candidate() {
     let oldest = snapshot.records[1].runtime.clone();
     agent.coordinator = RuntimeCoordinator::hydrate(snapshot, 3, 64 * 1024, 64).unwrap();
 
-    assert_eq!(agent.sleep_one_for_capacity(), Ok(true));
+    assert_eq!(
+        agent.sleep_one_for_capacity(&FakeScope(Ok(scope()))),
+        Ok(true)
+    );
     let records = agent.coordinator.snapshot().records;
     assert_eq!(agent.concurrency().in_use, 2);
     assert!(records.iter().any(|record| {
@@ -1445,4 +1476,106 @@ fn same_model_launches_and_exact_resume_preserve_each_peer_identity() {
         .notify_peer(workspace, session, second_agent)
         .unwrap();
     assert_eq!(pty(&runtime).selected.as_ref(), Some(&resumed.terminal));
+}
+
+#[test]
+fn exit_and_partial_sleep_clear_mcp_caller_tracking_even_when_persistence_fails() {
+    let workspace = WorkspaceId::new();
+    let session = SessionId::new();
+    let resolved = FakeScope(Ok(scope()));
+    let generation = DaemonGeneration::new();
+
+    // 1. `exit()` encountering `PersistAfterExit` must still clear live tracking.
+    let mut exit_runtime = AgentRuntime::new(
+        generation,
+        claude_registry(),
+        Store::default(),
+        Journal::default(),
+        Pty {
+            terminate_success: true,
+            ..Pty::default()
+        },
+        AgentProfileId::new("claude").unwrap(),
+        Geometry { cols: 80, rows: 24 },
+    );
+    let launched = exit_runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: Some(session),
+                profile: None,
+                model: None,
+            },
+            &resolved,
+        )
+        .unwrap();
+    let cred = exit_runtime.mcp_callers.keys().next().unwrap().clone();
+    exit_runtime
+        .report_agent_phase(&cred, AgentPhase::Ready)
+        .unwrap();
+    let saves = exit_runtime
+        .store
+        .as_any_mut()
+        .downcast_mut::<Store>()
+        .unwrap()
+        .saves;
+    exit_runtime
+        .store
+        .as_any_mut()
+        .downcast_mut::<Store>()
+        .unwrap()
+        .fail_after = Some(saves);
+    assert!(exit_runtime.exit(&launched.terminal, 0).is_err());
+    assert!(exit_runtime.mcp_callers.is_empty());
+    assert!(exit_runtime.reported_phases.is_empty());
+    assert!(exit_runtime.last_activity_ms.is_empty());
+
+    // 2. `sleep_runtime_ids()` failing after transitioning one runtime out of `Running`
+    // must still clear tracking for the non-running runtime.
+    let mut sleep_runtime = AgentRuntime::new(
+        generation,
+        claude_registry(),
+        Store::default(),
+        Journal::default(),
+        Pty {
+            terminate_success: true,
+            ..Pty::default()
+        },
+        AgentProfileId::new("claude").unwrap(),
+        Geometry { cols: 80, rows: 24 },
+    );
+    let first = sleep_runtime
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: Some(session),
+                profile: None,
+                model: None,
+            },
+            &resolved,
+        )
+        .unwrap();
+    let first_cred = sleep_runtime.mcp_callers.keys().next().unwrap().clone();
+    sleep_runtime
+        .report_agent_phase(&first_cred, AgentPhase::Ended)
+        .unwrap();
+    let sleep_saves = sleep_runtime
+        .store
+        .as_any_mut()
+        .downcast_mut::<Store>()
+        .unwrap()
+        .saves;
+    sleep_runtime
+        .store
+        .as_any_mut()
+        .downcast_mut::<Store>()
+        .unwrap()
+        .fail_after = Some(sleep_saves);
+    let ids = std::collections::BTreeSet::from([first.runtime.agent_runtime_id.as_str()]);
+    assert!(sleep_runtime.sleep_runtime_ids(&ids).is_err());
+    assert!(sleep_runtime.mcp_callers.is_empty());
+    assert!(sleep_runtime.reported_phases.is_empty());
+    assert!(sleep_runtime.last_activity_ms.is_empty());
 }

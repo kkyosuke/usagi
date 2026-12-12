@@ -5465,6 +5465,10 @@ fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
         workers::kept_alive_sessions(&workspaces),
         Some(std::collections::BTreeSet::from([alpha]))
     );
+    assert_eq!(
+        SessionScopeResolver::kept_alive_sessions(&SharedScopeResolver(workspaces.clone())),
+        Some(std::collections::BTreeSet::from([alpha]))
+    );
 
     let agent = empty_agent_runtime(DispatchStore::new(&data));
     // `beta` is sleepable (no live Agent -> skipped_sessions == 1), `alpha` is exempt.
@@ -5491,6 +5495,10 @@ fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
     // Corrupting the workspace session lifecycle store fails closed (`None`).
     std::fs::write(tenant.state_dir().join("sessions.json"), "{invalid json").unwrap();
     assert_eq!(workers::kept_alive_sessions(&workspaces), None);
+    assert_eq!(
+        SessionScopeResolver::kept_alive_sessions(&SharedScopeResolver(workspaces.clone())),
+        None
+    );
 }
 
 #[test]

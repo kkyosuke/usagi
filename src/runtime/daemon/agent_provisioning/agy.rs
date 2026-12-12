@@ -20,17 +20,20 @@ use super::{
     agent_writable_roots, claude_sandbox, claude_sandbox_launcher, configured_environment,
     configured_mcp_tools, effective_role_instruction, insert_root_git_environment,
     launch_allowlist, launch_environment, launch_system_prompt, mcp_environment, paths,
-    prompt_scope, sandbox_mode, session_git_policy, shell_quote, validate_claude_sandbox_policy,
+    prompt_scope, sandbox_mode, session_git_policy, validate_claude_sandbox_policy,
     validate_isolated_sandbox_root, validate_owned_directory,
 };
 
 mod alias;
+mod documents;
 mod security;
 #[cfg(test)]
 pub(in crate::runtime::daemon) use alias::agy_workspace_alias_name;
 pub(in crate::runtime::daemon) use alias::{
     agy_arguments_for_integration, publish_agy_workspace_alias,
 };
+use documents::agy_integration_root;
+pub(in crate::runtime::daemon) use documents::agy_workspace_documents;
 #[cfg(test)]
 pub(in crate::runtime::daemon) use security::agentapi_repair_mode;
 pub(in crate::runtime::daemon) use security::prepare_agy_writable_paths;
@@ -183,92 +186,6 @@ pub(in crate::runtime::daemon) fn agy_workspace_arguments(
     let integration = materialize_agy_workspace(data_home, workspace, command, enabled)?;
     let alias = publish_agy_workspace_alias(policy.workspace_root, &integration)?;
     agy_arguments_for_integration(working_directory, &alias, &integration)
-}
-
-fn agy_integration_root(
-    data_home: &paths::DataHome,
-    workspace: usagi_core::domain::id::WorkspaceId,
-    inject_mcp: bool,
-) -> Result<PathBuf, ()> {
-    let selected = data_home.selected().canonicalize().map_err(|_| ())?;
-    let integration = selected
-        .join("agent-integrations")
-        .join(workspace.to_string())
-        .join("agy");
-    Ok(if inject_mcp {
-        integration.join("workspace")
-    } else {
-        integration.join("prompt-only")
-    })
-}
-
-/// Provider-native workspace configuration documents loaded by Antigravity CLI.
-#[must_use]
-pub(in crate::runtime::daemon) fn agy_workspace_documents(
-    command: &str,
-    inject_mcp: bool,
-) -> (serde_json::Value, serde_json::Value) {
-    let hook = |event: &str, phase: &str| {
-        format!(
-            "{} agent-phase {phase} --hook-event {event}",
-            shell_quote(command)
-        )
-    };
-    let mcp = if inject_mcp {
-        serde_json::json!({
-            "mcpServers": {
-                "usagi": {
-                    "command": command,
-                    "args": ["mcp"]
-                }
-            }
-        })
-    } else {
-        serde_json::json!({"mcpServers":{}})
-    };
-    let mut hooks = if inject_mcp {
-        serde_json::json!({
-            "usagi-runtime": {
-                "PreInvocation": [{
-                    "type": "command",
-                    "command": hook("PreInvocation", "running"),
-                    "timeout": 10
-                }],
-                "PreToolUse": [{
-                    "matcher": "*",
-                    "hooks": [{
-                        "type": "command",
-                        "command": hook("PreToolUse", "running"),
-                        "timeout": 10
-                    }]
-                }],
-                "PostToolUse": [{
-                    "matcher": "*",
-                    "hooks": [{
-                        "type": "command",
-                        "command": hook("PostToolUse", "waiting"),
-                        "timeout": 10
-                    }]
-                }],
-                "Stop": [{
-                    "type": "command",
-                    "command": hook("Stop", "ended"),
-                    "timeout": 3
-                }]
-            }
-        })
-    } else {
-        serde_json::json!({"usagi-runtime":{"PreInvocation":[]}})
-    };
-    hooks["usagi-runtime"]["PreInvocation"]
-        .as_array_mut()
-        .expect("literal PreInvocation is an array")
-        .push(serde_json::json!({
-            "type":"command",
-            "command":format!("{} agy-system-prompt", shell_quote(command)),
-            "timeout":3
-        }));
-    (mcp, hooks)
 }
 
 /// Writes usagi's dedicated Antigravity workspace configuration beneath daemon-private data and

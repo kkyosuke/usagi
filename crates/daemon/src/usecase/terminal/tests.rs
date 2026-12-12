@@ -2501,5 +2501,117 @@ fn input_operation_ledger_expire_removes_multiple_aged_entries_and_preserves_fre
     assert_eq!(ledger.records.len(), 1);
     assert_eq!(ledger.order.len(), 1);
     assert_eq!(ledger.bytes, 10);
-    assert_eq!(ledger.order.front(), Some(&(client, op3)));
+    assert_eq!(
+        ledger.order.front().map(|&(c, op, _)| (c, op)),
+        Some((client, op3))
+    );
+
+    // Overwriting op3 leaves a stale tombstone in both queues; recording op4 and
+    // expiring/evicting must skip tombstones without deleting the fresh op3.
+    let op4 = OperationId::new();
+    let op5 = OperationId::new();
+    let mut bounded = InputOperationLedger::new(InputOperationBounds {
+        max_operations: 2,
+        max_operations_per_client: 2,
+        max_bytes: 1024,
+        max_age_ms: 100,
+    });
+    bounded.record(client, op1, make_record(10), 10);
+    bounded.record(client, op2, make_record(20), 20);
+    // Overwrite op1 at t=30: old (op1, seq 0) sits ahead of op2 in order and per_client_order.
+    bounded.record(client, op1, make_record(30), 30);
+    assert_eq!(bounded.records.len(), 2);
+    // Expire at t=125: tombstone (op1, seq 0) is discarded, op2 (age 105) expires,
+    // and fresh op1 (age 95) remains!
+    bounded.expire(125);
+    assert!(bounded.records.contains_key(&(client, op1)));
+    assert!(!bounded.records.contains_key(&(client, op2)));
+
+    // Per-client bound eviction skips stale tombstone and evicts op1 only when op4 & op5 exceed cap.
+    bounded.record(client, op4, make_record(130), 130);
+    bounded.record(client, op5, make_record(140), 140);
+    assert!(!bounded.records.contains_key(&(client, op1)));
+    assert!(bounded.records.contains_key(&(client, op4)));
+    assert!(bounded.records.contains_key(&(client, op5)));
+
+    // Expiring everything cleans up per_client_counts and per_client_order completely.
+    bounded.expire(500);
+    assert!(bounded.records.is_empty());
+    assert!(bounded.per_client_counts.is_empty());
+    assert!(bounded.per_client_order.is_empty());
+}
+
+#[test]
+fn input_operation_ledger_compacts_tombstones_for_single_and_multi_client_workloads() {
+    let client = ClientId::new();
+    let op1 = OperationId::new();
+    let op2 = OperationId::new();
+    let op3 = OperationId::new();
+    let make_record = |recorded_at_ms: u64| InputOperationRecord {
+        terminal: "term-1".into(),
+        digest: "d".into(),
+        ack: InputAck::Written,
+        recorded_at_ms,
+        bytes: 10,
+    };
+
+    // Overwriting an existing entry puts a stale seq ahead in per_client_order;
+    // when capacity eviction pops that stale seq, remove_record_if_seq skips it
+    // without removing the live entry (covering the seq-mismatch branch).
+    let mut overwrite_evict = InputOperationLedger::new(InputOperationBounds {
+        max_operations: 4,
+        max_operations_per_client: 2,
+        max_bytes: 1024,
+        max_age_ms: 1_000,
+    });
+    overwrite_evict.record(client, op1, make_record(10), 10);
+    overwrite_evict.record(client, op2, make_record(20), 20);
+    overwrite_evict.record(client, op1, make_record(30), 30);
+    overwrite_evict.record(client, op3, make_record(40), 40);
+    assert!(overwrite_evict.records.contains_key(&(client, op1)));
+    assert!(!overwrite_evict.records.contains_key(&(client, op2)));
+    assert!(overwrite_evict.records.contains_key(&(client, op3)));
+
+    // Single-client rolling expiration keeps `per_client_order` strictly bounded
+    // even when at least one unexpired entry remains live.
+    let mut rolling = InputOperationLedger::new(InputOperationBounds {
+        max_operations: 32,
+        max_operations_per_client: 8,
+        max_bytes: 4096,
+        max_age_ms: 10,
+    });
+    for tick in 0..40_u64 {
+        let now_ms = tick * 5;
+        rolling.record(client, OperationId::new(), make_record(now_ms), now_ms);
+    }
+    let live_count = rolling.per_client(client);
+    assert!(live_count >= 1);
+    assert!(
+        rolling.per_client_order[&client].len() <= live_count * 2,
+        "per_client_order must compact tombstones: {} > {}",
+        rolling.per_client_order[&client].len(),
+        live_count * 2
+    );
+
+    // Multi-client workload: Client B holds an unexpired entry at order.front()
+    // while Client A churns past max_operations_per_client; global `order` must
+    // still compact tombstones instead of growing without bound.
+    let mut multi = InputOperationLedger::new(InputOperationBounds {
+        max_operations: 16,
+        max_operations_per_client: 2,
+        max_bytes: 4096,
+        max_age_ms: 10_000,
+    });
+    let client_b = ClientId::new();
+    multi.record(client_b, OperationId::new(), make_record(100), 100);
+    for tick in 0..30_u64 {
+        let now_ms = 100 + tick;
+        multi.record(client, OperationId::new(), make_record(now_ms), now_ms);
+    }
+    assert!(
+        multi.order.len() <= multi.records.len() * 2,
+        "global order must compact tombstones: {} > {}",
+        multi.order.len(),
+        multi.records.len() * 2
+    );
 }

@@ -752,6 +752,18 @@ pub(super) fn start_ipc_accept_loop(
                             drop(stream);
                             continue;
                         }
+                        let Some(pre_handshake_permit) = pre_handshake.try_admit() else {
+                            // No hello has been read, so sending a framed protocol
+                            // error here would invent a new wire state. Closing the
+                            // sole accepted descriptor is the compatible, minimum-
+                            // resource refusal. The message contains no peer or
+                            // workspace material.
+                            ErrorLog::record(
+                                "daemon pre-handshake connection refused: capacity exhausted",
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let Ok(peer_pid) = peer_pid(&stream) else {
                             ErrorLog::record(
                                 "daemon connection refused: peer process identity unavailable",
@@ -783,18 +795,6 @@ pub(super) fn start_ipc_accept_loop(
                             process_start_identity: process_start_identity(peer_pid).ok(),
                             lineage: peer_ancestors.first().copied(),
                             ancestors: peer_ancestors.clone(),
-                        };
-                        let Some(pre_handshake_permit) = pre_handshake.try_admit() else {
-                            // No hello has been read, so sending a framed protocol
-                            // error here would invent a new wire state. Closing the
-                            // sole accepted descriptor is the compatible, minimum-
-                            // resource refusal. The message contains no peer or
-                            // workspace material.
-                            ErrorLog::record(
-                                "daemon pre-handshake connection refused: capacity exhausted",
-                            );
-                            drop(stream);
-                            continue;
                         };
                         let server = server.clone();
                         // The workspace this connection acts on is decided by its
@@ -1044,7 +1044,7 @@ pub(super) fn start_ipc_accept_loop(
                                             DaemonRequest::McpChildClaim => dispatch_mcp_child_claim(&agent_launch, &bound, &connection_data_dir, &peer_process, connection, request_id, &request, hello),
                                             DaemonRequest::Rollover { .. } => dispatch_rollover(&connection_data_dir, connection_fence.as_ref(), &agent_launch, &bound, &connection_tenants, &tenant_terminal, request_id, request, hello),
                                             DaemonRequest::Tenant { .. } => tenant_control::dispatch(&connection_tenants, &tenant_terminal, &agent_launch, request_id, request, hello),
-                                            DaemonRequest::Session { .. } => dispatch_session(&SessionDispatchContext { bound: &bound, teardown: &teardown, agent: &agent_launch, cache_jobs: &cache_jobs, pr_inventory: &pr_inventory, launch_client: Some(&launch_client) }, request_id, request, hello),
+                                            DaemonRequest::Session { .. } => dispatch_session(&SessionDispatchContext { bound: &bound, teardown: &teardown, agent: &agent_launch, terminal: &terminal, cache_jobs: &cache_jobs, pr_inventory: &pr_inventory, launch_client: Some(&launch_client) }, request_id, request, hello),
                                             DaemonRequest::Agent { .. }
                                             | DaemonRequest::AgentInventory { .. }
                                             | DaemonRequest::AgentWorkspaceObservation { .. }
@@ -1086,9 +1086,10 @@ pub(super) fn start_ipc_accept_loop(
                                 drop(reader);
                                 drop(writer);
                                 drop(completion_guard);
-                                if let Some(observer) = metrics_observer
-                                    && let Ok(mut broker) = metrics.try_lock()
-                                {
+                                if let Some(observer) = metrics_observer {
+                                    let mut broker = metrics
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     broker.unsubscribe(observer.subscription());
                                 }
                                 if let Err(error) = result
