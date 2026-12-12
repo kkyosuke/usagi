@@ -4729,4 +4729,44 @@ fn app_event_from_key_live_input_terminal_io_and_narrow_director_occlusion_work(
         runtime.state().workspace_drawer_focus(),
         Some(crate::usecase::application::controller::WorkspaceDrawerFocus::Director)
     );
+
+    // Welcome Left/Right/h/l toggle utility row (Config <-> Quit) cleanly via step_welcome.
+    let mut welcome = crate::presentation::views::welcome::Welcome::empty();
+    let _ = crate::presentation::step_welcome(&mut welcome, Key::Up); // Quit
+    assert_eq!(
+        welcome.selected_action(),
+        crate::presentation::views::welcome::MenuAction::Quit
+    );
+    assert!(matches!(
+        crate::presentation::step_welcome(&mut welcome, Key::Left),
+        WelcomeStep::Stay
+    ));
+    assert_eq!(
+        welcome.selected_action(),
+        crate::presentation::views::welcome::MenuAction::Config
+    );
+    assert!(matches!(
+        crate::presentation::step_welcome(&mut welcome, Key::Char('l')),
+        WelcomeStep::Stay
+    ));
+    assert_eq!(
+        welcome.selected_action(),
+        crate::presentation::views::welcome::MenuAction::Quit
+    );
+    assert!(matches!(
+        crate::presentation::step_welcome(&mut welcome, Key::Char('h')),
+        WelcomeStep::Stay
+    ));
+    assert_eq!(
+        welcome.selected_action(),
+        crate::presentation::views::welcome::MenuAction::Config
+    );
+    assert!(matches!(
+        crate::presentation::step_welcome(&mut welcome, Key::Right),
+        WelcomeStep::Stay
+    ));
+    assert_eq!(
+        welcome.selected_action(),
+        crate::presentation::views::welcome::MenuAction::Quit
+    );
 }

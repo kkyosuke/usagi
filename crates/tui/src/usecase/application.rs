@@ -608,6 +608,11 @@ pub trait Terminal {
     /// the current animation is delivered by the next [`Self::read_key`].
     fn defer_key(&mut self, _key: Key) {}
 
+    /// Whether the input classifier is waiting for a follow-up key after `Ctrl-O`.
+    fn leader_pending(&self) -> bool {
+        false
+    }
+
     /// 次のキー入力を 1 つ読む（入力があるまでブロックする）。
     ///
     /// # Errors

@@ -27,7 +27,7 @@ const ENVIRONMENT_MAX_ROWS: usize = 10;
 const ENVIRONMENT_TEXTAREA_WIDTH: usize = ENVIRONMENT_INNER_WIDTH - 4;
 const TEAM_PICKER_INNER_WIDTH: usize = 76;
 const TEAM_PICKER_FOOTER: &str = "←→: card   ↑↓: template/none   Enter: apply   Esc: cancel";
-const TEAM_PICKER_COMPACT_FOOTER: &str = "←→ card  ↑↓ row  Enter apply  Esc cancel";
+const TEAM_PICKER_COMPACT_FOOTER: &str = "↑↓: select  Enter: apply  Esc: cancel";
 const TEAM_CARD_INNER_WIDTH: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +185,7 @@ pub struct Config {
     cache_cleanup_initial: String,
     cache_cleanup_error: Option<String>,
     team_picker: Option<TeamPicker>,
+    team_picker_compact: bool,
     close_confirm: Option<crate::usecase::application::controller::NoteCloseChoice>,
 }
 
@@ -266,6 +267,7 @@ impl Config {
             cache_cleanup_initial: String::new(),
             cache_cleanup_error: None,
             team_picker: None,
+            team_picker_compact: false,
             close_confirm: None,
         }
     }
@@ -534,6 +536,15 @@ impl Config {
         true
     }
 
+    /// Update whether narrow-viewport layouts (such as the stacked `<80`-col
+    /// Team picker) are active so arrow keys match the rendered axis.
+    pub fn set_viewport_width(&mut self, width: usize) {
+        let (_, normalized_width) = widgets::normalize_size(24, width);
+        self.team_picker_compact =
+            modal::modal_inner_width(normalized_width, TEAM_PICKER_INNER_WIDTH)
+                < TEAM_PICKER_INNER_WIDTH;
+    }
+
     /// Move focus horizontally across the three cards.
     pub fn cycle_team_card(&mut self, forward: bool) {
         let Some(picker) = self.team_picker.as_mut() else {
@@ -544,10 +555,33 @@ impl Config {
         }
     }
 
-    /// Move vertically between the card row and the no-template action.
+    /// Move vertically between the card row and the no-template action, or step
+    /// sequentially across all four stacked rows when the narrow list layout is active.
     pub fn move_team_picker_vertical(&mut self, down: bool) {
-        if let Some(picker) = self.team_picker.as_mut() {
+        let Some(picker) = self.team_picker.as_mut() else {
+            return;
+        };
+        if !self.team_picker_compact {
             picker.none_focused = down;
+            return;
+        }
+        match (picker.none_focused, picker.card, down) {
+            (false, TeamCard::Hierarchical, true) | (false, TeamCard::Pipeline, false) => {
+                picker.card = TeamCard::Flat;
+            }
+            (false, TeamCard::Flat, true) => picker.card = TeamCard::Pipeline,
+            (false, TeamCard::Pipeline, true) | (false, TeamCard::Hierarchical, false) => {
+                picker.none_focused = true;
+            }
+            (true, _, true) => {
+                picker.none_focused = false;
+                picker.card = TeamCard::Hierarchical;
+            }
+            (true, _, false) => {
+                picker.none_focused = false;
+                picker.card = TeamCard::Pipeline;
+            }
+            (false, TeamCard::Flat, false) => picker.card = TeamCard::Hierarchical,
         }
     }
 
@@ -1227,7 +1261,13 @@ pub fn render_over(
         }
     }));
     lines.push(modal::footer(MODAL_FOOTER));
-    let body_height = lines.len().max(MODAL_BODY_HEIGHT);
+    let desired = lines.len().max(MODAL_BODY_HEIGHT);
+    let reserved = modal::reserved_body_height(raw_height, raw_width, desired);
+    let (body_height, lines) = if lines.len() <= reserved {
+        (desired, lines)
+    } else {
+        compact_config_modal_body(config, reserved)
+    };
     let config_base = modal::render_body_over(
         raw_height,
         raw_width,
@@ -1532,34 +1572,95 @@ fn render_cache_cleanup_over(
     )
 }
 
-fn render_workspace_source_over(
+fn compact_config_modal_body(config: &Config, reserved: usize) -> (usize, Vec<String>) {
+    let setting_rows = match config.scope() {
+        SettingsScope::Global => global_rows(config),
+        SettingsScope::Workspace => workspace_rows(config),
+    }
+    .into_iter()
+    .map(|line| {
+        if line.is_empty() {
+            line
+        } else {
+            modal::content_line(&line, MODAL_INNER_WIDTH)
+        }
+    })
+    .collect::<Vec<_>>();
+    let focused = setting_rows
+        .iter()
+        .position(|line| line.contains('›'))
+        .unwrap_or(0);
+    let save_line = modal::content_line(&save_action(config), MODAL_INNER_WIDTH);
+    let notice_line = config
+        .notice()
+        .map(|notice| modal::content_line(&Style::new().dim().paint(notice), MODAL_INNER_WIDTH));
+    let pinned = 2 + usize::from(notice_line.is_some());
+    let mut compact =
+        modal::bounded_list_rows(&setting_rows, focused, reserved.saturating_sub(pinned));
+    compact.push(save_line);
+    if let Some(notice) = notice_line {
+        compact.push(notice);
+    }
+    compact.push(modal::footer(MODAL_FOOTER));
+    (compact.len(), compact)
+}
+
+#[derive(Clone, Copy)]
+struct SourceEditorView<'a> {
+    title: &'a str,
+    captions: (&'a str, &'a str),
+    value: &'a str,
+    cursor: usize,
+    error: Option<&'a str>,
+    save_focused: bool,
+}
+
+fn render_source_editor_over(
     height: usize,
     width: usize,
     base: &[String],
-    title: &str,
-    captions: (&str, &str),
-    error: Option<&str>,
-    editor: &EnvironmentSourceEditor,
+    view: SourceEditorView<'_>,
 ) -> Vec<String> {
-    let mut lines = vec![
-        modal::caption(captions.0),
-        modal::caption(captions.1),
-        String::new(),
-    ];
-    lines.extend(environment_textarea(
-        editor.value(),
-        editor.cursor(),
-        editor.is_save_focused(),
+    let (normalized_height, _) = widgets::normalize_size(height, width);
+    let compact = normalized_height < 16;
+    let max_rows = if compact {
+        normalized_height
+            .saturating_sub(9)
+            .clamp(1, ENVIRONMENT_MAX_ROWS)
+    } else {
+        normalized_height
+            .saturating_sub(14)
+            .clamp(1, ENVIRONMENT_MAX_ROWS)
+    };
+    let mut lines = vec![modal::caption(view.captions.0)];
+    if !compact {
+        lines.push(modal::caption(view.captions.1));
+        lines.push(String::new());
+    }
+    lines.extend(environment_textarea_with_rows(
+        view.value,
+        view.cursor,
+        view.save_focused,
+        max_rows,
     ));
-    // Keep validation feedback from moving the textarea when it appears.
-    lines.push(String::new());
-    lines.push(error.map_or_else(String::new, |error| {
-        Role::Danger
-            .style()
-            .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH))
-    }));
-    lines.push(String::new());
-    let marker = modal::selection_marker(editor.is_save_focused());
+    if !compact {
+        // Reserve the error area even before validation fails so Ctrl-S
+        // does not grow the modal and shift the editor upward.
+        lines.push(String::new());
+        lines.push(view.error.map_or_else(String::new, |error| {
+            Role::Danger
+                .style()
+                .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH))
+        }));
+        lines.push(String::new());
+    } else if let Some(error) = view.error {
+        lines.push(
+            Role::Danger
+                .style()
+                .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH)),
+        );
+    }
+    let marker = modal::selection_marker(view.save_focused);
     let button = Role::Success.style().bold().paint("[ Save ]");
     let padding =
         widgets::centered_padding(ENVIRONMENT_INNER_WIDTH, widgets::display_width(&button));
@@ -1569,11 +1670,44 @@ fn render_workspace_source_over(
         marker,
         button
     ));
-    lines.push(String::new());
+    if !compact {
+        lines.push(String::new());
+    }
     lines.push(modal::footer(
         "Ctrl-S: save   Enter: newline/save   Tab: switch   Esc: cancel",
     ));
-    modal::render_over(height, width, base, title, ENVIRONMENT_INNER_WIDTH, &lines)
+    modal::render_over(
+        height,
+        width,
+        base,
+        view.title,
+        ENVIRONMENT_INNER_WIDTH,
+        &lines,
+    )
+}
+
+fn render_workspace_source_over(
+    height: usize,
+    width: usize,
+    base: &[String],
+    title: &str,
+    captions: (&str, &str),
+    error: Option<&str>,
+    editor: &EnvironmentSourceEditor,
+) -> Vec<String> {
+    render_source_editor_over(
+        height,
+        width,
+        base,
+        SourceEditorView {
+            title,
+            captions,
+            value: editor.value(),
+            cursor: editor.cursor(),
+            error,
+            save_focused: editor.is_save_focused(),
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1597,46 +1731,18 @@ pub(super) fn render_environment_source_over(
         SettingsScope::Global => "global env (inherited by every workspace)",
         SettingsScope::Workspace => "workspace env only (global values stay unchanged)",
     };
-    let mut lines = vec![
-        modal::caption(scope_caption),
-        modal::caption("one NAME=value binding per line"),
-        String::new(),
-    ];
-    lines.extend(environment_textarea(
-        source.value,
-        source.cursor,
-        source.save_focused,
-    ));
-    // Reserve the error area even before validation fails. Otherwise Ctrl-S
-    // grows the modal by two rows and shifts the entire editor upward.
-    lines.push(String::new());
-    lines.push(source.error.map_or_else(String::new, |error| {
-        Role::Danger
-            .style()
-            .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH))
-    }));
-    lines.push(String::new());
-    let marker = modal::selection_marker(source.save_focused);
-    let button = Role::Success.style().bold().paint("[ Save ]");
-    let padding =
-        widgets::centered_padding(ENVIRONMENT_INNER_WIDTH, widgets::display_width(&button));
-    lines.push(format!(
-        "{}{}{}",
-        " ".repeat(padding.saturating_sub(widgets::display_width(&marker))),
-        marker,
-        button
-    ));
-    lines.push(String::new());
-    lines.push(modal::footer(
-        "Ctrl-S: save   Enter: newline/save   Tab: switch   Esc: cancel",
-    ));
-    modal::render_over(
+    render_source_editor_over(
         height,
         width,
         base,
-        "Environment",
-        ENVIRONMENT_INNER_WIDTH,
-        &lines,
+        SourceEditorView {
+            title: "Environment",
+            captions: (scope_caption, "one NAME=value binding per line"),
+            value: source.value,
+            cursor: source.cursor,
+            error: source.error,
+            save_focused: source.save_focused,
+        },
     )
 }
 
@@ -1701,7 +1807,18 @@ fn cache_cleanup_row(config: &Config) -> String {
     )
 }
 
+#[cfg(test)]
 fn environment_textarea(value: &str, cursor: usize, save_focused: bool) -> Vec<String> {
+    environment_textarea_with_rows(value, cursor, save_focused, ENVIRONMENT_MAX_ROWS)
+}
+
+fn environment_textarea_with_rows(
+    value: &str,
+    cursor: usize,
+    save_focused: bool,
+    max_rows: usize,
+) -> Vec<String> {
+    let max_rows = max_rows.max(1);
     let source = value.split('\n').collect::<Vec<_>>();
     let cursor_line = value[..cursor]
         .bytes()
@@ -1710,8 +1827,8 @@ fn environment_textarea(value: &str, cursor: usize, save_focused: bool) -> Vec<S
     let cursor_line_start = value[..cursor]
         .rfind('\n')
         .map_or(0, |position| position + 1);
-    let viewport_start = cursor_line.saturating_sub(ENVIRONMENT_MAX_ROWS - 1);
-    let viewport_end = (viewport_start + ENVIRONMENT_MAX_ROWS).min(source.len());
+    let viewport_start = cursor_line.saturating_sub(max_rows - 1);
+    let viewport_end = (viewport_start + max_rows).min(source.len());
     let textarea = editor_surface_style();
     let mut lines = Vec::new();
     for (line_index, raw_line) in source[viewport_start..viewport_end].iter().enumerate() {
@@ -1743,7 +1860,7 @@ fn environment_textarea(value: &str, cursor: usize, save_focused: bool) -> Vec<S
         };
         lines.push(modal::content_line(&content, ENVIRONMENT_INNER_WIDTH));
     }
-    while lines.len() < ENVIRONMENT_MAX_ROWS {
+    while lines.len() < max_rows {
         lines.push(modal::content_line(
             &textarea.paint(&" ".repeat(ENVIRONMENT_TEXTAREA_WIDTH)),
             ENVIRONMENT_INNER_WIDTH,
@@ -3338,5 +3455,93 @@ mod tests {
         let rendered = render_over(32, 80, &base, &config).join("\n");
         assert!(rendered.contains("Save failed: disk unavailable"));
         assert!(rendered.contains("Esc: back"));
+    }
+
+    #[test]
+    fn compact_team_picker_navigates_stacked_rows_vertically() {
+        let mut port = FakeSettingsPort::default();
+        let mut config = Config::load(&mut port);
+        config.set_viewport_width(60);
+        config.move_team_picker_vertical(true);
+        move_to_field(&mut config, Field::TeamTemplate);
+        assert!(config.open_team_picker());
+        assert_eq!(config.team_picker.unwrap().selected(), TeamTemplate::None);
+
+        // Down steps sequentially through None -> Hierarchical -> Flat -> Pipeline -> None.
+        config.move_team_picker_vertical(true);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Hierarchical
+        );
+        config.move_team_picker_vertical(true);
+        assert_eq!(config.team_picker.unwrap().selected(), TeamTemplate::Flat);
+        config.move_team_picker_vertical(true);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Pipeline
+        );
+        config.move_team_picker_vertical(true);
+        assert!(config.team_picker.unwrap().none_focused);
+        config.move_team_picker_vertical(true);
+        assert!(!config.team_picker.unwrap().none_focused);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Hierarchical
+        );
+
+        // Up steps backward: Hierarchical -> None -> Pipeline -> Flat -> Hierarchical.
+        config.move_team_picker_vertical(false);
+        assert!(config.team_picker.unwrap().none_focused);
+        config.move_team_picker_vertical(false);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Pipeline
+        );
+        config.move_team_picker_vertical(false);
+        assert_eq!(config.team_picker.unwrap().selected(), TeamTemplate::Flat);
+        config.move_team_picker_vertical(false);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Hierarchical
+        );
+
+        let frame = render(20, 60, &config).join("\n");
+        assert!(frame.contains(TEAM_PICKER_COMPACT_FOOTER));
+        assert_ne!(TEAM_PICKER_COMPACT_FOOTER, TEAM_PICKER_FOOTER);
+    }
+
+    #[test]
+    fn short_height_config_and_source_modals_keep_save_and_footer_visible() {
+        let mut port = FakeSettingsPort {
+            fail_save: true,
+            ..FakeSettingsPort::default()
+        };
+        let mut ws =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        let short_ws = render_over(11, 80, &vec![" ".repeat(80); 11], &ws).join("\n");
+        assert!(short_ws.contains("[ Save ]"));
+        assert!(short_ws.contains("Esc: back"));
+
+        let mut global = Config::load(&mut port);
+        global.cycle_theme(true);
+        move_to_field(&mut global, Field::Save);
+        assert!(global.begin_save());
+        assert!(!global.commit_save(&mut port));
+        let short_global = render_over(12, 80, &vec![" ".repeat(80); 12], &global).join("\n");
+        assert!(short_global.contains("[ Save ]"));
+        assert!(short_global.contains("Save failed: disk unavailable"));
+        assert!(short_global.contains("Esc: back"));
+
+        // Short-height environment source modal (12 rows, compact=true) with and without error.
+        let env_editor = EnvironmentSourceEditor::new("A=1\nB=2\nC=3\nD=4\nE=5");
+        ws.environment_editor = Some(env_editor);
+        let short_env_clean = render_over(12, 80, &vec![" ".repeat(80); 12], &ws).join("\n");
+        assert!(short_env_clean.contains("[ Save ]"));
+        assert!(short_env_clean.contains("Ctrl-S: save"));
+        ws.environment_error = Some("invalid syntax".to_owned());
+        let short_env_err = render_over(12, 80, &vec![" ".repeat(80); 12], &ws).join("\n");
+        assert!(short_env_err.contains("invalid syntax"));
+        assert!(short_env_err.contains("[ Save ]"));
+        assert!(short_env_err.contains("Ctrl-S: save"));
     }
 }

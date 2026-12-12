@@ -1165,35 +1165,28 @@ impl ProjectBar {
     }
 }
 
-/// Build a one-row tab bar whose selected tab is always inside the visible
-/// contiguous window.
-#[must_use]
-pub fn project_bar(deck: &WorkspaceDeck, width: usize) -> ProjectBar {
-    if width == 0 || deck.slots.is_empty() {
-        return ProjectBar {
-            line: String::new(),
-            hits: Vec::new(),
-        };
-    }
-    let active = deck.active_index();
-    let labels = deck
-        .slots
-        .iter()
-        .enumerate()
-        .map(|(index, slot)| project_tab_label(index, active, slot))
-        .collect::<Vec<_>>();
-    let add_button = InlineButton::new(ADD_LABEL);
-    let (attention_label, attention_style) = attention::indicator(&deck.slots);
-    let attention_button = InlineButton::new(&attention_label);
+fn render_project_bar_with_controls(
+    deck: &WorkspaceDeck,
+    width: usize,
+    active: usize,
+    labels: &[String],
+    add_label: &str,
+    attention: Option<(&str, Style)>,
+) -> Option<ProjectBar> {
+    let add_button = InlineButton::new(add_label);
+    let attention_button = attention.map(|(label, style)| (InlineButton::new(label), style));
     // Reserve breathing room between project actions and the right-aligned
     // notification, even when the bar has no spare cells.
-    let add_width = add_button.width() + 2 + attention_button.width();
+    let add_width = add_button.width()
+        + attention_button
+            .as_ref()
+            .map_or(0, |(button, _)| 2 + button.width());
 
     let mut best = (active, active + 1);
     let mut best_count = 1;
     for start in 0..=active {
         for end in (active + 1)..=labels.len() {
-            let used = project_bar_window_width(&labels, start, end, add_width);
+            let used = project_bar_window_width(labels, start, end, add_width);
             let count = end - start;
             if used <= width && count > best_count {
                 best = (start, end);
@@ -1203,17 +1196,9 @@ pub fn project_bar(deck: &WorkspaceDeck, width: usize) -> ProjectBar {
     }
 
     let (start, end) = best;
-    let required = project_bar_window_width(&labels, start, end, add_width);
+    let required = project_bar_window_width(labels, start, end, add_width);
     if required > width {
-        let visible = widgets::clip_to_width(&labels[active], width);
-        let span = widgets::display_width(&visible);
-        return ProjectBar {
-            line: visible,
-            hits: vec![ProjectBarHit {
-                columns: 0..span,
-                target: ProjectBarTarget::Workspace(deck.slots[active].path.clone()),
-            }],
-        };
+        return None;
     }
     let mut line = String::new();
     let mut hits = Vec::new();
@@ -1240,7 +1225,7 @@ pub fn project_bar(deck: &WorkspaceDeck, width: usize) -> ProjectBar {
         column += widgets::display_width(&hidden);
         line.push_str(&Style::new().dim().paint(&hidden));
     }
-    // The chosen window already reserves space for both action buttons.
+    // The chosen window already reserves space for the action buttons.
     let add = add_button.render(
         width.saturating_sub(column),
         Role::Accent.style().bold().reverse(),
@@ -1252,16 +1237,100 @@ pub fn project_bar(deck: &WorkspaceDeck, width: usize) -> ProjectBar {
         target: ProjectBarTarget::Add,
     });
     column += span;
-    let gap = width.saturating_sub(column + attention_button.width());
-    line.push_str(&" ".repeat(gap));
-    column += gap;
-    let attention = attention_button.render(width.saturating_sub(column), attention_style);
-    line.push_str(&attention.line);
-    hits.push(ProjectBarHit {
-        columns: column..column + attention.width,
-        target: ProjectBarTarget::Attention,
-    });
-    ProjectBar { line, hits }
+    if let Some((attention_button, attention_style)) = attention_button {
+        let gap = width.saturating_sub(column + attention_button.width());
+        line.push_str(&" ".repeat(gap));
+        column += gap;
+        let attention = attention_button.render(width.saturating_sub(column), attention_style);
+        line.push_str(&attention.line);
+        hits.push(ProjectBarHit {
+            columns: column..column + attention.width,
+            target: ProjectBarTarget::Attention,
+        });
+    }
+    Some(ProjectBar { line, hits })
+}
+
+/// Build a one-row tab bar whose selected tab is always inside the visible
+/// contiguous window.
+#[must_use]
+pub fn project_bar(deck: &WorkspaceDeck, width: usize) -> ProjectBar {
+    if width == 0 || deck.slots.is_empty() {
+        return ProjectBar {
+            line: String::new(),
+            hits: Vec::new(),
+        };
+    }
+    let active = deck.active_index();
+    let labels = deck
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(index, slot)| project_tab_label(index, active, slot))
+        .collect::<Vec<_>>();
+    let (attention_label, attention_style) = attention::indicator(&deck.slots);
+    if let Some(bar) = render_project_bar_with_controls(
+        deck,
+        width,
+        active,
+        &labels,
+        ADD_LABEL,
+        Some((&attention_label, attention_style)),
+    ) {
+        return bar;
+    }
+    // Progressive compaction at narrow widths: compact `+ Open` -> `+` and
+    // `! Action needed (N)` -> `!N` (dropping quiet "No action needed").
+    let compact_attention = attention::compact_indicator(&deck.slots);
+    if let Some(bar) = render_project_bar_with_controls(
+        deck,
+        width,
+        active,
+        &labels,
+        "+",
+        compact_attention
+            .as_ref()
+            .map(|(label, style)| (label.as_str(), *style)),
+    ) {
+        return bar;
+    }
+    // Extreme narrow fallback: preserve compact `!N` attention pill on the right
+    // whenever pending actions exist, clipping the active project tab to fit.
+    if let Some((label, style)) = compact_attention {
+        let attention_button = InlineButton::new(&label);
+        let attention_width = attention_button.width();
+        if width > attention_width + 1 {
+            let tab_budget = width - attention_width - 1;
+            let visible = widgets::clip_to_width(&labels[active], tab_budget);
+            let span = widgets::display_width(&visible);
+            let gap = width.saturating_sub(span + attention_width);
+            let attention = attention_button.render(attention_width, style);
+            let line = format!("{visible}{}{}", " ".repeat(gap), attention.line);
+            let start = span + gap;
+            return ProjectBar {
+                line,
+                hits: vec![
+                    ProjectBarHit {
+                        columns: 0..span,
+                        target: ProjectBarTarget::Workspace(deck.slots[active].path.clone()),
+                    },
+                    ProjectBarHit {
+                        columns: start..start + attention.width,
+                        target: ProjectBarTarget::Attention,
+                    },
+                ],
+            };
+        }
+    }
+    let visible = widgets::clip_to_width(&labels[active], width);
+    let span = widgets::display_width(&visible);
+    ProjectBar {
+        line: visible,
+        hits: vec![ProjectBarHit {
+            columns: 0..span,
+            target: ProjectBarTarget::Workspace(deck.slots[active].path.clone()),
+        }],
+    }
 }
 
 fn project_tab_label(index: usize, active: usize, slot: &WorkspaceSlot) -> String {
@@ -1346,21 +1415,33 @@ fn render_add(
     base: &[String],
 ) -> Vec<String> {
     let inner = modal::modal_inner_width(width, 60);
+    let reserved = modal::reserved_body_height(height, width, 13);
     if add.mode == AddWorkspaceMode::Directory {
-        let mut body = vec![
-            Style::new().dim().paint("  Directory"),
+        let input_line = if add.directory.is_empty() {
+            format!(
+                "{}{}",
+                modal::filter_line("", 0, None),
+                Role::Accent.style().dim().paint("/path/to/directory")
+            )
+        } else {
             modal::filter_line(
                 add.directory.value(),
                 add.directory.cursor(),
                 add.directory.selection(),
-            ),
-            String::new(),
-            Style::new()
-                .dim()
-                .paint("  Enter an existing directory to register and open it."),
-        ];
-        if let Some(notice) = deck.notice() {
-            body.push(modal::error_line(notice, inner));
+            )
+        };
+        let mut body = vec![Style::new().dim().paint("  Directory"), input_line];
+        let notice_row = deck.notice().map(|notice| modal::error_line(notice, inner));
+        if reserved >= body.len() + 3 + usize::from(notice_row.is_some()) {
+            body.push(String::new());
+            body.push(
+                Style::new()
+                    .dim()
+                    .paint("  Enter an existing directory to register and open it."),
+            );
+        }
+        if let Some(notice) = notice_row {
+            body.push(notice);
         }
         body.push(modal::footer("Enter add / Tab registered / Esc cancel"));
         return modal::render_body_over(height, width, base, "Add workspace", inner, 13, body);
@@ -1398,8 +1479,9 @@ fn render_add(
         add.filter.cursor(),
         add.filter.selection(),
     )];
-    let (start, end) = modal::list_window(rows.len(), add.cursor, 8);
-    body.extend(modal::scroll_window(&rows, start, end));
+    let chrome = 2 + usize::from(deck.notice().is_some());
+    let list_cap = reserved.saturating_sub(chrome).min(8);
+    body.extend(modal::bounded_list_rows(&rows, add.cursor, list_cap));
     if let Some(notice) = deck.notice() {
         body.push(modal::error_line(notice, inner));
     }
@@ -1417,6 +1499,7 @@ fn render_switcher(
     base: &[String],
 ) -> Vec<String> {
     let inner = modal::modal_inner_width(width, 64);
+    let reserved = modal::reserved_body_height(height, width, 14);
     let visible = switcher.visible(&deck.slots);
     let rows = visible
         .iter()
@@ -1445,13 +1528,14 @@ fn render_switcher(
             }
         })
         .collect::<Vec<_>>();
-    let (start, end) = modal::list_window(rows.len(), switcher.selected, 10);
+    let chrome = 2 + usize::from(deck.notice().is_some());
+    let list_cap = reserved.saturating_sub(chrome).min(10);
     let mut body = vec![modal::filter_line(
         switcher.filter.value(),
         switcher.filter.cursor(),
         switcher.filter.selection(),
     )];
-    body.extend(modal::scroll_window(&rows, start, end));
+    body.extend(modal::bounded_list_rows(&rows, switcher.selected, list_cap));
     if let Some(notice) = deck.notice() {
         body.push(modal::error_line(notice, inner));
     }
@@ -2525,5 +2609,94 @@ mod tests {
             deck.handle_overlay_key(&Key::Enter),
             OverlayIntent::Add(vec![PathBuf::from("/beta")])
         );
+    }
+
+    #[test]
+    fn project_bar_progressively_compacts_controls_and_preserves_action_badge() {
+        use crate::presentation::widgets::strip_ansi;
+        use usagi_core::domain::attention::{AttentionItem, AttentionKind, WorkspaceAttention};
+
+        let alpha = snapshot("alpha-very-long-workspace-name", "/alpha");
+        let beta = snapshot("beta-another-workspace", "/beta");
+        let mut deck = WorkspaceDeck::from_snapshots(&[alpha.clone(), beta.clone()]).unwrap();
+        let workspace_id = alpha.workspace_id;
+        deck.apply_attention(
+            workspace_id,
+            Ok(WorkspaceAttention {
+                workspace: workspace_id,
+                items: vec![AttentionItem {
+                    key: "decision-1".into(),
+                    session: None,
+                    label: "alpha".into(),
+                    kind: AttentionKind::Decision,
+                    reason: "needs choice".into(),
+                    target: None,
+                    status_unknown: false,
+                }],
+            }),
+        );
+        deck.apply_attention(
+            beta.workspace_id,
+            Ok(WorkspaceAttention {
+                workspace: beta.workspace_id,
+                items: Vec::new(),
+            }),
+        );
+
+        // Wide bar shows full "+ Open" and "! Action needed (1)".
+        let wide = project_bar(&deck, 100);
+        let wide_plain = strip_ansi(&wide.line);
+        assert!(wide_plain.contains("+ Open"), "{wide_plain}");
+        assert!(wide_plain.contains("Action needed (1)"), "{wide_plain}");
+
+        // Narrower widths compact controls progressively to "+" and "!1" while keeping hit target.
+        for width in [56usize, 40, 24, 16, 10] {
+            let layout = project_bar(&deck, width);
+            let plain = strip_ansi(&layout.line);
+            assert!(
+                crate::presentation::widgets::display_width(&plain) <= width,
+                "width={width}: {plain}"
+            );
+            if width >= 16 {
+                assert!(
+                    plain.contains("!1") || plain.contains("Action needed (1)"),
+                    "width={width}: {plain}"
+                );
+                assert!(
+                    layout
+                        .hits
+                        .iter()
+                        .any(|hit| hit.target == ProjectBarTarget::Attention),
+                    "attention badge stays clickable at width={width}"
+                );
+            }
+        }
+
+        // Quiet attention on narrow widths drops "No action needed" cleanly.
+        deck.apply_attention(
+            workspace_id,
+            Ok(WorkspaceAttention {
+                workspace: workspace_id,
+                items: Vec::new(),
+            }),
+        );
+        let quiet_narrow = strip_ansi(&project_bar(&deck, 30).line);
+        assert!(!quiet_narrow.contains("No action needed"), "{quiet_narrow}");
+
+        // Empty Directory mode shows "/path/to/directory" placeholder; short height keeps footer visible.
+        deck.open_add(std::slice::from_ref(&alpha.workspace));
+        let _ = deck.handle_overlay_key(&Key::Tab);
+        let dir_frame = render_overlay(&deck, 12, 80, &vec![String::new(); 12]).join("\n");
+        assert!(strip_ansi(&dir_frame).contains("/path/to/directory"));
+        assert!(strip_ansi(&dir_frame).contains("Esc cancel"));
+        let tight_dir_frame =
+            strip_ansi(&render_overlay(&deck, 10, 80, &vec![String::new(); 10]).join("\n"));
+        assert!(tight_dir_frame.contains("/path/to/directory"));
+        assert!(!tight_dir_frame.contains("Enter an existing directory"));
+        assert!(tight_dir_frame.contains("Esc cancel"));
+
+        deck.open_switcher();
+        let short_switch = render_overlay(&deck, 11, 80, &vec![String::new(); 11]).join("\n");
+        assert!(strip_ansi(&short_switch).contains("Enter open"));
     }
 }

@@ -465,13 +465,15 @@ pub(super) fn render(
             inner,
         ));
     }
+    let reserved = modal::reserved_body_height(height, width, height);
     let title = match &snippets.mode {
         Mode::List => {
-            render_list(snippets, &mut lines, height);
+            render_list(snippets, &mut lines, reserved);
             "Prompt Snippets"
         }
         Mode::Edit(editor) => {
-            let body_rows = height.saturating_sub(17).clamp(3, 12);
+            let overhead = lines.len() + 9;
+            let body_rows = reserved.saturating_sub(overhead).clamp(1, 12);
             editor.render_lines(&mut lines, inner, body_rows);
             if editor.overwrite {
                 "Edit Snippet"
@@ -518,7 +520,7 @@ pub(super) fn render(
     modal::render_over(height, width, base, title, inner, &lines)
 }
 
-fn render_list(snippets: &Snippets, lines: &mut Vec<String>, height: usize) {
+fn render_list(snippets: &Snippets, lines: &mut Vec<String>, reserved: usize) {
     lines.push(modal::filter_line(
         snippets.input.value(),
         snippets.input.cursor(),
@@ -529,10 +531,18 @@ fn render_list(snippets: &Snippets, lines: &mut Vec<String>, height: usize) {
         lines.push(sanitize_presentation_line(feedback));
     }
     let rows = snippets.filtered();
-    let max_rows = height.saturating_sub(16).clamp(3, 10);
+    let available = reserved.saturating_sub(lines.len() + 1);
     if rows.is_empty() && snippets.loaded {
         lines.push("No matching snippets".into());
     } else {
+        let preview_budget = if available >= 8 {
+            5
+        } else if available >= 3 {
+            2
+        } else {
+            0
+        };
+        let max_rows = available.saturating_sub(preview_budget).clamp(1, 10);
         let (start, end) = modal::list_window(rows.len(), snippets.cursor, max_rows);
         for (index, snippet) in rows.iter().enumerate().take(end).skip(start) {
             let badge = if snippet.shadows_global {
@@ -548,14 +558,22 @@ fn render_list(snippets: &Snippets, lines: &mut Vec<String>, height: usize) {
                 badge
             ));
         }
-        if let Some(selected) = rows.get(snippets.cursor) {
+        if preview_budget > 0
+            && let Some(selected) = rows.get(snippets.cursor)
+        {
+            let max_preview_lines = preview_budget.saturating_sub(1);
             lines.push("Preview:".into());
             let total_lines = selected.body.lines().count();
-            for preview_line in selected.body.lines().take(3) {
+            let show = if total_lines > max_preview_lines && max_preview_lines > 1 {
+                max_preview_lines - 1
+            } else {
+                max_preview_lines
+            };
+            for preview_line in selected.body.lines().take(show) {
                 lines.push(format!("  {}", sanitize_presentation_line(preview_line)));
             }
-            if total_lines > 3 {
-                lines.push(format!("  … +{} more line(s)", total_lines - 3));
+            if total_lines > show {
+                lines.push(format!("  … +{} more line(s)", total_lines - show));
             }
         }
     }

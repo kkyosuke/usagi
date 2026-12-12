@@ -4576,6 +4576,10 @@ impl Terminal for CrosstermTerminal {
         self.deferred_input.push_back(key);
     }
 
+    fn leader_pending(&self) -> bool {
+        self.live_input.leader_pending(self.input_started.elapsed())
+    }
+
     fn read_key(&mut self) -> std::io::Result<Key> {
         if let Some(key) = self.deferred_input.pop_front() {
             return Ok(key);
@@ -4584,8 +4588,14 @@ impl Terminal for CrosstermTerminal {
             match self.input.next(self.input_started.elapsed())? {
                 RuntimeEvent::Input(input) => {
                     let now = self.input_started.elapsed();
+                    let was_pending = self.live_input.leader_pending(now);
                     if let Some(key) = classify_terminal_input(&mut self.live_input, now, &input) {
                         return Ok(key);
+                    }
+                    // Arming or clearing the `Ctrl-O` leader prefix swallows the
+                    // key itself; return a wake-up so the footer badge updates immediately.
+                    if self.live_input.leader_pending(now) != was_pending {
+                        return Ok(Key::Other);
                     }
                 }
                 // A resize is reported as itself, not as a generic wake-up. The
@@ -5192,6 +5202,13 @@ fn launch_screen_graph(
         let projects = load_screen_graph_data(&storage, start)?;
         let mut loader = FsWorkspaceLoader::new(storage);
         let mut settings = PersistentSettingsPort::open()?;
+        let initial_theme = match settings.read(SettingsScope::Global) {
+            Ok(config) => config.theme,
+            Err(_) => usagi_core::domain::settings::Theme::default(),
+        };
+        let _theme_guard = presentation::theme::push_appearance(
+            presentation::theme::resolve_from_env(initial_theme),
+        );
         // Capture once before raw mode and retain it across Config reopens and
         // workspace leave/entry transitions for this process.
         let available_models = available_agent_models();
@@ -5438,6 +5455,12 @@ impl BrowserOpener for PlatformBrowserOpener {
 fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
     let mut loader = FsWorkspaceLoader::open_default()?;
     let mut settings = PersistentSettingsPort::open()?;
+    let initial_theme = match settings.read(SettingsScope::Global) {
+        Ok(config) => config.theme,
+        Err(_) => usagi_core::domain::settings::Theme::default(),
+    };
+    let _theme_guard =
+        presentation::theme::push_appearance(presentation::theme::resolve_from_env(initial_theme));
     // Direct entry and its later Welcome graph share one immutable snapshot.
     let available_models = available_agent_models();
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();

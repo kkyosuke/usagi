@@ -122,6 +122,7 @@ pub(super) struct FrameMaterialKey {
     /// The other projects' rabbits are draw material this loop owns, so their
     /// change has to reach the key that admits a rebuild.
     pub(super) garden_observations: u64,
+    pub(super) leader_pending: bool,
     pub(super) now: DateTime<Utc>,
 }
 
@@ -140,6 +141,7 @@ impl FrameMaterialKey {
             && self.animation == other.animation
             && self.create_pending == other.create_pending
             && self.garden_observations == other.garden_observations
+            && self.leader_pending == other.leader_pending
             && self.now == other.now
     }
 }
@@ -1544,6 +1546,7 @@ pub(super) fn drive_workspace_controller(
         } else {
             super::widgets::mascot::canonical_tick(runtime.state().mascot_tick())
         };
+        let leader_pending = term.leader_pending();
         let next_source_key = FrameMaterialKey {
             height,
             width,
@@ -1563,6 +1566,7 @@ pub(super) fn drive_workspace_controller(
                 .as_ref()
                 .map(|create| create.name.clone()),
             garden_observations,
+            leader_pending,
             now,
         };
         if frame_source_key.as_ref() != Some(&next_source_key) {
@@ -1590,7 +1594,8 @@ pub(super) fn drive_workspace_controller(
             )
             .with_agent_inventory(ui.agent_inventory(), runtime.panes())
             .with_workspace_deck(deck)
-            .with_garden_animation(animation, garden_reduced_motion);
+            .with_garden_animation(animation, garden_reduced_motion)
+            .with_leader_pending(leader_pending);
             let mut next_frame_key = next_source_key.clone();
             if garden_open {
                 next_frame_key.animation = material
@@ -2696,6 +2701,8 @@ pub(crate) fn run_screen_graph_with_backend_and_notice(
     let mut open = open_from_registry(registry.clone(), welcome.all_recent(), projects.missing);
     let mut new_form = New::default();
     let mut config_form = Config::load_with_available_models(settings, available_models);
+    let _theme_guard =
+        super::theme::push_appearance(super::theme::resolve_from_env(config_form.settings().theme));
     let mut screen = match start {
         Start::Welcome => Screen::Welcome,
         Start::Config => Screen::Config,
@@ -3087,31 +3094,37 @@ pub(crate) fn run_screen_graph_with_backend_and_notice(
                     }
                 }
             },
-            Screen::Config => match step_config(&mut config_form, key, settings) {
-                ConfigStep::Stay => {}
-                ConfigStep::Quit => return Ok(Exit::Quit),
-                ConfigStep::Back => screen = Screen::Welcome,
-                ConfigStep::Save => {
-                    // The save wave and its `done` hold draw straight to the
-                    // terminal, so whatever the gate remembers is no longer on
-                    // screen and the next tick must redraw unconditionally.
-                    drawn_material = None;
-                    if save_config_responsive(term, &mut config_form, settings, None)? {
-                        // Hold the `done` confirmation briefly, then return home
-                        // with no key press. A failed write skips this and leaves
-                        // Config on screen with the error for retry.
-                        let (height, width) = term.size()?;
-                        term.draw(&super::views::config::render(height, width, &config_form))?;
-                        term.wait(super::views::config::DONE_DISPLAY)?;
-                        config_form.reset_save();
-                        screen = Screen::Welcome;
+            Screen::Config => {
+                config_form.set_viewport_width(width);
+                match step_config(&mut config_form, key, settings) {
+                    ConfigStep::Stay => {}
+                    ConfigStep::Quit => return Ok(Exit::Quit),
+                    ConfigStep::Back => screen = Screen::Welcome,
+                    ConfigStep::Save => {
+                        // The save wave and its `done` hold draw straight to the
+                        // terminal, so whatever the gate remembers is no longer on
+                        // screen and the next tick must redraw unconditionally.
+                        drawn_material = None;
+                        if save_config_responsive(term, &mut config_form, settings, None)? {
+                            let _ = super::theme::set_appearance(super::theme::resolve_from_env(
+                                config_form.settings().theme,
+                            ));
+                            // Hold the `done` confirmation briefly, then return home
+                            // with no key press. A failed write skips this and leaves
+                            // Config on screen with the error for retry.
+                            let (height, width) = term.size()?;
+                            term.draw(&super::views::config::render(height, width, &config_form))?;
+                            term.wait(super::views::config::DONE_DISPLAY)?;
+                            config_form.reset_save();
+                            screen = Screen::Welcome;
+                        }
+                    }
+                    ConfigStep::SaveSource => {
+                        drawn_material = None;
+                        let _ = save_config_source_responsive(term, &mut config_form, settings);
                     }
                 }
-                ConfigStep::SaveSource => {
-                    drawn_material = None;
-                    let _ = save_config_source_responsive(term, &mut config_form, settings);
-                }
-            },
+            }
         }
     }
 }

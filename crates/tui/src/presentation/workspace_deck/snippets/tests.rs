@@ -784,4 +784,16 @@ fn snippets_editor_protects_unsaved_drafts_on_escape_and_quit() {
         }
         assert_eq!(last, OverlayIntent::Cancel);
     }
+
+    // Short-height list covers reduced preview (available 3..=7) and zero-preview (available < 3).
+    let mut deck = super::tests::deck();
+    deck.open_snippets();
+    let (token, _) = deck.take_snippets_request().unwrap();
+    assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(catalog()))));
+    let compact = strip_ansi(&render_overlay(&deck, 14, 80, &vec![String::new(); 14]).join("\n"));
+    assert!(compact.contains("Preview:"));
+    assert!(compact.contains("Esc"));
+    let tiny = strip_ansi(&render_overlay(&deck, 11, 80, &vec![String::new(); 11]).join("\n"));
+    assert!(!tiny.contains("Preview:"));
+    assert!(tiny.contains("Esc"));
 }

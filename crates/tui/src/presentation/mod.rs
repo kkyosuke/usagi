@@ -1148,6 +1148,7 @@ fn run_workspace_config(
             help = Some(key_help::State::new(config_help_context(&form)));
             continue;
         }
+        form.set_viewport_width(width);
         match step_workspace_config(&mut form, key, settings) {
             WorkspaceConfigStep::Stay => {}
             WorkspaceConfigStep::Back => return Ok(()),
@@ -1635,6 +1636,11 @@ impl HomeFrameMaterial {
         };
         let (scope, sessions) = deck.garden_projection(&active_sessions);
         self.projection = self.projection.with_deck_garden(scope, sessions);
+        self
+    }
+
+    pub(super) fn with_leader_pending(mut self, leader_pending: bool) -> Self {
+        self.projection = self.projection.with_leader_pending(leader_pending);
         self
     }
 }
@@ -2911,6 +2917,7 @@ fn open_snapshot_via_controller(
     settings.select_workspace(&snapshot.workspace.path)?;
     remember_project_deck(loader, deck);
     let effective = usagi_core::usecase::settings::read_for_workspace_entry(settings);
+    let _theme_guard = theme::push_appearance(theme::resolve_from_env(effective.theme));
     drive_workspace_controller(
         term,
         snapshot,

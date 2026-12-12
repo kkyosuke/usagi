@@ -10,18 +10,133 @@
 //! 切り詰めと矛盾しない。色を実際に出すか（非 TTY では素のテキストにするか）は端末
 //! バックエンド（infrastructure）の判断で、この層は常に色付き文字列を組み立てる。
 
+use std::cell::Cell;
+use std::ffi::OsStr;
+
+use usagi_core::domain::settings::Theme;
+
 /// `info` 役割の ANSI-256 インデックス。生の bright-blue のようなギラつきなく
 /// ハイパーリンクとして読める柔らかい空色。[`LINK_RGB`] に最も近い 256 キューブ色。
 const INFO_256: u8 = 75;
+const INFO_LIGHT_256: u8 = 25;
 
 /// `feature` 役割（マスコット）の ANSI-256 インデックス。うさぎを表すはっきりしたピンク
 /// （`#ff87af` 相当）。16 色の magenta より柔らかく、ピンクとして読める。
 const FEATURE_PINK_256: u8 = 211;
+const FEATURE_LIGHT_256: u8 = 162;
 /// Garden のうさぎに使う、クリームを中心にした、明るさを揃えた pastel palette。
 const GARDEN_RABBIT_256: [u8; 5] = [230, 223, 224, 189, 195];
+/// Light background variant for Garden rabbits with higher contrast on white terminals.
+const GARDEN_RABBIT_LIGHT_256: [u8; 5] = [95, 131, 130, 60, 24];
 const GARDEN_RABBIT_VARIANTS: u64 = 5;
-/// Editable textarea surfaces use a quiet dark background distinct from the modal body.
+/// Editable textarea surfaces use a quiet background distinct from the modal body.
 const EDITOR_SURFACE_256: u8 = 236;
+const EDITOR_SURFACE_LIGHT_FG_256: u8 = 235;
+const EDITOR_SURFACE_LIGHT_BG_256: u8 = 254;
+
+/// Concrete palette mode after resolving [`Theme::System`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PaletteMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// Effective terminal appearance governing palette selection and `NO_COLOR`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Appearance {
+    pub palette: PaletteMode,
+    pub no_color: bool,
+}
+
+impl Appearance {
+    /// Resolve user [`Theme`] with terminal `COLORFGBG` and `NO_COLOR` signals.
+    #[must_use]
+    pub fn resolve(theme: Theme, colorfgbg: Option<&str>, no_color: Option<&OsStr>) -> Self {
+        Self {
+            palette: resolve_palette(theme, colorfgbg),
+            no_color: env_no_color(no_color),
+        }
+    }
+}
+
+/// Resolve [`Theme`] against an optional `COLORFGBG` (`fg;bg`) value.
+#[must_use]
+pub fn resolve_palette(theme: Theme, colorfgbg: Option<&str>) -> PaletteMode {
+    match theme {
+        Theme::Dark => PaletteMode::Dark,
+        Theme::Light => PaletteMode::Light,
+        Theme::System => {
+            if parse_colorfgbg_is_light(colorfgbg) {
+                PaletteMode::Light
+            } else {
+                PaletteMode::Dark
+            }
+        }
+    }
+}
+
+fn parse_colorfgbg_is_light(colorfgbg: Option<&str>) -> bool {
+    let Some(bg) = colorfgbg
+        .and_then(|value| value.rsplit(';').next())
+        .and_then(|token| token.trim().parse::<u8>().ok())
+    else {
+        return false;
+    };
+    matches!(bg, 7 | 15)
+}
+
+/// Per `https://no-color.org/`, any non-empty `NO_COLOR` disables ANSI color escapes.
+#[must_use]
+pub fn env_no_color(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|raw| !raw.is_empty())
+}
+
+/// Resolve effective [`Appearance`] from process environment variables.
+#[must_use]
+pub fn resolve_from_env(theme: Theme) -> Appearance {
+    let colorfgbg = std::env::var("COLORFGBG").ok();
+    let no_color = std::env::var_os("NO_COLOR");
+    Appearance::resolve(theme, colorfgbg.as_deref(), no_color.as_deref())
+}
+
+thread_local! {
+    static CURRENT_APPEARANCE: Cell<Appearance> = const { Cell::new(Appearance {
+        palette: PaletteMode::Dark,
+        no_color: false,
+    }) };
+}
+
+/// Read the active thread's rendering appearance.
+#[must_use]
+pub fn current_appearance() -> Appearance {
+    CURRENT_APPEARANCE.with(Cell::get)
+}
+
+/// Replace the active thread's rendering appearance and return the previous one.
+#[must_use]
+pub fn set_appearance(appearance: Appearance) -> Appearance {
+    CURRENT_APPEARANCE.with(|cell| cell.replace(appearance))
+}
+
+/// Scoped guard that restores the prior [`Appearance`] on drop.
+pub struct AppearanceGuard {
+    previous: Appearance,
+}
+
+impl Drop for AppearanceGuard {
+    fn drop(&mut self) {
+        let _ = set_appearance(self.previous);
+    }
+}
+
+/// Push a scoped [`Appearance`] onto the current thread until the guard drops.
+#[must_use]
+pub fn push_appearance(appearance: Appearance) -> AppearanceGuard {
+    AppearanceGuard {
+        previous: set_appearance(appearance),
+    }
+}
 
 /// 端末色。ANSI 16 色の名前付き色と、256 色キューブのインデックスを表す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,29 +160,36 @@ pub enum Color {
 impl Color {
     /// この色を前景に選ぶ SGR パラメータ（`\u{1b}[` と `m` の間に入る文字列）。
     #[must_use]
-    fn fg_params(self) -> String {
-        match self {
-            Color::White => "37".to_string(),
-            Color::Cyan => "36".to_string(),
-            Color::Green => "32".to_string(),
-            Color::Red => "31".to_string(),
-            Color::Yellow => "33".to_string(),
-            Color::Magenta => "35".to_string(),
-            Color::Ansi256(n) => format!("38;5;{n}"),
+    fn fg_params(self, palette: PaletteMode) -> String {
+        match (palette, self) {
+            (_, Color::Ansi256(n)) => format!("38;5;{n}"),
+            (PaletteMode::Dark, Color::White) => "37".to_string(),
+            (PaletteMode::Dark, Color::Cyan) => "36".to_string(),
+            (PaletteMode::Dark, Color::Green) => "32".to_string(),
+            (PaletteMode::Dark, Color::Red) => "31".to_string(),
+            (PaletteMode::Dark, Color::Yellow) => "33".to_string(),
+            (PaletteMode::Dark, Color::Magenta) => "35".to_string(),
+            (PaletteMode::Light, Color::White) => "30".to_string(),
+            (PaletteMode::Light, Color::Cyan) => "38;5;24".to_string(),
+            (PaletteMode::Light, Color::Green) => "38;5;28".to_string(),
+            (PaletteMode::Light, Color::Red) => "38;5;160".to_string(),
+            (PaletteMode::Light, Color::Yellow) => "38;5;130".to_string(),
+            (PaletteMode::Light, Color::Magenta) => "38;5;125".to_string(),
         }
     }
 
     /// この色を背景に選ぶ SGR パラメータ。
     #[must_use]
-    fn bg_params(self) -> String {
-        match self {
-            Color::White => "47".to_string(),
-            Color::Cyan => "46".to_string(),
-            Color::Green => "42".to_string(),
-            Color::Red => "41".to_string(),
-            Color::Yellow => "43".to_string(),
-            Color::Magenta => "45".to_string(),
-            Color::Ansi256(n) => format!("48;5;{n}"),
+    fn bg_params(self, palette: PaletteMode) -> String {
+        match (palette, self) {
+            (_, Color::Ansi256(n)) => format!("48;5;{n}"),
+            (PaletteMode::Light, Color::White) => format!("48;5;{EDITOR_SURFACE_LIGHT_BG_256}"),
+            (PaletteMode::Dark, Color::White) => "47".to_string(),
+            (_, Color::Cyan) => "46".to_string(),
+            (_, Color::Green) => "42".to_string(),
+            (_, Color::Red) => "41".to_string(),
+            (_, Color::Yellow) => "43".to_string(),
+            (_, Color::Magenta) => "45".to_string(),
         }
     }
 }
@@ -154,16 +276,19 @@ impl Style {
     /// (`ESC[0m`) で閉じ、色が後続へ滲まないようにする。
     #[must_use]
     pub fn paint(&self, text: &str) -> String {
+        let appearance = current_appearance();
         let mut params: Vec<String> = ATTRS
             .iter()
             .filter(|(bit, _)| self.attrs & bit != 0)
             .map(|(_, sgr)| (*sgr).to_string())
             .collect();
-        if let Some(color) = self.fg {
-            params.push(color.fg_params());
-        }
-        if let Some(color) = self.bg {
-            params.push(color.bg_params());
+        if !appearance.no_color {
+            if let Some(color) = self.fg {
+                params.push(color.fg_params(appearance.palette));
+            }
+            if let Some(color) = self.bg {
+                params.push(color.bg_params(appearance.palette));
+            }
         }
         if params.is_empty() {
             return text.to_string();
@@ -175,16 +300,25 @@ impl Style {
 /// Shared style for editable textarea and environment-input surfaces.
 #[must_use]
 pub fn editor_surface_style() -> Style {
-    Style::new()
-        .fg(Color::White)
-        .bg(Color::Ansi256(EDITOR_SURFACE_256))
+    match current_appearance().palette {
+        PaletteMode::Dark => Style::new()
+            .fg(Color::White)
+            .bg(Color::Ansi256(EDITOR_SURFACE_256)),
+        PaletteMode::Light => Style::new()
+            .fg(Color::Ansi256(EDITOR_SURFACE_LIGHT_FG_256))
+            .bg(Color::Ansi256(EDITOR_SURFACE_LIGHT_BG_256)),
+    }
 }
 
 /// Garden のうさぎ本体に使う装飾色。状態色とは分離し、variant は palette 内で循環する。
 #[must_use]
 pub fn garden_rabbit_style(variant: u64) -> Style {
     let index = usize::from(u8::try_from(variant % GARDEN_RABBIT_VARIANTS).unwrap_or_default());
-    Style::new().fg(Color::Ansi256(GARDEN_RABBIT_256[index]))
+    let palette = match current_appearance().palette {
+        PaletteMode::Dark => &GARDEN_RABBIT_256,
+        PaletteMode::Light => &GARDEN_RABBIT_LIGHT_256,
+    };
+    Style::new().fg(Color::Ansi256(palette[index]))
 }
 
 /// Garden の景観専用色。状態表示の success / warning / danger と分離する。
@@ -206,12 +340,17 @@ impl GardenTone {
     /// 端末の背景色を保った景観スタイル。
     #[must_use]
     pub fn style(self) -> Style {
-        let index = match self {
-            Self::Grass => 108,
-            Self::Foliage => 65,
-            Self::Water => 110,
-            Self::Earth => 137,
-            Self::Flower => 180,
+        let index = match (current_appearance().palette, self) {
+            (PaletteMode::Dark, Self::Grass) => 108,
+            (PaletteMode::Dark, Self::Foliage) => 65,
+            (PaletteMode::Dark, Self::Water) => 110,
+            (PaletteMode::Dark, Self::Earth) => 137,
+            (PaletteMode::Dark, Self::Flower) => 180,
+            (PaletteMode::Light, Self::Grass) => 28,
+            (PaletteMode::Light, Self::Foliage) => 22,
+            (PaletteMode::Light, Self::Water) => 24,
+            (PaletteMode::Light, Self::Earth) => 94,
+            (PaletteMode::Light, Self::Flower) => 132,
         };
         Style::new().fg(Color::Ansi256(index))
     }
@@ -241,13 +380,19 @@ impl Role {
     /// この役割に割り当てた具体色（役割→色の単一情報源）。
     #[must_use]
     pub fn color(self) -> Color {
-        match self {
-            Role::Accent => Color::Cyan,
-            Role::Success => Color::Green,
-            Role::Danger => Color::Red,
-            Role::Warning | Role::Favorite => Color::Yellow,
-            Role::Feature => Color::Ansi256(FEATURE_PINK_256),
-            Role::Info => Color::Ansi256(INFO_256),
+        match (current_appearance().palette, self) {
+            (PaletteMode::Dark, Role::Accent) => Color::Cyan,
+            (PaletteMode::Dark, Role::Success) => Color::Green,
+            (PaletteMode::Dark, Role::Danger) => Color::Red,
+            (PaletteMode::Dark, Role::Warning | Role::Favorite) => Color::Yellow,
+            (PaletteMode::Dark, Role::Feature) => Color::Ansi256(FEATURE_PINK_256),
+            (PaletteMode::Dark, Role::Info) => Color::Ansi256(INFO_256),
+            (PaletteMode::Light, Role::Accent) => Color::Ansi256(24),
+            (PaletteMode::Light, Role::Success) => Color::Ansi256(28),
+            (PaletteMode::Light, Role::Danger) => Color::Ansi256(160),
+            (PaletteMode::Light, Role::Warning | Role::Favorite) => Color::Ansi256(130),
+            (PaletteMode::Light, Role::Feature) => Color::Ansi256(FEATURE_LIGHT_256),
+            (PaletteMode::Light, Role::Info) => Color::Ansi256(INFO_LIGHT_256),
         }
     }
 
@@ -421,5 +566,140 @@ mod tests {
         assert!(format!("{s:?}").contains("Style"));
         assert!(format!("{:?}", Color::Cyan).contains("Cyan"));
         assert!(format!("{:?}", Role::Info).contains("Info"));
+    }
+
+    #[test]
+    fn palette_resolution_and_no_color_follow_theme_and_env_signals() {
+        use std::ffi::OsStr;
+        use usagi_core::domain::settings::Theme;
+
+        assert_eq!(
+            super::resolve_palette(Theme::Dark, Some("0;15")),
+            super::PaletteMode::Dark
+        );
+        assert_eq!(
+            super::resolve_palette(Theme::Light, Some("15;0")),
+            super::PaletteMode::Light
+        );
+        assert_eq!(
+            super::resolve_palette(Theme::System, Some("0;15")),
+            super::PaletteMode::Light
+        );
+        assert_eq!(
+            super::resolve_palette(Theme::System, Some("0;default;7")),
+            super::PaletteMode::Light
+        );
+        assert_eq!(
+            super::resolve_palette(Theme::System, Some("15;0")),
+            super::PaletteMode::Dark
+        );
+        assert_eq!(
+            super::resolve_palette(Theme::System, Some("invalid")),
+            super::PaletteMode::Dark
+        );
+        assert_eq!(
+            super::resolve_palette(Theme::System, None),
+            super::PaletteMode::Dark
+        );
+
+        assert!(!super::env_no_color(None));
+        assert!(!super::env_no_color(Some(OsStr::new(""))));
+        assert!(super::env_no_color(Some(OsStr::new("1"))));
+
+        let resolved =
+            super::Appearance::resolve(Theme::System, Some("0;15"), Some(OsStr::new("1")));
+        assert_eq!(
+            resolved,
+            super::Appearance {
+                palette: super::PaletteMode::Light,
+                no_color: true,
+            }
+        );
+        let _ = super::resolve_from_env(Theme::Dark);
+    }
+
+    #[test]
+    fn light_palette_and_no_color_adapt_all_roles_and_surfaces() {
+        use super::{Appearance, GardenTone, PaletteMode, editor_surface_style, push_appearance};
+
+        let baseline = super::current_appearance();
+        {
+            let _guard = push_appearance(Appearance {
+                palette: PaletteMode::Light,
+                no_color: false,
+            });
+            assert_eq!(Role::Accent.color(), Color::Ansi256(24));
+            assert_eq!(Role::Success.color(), Color::Ansi256(28));
+            assert_eq!(Role::Danger.color(), Color::Ansi256(160));
+            assert_eq!(Role::Warning.color(), Color::Ansi256(130));
+            assert_eq!(Role::Favorite.color(), Color::Ansi256(130));
+            assert_eq!(
+                Role::Feature.color(),
+                Color::Ansi256(super::FEATURE_LIGHT_256)
+            );
+            assert_eq!(Role::Info.color(), Color::Ansi256(super::INFO_LIGHT_256));
+
+            assert_eq!(
+                Style::new().fg(Color::White).paint("w"),
+                "\u{1b}[30mw\u{1b}[0m"
+            );
+            assert_eq!(
+                Style::new().fg(Color::Cyan).paint("c"),
+                "\u{1b}[38;5;24mc\u{1b}[0m"
+            );
+            assert_eq!(
+                Style::new().fg(Color::Green).paint("g"),
+                "\u{1b}[38;5;28mg\u{1b}[0m"
+            );
+            assert_eq!(
+                Style::new().fg(Color::Red).paint("r"),
+                "\u{1b}[38;5;160mr\u{1b}[0m"
+            );
+            assert_eq!(
+                Style::new().fg(Color::Yellow).paint("y"),
+                "\u{1b}[38;5;130my\u{1b}[0m"
+            );
+            assert_eq!(
+                Style::new().fg(Color::Magenta).paint("m"),
+                "\u{1b}[38;5;125mm\u{1b}[0m"
+            );
+            assert_eq!(
+                Style::new().bg(Color::White).paint("b"),
+                "\u{1b}[48;5;254mb\u{1b}[0m"
+            );
+            assert_eq!(
+                editor_surface_style().paint("x"),
+                "\u{1b}[38;5;235;48;5;254mx\u{1b}[0m"
+            );
+            assert_eq!(
+                garden_rabbit_style(0),
+                Style::new().fg(Color::Ansi256(super::GARDEN_RABBIT_LIGHT_256[0]))
+            );
+            for (tone, expected) in [
+                (GardenTone::Grass, 28),
+                (GardenTone::Foliage, 22),
+                (GardenTone::Water, 24),
+                (GardenTone::Earth, 94),
+                (GardenTone::Flower, 132),
+            ] {
+                assert_eq!(tone.style(), Style::new().fg(Color::Ansi256(expected)));
+            }
+        }
+        assert_eq!(super::current_appearance(), baseline);
+
+        {
+            let _guard = push_appearance(Appearance {
+                palette: PaletteMode::Dark,
+                no_color: true,
+            });
+            // NO_COLOR omits foreground/background color codes while keeping bold/reverse.
+            assert_eq!(Role::Danger.style().paint("plain"), "plain");
+            assert_eq!(
+                Role::Accent.style().bold().reverse().paint("focus"),
+                "\u{1b}[1;7mfocus\u{1b}[0m"
+            );
+            assert_eq!(editor_surface_style().paint("field"), "field");
+        }
+        assert_eq!(super::current_appearance(), baseline);
     }
 }

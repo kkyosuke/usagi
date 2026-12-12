@@ -63,8 +63,8 @@ Welcome はマスコットと Success の太字のロゴ、`Open last projects`�
 操作ヒントだけを最下行に表示する。高さ 20 行未満ではマスコットと項目間の余白を省き、短い端末では操作項目を優先する。
 前回の作業があれば再開を初期選択にし、project 名を薄く 1 行で添える。件数・active project の補足行、
 Recent のカード、番号ショートカットは置かない。履歴がなければ Open を選ぶ。
-Config / Quit も上下移動で選択できる。各項目は角括弧で囲まず、選択中のラベルだけ accent 色の太字、
-通常ラベルは白、ショートカットは常に dim で表示する。選択が変わってもラベル・ショートカットの位置を保つ。
+Config / Quit も上下移動に加え `←`/`h`・`→`/`l` の横移動で選択できる。各項目は角括弧で囲まず、選択中の項目には先頭に `›` マーカーと accent 色の太字を付け（`NO_COLOR` 環境でも選択位置を判別できる）、
+通常ラベルは白（ライトテーマでは高コントラスト色）、ショートカットは常に dim で表示する。選択が変わってもラベル・ショートカットの位置を保つ。
 
 Open / add projects は `Tab` で Projects / Recent / Directory を切り替える。Projects は最終利用時刻の降順、
 同時刻は名前の大文字・小文字を区別しない順に登録済み workspace を表示する。常時表示する Filter 欄は入力に合わせて
@@ -118,7 +118,7 @@ Welcome の Config は、`Global` 見出しに全体へ適用する Theme・Icon
 `↑↓` で行を、`←→` で値を切り替える。
 Team 行だけは `Enter` で3枚のテンプレートカードを持つ選択modalを開き、
 `←→` で階層型・フラット・パイプライン型のカードを切り替え、`↑↓` でカード行と独立した `Use no template` actionの間を移動する。`Enter` は選択をdraftへ適用し、
-`Esc` は変更せずConfigへ戻る。80列未満では同じ選択肢を縦リストへ縮退する。未保存の値には `●` が付く。
+`Esc` は変更せずConfigへ戻る。80列未満では同じ選択肢を縦リストへ縮退し、`↑`/`k`・`↓`/`j` で縦に並んだ全項目を順に移動できる。未保存の値には `●` が付く。Theme 設定（`system` / `dark` / `light`）はダーク／ライトパレットを切り替え、`system` は `COLORFGBG`、`NO_COLOR` は無彩色装飾へ従う（[09-env.md](09-env.md#tui-表示が参照する環境変数)）。また高さ 24 行未満の短い端末では Config や各 overlay modal がリスト・テキスト領域を縮退させ、`[ Save ]` ボタン・エラー・フッタヒントを画面内に保つ。
 
 ![Team template picker](assets/team-template-picker.svg)
 
@@ -275,10 +275,12 @@ project bar の右端は操作から余白で分け、確認できた対応待�
 
 | 右端の表示 | 意味 |
 |---|---|
-| `! Action needed (N)`（黄色） | 全 project を確認済みで、対応待ちが N 件ある |
-| `! Action needed (N+)`（黄色） | 確認できた対応待ちが N 件あり、未確認の project もある |
+| `! Action needed (N)`（黄色） | 全 project を確認済みで、対応待ちが N 件ある（狭幅時は `!N` へ縮退） |
+| `! Action needed (N+)`（黄色） | 確認できた対応待ちが N 件あり、未確認の project もある（狭幅時は `!N+` へ縮退） |
 | `Checking status…`（dim） | 確認できた対応待ちはなく、未確認の project がある |
-| `No action needed`（dim） | 全 project を確認済みで対応待ちがない |
+| `No action needed`（dim） | 全 project を確認済みで対応待ちがない（狭幅時は省略） |
+
+端末幅が狭いときは `+ Open` を `+` に、対応待ちバッジを `!N`（`!N+`）へ段階的に縮退し、極狭幅でも未対応件数バッジの視認性とクリック対象を維持する。
 
 project tab の黄色い `!N` は確認できた対応待ちの件数、控えめな `?` は project の未取得・失敗・古い観測を示す。
 背景観測は Garden を閉じていても継続し、1 round 最大16 project を順番に巡回する。成功後3秒、全件取得失敗後5秒で再取得する。
@@ -767,11 +769,11 @@ workspace を切り替えても、回答済みの質問を再び開かない。
 保存済み回答は新しい質問の自動表示、未読件数、回答待ちの通知には含めない。
 
 pending decision がある間、Home header の右上に Icons 設定に応じた bell または `!` indicator と
-`Reply needed (N)`（N は回答待ちの質問数）を warning 色（黄）で表示し、未読がある間は太字にする。新しい pending decision を resync で
+`Reply needed (N)`（N は回答待ちの質問数、狭幅時は `Reply (N)` → `!N` へ段階的に縮退）を warning 色（黄）で表示し、未読がある間は太字にする。新しい pending decision を resync で
 観測すると、その直下の banner に owner（一覧と同じ表記）と decision の title（summary）を warning 色で表示する。
 indicatorをクリックすると existing decision modal を開き、未読表示を既読にする。既読にしても pending の間は badge を残す。modal が前面の場合はベル・banner を含む背景入力を受け取らない。未読は TUI-local の
 stable decision ID 集合であり、同じ snapshot の replay、reconnect、resync は再び未読にしない。decision が
-resolve/cancel/expire で pending snapshot から消えると未読も消える。
+resolve/cancel/expire で pending snapshot から消えると未読も消える。また、`Ctrl-O` を押して 2 打目を待機している間は Home footer 左端に反転色の `Ctrl-O …` バッジを表示する。
 
 OS 通知は [daemon の desktop notifications](05-daemon.md#desktop-notifications) が所有する。
 TUI は質問の banner / badge / modal を表示し、OS 通知を重ねて送らない。
@@ -2018,16 +2020,16 @@ ownership・fence の判定には一切参加しない。材料は表示専用�
 [feedback](#feedback-と終了) と mascot の speech bubble が正本であり、health はそれを二重に報告しない。
 health が担うのは「観測できているか」と counter 由来の劣化だけである。
 
-| 判定 | 条件 | 表示 |
-|---|---|---|
-| （静か） | 一度も観測していない（daemon 不在・lane 未起動）、または劣化していない | 行を出さない |
-| daemon 無応答 | 観測済みで、最新 sample が 30s 以上古い | danger |
-| metrics 停滞 | 観測済みで、最新 sample が 6s 以上古い | warning |
-| 端末出力の欠落 | retention window から捨てた量が 1MiB/s 以上を 3 sample 連続 | warning |
-| 端末出力の滞留 | PTY reader が queue 待ちした量が 256KiB/s 以上を 3 sample 連続 | warning |
-| PR 検出の欠落 | PR projection queue の満杯で確定済み出力を scan せず捨てた | warning |
-| 更新の取りこぼし | metrics tick の取りこぼしが毎秒 1 件以上を 3 sample 連続 | warning |
-| background worker 停止 | 長寿命 worker が異常終了し daemon が graceful shutdown を開始した | danger |
+| 判定 | 表示ラベル | 条件 | 表示 |
+|---|---|---|---|
+| （静か） | — | 一度も観測していない（daemon 不在・lane 未起動）、または劣化していない | 行を出さない |
+| daemon 無応答 | `daemon unresponsive` | 観測済みで、最新 sample が 30s 以上古い | danger |
+| metrics 停滞 | `metrics lag` | 観測済みで、最新 sample が 6s 以上古い | warning |
+| 端末出力の欠落 | `output dropped` | retention window から捨てた量が 1MiB/s 以上を 3 sample 連続 | warning |
+| 端末出力の滞留 | `output backed up` | PTY reader が queue 待ちした量が 256KiB/s 以上を 3 sample 連続 | warning |
+| PR 検出の欠落 | `PR scan partial` | PR projection queue の満杯で確定済み出力を scan せず捨てた | warning |
+| 更新の取りこぼし | `updates dropped` | metrics tick の取りこぼしが毎秒 1 件以上を 3 sample 連続 | warning |
+| background worker 停止 | `worker stopped` | 長寿命 worker が異常終了し daemon が graceful shutdown を開始した | danger |
 
 daemon metrics の counter は process の生存期間で単調増加するため、値や「一度でも増えたか」で判定すると
 **一度警告したら消えない indicator** になる。加えて端末出力の欠落は bounded retention window の通常動作で、

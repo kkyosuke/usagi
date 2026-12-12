@@ -68,7 +68,7 @@ session の Closeup に留まる。terminal が Control と Option（Alt）の�
 | `Ctrl+Option+↑` / `Ctrl+Option+↓` | PreviousSession / NextSession | 前 / 次の session |
 | `Ctrl+Option+←` / `Ctrl+Option+→` | PreviousWorkspace / NextWorkspace | 前 / 次の project |
 
-`Ctrl-O` の次の入力は 1 秒以内に行う。workspace の route・modal・drawer・pane の有無にかかわらず、
+`Ctrl-O` の次の入力は 1 秒以内に行う（待機中は Home フッタに `Ctrl-O …` バッジを表示する）。workspace の route・modal・drawer・pane の有無にかかわらず、
 keyboard enhancement 対応terminalでは2打目の `Ctrl` の有無を同一視するため、たとえば
 `Ctrl-O p` と `Ctrl-O Ctrl-P`、`Ctrl-O [` と `Ctrl-O Ctrl-[` はそれぞれ同じ操作になる。
 従来型terminalが `Ctrl-[` / `Ctrl-]` を raw `0x1b` / `0x1d` として送る場合も、前 / 次のtabとして扱う。
@@ -118,6 +118,7 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | 画面 | 入力 | 動作 |
 |---|---|---|
 | Welcome | `↑` / `k`、`↓` / `j` | 前 / 次の項目 |
+| Welcome | `←` / `h`、`→` / `l` | Config / Quit 間の横移動 |
 | Welcome | `Enter` | 選択項目を開く |
 | Welcome | `r` / `o` / `e` / `c` / `q` | 前回の project / Open・追加 / Clone / Config / Quit |
 | Welcome | `Esc` / `Ctrl-C` / `Ctrl-Q` | Quit |
@@ -145,7 +146,7 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | Config | `Enter` | editor / picker / save |
 | Config | `Esc` | 戻る（未保存の変更があれば保存 / 破棄 / 編集継続を確認） |
 | Team picker | `←` / `h`、`→` / `l` | template card |
-| Team picker | `↑` / `k`、`↓` / `j` | template / no-template |
+| Team picker | `↑` / `k`、`↓` / `j` | template / no-template（80列未満の縦並び時は全項目を上下に移動） |
 | Team picker | `Enter` / `Esc` | apply / cancel |
 | Environment editor | `Enter` | textareaでは改行、Saveでは保存 |
 | Environment editor | `Tab` / `Shift-Tab` | textarea / Save移動 |

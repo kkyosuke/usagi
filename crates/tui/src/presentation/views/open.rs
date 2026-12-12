@@ -617,7 +617,12 @@ fn filter_line(open: &Open) -> String {
             &accent
         ),
         if input.is_empty() {
-            Role::Accent.style().dim().paint("type to filter")
+            let placeholder = if open.view == OpenView::Directory {
+                "/path/to/directory"
+            } else {
+                "type to filter"
+            };
+            Role::Accent.style().dim().paint(placeholder)
         } else {
             String::new()
         },

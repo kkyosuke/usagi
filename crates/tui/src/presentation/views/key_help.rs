@@ -139,6 +139,7 @@ impl Context {
         match self {
             Self::Welcome => &[
                 ("↑/k  ↓/j", "select"),
+                ("←/h  →/l", "Config / Quit"),
                 ("Enter", "open selected item"),
                 ("r / o / e / c", "Last projects / Open / Clone / Config"),
                 ("q / Esc", "quit"),
@@ -181,7 +182,7 @@ impl Context {
             ],
             Self::TeamPicker => &[
                 ("←/h  →/l", "select template card"),
-                ("↑/k  ↓/j", "template / no template"),
+                ("↑/k  ↓/j", "template / no template (stacked rows <80 cols)"),
                 ("Enter / Esc", "apply / cancel"),
             ],
             Self::EnvironmentEditor | Self::WorkspaceEnvironmentEditor => &[
