@@ -180,16 +180,36 @@ fn serve(input: impl BufRead, out: &mut dyn Write, version: &str) -> io::Result<
 ///
 /// Returns only stdin/stdout IO errors; daemon failures are encoded as
 /// JSON-RPC responses so one failed tool call does not stop the server.
-#[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=default_serve_returns_a_structured_unavailable_error_for_session_tools
-pub fn serve_with_client(
+#[cfg(test)]
+fn serve_with_client(
     input: impl BufRead,
     out: &mut dyn Write,
     version: &str,
     client: &mut dyn DaemonClient,
 ) -> io::Result<()> {
+    serve_with_client_and_memory_root(input, out, version, client, None)
+}
+
+/// Serves line-oriented JSON-RPC through the supplied daemon client with an
+/// explicit `memory_root` override (used when manual `usagi mcp` runs inside an
+/// adopted workspace so it reads/writes the same daemon-managed `agent-memory`
+/// store as TUI and claimed agents).
+///
+/// # Errors
+///
+/// Returns only stdin/stdout IO errors; daemon failures are encoded as
+/// JSON-RPC responses so one failed tool call does not stop the server.
+#[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=default_serve_returns_a_structured_unavailable_error_for_session_tools
+pub fn serve_with_client_and_memory_root(
+    input: impl BufRead,
+    out: &mut dyn Write,
+    version: &str,
+    client: &mut dyn DaemonClient,
+    memory_root: Option<&Path>,
+) -> io::Result<()> {
     let store_root = std::env::current_dir()?;
     let workspace_root = resolve_workspace_root(
-        store_root.clone(),
+        store_root,
         std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
     );
     let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root)?;
@@ -201,7 +221,7 @@ pub fn serve_with_client(
         ServerCapabilities {
             tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
             caller_credential: None,
-            memory_root: &store_root,
+            memory_root: memory_root.unwrap_or(&workspace_root),
         },
     )
 }

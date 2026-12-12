@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use usagi_core::domain::id::TerminalId;
 use usagi_core::domain::terminal_launch::ScreenCheckpointRef;
-use usagi_core::usecase::vt_screen::{CHECKPOINT_BYTES_MAX, ScreenCheckpoint, VtScreen};
+use usagi_core::usecase::vt_screen::{CHECKPOINT_BYTES_MAX, ScreenCheckpoint};
 
 /// Current on-disk schema version for persisted screen checkpoint objects.
 pub const PERSISTED_SCREEN_CHECKPOINT_SCHEMA: u16 = 1;
@@ -199,7 +199,8 @@ impl<S: ScreenCheckpointStore> ScreenCheckpointService<S> {
         if bytes.len() > CHECKPOINT_BYTES_MAX {
             return Err(ScreenCheckpointError::TooLarge);
         }
-        VtScreen::from_checkpoint(checkpoint)
+        checkpoint
+            .validate()
             .map_err(|_| ScreenCheckpointError::InvalidCheckpoint)?;
         let digest = sha256_hex(&bytes);
         let existing = self.store.list_objects()?;
@@ -249,7 +250,8 @@ impl<S: ScreenCheckpointStore> ScreenCheckpointService<S> {
         if doc.revision != reference.revision {
             return Err(ScreenCheckpointError::RevisionMismatch);
         }
-        VtScreen::from_checkpoint(&doc.checkpoint)
+        doc.checkpoint
+            .validate()
             .map_err(|_| ScreenCheckpointError::InvalidCheckpoint)?;
         Ok(doc)
     }

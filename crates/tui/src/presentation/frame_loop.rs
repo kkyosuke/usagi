@@ -1644,7 +1644,8 @@ pub(super) fn drive_workspace_controller(
         }
         if knowledge_job.is_none()
             && knowledge_port.is_some()
-            && let Some((token, request)) = deck.take_knowledge_request()
+            && let Some((token, request)) =
+                deck.take_knowledge_request_due(std::time::Instant::now())
         {
             knowledge_job = Some(super::knowledge_search::spawn(
                 knowledge_port

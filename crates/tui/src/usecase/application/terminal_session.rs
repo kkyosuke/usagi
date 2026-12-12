@@ -1145,6 +1145,10 @@ impl TerminalSession {
         self.synchronized_geometry = None;
         self.retry_at = None;
         self.retry_attempt = 0;
+        // Reattach always restores an atomic checkpoint from the daemon, so
+        // holding thousands of off-screen scrollback rows on detached panes
+        // only wastes client RAM while keeping the visible viewport intact.
+        self.screen.trim_scrollback();
         self.set_current_error(Some("terminal detached".to_owned()));
     }
 

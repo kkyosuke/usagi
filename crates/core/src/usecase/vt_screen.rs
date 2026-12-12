@@ -23,6 +23,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use unicode_width::UnicodeWidthChar;
 
@@ -107,7 +108,7 @@ enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Cell {
     ch: char,
-    style: String,
+    style: Option<Arc<str>>,
     continuation: bool,
     wrapped: bool,
 }
@@ -124,7 +125,7 @@ impl Cell {
     /// escape string (empty for the default style).
     #[must_use]
     pub fn style(&self) -> &str {
-        &self.style
+        self.style.as_deref().unwrap_or("")
     }
 
     /// Whether this cell is the trailing half of a wide (double-width) glyph.
@@ -143,11 +144,15 @@ impl Cell {
     fn blank() -> Self {
         Self {
             ch: ' ',
-            style: String::new(),
+            style: None,
             continuation: false,
             wrapped: false,
         }
     }
+}
+
+fn intern_style(style: String) -> Option<Arc<str>> {
+    (!style.is_empty()).then(|| Arc::from(style))
 }
 
 /// The primary screen state saved while a full-screen application owns the
@@ -160,7 +165,7 @@ struct ScreenBuffer {
     scrollback_origin: u64,
     cursor_row: usize,
     cursor_col: usize,
-    style: String,
+    style: Option<Arc<str>>,
     saved_cursor: Option<(usize, usize)>,
     scroll_top: usize,
     scroll_bottom: usize,
@@ -191,7 +196,7 @@ pub struct VtScreen {
     /// The total length of the multibyte sequence currently being assembled.
     utf8_needed: usize,
     /// The complete SGR state to apply to subsequently printed cells.
-    style: String,
+    style: Option<Arc<str>>,
     /// Cursor position saved by DECSC (`ESC 7`) or SCP (`CSI s`).
     saved_cursor: Option<(usize, usize)>,
     /// Inclusive DECSTBM scroll region. Codex reserves its composer outside
@@ -390,7 +395,7 @@ impl VtScreen {
             params: String::new(),
             utf8_pending: Vec::new(),
             utf8_needed: 0,
-            style: String::new(),
+            style: None,
             saved_cursor: None,
             scroll_top: 0,
             scroll_bottom: rows - 1,
@@ -649,7 +654,7 @@ impl VtScreen {
     /// empty cursor cell that carries no cell style of its own.
     #[must_use]
     pub fn cursor_style(&self) -> &str {
-        &self.style
+        self.style.as_deref().unwrap_or("")
     }
 
     /// Returns the complete visible grid without trimming trailing spaces.
@@ -1171,10 +1176,11 @@ impl VtScreen {
     }
 
     fn sgr(&mut self) {
-        let mut state = SgrState::from_style(&self.style);
+        let mut state = SgrState::from_style(self.cursor_style());
         state.apply(&self.params);
-        self.style = state.canonical();
-        debug_assert!(self.style.len() <= STYLE_BYTES_MAX);
+        let canonical = state.canonical();
+        debug_assert!(canonical.len() <= STYLE_BYTES_MAX);
+        self.style = intern_style(canonical);
     }
 
     fn save_cursor(&mut self) {
@@ -1364,7 +1370,7 @@ impl StyleInterner {
 fn encode_row(row: &[Cell], styles: &mut StyleInterner) -> RowCheckpoint {
     let mut runs: Vec<CellRun> = Vec::new();
     for cell in row {
-        let style_id = styles.intern(&cell.style);
+        let style_id = styles.intern(cell.style());
         match runs.last_mut() {
             Some(last)
                 if last.style_id == style_id
@@ -1386,22 +1392,21 @@ fn encode_row(row: &[Cell], styles: &mut StyleInterner) -> RowCheckpoint {
     RowCheckpoint { runs }
 }
 
-/// Decodes a run-length row into exactly `cols` cells, validating the run
-/// repeats (arithmetic → budget) before allocating and sanitizing hostile
-/// character/continuation combinations so grid invariants always hold.
+/// Validates one row's style indices and run-length expansion without allocating
+/// any cells.
 // `cols` is already validated `<= COLS_MAX`, so it fits `u32` in the error.
 #[allow(clippy::cast_possible_truncation)] // 値域は画面・バッファの上限で先に押さえてあり、この変換で失われる桁は無い。
-fn decode_row(
+fn validate_row(
     row: &RowCheckpoint,
     cols: usize,
-    styles: &[String],
-) -> Result<Vec<Cell>, CheckpointError> {
+    style_count: usize,
+) -> Result<(), CheckpointError> {
     let mut total: u32 = 0;
     for run in &row.runs {
-        if run.style_id as usize >= styles.len() {
+        if run.style_id as usize >= style_count {
             return Err(CheckpointError::StyleIdOutOfRange {
                 id: run.style_id,
-                styles: styles.len(),
+                styles: style_count,
             });
         }
         total = total
@@ -1414,6 +1419,17 @@ fn decode_row(
             actual: total,
         });
     }
+    Ok(())
+}
+
+/// Expands an already-validated [`RowCheckpoint`] into sanitized cells. Passing
+/// `styles: None` leaves every cell unstyled so plain-text search avoids
+/// allocating or cloning SGR strings.
+fn expand_validated_row(
+    row: &RowCheckpoint,
+    cols: usize,
+    styles: Option<&[Option<Arc<str>>]>,
+) -> Vec<Cell> {
     let mut cells = Vec::with_capacity(cols);
     for run in &row.runs {
         let ch = if run.continuation {
@@ -1425,9 +1441,10 @@ fn decode_row(
         } else {
             ' '
         };
+        let style = styles.and_then(|table| table[run.style_id as usize].clone());
         let cell = Cell {
             ch,
-            style: styles[run.style_id as usize].clone(),
+            style,
             continuation: run.continuation,
             wrapped: run.wrapped,
         };
@@ -1436,7 +1453,24 @@ fn decode_row(
         }
     }
     sanitize_decoded_row(&mut cells);
-    Ok(cells)
+    cells
+}
+
+/// Decodes one validated row without styles for plain-text search.
+pub(crate) fn decode_validated_row_unstyled(row: &RowCheckpoint, cols: usize) -> Vec<Cell> {
+    expand_validated_row(row, cols, None)
+}
+
+/// Decodes a run-length row into exactly `cols` cells, validating the run
+/// repeats (arithmetic → budget) before allocating and sanitizing hostile
+/// character/continuation combinations so grid invariants always hold.
+fn decode_row(
+    row: &RowCheckpoint,
+    cols: usize,
+    styles: &[Option<Arc<str>>],
+) -> Result<Vec<Cell>, CheckpointError> {
+    validate_row(row, cols, styles.len())?;
+    Ok(expand_validated_row(row, cols, Some(styles)))
 }
 
 fn sanitize_decoded_row(cells: &mut [Cell]) {
@@ -1463,6 +1497,26 @@ fn sanitize_decoded_row(cells: &mut [Cell]) {
         } else {
             col += 1;
         }
+    }
+}
+
+impl ScreenCheckpoint {
+    /// Validates every structural invariant of the checkpoint (schema version,
+    /// geometry, table bounds, buffer row counts, cursor/region bounds, style
+    /// indices, and per-row run lengths) without allocating a full [`VtScreen`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`CheckpointError`] violated by the checkpoint.
+    pub fn validate(&self) -> Result<(), CheckpointError> {
+        let geometry = self.validated_geometry()?;
+        let (rows, cols) = (geometry.rows, geometry.cols);
+        let style_count = self.styles.len();
+        validate_buffer(&self.primary, rows, cols, style_count)?;
+        if let Some(alt) = &self.alternate {
+            validate_buffer(alt, rows, cols, style_count)?;
+        }
+        Ok(())
     }
 }
 
@@ -1536,7 +1590,7 @@ impl VtScreen {
             cursor: (self.cursor_row as u32, self.cursor_col as u32),
             saved_cursor: self.saved_cursor.map(|(row, col)| (row as u32, col as u32)),
             scroll_region: (self.scroll_top as u32, self.scroll_bottom as u32),
-            style_id: styles.intern(&self.style),
+            style_id: styles.intern(self.cursor_style()),
         }
     }
 
@@ -1558,10 +1612,10 @@ impl VtScreen {
     pub fn from_checkpoint(cp: &ScreenCheckpoint) -> Result<Self, CheckpointError> {
         let geometry = cp.validated_geometry()?;
         let (rows, cols) = (geometry.rows, geometry.cols);
-        let styles: Vec<String> = cp
+        let styles: Vec<Option<Arc<str>>> = cp
             .styles
             .iter()
-            .map(|style| SgrState::from_style(style).canonical())
+            .map(|style| intern_style(SgrState::from_style(style).canonical()))
             .collect();
 
         let primary = decode_buffer(&cp.primary, rows, cols, &styles)?;
@@ -1641,7 +1695,7 @@ struct DecodedBuffer {
     scrollback_origin: u64,
     cursor_row: usize,
     cursor_col: usize,
-    style: String,
+    style: Option<Arc<str>>,
     saved_cursor: Option<(usize, usize)>,
     scroll_top: usize,
     scroll_bottom: usize,
@@ -1668,20 +1722,21 @@ fn buffer_checkpoint_from(buffer: &ScreenBuffer, styles: &mut StyleInterner) -> 
             .saved_cursor
             .map(|(row, col)| (row as u32, col as u32)),
         scroll_region: (buffer.scroll_top as u32, buffer.scroll_bottom as u32),
-        style_id: styles.intern(&buffer.style),
+        style_id: styles.intern(buffer.style.as_deref().unwrap_or("")),
     }
 }
 
-/// Decodes and bounds-checks one buffer against the validated `rows`/`cols`.
+/// Bounds-checks one buffer header (row counts, style index, cursors, scroll
+/// region) without allocating any cells.
 // `rows`/`cols` are already validated `<= ROWS_MAX`/`COLS_MAX`, so the width
 // echoed back in error variants fits `u32`.
 #[allow(clippy::cast_possible_truncation)] // 値域は画面・バッファの上限で先に押さえてあり、この変換で失われる桁は無い。
-fn decode_buffer(
+fn validate_buffer_header(
     buffer: &BufferCheckpoint,
     rows: usize,
     cols: usize,
-    styles: &[String],
-) -> Result<DecodedBuffer, CheckpointError> {
+    style_count: usize,
+) -> Result<(), CheckpointError> {
     if buffer.grid.len() != rows {
         return Err(CheckpointError::GridRowCount {
             expected: rows as u32,
@@ -1691,10 +1746,10 @@ fn decode_buffer(
     if buffer.scrollback.len() > SCROLLBACK_MAX {
         return Err(CheckpointError::ScrollbackTooLong(buffer.scrollback.len()));
     }
-    if buffer.style_id as usize >= styles.len() {
+    if buffer.style_id as usize >= style_count {
         return Err(CheckpointError::StyleIdOutOfRange {
             id: buffer.style_id,
-            styles: styles.len(),
+            styles: style_count,
         });
     }
     // Cursor may rest one column past the last cell (the wrap-pending position),
@@ -1707,6 +1762,32 @@ fn decode_buffer(
     if bottom as usize >= rows || top > bottom {
         return Err(CheckpointError::ScrollRegionInvalid { top, bottom });
     }
+    Ok(())
+}
+
+/// Validates a buffer header and every grid/scrollback row without allocating.
+fn validate_buffer(
+    buffer: &BufferCheckpoint,
+    rows: usize,
+    cols: usize,
+    style_count: usize,
+) -> Result<(), CheckpointError> {
+    validate_buffer_header(buffer, rows, cols, style_count)?;
+    for row in buffer.grid.iter().chain(buffer.scrollback.iter()) {
+        validate_row(row, cols, style_count)?;
+    }
+    Ok(())
+}
+
+/// Decodes and bounds-checks one buffer against the validated `rows`/`cols`.
+fn decode_buffer(
+    buffer: &BufferCheckpoint,
+    rows: usize,
+    cols: usize,
+    styles: &[Option<Arc<str>>],
+) -> Result<DecodedBuffer, CheckpointError> {
+    validate_buffer_header(buffer, rows, cols, styles.len())?;
+    let (top, bottom) = buffer.scroll_region;
 
     let grid = buffer
         .grid
@@ -1756,6 +1837,9 @@ fn row_text(row: &[Cell]) -> String {
 fn trim_rows(rows: &mut VecDeque<Vec<Cell>>, keep_rows: usize) -> usize {
     let dropped = rows.len().saturating_sub(keep_rows);
     rows.drain(..dropped);
+    if dropped > 0 && rows.is_empty() {
+        rows.shrink_to_fit();
+    }
     dropped
 }
 
@@ -1971,7 +2055,7 @@ mod tests {
             scrollback_origin: 0,
             cursor_row: 2,
             cursor_col: 1,
-            style: String::new(),
+            style: None,
             saved_cursor: Some((2, 1)),
             scroll_top: 0,
             scroll_bottom: 1,
@@ -2263,7 +2347,7 @@ mod tests {
         let row = |ch| {
             vec![Cell {
                 ch,
-                style: String::new(),
+                style: None,
                 continuation: false,
                 wrapped: false,
             }]
@@ -2753,9 +2837,20 @@ mod tests {
 
         // Schema-v1 checkpoints may carry the old append-log representation;
         // the next update folds it into the same canonical semantic state.
-        screen.style = "\u{1b}[31m\u{1b}[1m".to_owned();
+        screen.style = Some(Arc::from("\u{1b}[31m\u{1b}[1m"));
         screen.advance(b"\x1b[4mD");
         assert_eq!(screen.grid()[0][3].style(), "\u{1b}[1;4;31m");
+
+        // Zero-allocation `ScreenCheckpoint::validate` accepts valid primary and
+        // alternate checkpoints and rejects invalid rows/buffers.
+        let primary_cp = screen.checkpoint();
+        assert_eq!(primary_cp.validate(), Ok(()));
+        screen.advance(b"\x1b[?1049halt");
+        let alt_cp = screen.checkpoint();
+        assert_eq!(alt_cp.validate(), Ok(()));
+        let mut bad_cp = alt_cp;
+        bad_cp.alternate.as_mut().unwrap().grid.clear();
+        assert!(bad_cp.validate().is_err());
     }
 
     #[test]
