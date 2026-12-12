@@ -35,7 +35,7 @@ record から生成する。CI は catalog の key/action 組と本書の worksp
 | tab | `[` / `]` は前 / 次の選択、`{` / `}` は前 / 次への並べ替えとする |
 | 対象の除去 | `Ctrl-X` は選択中の対象を remove / detach / dismiss する。plain `x` / `X` に副作用を割り当てない |
 | tab の終了 | `Ctrl-O x` は現在の pane tab を閉じる。`x` の「現在対象を閉じる」という意味を維持し、session remove とは入力 scope を分ける |
-| 強制削除 | Switch の `Ctrl-X` は選択中 session を `--force` で削除し、未コミット worktree と未マージ branch を破棄する。daemon が診断した integrity orphan では同じ `Ctrl-X` が `--force --purge-orphan` 相当になる |
+| 強制削除 | Switch の `Ctrl-X` は既定 `[ no ]` の確認モーダルを開き、確定時に選択中 session を `--force` で削除して未コミット worktree と未マージ branch を破棄する。daemon が診断した integrity orphan では同じ `Ctrl-X` が `--force --purge-orphan` 相当になる |
 | modal 内操作 | `Enter` は決定、`Esc` は取消、矢印は選択、`Tab` は focus / mode 移動として再利用する |
 | 文字入力 | plain letter は入力欄と live terminal へ渡す。workspace 共通操作に plain letter を使わない |
 
@@ -188,18 +188,18 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Rename session | `Enter` / `Esc` | 保存 / 取消 |
 | Switch | `:` | Overview palette |
 | Switch / live pane以外のCloseup | `?` | 現在のsurfaceで使えるキーボードショートカットを表示 |
-| Switch | `Ctrl-X` | 選択sessionのforce remove（未コミットworktreeと未マージbranchを破棄）。選択中の `failed/integrity` orphan sessionはpurgeも付ける |
+| Switch | `Ctrl-X` | 選択sessionのforce remove確認モーダルを開く（既定 `[ no ]`。確定時に未コミットworktreeと未マージbranchを破棄し、`failed/integrity` orphanはpurgeも付ける） |
 | Switch | `Ctrl-Q` | workspace離脱／TUI終了確認 |
 | Switch | `Ctrl-C` | no-op |
 | management surface | `Ctrl-D` | no-op。EOTはlive terminalだけに送る |
-| Add workspace | `Tab` | registered / directory |
+| Add workspace | `Tab` / `Shift-Tab` | registered / directory |
 | Add workspace | `↑` / `↓` | registered row選択 |
-| Add workspace | 文字 / paste / `Backspace` | filterまたはpath編集 |
+| Add workspace | 文字 / paste / `Backspace` / `Delete` / `←→` / `Home` / `End` | filterまたはpath編集 |
 | Add workspace | `Space` | 追加対象をmark |
 | Add workspace | `Ctrl-X` | 開いているprojectをdetach |
 | Add workspace | `Enter` / `Esc` | mark済み（無ければカーソル行の未オープン候補）をadd / cancel |
 | project / session finder | `↑` / `↓` | row選択 |
-| project / session finder | 文字 / paste / `Backspace` | fuzzy filter |
+| project / session finder | 文字 / paste / `Backspace` / `Delete` / `←→` / `Home` / `End` | fuzzy filter |
 | project / session finder | `1` … `9`（空フィルタ時） | projectへ直接移動 |
 | project / session finder | `Ctrl-X` | project rowをdetach。session rowではno-op |
 | project / session finder | `Enter` / `Esc` | open / cancel |
@@ -213,12 +213,12 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Memory 検索 | `Enter`、`Ctrl-N`、`Ctrl-X`、`Esc`、`Ctrl-O m` | 本文を開く、新規作成、削除確認、結果へ戻る / 閉じる、再取得 |
 | Memory 本文 | `e`、`n` / `Ctrl-N`、`Ctrl-X` | 編集、新規作成、削除確認 |
 | Memory 本文 | `↑↓` / `PgUp` / `PgDn`、`←→`、`Home` / `End` | 縦移動、横移動、先頭 / 末尾行 |
-| Memory 作成・編集 | `Tab`、`←→` / `Space`、`Ctrl-S`、`Esc` | 項目移動、種別切替、保存、取消 |
-| Memory 削除確認 | `y` / `Enter`、`n` / `Esc` | 削除実行、取消 |
+| Memory 作成・編集 | `Tab` / `Shift-Tab`、`←→` / `Space`、`Ctrl-S`、`Esc` | 項目移動、種別切替、保存、取消（未保存確認あり） |
+| Memory 削除確認 | `←→` / `Tab`、`Enter`、`y`、`n` / `Esc` | 選択（既定 `[ no ]`）、確定、即削除、取消 |
 | Prompt Snippets | 文字入力 / 貼り付け、`↑↓` / `PgUp` / `PgDn` | スニペット絞り込み、選択 |
-| Prompt Snippets | `Enter`、`Ctrl-N`、`e`（空フィルタ時）、`Ctrl-X`、`Esc` | live terminal へ挿入、新規作成、編集、削除確認、閉じる |
-| Prompt Snippets 編集 | `Tab`、`←→` / `Space`、`Ctrl-S`、`Esc` | 項目移動、scope 切替（新規時）、保存、キャンセル |
-| Prompt Snippets 削除確認 | `y` / `Enter`、`n` / `Esc` | 削除実行、キャンセル |
+| Prompt Snippets | `Enter`、`Ctrl-N`、`Ctrl-E`、`Ctrl-X`、`Esc` | live terminal へ挿入、新規作成、編集、削除確認、閉じる |
+| Prompt Snippets 編集 | `Tab` / `Shift-Tab`、`←→` / `Space`、`Ctrl-S`、`Esc` | 項目移動、scope 切替（新規時）、保存、キャンセル（未保存確認あり） |
+| Prompt Snippets 削除確認 | `←→` / `Tab`、`Enter`、`y`、`n` / `Esc` | 選択（既定 `[ no ]`）、確定、即削除、キャンセル |
 | ターミナル出力検索 | 文字入力 / 貼り付け・編集キー | 検索文字列を編集（大文字小文字を区別する文字列検索） |
 | ターミナル出力検索 | `↑` / `↓` / `PgUp` / `PgDn` | 一致の選択 |
 | ターミナル出力検索 | `Enter` / `Tab` / `Esc` | 一致位置を開く / 再検索 / 閉じる |

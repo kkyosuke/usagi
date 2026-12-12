@@ -131,6 +131,12 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
         self.dir.join(DIRTY_FILE)
     }
 
+    fn is_cancelled(&self) -> bool {
+        self.lock_cancellation
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
+    }
+
     /// Read parseable entries with their exact source filenames, logging and
     /// skipping unreadable or corrupt siblings so healthy entries remain
     /// available on unlocked read paths.
@@ -140,11 +146,17 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
         let parsed: Vec<(PathBuf, Result<E::Entry>)> = self
             .entry_files()?
             .into_par_iter()
-            .map(|path| {
+            .filter_map(|path| {
+                if self.is_cancelled() {
+                    return None;
+                }
                 let entry = self.read_existing_path(&path);
-                (path, entry)
+                Some((path, entry))
             })
             .collect();
+        if self.is_cancelled() {
+            return Ok(Vec::new());
+        }
 
         let mut sources = Vec::with_capacity(parsed.len());
         for (path, entry) in parsed {
@@ -164,8 +176,10 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
         Ok(sources)
     }
 
-    /// Paths of every source markdown file in the directory. Empty when the
-    /// directory does not exist.
+    /// Paths of every regular, non-symlink source markdown file in the
+    /// directory. Empty when the directory does not exist. Individual symlinks
+    /// or non-regular siblings are logged and skipped instead of disabling the
+    /// whole store.
     pub(crate) fn entry_files(&self) -> Result<Vec<PathBuf>> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => {
@@ -185,8 +199,7 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
             let entry =
                 entry.context(format!("failed to read an entry in {}", self.dir.display()))?;
             let path = entry.path();
-            if E::is_entry_file(&path) {
-                ensure_not_symlink(&path)?;
+            if E::is_entry_file(&path) && is_regular_entry_file(E::NAME, &path) {
                 files.push(path);
             }
         }
@@ -207,12 +220,23 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .context(format!("source filename is not UTF-8: {}", path.display()))?;
+            let mut file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(error).context(format!("failed to read {}", path.display()));
+                }
+                Err(error) => {
+                    ErrorLog::record(&format!(
+                        "skipping unreadable {} file {}: {error}",
+                        E::NAME,
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
             let name = name.as_bytes();
             hasher.update((name.len() as u64).to_be_bytes());
             hasher.update(name);
-
-            let mut file =
-                fs::File::open(&path).context(format!("failed to read {}", path.display()))?;
             let length = file
                 .metadata()
                 .context(format!("failed to inspect {}", path.display()))?
@@ -246,9 +270,10 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
         let mut hasher = Sha256::new();
         let mut sources = Vec::with_capacity(files.len());
         for path in files {
-            ensure_not_symlink(&path)?;
             let file = source_file_name(&path)?;
-            let bytes = fs::read(&path).context(format!("failed to read {}", path.display()))?;
+            let Some(bytes) = read_regular_entry_bytes(E::NAME, &path) else {
+                continue;
+            };
             hash_entry_bytes(&mut hasher, &file, &bytes);
             let parsed = std::str::from_utf8(&bytes)
                 .map_err(anyhow::Error::new)
@@ -527,6 +552,49 @@ pub(crate) fn ensure_not_symlink(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_regular_entry_file(entry_name: &str, path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            ErrorLog::record(&format!(
+                "skipping symlink {entry_name} file {}",
+                path.display()
+            ));
+            false
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            ErrorLog::record(&format!(
+                "skipping non-regular {entry_name} entry {}",
+                path.display()
+            ));
+            false
+        }
+        Ok(_) => true,
+        Err(error) => {
+            ErrorLog::record(&format!(
+                "skipping unreadable {entry_name} entry {}: {error}",
+                path.display()
+            ));
+            false
+        }
+    }
+}
+
+fn read_regular_entry_bytes(entry_name: &str, path: &Path) -> Option<Vec<u8>> {
+    if !is_regular_entry_file(entry_name, path) {
+        return None;
+    }
+    match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            ErrorLog::record(&format!(
+                "skipping unreadable {entry_name} file {}: {error}",
+                path.display()
+            ));
+            None
+        }
+    }
+}
+
 fn hash_entry_bytes(hasher: &mut Sha256, name: &str, bytes: &[u8]) {
     let name = name.as_bytes();
     hasher.update((name.len() as u64).to_be_bytes());
@@ -584,5 +652,34 @@ mod path_tests {
 
         fs::set_permissions(&unreadable, original).unwrap();
         assert!(error.to_string().contains("failed to inspect ancestor"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_entry_helpers_skip_missing_symlinks_directories_and_unreadable_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.md");
+        fs::write(&target, "hello").unwrap();
+        let link = tmp.path().join("link.md");
+        symlink(&target, &link).unwrap();
+        let dir = tmp.path().join("dir.md");
+        fs::create_dir(&dir).unwrap();
+        let missing = tmp.path().join("missing.md");
+        let unreadable = tmp.path().join("unreadable.md");
+        fs::write(&unreadable, "secret").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert_eq!(
+            read_regular_entry_bytes("memory", &target),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(read_regular_entry_bytes("memory", &link), None);
+        assert_eq!(read_regular_entry_bytes("memory", &dir), None);
+        assert_eq!(read_regular_entry_bytes("memory", &missing), None);
+        assert_eq!(read_regular_entry_bytes("memory", &unreadable), None);
+
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

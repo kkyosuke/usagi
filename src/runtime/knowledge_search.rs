@@ -5,8 +5,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use usagi_core::domain::memory::{Memory, slugify};
-use usagi_core::infrastructure::store::memory::MemoryStore;
+use usagi_core::domain::memory::{MAX_MEMORY_FILE_BYTES, Memory, slugify};
+use usagi_core::infrastructure::store::memory::{
+    MemoryStore, memory_fingerprint, migrate_repo_memory_if_uninitialized,
+};
 use usagi_core::usecase::memory;
 use usagi_core::usecase::ports::MemoryRepository;
 use usagi_tui::usecase::application::knowledge_search::{
@@ -43,6 +45,15 @@ impl KnowledgeSearch {
             &self.fallback
         }
     }
+
+    fn prepare_mutation_root(&self, error_message: &str) -> Result<&Path, String> {
+        ensure_memory_dirs_not_symlink(&self.root, error_message)?;
+        if self.root != self.fallback {
+            migrate_repo_memory_if_uninitialized(&self.fallback, &self.root)
+                .map_err(|_| error_message.to_owned())?;
+        }
+        Ok(&self.root)
+    }
 }
 
 fn dir_is_symlink(path: &Path) -> bool {
@@ -76,10 +87,6 @@ pub(crate) fn memory_source_stem(path: &str) -> Result<&str, String> {
         })
         .ok_or_else(|| "Invalid Memory source".to_owned())
 }
-
-/// Upfront regular-file size cap (256 KiB body + 64 KiB frontmatter headroom)
-/// before loading bytes into memory for editing.
-const MAX_MEMORY_FILE_BYTES: u64 = 327_680;
 
 fn validate_memory_file_for_load(root: &Path, stem: &str) -> Result<(), String> {
     ensure_memory_dirs_not_symlink(root, "Failed to load memory")?;
@@ -146,11 +153,21 @@ impl KnowledgeSearchPort for KnowledgeSearch {
             .map_err(|error| error.message().to_owned())
     }
 
-    fn load_memory(&mut self, path: &str) -> Result<EditableMemory, String> {
+    fn load_memory(
+        &mut self,
+        path: &str,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<EditableMemory, String> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Failed to load memory".to_owned());
+        }
         let stem = memory_source_stem(path)?;
-        validate_memory_file_for_load(self.active_root(), stem)?;
-        let memory = MemoryStore::new(self.active_root())
-            .read(stem)
+        let root = self.active_root();
+        validate_memory_file_for_load(root, stem)?;
+        // Read without acquiring the derived-repair write lock so opening an
+        // editor never blocks on a concurrent writer rebuilding `index.json`.
+        let memory = MemoryStore::new(root)
+            .read_unlocked(stem)
             .map_err(|_| "Failed to load memory".to_owned())?
             .ok_or_else(|| "Memory not found".to_owned())?;
         if memory.name != stem {
@@ -159,11 +176,13 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         if memory.body.len() > MAX_MEMORY_BODY_BYTES {
             return Err("Memory body is too large to edit (max 256 KiB)".to_owned());
         }
+        let fingerprint = memory_fingerprint(&memory);
         Ok(EditableMemory {
             name: memory.name,
             title: memory.title,
             kind: memory.kind,
             body: memory.body,
+            expected_fingerprint: Some(fingerprint),
         })
     }
 
@@ -171,6 +190,7 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         &mut self,
         memory: &EditableMemory,
         overwrite: bool,
+        cancelled: Arc<AtomicBool>,
     ) -> Result<EditableMemory, String> {
         let trimmed_name = memory.name.trim();
         if trimmed_name.is_empty() {
@@ -201,13 +221,30 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         if name.eq_ignore_ascii_case("memory") {
             return Err("Memory name 'memory' is reserved".to_owned());
         }
-        ensure_memory_dirs_not_symlink(self.active_root(), "Failed to save memory")?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Failed to save memory".to_owned());
+        }
+        let target_root = self.prepare_mutation_root("Failed to save memory")?;
         let now = Utc::now();
-        let store = MemoryStore::new(self.active_root());
+        let store = MemoryStore::new(target_root).with_lock_cancellation(cancelled);
         let outcome = store.transact(|transaction| {
             let existing = transaction.get(&name)?;
             if !overwrite && existing.is_some() {
                 return Ok(Err(format!("Memory '{name}' already exists")));
+            }
+            if overwrite && let Some(expected) = memory.expected_fingerprint.as_deref() {
+                let Some(previous) = existing.as_ref() else {
+                    return Ok(Err(
+                        "Memory was deleted while you were editing; refresh or save as a new memory"
+                            .to_owned(),
+                    ));
+                };
+                if memory_fingerprint(previous) != expected {
+                    return Ok(Err(
+                        "Memory changed on disk since you started editing; reload before saving"
+                            .to_owned(),
+                    ));
+                }
             }
             let (created_at, related) = existing.map_or_else(
                 || (now, Vec::new()),
@@ -223,11 +260,13 @@ impl KnowledgeSearchPort for KnowledgeSearch {
                 body: memory.body.clone(),
             };
             transaction.save(&record)?;
+            let updated_fingerprint = memory_fingerprint(&record);
             Ok(Ok(EditableMemory {
                 name: record.name,
                 title: record.title,
                 kind: record.kind,
                 body: record.body,
+                expected_fingerprint: Some(updated_fingerprint),
             }))
         });
         match outcome {
@@ -236,10 +275,14 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         }
     }
 
-    fn delete_memory(&mut self, path: &str) -> Result<bool, String> {
+    fn delete_memory(&mut self, path: &str, cancelled: Arc<AtomicBool>) -> Result<bool, String> {
         let stem = memory_source_stem(path)?;
-        ensure_memory_dirs_not_symlink(self.active_root(), "Failed to delete memory")?;
-        MemoryStore::new(self.active_root())
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Failed to delete memory".to_owned());
+        }
+        let target_root = self.prepare_mutation_root("Failed to delete memory")?;
+        MemoryStore::new(target_root)
+            .with_lock_cancellation(cancelled)
             .remove(stem)
             .map_err(|_| "Failed to delete memory".to_owned())
     }

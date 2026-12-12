@@ -55,7 +55,7 @@ fn failed_delete_selection_renders_the_force_remove_confirmation() {
     assert!(frame.contains("Force remove feature?"));
     assert!(frame.contains("[ yes ]"));
     assert!(frame.contains("[ no  ]"));
-    assert!(frame.contains("Previous removal failed. Changes may be discarded."));
+    assert!(frame.contains("Uncommitted changes and unmerged commits will be lost."));
 }
 
 #[test]

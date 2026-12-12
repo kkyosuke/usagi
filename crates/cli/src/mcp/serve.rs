@@ -180,16 +180,36 @@ fn serve(input: impl BufRead, out: &mut dyn Write, version: &str) -> io::Result<
 ///
 /// Returns only stdin/stdout IO errors; daemon failures are encoded as
 /// JSON-RPC responses so one failed tool call does not stop the server.
-#[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=default_serve_returns_a_structured_unavailable_error_for_session_tools
-pub fn serve_with_client(
+#[cfg(test)]
+fn serve_with_client(
     input: impl BufRead,
     out: &mut dyn Write,
     version: &str,
     client: &mut dyn DaemonClient,
 ) -> io::Result<()> {
+    serve_with_client_and_memory_root(input, out, version, client, None)
+}
+
+/// Serves line-oriented JSON-RPC through the supplied daemon client with an
+/// explicit `memory_root` override (used when manual `usagi mcp` runs inside an
+/// adopted workspace so it reads/writes the same daemon-managed `agent-memory`
+/// store as TUI and claimed agents).
+///
+/// # Errors
+///
+/// Returns only stdin/stdout IO errors; daemon failures are encoded as
+/// JSON-RPC responses so one failed tool call does not stop the server.
+#[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=default_serve_returns_a_structured_unavailable_error_for_session_tools
+pub fn serve_with_client_and_memory_root(
+    input: impl BufRead,
+    out: &mut dyn Write,
+    version: &str,
+    client: &mut dyn DaemonClient,
+    memory_root: Option<&Path>,
+) -> io::Result<()> {
     let store_root = std::env::current_dir()?;
     let workspace_root = resolve_workspace_root(
-        store_root.clone(),
+        store_root,
         std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
     );
     let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root)?;
@@ -201,7 +221,7 @@ pub fn serve_with_client(
         ServerCapabilities {
             tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
             caller_credential: None,
-            memory_root: &store_root,
+            memory_root: memory_root.unwrap_or(&workspace_root),
         },
     )
 }
@@ -240,56 +260,28 @@ pub fn serve_with_client_and_caller(
     )
 }
 
-/// Compatibility path for a daemon-claimed MCP child that supplies one
-/// authenticated store root. Settings and memory operations are bound to that
-/// root even when the provider starts the child from another directory. Current
-/// daemons call [`serve_with_client_and_caller_at_roots`] with separate roots.
+/// Serves one claimed MCP child with a canonical repository root for settings
+/// and an optional daemon-owned, git-untracked root for cross-session memory.
 ///
-/// # Errors
-///
-/// Returns an I/O error when settings cannot be loaded or the MCP stream
-/// cannot be served.
-#[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=mcp_e2e
-pub fn serve_with_client_and_caller_at(
-    input: impl BufRead,
-    out: &mut dyn Write,
-    version: &str,
-    client: &mut dyn DaemonClient,
-    caller_credential: &str,
-    store_root: &Path,
-) -> io::Result<()> {
-    serve_with_client_and_caller_at_roots(
-        input,
-        out,
-        version,
-        client,
-        caller_credential,
-        store_root,
-        store_root,
-    )
-}
-
-/// Serves one claimed MCP child with a repository root for settings and a
-/// daemon-owned, git-untracked root for cross-session memory.
+/// Unlike manual `usagi mcp`, a claimed child never trusts `USAGI_WORKSPACE_ROOT`
+/// from its environment and forces `families.memory = false` whenever the daemon
+/// did not authorize a `memory_root`.
 ///
 /// # Errors
 ///
 /// Returns an I/O error when settings cannot be read or the stdio server fails.
 #[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=mcp_e2e
-pub fn serve_with_client_and_caller_at_roots(
+pub fn serve_with_client_and_caller_for_claimed_child(
     input: impl BufRead,
     out: &mut dyn Write,
     version: &str,
     client: &mut dyn DaemonClient,
     caller_credential: &str,
     store_root: &Path,
-    memory_root: &Path,
+    memory_root: Option<&Path>,
 ) -> io::Result<()> {
-    let workspace_root = resolve_workspace_root(
-        store_root.to_path_buf(),
-        std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
-    );
-    let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root)?;
+    let (snapshot, families, session_roles) = load_runtime_configuration(store_root)?;
+    let families = apply_claimed_memory_policy(families, memory_root.is_some());
     serve_with_client_and_capabilities(
         input,
         out,
@@ -298,9 +290,21 @@ pub fn serve_with_client_and_caller_at_roots(
         ServerCapabilities {
             tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
             caller_credential: Some(caller_credential),
-            memory_root,
+            // When `memory_root` is `None`, `families.memory` is forced false so
+            // no memory tool is registered or dispatchable.
+            memory_root: memory_root.unwrap_or(store_root),
         },
     )
+}
+
+fn apply_claimed_memory_policy(
+    mut families: McpToolFamilies,
+    memory_enabled: bool,
+) -> McpToolFamilies {
+    if !memory_enabled {
+        families.memory = false;
+    }
+    families
 }
 
 /// As [`serve_with_client`], with a pre-captured runtime/model snapshot.
@@ -1096,12 +1100,20 @@ mod tests {
     use super::{
         MAX_STDIO_MESSAGE_BYTES, PREFERRED_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
         ServerCapabilities, ServerState, ServerTools, agent_selector_schema, apply_caller_policy,
-        configuration_io_error, daemon_error_data, execute_tool, handle_line,
-        handle_line_with_client, normalize_caller_credential, read_bounded_line,
+        apply_claimed_memory_policy, configuration_io_error, daemon_error_data, execute_tool,
+        handle_line, handle_line_with_client, normalize_caller_credential, read_bounded_line,
         resolve_workspace_root, runtime_model_snapshot, serve, serve_with_client_and_caller,
         serve_with_client_and_features, serve_with_client_and_snapshot, session_tool_response,
         tools_call, tools_list_result,
     };
+
+    #[test]
+    fn claimed_memory_policy_forces_memory_off_when_daemon_omits_memory_root() {
+        let all = McpToolFamilies::all();
+        assert!(apply_claimed_memory_policy(all, true).memory);
+        let disabled = apply_claimed_memory_policy(all, false);
+        assert!(!disabled.memory);
+    }
     use crate::mcp::runtime_model::{
         ExecutableLocator, RuntimeModelSnapshot, WorkspaceAgentConfig,
     };

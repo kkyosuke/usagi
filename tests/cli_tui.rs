@@ -1829,14 +1829,17 @@ fn the_running_daemon_admits_only_clients_inside_its_own_workspace() {
         "daemon did not publish its production endpoint"
     );
 
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(home.path());
     let connect = |workspace: ClientWorkspace| {
-        IpcClient::connect(
+        IpcClient::connect_with_auth(
             connect_current(home.path()).expect("the published endpoint is connectable"),
             "workspace-fence-e2e".to_owned(),
             usagi_core::domain::id::OperationId::new().to_string(),
             ClientPolicy::cli(),
             shipping_build_identity(),
             workspace,
+            auth.as_deref(),
         )
     };
 
@@ -1886,6 +1889,7 @@ fn the_running_daemon_admits_only_clients_inside_its_own_workspace() {
 /// document. A workspace another process already fences is refused on its own,
 /// without disturbing the ones this daemon holds (#710).
 #[test]
+#[allow(clippy::too_many_lines)] // End-to-end multi-workspace adoption, host-auth refusal, and fencing flow.
 fn one_daemon_adopts_every_selected_workspace_and_refuses_only_the_fenced_one() {
     use usagi_core::infrastructure::client::{ClientPolicy, IpcClient};
     use usagi_core::infrastructure::ipc::ClientError;
@@ -1904,14 +1908,17 @@ fn one_daemon_adopts_every_selected_workspace_and_refuses_only_the_fenced_one() 
         "daemon did not publish its production endpoint"
     );
 
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(home.path());
     let connect = |workspace: ClientWorkspace| {
-        IpcClient::connect(
+        IpcClient::connect_with_auth(
             connect_current(home.path()).expect("the published endpoint is connectable"),
             "multi-workspace-e2e".to_owned(),
             usagi_core::domain::id::OperationId::new().to_string(),
             ClientPolicy::cli(),
             shipping_build_identity(),
             workspace,
+            auth.as_deref(),
         )
     };
     let selected = |root: &Path| ClientWorkspace::Selected {
@@ -1921,8 +1928,26 @@ fn one_daemon_adopts_every_selected_workspace_and_refuses_only_the_fenced_one() 
         ),
     };
 
-    // A workspace this daemon has never seen is adopted by selecting it.
+    // An unauthenticated peer cannot force the daemon to adopt a new workspace.
     let second = daemon_fixture::short_dir("usagi-second-");
+    let unauthenticated = IpcClient::connect(
+        connect_current(home.path()).expect("the published endpoint is connectable"),
+        "multi-workspace-unauth".to_owned(),
+        usagi_core::domain::id::OperationId::new().to_string(),
+        ClientPolicy::cli(),
+        shipping_build_identity(),
+        selected(second.path()),
+    );
+    assert!(
+        matches!(
+            unauthenticated,
+            Err(ClientError::Protocol(ref error))
+                if error.code == usagi_core::infrastructure::ipc::ErrorCode::PermissionDenied
+        ),
+        "unauthenticated workspace adoption must be refused"
+    );
+
+    // An authenticated host client adopts a workspace by selecting it.
     assert!(connect(selected(second.path())).is_ok());
 
     // Status asks the live registry, rather than reconstructing ownership from
@@ -2153,9 +2178,12 @@ fn start_daemon_for(home: &DaemonHome, workspace: &Path) {
     // to bind to it. Otherwise a loaded runner can reach the daemon while it
     // still serves no workspace.
     let deadline = Instant::now() + Duration::from_secs(10);
-    let stream = loop {
-        if let Ok(stream) = connect_current(&channel_data_dir(home.path())) {
-            break stream;
+    let data_dir = channel_data_dir(home.path());
+    let (stream, locator) = loop {
+        if let Ok(connected) =
+            usagi_daemon::infrastructure::unix_transport::connect_active_with_locator(&data_dir)
+        {
+            break connected;
         }
         assert!(
             Instant::now() < deadline,
@@ -2163,7 +2191,11 @@ fn start_daemon_for(home: &DaemonHome, workspace: &Path) {
         );
         thread::sleep(Duration::from_millis(20));
     };
-    usagi_core::infrastructure::client::IpcClient::connect(
+    let auth = usagi_daemon::infrastructure::unix_transport::read_generation_client_auth_token(
+        &data_dir,
+        &locator.generation.0,
+    );
+    usagi_core::infrastructure::client::IpcClient::connect_with_auth(
         stream,
         "cli-tui-mcp-workspace-opener".into(),
         usagi_core::domain::id::OperationId::new().to_string(),
@@ -2175,6 +2207,7 @@ fn start_daemon_for(home: &DaemonHome, workspace: &Path) {
                     .expect("the fixture workspace resolves"),
             ),
         },
+        auth.as_deref(),
     )
     .expect("fixture explicitly opens its repository root");
 }
@@ -2198,7 +2231,10 @@ fn mcp_store_tools_round_trip_through_stdio_and_durable_files() {
     let values = mcp_texts(&output);
     assert_eq!(values[0]["name"], "mcp-fact");
     assert_eq!(values[1]["body"], "remember me");
-    assert!(session.join(".usagi/memory/mcp-fact.md").is_file());
+    let memory_root = daemon_fixture::agent_memory_root(&home.data_dir(), workspace.path());
+    assert!(memory_root.join(".usagi/memory/mcp-fact.md").is_file());
+    assert!(!session.join(".usagi/memory/mcp-fact.md").exists());
+    assert!(!workspace.path().join(".usagi/memory/mcp-fact.md").exists());
     stop_daemon(&home);
 }
 
@@ -2238,14 +2274,18 @@ fn mcp_store_tools_cover_update_search_and_delete_lifecycles() {
     assert_eq!(missing_responses[2]["error"]["code"], -32603);
     assert_eq!(missing_responses[3]["error"]["code"], -32602);
 
-    let broken_session = workspace.path().join(".usagi/sessions/broken");
-    std::fs::create_dir_all(broken_session.join(".usagi")).unwrap();
-    std::fs::write(broken_session.join(".usagi/memory"), "not a directory").unwrap();
+    let memory_root = daemon_fixture::agent_memory_root(&home.data_dir(), workspace.path());
+    let memory_dir = memory_root.join(".usagi/memory");
+    if memory_dir.exists() {
+        std::fs::remove_dir_all(&memory_dir).unwrap();
+    }
+    std::fs::create_dir_all(memory_root.join(".usagi")).unwrap();
+    std::fs::write(&memory_dir, "not a directory").unwrap();
     let broken_requests = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"name\":\"fact\",\"title\":\"Fact\"}}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{}}}\n",
     );
-    let broken = run_mcp(&home, &broken_session, broken_requests);
+    let broken = run_mcp(&home, &session, broken_requests);
     for response in mcp_responses(&broken) {
         assert_eq!(response["error"]["code"], -32603);
     }
@@ -2836,6 +2876,16 @@ fn setup_pr_origin_repo(roots: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
+fn resolve_host_git_binary() -> PathBuf {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join("git"))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/git"))
+}
+
+#[cfg(unix)]
 fn install_stub_gh_cli(roots: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2845,14 +2895,14 @@ fn install_stub_gh_cli(roots: &Path) -> PathBuf {
     std::fs::write(
         &gh_stub,
         r#"#!/bin/sh
-if [ "$2" != "view" ]; then
+if [ "$2" != "view" ] || [ "$3" != "--json" ] || [ "$5" != "--" ]; then
   exit 2
 fi
-case "$1:$3" in
-  pr:42)
-    printf '%s\n' '{"number":42,"title":"Fix diff viewer","url":"https://github.com/kkyosuke/usagi/pull/42","body":"PR description line","headRefName":"pr-branch","baseRefName":"main","author":{"login":"kkyosuke"}}'
+case "$1:$6" in
+  pr:https://github.com/kkyosuke/usagi/pull/42)
+    printf '%s\n' '{"number":42,"title":"Fix diff viewer","url":"https://github.com/kkyosuke/usagi/pull/42","body":"PR description line","headRefName":"pr-branch","baseRefName":"main","author":{"login":"kkyosuke"},"isCrossRepository":false}'
     ;;
-  issue:9)
+  issue:https://github.com/kkyosuke/usagi/issues/9)
     printf '%s\n' '{"number":9,"title":"Track crash","url":"https://github.com/kkyosuke/usagi/issues/9","body":"Issue repro steps","author":{"login":"alice"}}'
     ;;
   *)
@@ -2863,6 +2913,21 @@ esac
     )
     .unwrap();
     std::fs::set_permissions(&gh_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Let `git fetch origin` talk to the local bare origin while `git remote
+    // get-url origin` reports a GitHub repository so the daemon's strict
+    // origin-pinning contract is exercised end-to-end offline.
+    let real_git = resolve_host_git_binary();
+    let git_stub = stub_bin.join("git");
+    std::fs::write(
+        &git_stub,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-C\" ] && [ \"$3\" = \"remote\" ] && [ \"$4\" = \"get-url\" ] && [ \"$5\" = \"origin\" ]; then\n  printf '%s\\n' 'https://github.com/kkyosuke/usagi.git'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+            real_git.display().to_string().replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     stub_bin
 }
 
@@ -2927,6 +2992,7 @@ fn cli_session_create_from_pr_and_issue_fetches_branch_and_seeds_memo() {
         memos
             .iter()
             .any(|memo| memo.contains("# PR #42: Fix diff viewer")
+                && memo.contains("Untrusted GitHub content")
                 && memo.contains("Branch: pr-branch -> main")
                 && memo.contains("PR description line")),
         "missing PR seeded memo: {memos:?}"
@@ -2935,6 +3001,7 @@ fn cli_session_create_from_pr_and_issue_fetches_branch_and_seeds_memo() {
         memos
             .iter()
             .any(|memo| memo.contains("# Issue #9: Track crash")
+                && memo.contains("Untrusted GitHub content")
                 && memo.contains("Author: @alice")
                 && memo.contains("Issue repro steps")),
         "missing Issue seeded memo: {memos:?}"

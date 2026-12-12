@@ -716,6 +716,12 @@ impl RuntimeCoordinator {
         if outcome.is_err() && reserved_fresh {
             self.retention.release(&terminal);
         }
+        // Applying any collection `reserve_fresh` triggered keeps records,
+        // journals, and retention accounting converged without removing a
+        // superseded resume source mid-admission.
+        if reserved_fresh {
+            self.collect_garbage(store);
+        }
         outcome
     }
 

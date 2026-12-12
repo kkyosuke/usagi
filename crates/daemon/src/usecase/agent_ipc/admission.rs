@@ -51,13 +51,20 @@ impl AgentRuntime {
     }
 
     /// Frees one slot at saturation by sleeping the oldest completed turn that
-    /// can be resumed exactly. Running, waiting, merely ready Agents, and
-    /// parents awaiting active delegated children are never selected
-    /// automatically. Session workers are preferred over root Directors.
-    pub(super) fn sleep_one_for_capacity(&mut self) -> Result<bool, ProtocolError> {
+    /// can be resumed exactly. Running, waiting, merely ready Agents,
+    /// `keep_alive` sessions, and parents awaiting active delegated children
+    /// are never selected automatically. Session workers are preferred over
+    /// root Directors. Fails closed (`Ok(false)`) when `excluded` is `None`.
+    pub(super) fn sleep_one_for_capacity(
+        &mut self,
+        scope: &dyn SessionScopeResolver,
+    ) -> Result<bool, ProtocolError> {
         if !self.coordinator.concurrency().is_saturated() {
             return Ok(false);
         }
+        let Some(excluded) = scope.kept_alive_sessions() else {
+            return Ok(false);
+        };
         let active_parents = self
             .dispatch
             .active_delegation_parents()
@@ -65,10 +72,15 @@ impl AgentRuntime {
         let records = self.coordinator.records().collect::<Vec<_>>();
         let mut candidate: Option<&crate::usecase::runtime::DurableRuntimeRecord> = None;
         for record in &records {
+            let kept_alive = record
+                .runtime
+                .session_id
+                .is_some_and(|session_id| excluded.contains(&session_id));
             let waiting_on_children = self
                 .agent_id_for_record(record)
                 .is_some_and(|agent_id| active_parents.contains(&agent_id));
-            let eligible = !waiting_on_children
+            let eligible = !kept_alive
+                && !waiting_on_children
                 && record.state == crate::usecase::runtime::RuntimeState::Running
                 && self
                     .reported_phases
@@ -207,7 +219,7 @@ impl AgentRuntime {
         let mut reserved_worker = worker.clone();
         reserved_worker.status = AgentStatus::Starting;
         reserved_worker.current_run = Some(operation);
-        self.sleep_one_for_capacity()?;
+        self.sleep_one_for_capacity(scope)?;
         self.dispatch
             .reserve_admission_for_workspace(
                 launch.workspace,
@@ -460,7 +472,7 @@ impl AgentRuntime {
         worker.status = AgentStatus::Starting;
         worker.current_run = Some(operation);
         let caller = decision_authority.owner.caller;
-        self.sleep_one_for_capacity()?;
+        self.sleep_one_for_capacity(scope)?;
         self.dispatch
             .reserve_admission(
                 worker.clone(),
@@ -705,7 +717,7 @@ impl AgentRuntime {
             }),
             user_decision_owner_aliases: Vec::new(),
         };
-        self.sleep_one_for_capacity()?;
+        self.sleep_one_for_capacity(scope)?;
         self.dispatch
             .reserve_admission_for_workspace(
                 intent.workspace,

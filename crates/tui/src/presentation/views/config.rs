@@ -174,14 +174,18 @@ pub struct Config {
     save_phase: SavePhase,
     save_animation_frame: usize,
     environment_editor: Option<EnvironmentSourceEditor>,
+    environment_initial: String,
     environment_error: Option<String>,
     setup_commands: Vec<String>,
     setup_commands_editor: Option<EnvironmentSourceEditor>,
+    setup_commands_initial: String,
     setup_commands_error: Option<String>,
     cache_cleanup: SessionCachePolicy,
     cache_cleanup_editor: Option<EnvironmentSourceEditor>,
+    cache_cleanup_initial: String,
     cache_cleanup_error: Option<String>,
     team_picker: Option<TeamPicker>,
+    close_confirm: Option<crate::usecase::application::controller::NoteCloseChoice>,
 }
 
 impl Config {
@@ -251,14 +255,18 @@ impl Config {
             save_phase: SavePhase::Idle,
             save_animation_frame: 0,
             environment_editor: None,
+            environment_initial: String::new(),
             environment_error: None,
             setup_commands,
             setup_commands_editor: None,
+            setup_commands_initial: String::new(),
             setup_commands_error: None,
             cache_cleanup,
             cache_cleanup_editor: None,
+            cache_cleanup_initial: String::new(),
             cache_cleanup_error: None,
             team_picker: None,
+            close_confirm: None,
         }
     }
 
@@ -599,10 +607,11 @@ impl Config {
         }
         match port.read(self.scope) {
             Ok(settings) => {
-                self.environment_editor = Some(EnvironmentSourceEditor::new(format_env_bindings(
-                    &settings.env,
-                )));
+                let editor = EnvironmentSourceEditor::new(format_env_bindings(&settings.env));
+                editor.value().clone_into(&mut self.environment_initial);
+                self.environment_editor = Some(editor);
                 self.environment_error = None;
+                self.close_confirm = None;
                 self.notice = None;
             }
             Err(error) => self.notice = Some(safe_error_notice("Load failed", &error)),
@@ -615,12 +624,15 @@ impl Config {
         let Some(editor) = self.environment_editor.as_mut() else {
             return;
         };
-        edit_source(
-            editor,
-            &mut self.environment_error,
-            key,
-            self.scope == SettingsScope::Workspace,
-        );
+        edit_source(editor, &mut self.environment_error, key, true);
+    }
+
+    /// Whether the open environment editor has unsaved edits.
+    #[must_use]
+    pub fn is_environment_dirty(&self) -> bool {
+        self.environment_editor
+            .as_ref()
+            .is_some_and(|editor| editor.value() != self.environment_initial)
     }
 
     /// Whether Enter should save instead of inserting a newline.
@@ -666,6 +678,8 @@ impl Config {
                 self.settings.saved.env.clone_from(&bindings);
                 self.settings.draft.env = bindings;
                 self.environment_editor = None;
+                self.environment_initial.clear();
+                self.close_confirm = None;
                 self.notice = Some("Environment saved".to_owned());
                 true
             }
@@ -679,13 +693,23 @@ impl Config {
     /// Discard the environment modal's unsaved draft.
     pub fn cancel_environment(&mut self) {
         self.environment_editor = None;
+        self.environment_initial.clear();
         self.environment_error = None;
+        self.close_confirm = None;
     }
 
     /// Whether the session setup command editor currently owns Config input.
     #[must_use]
     pub fn is_editing_setup_commands(&self) -> bool {
         self.setup_commands_editor.is_some()
+    }
+
+    /// Whether the open setup commands editor has unsaved edits.
+    #[must_use]
+    pub fn is_setup_commands_dirty(&self) -> bool {
+        self.setup_commands_editor
+            .as_ref()
+            .is_some_and(|editor| editor.value() != self.setup_commands_initial)
     }
 
     /// Read the latest workspace setup commands and open their multiline editor.
@@ -699,10 +723,12 @@ impl Config {
                     .iter()
                     .all(|command| !command.contains(['\r', '\n'])) =>
             {
-                self.setup_commands_editor =
-                    Some(EnvironmentSourceEditor::new(commands.join("\n")));
+                let editor = EnvironmentSourceEditor::new(commands.join("\n"));
+                editor.value().clone_into(&mut self.setup_commands_initial);
+                self.setup_commands_editor = Some(editor);
                 self.setup_commands = commands;
                 self.setup_commands_error = None;
+                self.close_confirm = None;
                 self.notice = None;
             }
             Ok(_) => {
@@ -765,6 +791,8 @@ impl Config {
             Ok(()) => {
                 self.setup_commands = commands;
                 self.setup_commands_editor = None;
+                self.setup_commands_initial.clear();
+                self.close_confirm = None;
                 self.notice = Some("Session setup saved".to_owned());
                 true
             }
@@ -778,13 +806,23 @@ impl Config {
     /// Discard the setup command modal's unsaved draft.
     pub fn cancel_setup_commands(&mut self) {
         self.setup_commands_editor = None;
+        self.setup_commands_initial.clear();
         self.setup_commands_error = None;
+        self.close_confirm = None;
     }
 
     /// Whether the session cache cleanup editor currently owns Config input.
     #[must_use]
     pub fn is_editing_cache_cleanup(&self) -> bool {
         self.cache_cleanup_editor.is_some()
+    }
+
+    /// Whether the open cache cleanup editor has unsaved edits.
+    #[must_use]
+    pub fn is_cache_cleanup_dirty(&self) -> bool {
+        self.cache_cleanup_editor
+            .as_ref()
+            .is_some_and(|editor| editor.value() != self.cache_cleanup_initial)
     }
 
     /// Read the latest workspace cache cleanup policy and open its multiline editor.
@@ -794,11 +832,12 @@ impl Config {
         }
         match port.read_workspace_cache_cleanup() {
             Ok(policy) => {
-                self.cache_cleanup_editor = Some(EnvironmentSourceEditor::new(
-                    format_cache_cleanup_source(&policy),
-                ));
+                let editor = EnvironmentSourceEditor::new(format_cache_cleanup_source(&policy));
+                editor.value().clone_into(&mut self.cache_cleanup_initial);
+                self.cache_cleanup_editor = Some(editor);
                 self.cache_cleanup = policy;
                 self.cache_cleanup_error = None;
+                self.close_confirm = None;
                 self.notice = None;
             }
             Err(error) => self.notice = Some(safe_error_notice("Load failed", &error)),
@@ -854,6 +893,8 @@ impl Config {
             Ok(()) => {
                 self.cache_cleanup = policy;
                 self.cache_cleanup_editor = None;
+                self.cache_cleanup_initial.clear();
+                self.close_confirm = None;
                 self.notice = Some("Cache cleanup saved".to_owned());
                 true
             }
@@ -867,7 +908,35 @@ impl Config {
     /// Discard the cache cleanup modal's unsaved draft.
     pub fn cancel_cache_cleanup(&mut self) {
         self.cache_cleanup_editor = None;
+        self.cache_cleanup_initial.clear();
         self.cache_cleanup_error = None;
+        self.close_confirm = None;
+    }
+
+    /// Active unsaved-draft close confirmation choice, if open.
+    #[must_use]
+    pub const fn close_confirm(
+        &self,
+    ) -> Option<crate::usecase::application::controller::NoteCloseChoice> {
+        self.close_confirm
+    }
+
+    /// Open the Save / Discard / Keep editing confirmation prompt.
+    pub fn open_close_confirm(&mut self) {
+        self.close_confirm =
+            Some(crate::usecase::application::controller::NoteCloseChoice::KeepEditing);
+    }
+
+    /// Dismiss the unsaved-draft confirmation prompt without discarding changes.
+    pub fn dismiss_close_confirm(&mut self) {
+        self.close_confirm = None;
+    }
+
+    /// Shift the active unsaved-draft confirmation choice.
+    pub fn shift_close_confirm(&mut self, forward: bool) {
+        if let Some(choice) = self.close_confirm {
+            self.close_confirm = Some(choice.shifted(forward));
+        }
     }
 
     /// Returns whether the focused row is the enabled Save action.
@@ -886,8 +955,19 @@ impl Config {
         }
         self.save_phase = SavePhase::Saving;
         self.save_animation_frame = 0;
+        self.close_confirm = None;
         self.notice = None;
         true
+    }
+
+    /// Begin a save from the unsaved-draft close confirmation even when focus
+    /// is not currently on the Save row.
+    pub fn begin_save_dirty(&mut self) -> bool {
+        if self.save_phase != SavePhase::Idle || !self.is_dirty() {
+            return false;
+        }
+        self.field = Field::Save;
+        self.begin_save()
     }
 
     /// Advance the highlight wave drawn across the Save button while its write
@@ -923,6 +1003,7 @@ impl Config {
             Ok(()) => {
                 self.current_mut().saved = draft;
                 self.save_phase = SavePhase::Done;
+                self.close_confirm = None;
                 self.notice = None;
                 true
             }
@@ -939,6 +1020,7 @@ impl Config {
     pub fn reset_save(&mut self) {
         self.save_phase = SavePhase::Idle;
         self.save_animation_frame = 0;
+        self.close_confirm = None;
         self.notice = None;
     }
 
@@ -968,7 +1050,7 @@ fn edit_source(
 ) {
     match key {
         Key::Enter => editor.newline(),
-        Key::Tab => editor.toggle_save_focus(allow_save_focus),
+        Key::Tab | Key::BackTab => editor.toggle_save_focus(allow_save_focus),
         Key::Backspace => editor.backspace(),
         Key::Delete => editor.delete_forward(),
         Key::Left => editor.move_cursor(false),
@@ -1109,7 +1191,7 @@ pub fn render(raw_height: usize, raw_width: usize, config: &Config) -> Vec<Strin
             .map(|line| mascot_screen::centered_line(width, &line, Style::new()))
             .collect()
     });
-    if let Some(editor) = config.environment_editor.as_ref() {
+    let frame = if let Some(editor) = config.environment_editor.as_ref() {
         render_environment_over(raw_height, raw_width, &base, config, editor)
     } else if let Some(editor) = config.setup_commands_editor.as_ref() {
         render_setup_commands_over(raw_height, raw_width, &base, config, editor)
@@ -1119,6 +1201,19 @@ pub fn render(raw_height: usize, raw_width: usize, config: &Config) -> Vec<Strin
         render_team_picker_over(raw_height, raw_width, &base, picker)
     } else {
         base
+    };
+    if let Some(choice) = config.close_confirm {
+        let body = modal::draft_close_prompt_lines(choice, MODAL_INNER_WIDTH);
+        modal::render_over(
+            raw_height,
+            raw_width,
+            &frame,
+            TITLE,
+            MODAL_INNER_WIDTH,
+            &body,
+        )
+    } else {
+        frame
     }
 }
 
@@ -1149,7 +1244,7 @@ pub fn render_over(
         body_height,
         lines,
     );
-    if let Some(editor) = config.environment_editor.as_ref() {
+    let frame = if let Some(editor) = config.environment_editor.as_ref() {
         render_environment_over(raw_height, raw_width, &config_base, config, editor)
     } else if let Some(editor) = config.setup_commands_editor.as_ref() {
         render_setup_commands_over(raw_height, raw_width, &config_base, config, editor)
@@ -1159,6 +1254,19 @@ pub fn render_over(
         render_team_picker_over(raw_height, raw_width, &config_base, picker)
     } else {
         config_base
+    };
+    if let Some(choice) = config.close_confirm {
+        let body = modal::draft_close_prompt_lines(choice, MODAL_INNER_WIDTH);
+        modal::render_over(
+            raw_height,
+            raw_width,
+            &frame,
+            TITLE,
+            MODAL_INNER_WIDTH,
+            &body,
+        )
+    } else {
+        frame
     }
 }
 
@@ -1239,14 +1347,14 @@ fn team_card(card: TeamCard, selected: TeamTemplate) -> Vec<String> {
             "♛ Director",
             "├ ◆ Manager",
             "│ └ ● Worker",
-            "└ ● Worker",
+            "└ ◇ Reviewer",
             "large / mixed work",
         ],
         TeamCard::Flat => [
             "♛ Director",
             "├ ● Worker",
             "├ ● Worker",
-            "└ ● Worker",
+            "└ ◇ Reviewer",
             "parallel work",
         ],
         TeamCard::Pipeline => [
@@ -1388,7 +1496,6 @@ fn render_environment_over(
             cursor: editor.cursor(),
             error: config.environment_error.as_deref(),
             save_focused: editor.is_save_focused(),
-            ctrl_s_save: config.scope == SettingsScope::Global,
         },
     )
 }
@@ -1471,7 +1578,7 @@ fn render_workspace_source_over(
     ));
     lines.push(String::new());
     lines.push(modal::footer(
-        "Enter: newline/save   Tab: switch   Esc: cancel",
+        "Ctrl-S: save   Enter: newline/save   Tab: switch   Esc: cancel",
     ));
     modal::render_over(height, width, base, title, ENVIRONMENT_INNER_WIDTH, &lines)
 }
@@ -1483,7 +1590,6 @@ pub(super) struct EnvironmentSource<'a> {
     pub(super) cursor: usize,
     pub(super) error: Option<&'a str>,
     pub(super) save_focused: bool,
-    pub(super) ctrl_s_save: bool,
 }
 
 /// Render the shared multiline environment source modal used by Config and Closeup.
@@ -1517,35 +1623,20 @@ pub(super) fn render_environment_source_over(
             .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH))
     }));
     lines.push(String::new());
-    match source.scope {
-        SettingsScope::Global => {
-            let button = Role::Success.style().bold().paint("[ Save ]");
-            let padding =
-                widgets::centered_padding(ENVIRONMENT_INNER_WIDTH, widgets::display_width(&button));
-            lines.push(format!("{}{}", " ".repeat(padding), button));
-            lines.push(String::new());
-            lines.push(modal::footer("Ctrl-S: save   Enter: newline   Esc: cancel"));
-        }
-        SettingsScope::Workspace => {
-            let marker = modal::selection_marker(source.save_focused);
-            let button = Role::Success.style().bold().paint("[ Save ]");
-            let padding =
-                widgets::centered_padding(ENVIRONMENT_INNER_WIDTH, widgets::display_width(&button));
-            lines.push(format!(
-                "{}{}{}",
-                " ".repeat(padding.saturating_sub(widgets::display_width(&marker))),
-                marker,
-                button
-            ));
-            lines.push(String::new());
-            let footer = if source.ctrl_s_save {
-                "Ctrl-S: save   Enter: newline/save   Tab: switch   Esc: cancel"
-            } else {
-                "Enter: newline/save   Tab: switch   Esc: cancel"
-            };
-            lines.push(modal::footer(footer));
-        }
-    }
+    let marker = modal::selection_marker(source.save_focused);
+    let button = Role::Success.style().bold().paint("[ Save ]");
+    let padding =
+        widgets::centered_padding(ENVIRONMENT_INNER_WIDTH, widgets::display_width(&button));
+    lines.push(format!(
+        "{}{}{}",
+        " ".repeat(padding.saturating_sub(widgets::display_width(&marker))),
+        marker,
+        button
+    ));
+    lines.push(String::new());
+    lines.push(modal::footer(
+        "Ctrl-S: save   Enter: newline/save   Tab: switch   Esc: cancel",
+    ));
     modal::render_over(
         height,
         width,
@@ -1961,6 +2052,8 @@ mod tests {
         assert!(config.open_environment(&mut port));
         assert!(config.is_editing_environment());
         config.edit_environment(Key::Tab);
+        assert!(config.is_environment_save_focused());
+        config.edit_environment(Key::BackTab);
         assert!(!config.is_environment_save_focused());
         let frame = render(24, 80, &config).join("\n");
         assert!(!frame.contains('·'));

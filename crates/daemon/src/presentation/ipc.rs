@@ -947,6 +947,7 @@ mod tests {
             workspace: Some(ClientWorkspace::Bound {
                 root: TRUSTED_ROOT.to_owned(),
             }),
+            client_auth: None,
         }
     }
     fn request() -> Envelope {
@@ -1032,6 +1033,7 @@ mod tests {
             fn resolve(
                 &self,
                 _: Option<&ClientWorkspace>,
+                _: Option<&str>,
             ) -> Result<String, usagi_core::infrastructure::ipc::ProtocolError> {
                 Ok(self.0.to_owned())
             }

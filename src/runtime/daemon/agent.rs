@@ -57,10 +57,35 @@ pub(super) struct TenantWorkspaces {
     /// it, which a generation that has handed off may no longer do
     /// ([`Self::may_open`]).
     pub(super) gate: AdmissionGate,
+    /// When set, adopting a workspace that this daemon does not already hold
+    /// requires presenting this generation's host-client authentication token.
+    pub(super) expected_client_auth:
+        Option<Arc<usagi_daemon::infrastructure::unix_transport::ClientAuthTokenGuard>>,
 }
 
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=one_daemon_adopts_every_selected_workspace_and_refuses_only_the_fenced_one
 impl TenantWorkspaces {
+    /// Whether `client_auth` satisfies host-client authentication for workspace adoption.
+    fn allows_adoption(&self, client_auth: Option<&str>) -> bool {
+        match (self.expected_client_auth.as_ref(), client_auth) {
+            (None, _) => true,
+            (Some(expected), Some(presented)) => {
+                usagi_daemon::infrastructure::unix_transport::constant_time_eq(
+                    presented,
+                    expected.token(),
+                )
+            }
+            (Some(_), None) => false,
+        }
+    }
+
+    fn unauthenticated_adoption_refusal() -> usagi_core::infrastructure::ipc::ProtocolError {
+        usagi_core::infrastructure::ipc::ProtocolError::new(
+            usagi_core::infrastructure::ipc::ErrorCode::PermissionDenied,
+            "workspace adoption requires host client authentication",
+        )
+    }
+
     /// The canonical spelling of a declared root, or the typed refusal for a
     /// root that cannot be resolved on this machine.
     pub(super) fn canonical(
@@ -156,6 +181,7 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
     fn resolve(
         &self,
         declared: Option<&ClientWorkspace>,
+        client_auth: Option<&str>,
     ) -> Result<String, usagi_core::infrastructure::ipc::ProtocolError> {
         match declared {
             // A client that names no workspace reads no workspace state, so the
@@ -166,19 +192,22 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
             // authority over it now, or refuses that workspace alone.
             Some(ClientWorkspace::Selected { root }) => {
                 let root = Self::canonical(root)?;
+                if self.tenants.tenant(&root).is_some() {
+                    return Ok(paths::wire_workspace_root(&root));
+                }
                 // One read, not a check followed by an `adopt`: between the two
                 // the sweep could give this very workspace back, and the `adopt`
                 // would fence it again for a generation that will never serve it.
                 if !self.may_open() {
                     // `selected` names one workspace and only that one, so the
                     // retained startup root answers only for itself.
-                    return match self.tenants.tenant(&root) {
-                        Some(_) => Ok(paths::wire_workspace_root(&root)),
-                        None if self.retained_startup(&root).as_deref() == Some(root.as_path()) => {
-                            Ok(paths::wire_workspace_root(&root))
-                        }
-                        None => Err(self.replaced_generation_refusal()),
+                    return match self.retained_startup(&root) {
+                        Some(retained) if retained == root => Ok(paths::wire_workspace_root(&root)),
+                        _ => Err(self.replaced_generation_refusal()),
                     };
+                }
+                if !self.allows_adoption(client_auth) {
+                    return Err(Self::unauthenticated_adoption_refusal());
                 }
                 self.tenants.adopt(&root).map_err(|error| {
                     // The refused root is the one this daemon could *not* take,
@@ -219,6 +248,9 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
                         Some(root) => Ok(paths::wire_workspace_root(&root)),
                         None => Err(self.replaced_generation_refusal()),
                     };
+                }
+                if !self.allows_adoption(client_auth) {
+                    return Err(Self::unauthenticated_adoption_refusal());
                 }
                 // Two ways a bound client may still name a workspace, tried in
                 // this order because the first is a workspace that exists and the
@@ -480,6 +512,8 @@ pub(super) fn spawn_decision_maintenance(
             let worker_health =
                 shutdown.monitor_background_worker(BackgroundWorker::DecisionMaintenance);
             let mut notified = BTreeMap::new();
+            let inbox_wake_interval = tick.saturating_mul(8);
+            let mut last_inbox_wake: Option<std::time::Instant> = None;
             while !shutdown.is_requested() {
                 if let Some(_lease) = super::active_cleanup_lease(&gate) {
                     let now = std::time::Instant::now();
@@ -487,11 +521,21 @@ pub(super) fn spawn_decision_maintenance(
                     if unread.as_ref().is_some_and(BTreeMap::is_empty) {
                         notified.clear();
                     }
-                    if let Ok(mut runtime) = agent.owner.try_lock() {
+                    let has_unread_decisions =
+                        unread.as_ref().is_some_and(|unread| !unread.is_empty());
+                    let inbox_wake_due = last_inbox_wake.is_none_or(|previous| {
+                        now.saturating_duration_since(previous) >= inbox_wake_interval
+                    });
+                    if (has_unread_decisions || inbox_wake_due)
+                        && let Ok(mut runtime) = agent.owner.try_lock()
+                    {
                         if let Some(unread) = unread.as_ref().filter(|unread| !unread.is_empty()) {
                             runtime.notify_decision_answers(unread, &mut notified, now);
                         }
-                        runtime.notify_unread_inbox_reports(now);
+                        if inbox_wake_due {
+                            runtime.notify_unread_inbox_reports(now);
+                            last_inbox_wake = Some(now);
+                        }
                     }
                 }
                 if shutdown.wait_for_tick(tick) {

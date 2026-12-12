@@ -759,6 +759,7 @@ fn a_rollover_is_refused_while_a_connected_client_cannot_route_by_owner() {
         required_capabilities: Vec::new(),
         build: artifact(),
         workspace: None,
+        client_auth: None,
     };
     ledger.admit(usagi_core::domain::id::ConnectionId::new(), &legacy);
 

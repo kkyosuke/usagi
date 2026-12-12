@@ -313,30 +313,31 @@ Current session は対象 project / session を絞ってから上限を適用す
 
 ## Memory の検索
 
-`Ctrl-O m` で現在の workspace の Memory ストア（daemon data home の `agent-memory/<workspace-id>/.usagi/memory/`、未作成時は workspace の `.usagi/memory/`）を検索する。
+`Ctrl-O m` で現在の workspace の Memory ストア（daemon data home の `agent-memory/<workspace-id>/.usagi/memory/`、未作成時の読み取りのみ workspace の `.usagi/memory/` へフォールバック）を検索する。
+初回作成・編集・削除または Agent 起動時に `agent-memory/<workspace-id>/.usagi/memory/` が未初期化であれば、旧 `<repo>/.usagi/memory/` の通常 Markdown ファイルを一度だけ atomic に移行する（最後の 1 件を削除して空になっても旧 repo 側の記憶を再復活させない）。複数 workspace を切り替えても各 workspace ごとの daemon memory root を保持する。
 既存の Memory 検索と同じ大文字小文字を区別しない部分一致で、名前・タイトル・本文を対象にする。空の検索語では一覧を表示し、検索語は最大 256 文字。
-選択中 session の worktree や他の project のストアは含めない。検索画面で再度 `Ctrl-O m` を押すと検索語を保って再取得する。
-検索語の変更・画面を閉じる操作・project 切り替えでは、古い検索のストアロック待ちを取り消し、遅れて届いた結果を表示しない。
+選択中 session の worktree や他の project のストアは含めない。検索画面で再度 `Ctrl-O m` を押すと検索語を保って即時再取得する。
+文字入力による検索更新は 80ms デバウンスで連続打鍵をまとめ、検索語の変更・画面を閉じる操作・project 切り替えでは、古い検索・保存・削除のストアロック待ちや走査を取り消し、遅れて届いた結果を表示しない。
 
 | 操作 | 動作 |
 |---|---|
-| 文字入力・貼り付け | 全文検索を更新する |
+| 文字入力・貼り付け | 全文検索を更新する（80ms デバウンス） |
 | `↑` / `↓` / `PgUp` / `PgDn` | 結果の選択、本文ではスクロール |
 | `Enter` | 選択した正確な source file の現在の本文を開く |
 | 一覧の `Ctrl-N`、本文の `n` / `Ctrl-N` | 新規 Memory 作成フォームを開く |
-| 本文の `e` | 選択中 Memory の編集フォームを開く（ファイル名と `name` が一致する正規ファイルのみ対象） |
-| 一覧・本文の `Ctrl-X` | 選択中 Memory の削除確認を開く（`y` / `Enter` で削除、`n` / `Esc` で取消） |
-| 作成・編集フォームの `Tab` / `←→` / `Ctrl-S` / `Esc` | 項目移動（Name / Title / Type / Body / Save）、種別切替、保存、取消 |
+| 本文の `e` | 選択中 Memory の編集フォームを開く（ファイル名と `name` が一致する正規ファイルのみ対象、derived 修復ロックを待たずに読込） |
+| 一覧・本文の `Ctrl-X` | 選択中 Memory の削除確認を開く（既定は `[ no ]`。`←→` / `Tab` で選択、`Enter` で確定、`y` で即削除、`n` / `Esc` で取消） |
+| 作成・編集フォームの `Tab` / `Shift-Tab` / `←→` / `Ctrl-S` / `Esc` | 項目移動（Name / Title / Type / Body / Save）、種別切替、保存、取消（未保存時は `Save / Discard / Keep editing` 確認） |
 | 本文の `←` / `→`、`Home` / `End` | 横に移動、先頭 / 末尾行に移動 |
 | `Esc` | 本文から結果に戻る、結果から閉じる |
 
 結果は更新日時の降順で最大 100 件表示し、省略件数と取得失敗を明示する。
 各結果で Memory の種別を確認できる。本文の閲覧は最大 512 KiB の UTF-8 通常ファイルだけを読み、symlink・範囲外の
-パス・バイナリは拒否する。本文を開いた時点で検索語が残っていれば最初の一致行から表示する。
+パス・バイナリは拒否する（単一の symlink・ディレクトリ・読取不能ファイルがあっても健全な兄弟ファイルは検索・一覧を継続する）。本文を開いた時点で検索語が残っていれば最初の一致行から表示する。
 検索時点からファイルが変更・削除された場合、現在の内容または取得失敗を表示する。
 
 作成時は `name`（最大 128 文字）を slug 化して重複作成と予約名 `memory`（`MEMORY.md` 衝突）を拒否し、編集時は既存の `name` を維持したまま
-`created_at` と `related` を保持して保存する（`title` は最大 256 文字、編集本文の上限は 256 KiB）。削除は対象ファイルを取り除き `MEMORY.md` と索引を更新する。
+`created_at` と `related` を保持して保存する（`title` は最大 256 文字、編集本文の上限は 256 KiB）。編集フォーム読込時の内容指紋（SHA-256）を保存時に検証し、編集中に外部（MCP 等）から更新・削除されていた場合は上書き・無言復活せずエラーを表示して下書きを保持する。削除は対象ファイルを取り除き `MEMORY.md` と索引を更新する。
 検索・本文読み取り・作成・編集・削除は単一の背景 worker で処理し、入力変更や画面を閉じた後の古い応答は破棄する。
 編集フォーム表示中は `Ctrl-O m` 再押下で下書きを保持し、他の `Ctrl-O` オーバーレイや workspace 切替も下書き破棄を防ぐため案内を出して抑止する。
 保存・削除の実行中はモーダル操作およびグローバル `Ctrl-O` 切替・project bar クリックを抑止して完了を待ち、入力・貼り付け・未割り当てキーを背面の terminal へ送らない。
@@ -805,10 +806,9 @@ ANSI span の reset 後にも dim を再適用するため、Git の色 span が
 描き、選択対象の Git 状態を非アクティブ行と区別する。Closeup の補足行は相対時刻を含めて通常輝度で描く。
 
 Home controller の management input では、Switch の `Ctrl-A` は新規 session 作成フォームを開く。session 行を
-選択中の `Ctrl-X` は `force: true, force_delete_branch: true` の `session remove` を送り、未コミット worktree と
+選択中の `Ctrl-X` は force-remove 確認モーダル（既定は安全な `[ no ]`）を開き、確定時に `force: true, force_delete_branch: true` の `session remove` を送って未コミット worktree と
 未マージ branch の両方を破棄する（daemon 側の branch 削除は
-[5. daemon の session teardown worker](05-daemon.md#session-teardown-worker)）。確認は挟まないため、この 1 打鍵は
-取り消せない。safe remove を送らないのは、未追跡のビルド生成物と未マージ branch を持つ実作業後の session では
+[5. daemon の session teardown worker](05-daemon.md#session-teardown-worker)）。safe remove を送らないのは、未追跡のビルド生成物と未マージ branch を持つ実作業後の session では
 Git がほぼ常に拒否し、到達できる結果が `failed/delete` 行とその後の強制再試行だけになるためである。
 plain `x` / `X` は session を削除しない。`+ new session`
 行では削除しない。削除要求後は対象の `deleting` 行に cursor を表示したままにし、削除完了で行が消えた時点で
@@ -1332,7 +1332,7 @@ command の subcommand picker を開き、`←` は閉じる。Closeup の候補
 `artifact` は [workspace と全 session の生成物一覧](#artifacts)を開く。
 `garden` は引数を取らず、[session garden](#session-garden) を手動で開く。Garden を描けない
 64 桁未満または 14 行未満の端末では Home を覆わず、必要な最小サイズを notice で示す。
-`roles [workspace|global]` は versioned `roles.toml` の source editor を開く。Ctrl-S は effective catalog として検証して atomic 保存し、validation error は source draft を失わず inline 表示する。Tab は layer を切り替えて保存済み source を読み直す。14 行の表示窓は ↑ / ↓ で 1 行、PageUp / PageDown で 1 ページ移動し、読み込み時と末尾への追記時は source の末尾へ自動追従する。
+`roles [workspace|global]` は versioned `roles.toml` の source editor を開く。Ctrl-S は effective catalog として検証して atomic 保存し、validation error は source draft を失わず inline 表示する。`←→↑↓`・`Home` / `End`・`Backspace` / `Delete` で grapheme 単位のキャレット編集とスクロール追従を行い、`PageUp` / `PageDown` で 1 ページ移動する。未保存変更がある状態で `Esc` や `Tab` / `Shift-Tab`（layer 切替）を押すと `Save / Discard / Keep editing` 確認を表示して下書きの無言破棄を防ぐ。
 `clean` は daemon lifecycle に紐付かない managed worktree / `usagi/*` branch と、dispatch run が既に failed なのに pre-spawn の `reserved` runtime だけが残った Agent reservation を dry-run で数える。daemon restart がその予約を `reconcile_required(identity_unknown)` へ変換した場合も同じ候補として数える。`clean --apply` は merged branch と clean worktree だけを削除し、dirty worktree、unmerged branch、失敗済み Agent reservation は `clean --apply --force` の二重の明示がある場合だけ回収する。Agent reservation は matching `OperationId` の dispatch run が failed、runtime が `reserved` または `reconcile_required(identity_unknown)`、process identity が未設定、という全条件を daemon が再確認し、running runtime や process identity を持つ曖昧な runtime を候補にしない。処理は workspace fence を保持する daemon 内で inventory と lifecycle を再照合して実行し、途中で session が active になった Git resource には作用しない。active daemon は保持中の全 workspace へ同じ non-force cleanup を 5 分ごとに適用するため、merged branch と clean worktree は手動実行なしでも回収される。dirty / unmerged resource と失敗済み Agent reservation は自動回収せず、引き続き明示的な `clean --apply --force` を必要とする。棚卸しする repository の決め方（mirror 構成の nested repository を含む）は [orphan Git resource の棚卸し](05-daemon.md#orphan-git-resource-の棚卸し)が正本である。
 `session cleanup` は session として登録中の worktree を対象にする別の操作である。resident PR lane の snapshot に dismissed でない PR が1件以上あり、そのすべてが Merged、Agent phase が absent または done、daemon lifecycle が remove 可能な session だけを queue に並べる。Space で個別選択、`a` で全件選択、Enter で開始し、Esc は queue を閉じる。各 remove は force を付けず、daemon の削除結果から対象 `SessionId` が消えた snapshot を受け取った場合だけ、選択済みの次の identity を再検証して送る。PR が open / closed へ変わった row、Agent が再開した row、削除不能になった row は dispatch 前に候補から外す。dirty worktree、未マージ branch、稼働中 terminal など daemon が拒否した場合は安全な notice を queue に残して自動継続を止める。
 `restore` は引数を取らず、daemon の [`DaemonRequest::RestorePlan`](04-ipc.md#generic-terminal-request) を読み取り専用で取得して **Restore Plan modal** を開く。modal は workspace root と各 session に残る interrupted / sleeping Agent と interrupted generic terminal を一覧し（利用不能 session に属する項目は `resumable: false` として表示を残し最後の画面を確認できる）、永続化済み screen checkpoint の有無を `[screen]` で示す。開いただけでは一切起動せず、`Space` で個別選択、`a` で resume 可能な項目を全選択・全解除し、`Enter` の明示確定で選択済み項目ごとに独立した `OperationId` を割り当てて個別に resume（Agent は `ResumeAgent`、generic terminal は `ResumeTerminal`）を実行する。一部が失敗しても他項目の結果を保持し、失敗項目は `Enter` で新しい `OperationId` により再試行でき、`r` で最新 plan を再取得する。

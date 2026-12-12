@@ -191,7 +191,7 @@ enum DeckOverlay {
     Switcher(ProjectSwitcher),
     Attention(attention::AttentionList),
     Palette(palette::Palette),
-    Knowledge(knowledge_search::Search),
+    Knowledge(Box<knowledge_search::Search>),
     Snippets(Box<snippets::Snippets>),
     Unified(Box<unified_search::Search>),
     OutputSearch(output_search::Search),
@@ -482,7 +482,7 @@ impl WorkspaceDeck {
     pub fn open_switcher(&mut self) {
         self.overlay = Some(DeckOverlay::Switcher(ProjectSwitcher {
             selected: self.active_index(),
-            filter: String::new(),
+            filter: crate::presentation::widgets::TextInput::new(),
         }));
         self.notice = None;
     }
@@ -881,8 +881,8 @@ struct AddWorkspace {
     opened: HashSet<PathBuf>,
     selected: HashSet<PathBuf>,
     cursor: usize,
-    filter: String,
-    directory: String,
+    filter: crate::presentation::widgets::TextInput,
+    directory: crate::presentation::widgets::TextInput,
     mode: AddWorkspaceMode,
 }
 
@@ -893,8 +893,8 @@ impl AddWorkspace {
             opened,
             selected: HashSet::new(),
             cursor: 0,
-            filter: String::new(),
-            directory: String::new(),
+            filter: crate::presentation::widgets::TextInput::new(),
+            directory: crate::presentation::widgets::TextInput::new(),
             mode: AddWorkspaceMode::Registered,
         }
     }
@@ -919,7 +919,7 @@ impl AddWorkspace {
     }
 
     fn visible(&self) -> Vec<&Workspace> {
-        let filter = self.filter.to_lowercase();
+        let filter = self.filter.value().to_lowercase();
         self.candidates
             .iter()
             .filter(|workspace| {
@@ -929,7 +929,7 @@ impl AddWorkspace {
     }
 
     fn handle(&mut self, key: &Key) -> OverlayIntent {
-        if matches!(key, Key::Tab) {
+        if matches!(key, Key::Tab | Key::BackTab) {
             self.mode = match self.mode {
                 AddWorkspaceMode::Registered => AddWorkspaceMode::Directory,
                 AddWorkspaceMode::Directory => AddWorkspaceMode::Registered,
@@ -943,10 +943,6 @@ impl AddWorkspace {
             Key::Up => self.cursor = self.cursor.saturating_sub(1),
             Key::Down => {
                 self.cursor = (self.cursor + 1).min(self.visible().len().saturating_sub(1));
-            }
-            Key::Backspace => {
-                self.filter.pop();
-                self.cursor = 0;
             }
             Key::Char(' ') => {
                 let path = self
@@ -968,14 +964,6 @@ impl AddWorkspace {
                     return OverlayIntent::Close(path);
                 }
             }
-            Key::Char(character) => {
-                self.filter.push(*character);
-                self.cursor = 0;
-            }
-            Key::Paste(text) => {
-                self.filter.push_str(text);
-                self.cursor = 0;
-            }
             Key::Enter => {
                 let mut paths = self
                     .candidates
@@ -992,26 +980,27 @@ impl AddWorkspace {
                 return OverlayIntent::Add(paths);
             }
             Key::Escape => return OverlayIntent::Cancel,
-            _ => {}
+            _ => {
+                if search_input::edit(&mut self.filter, key, 256) {
+                    self.cursor = 0;
+                }
+            }
         }
         OverlayIntent::Stay
     }
 
     fn handle_directory(&mut self, key: &Key) -> OverlayIntent {
         match key {
-            Key::Backspace => {
-                self.directory.pop();
-            }
-            Key::Char(character) => self.directory.push(*character),
-            Key::Paste(text) => self.directory.push_str(text),
             Key::Enter => {
-                let directory = self.directory.trim();
+                let directory = self.directory.value().trim();
                 if !directory.is_empty() {
                     return OverlayIntent::Add(vec![PathBuf::from(directory)]);
                 }
             }
             Key::Escape => return OverlayIntent::Cancel,
-            _ => {}
+            _ => {
+                let _ = search_input::edit(&mut self.directory, key, 1024);
+            }
         }
         OverlayIntent::Stay
     }
@@ -1020,16 +1009,17 @@ impl AddWorkspace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProjectSwitcher {
     selected: usize,
-    filter: String,
+    filter: crate::presentation::widgets::TextInput,
 }
 
 impl ProjectSwitcher {
     fn visible(&self, slots: &[WorkspaceSlot]) -> Vec<FinderRow> {
+        let query = self.filter.value();
         let mut rows = slots
             .iter()
             .enumerate()
             .filter_map(|(index, slot)| {
-                fuzzy_score(&slot.label, &self.filter).map(|score| FinderRow {
+                fuzzy_score(&slot.label, query).map(|score| FinderRow {
                     target: FinderTarget::Workspace {
                         path: slot.path.clone(),
                         index,
@@ -1048,7 +1038,7 @@ impl ProjectSwitcher {
                 .enumerate()
                 .filter_map(move |(session_index, session)| {
                     let search = format!("{} / {}", slot.label, session.projected.label);
-                    fuzzy_score(&search, &self.filter).map(|score| FinderRow {
+                    fuzzy_score(&search, query).map(|score| FinderRow {
                         target: FinderTarget::Session {
                             path: slot.path.clone(),
                             workspace: slot.workspace_id,
@@ -1061,7 +1051,7 @@ impl ProjectSwitcher {
                     })
                 })
         }));
-        if !self.filter.is_empty() {
+        if !query.is_empty() {
             rows.sort_by_key(|row| (row.score, row.order));
         }
         rows
@@ -1074,11 +1064,7 @@ impl ProjectSwitcher {
                 self.selected =
                     (self.selected + 1).min(self.visible(slots).len().saturating_sub(1));
             }
-            Key::Backspace => {
-                self.filter.pop();
-                self.selected = 0;
-            }
-            Key::Char(digit @ '1'..='9') if self.filter.is_empty() => {
+            Key::Char(digit @ '1'..='9') if self.filter.value().is_empty() => {
                 let index = digit.to_digit(10).unwrap_or(1) as usize - 1;
                 if let Some(slot) = slots.get(index) {
                     return OverlayIntent::Activate(slot.path.clone());
@@ -1098,16 +1084,12 @@ impl ProjectSwitcher {
                     return OverlayIntent::Close(path.clone());
                 }
             }
-            Key::Char(character) => {
-                self.filter.push(*character);
-                self.selected = 0;
-            }
-            Key::Paste(text) => {
-                self.filter.push_str(text);
-                self.selected = 0;
-            }
             Key::Escape => return OverlayIntent::Cancel,
-            _ => {}
+            _ => {
+                if search_input::edit(&mut self.filter, key, 256) {
+                    self.selected = 0;
+                }
+            }
         }
         OverlayIntent::Stay
     }
@@ -1367,7 +1349,11 @@ fn render_add(
     if add.mode == AddWorkspaceMode::Directory {
         let mut body = vec![
             Style::new().dim().paint("  Directory"),
-            modal::filter_line(&add.directory, add.directory.len(), None),
+            modal::filter_line(
+                add.directory.value(),
+                add.directory.cursor(),
+                add.directory.selection(),
+            ),
             String::new(),
             Style::new()
                 .dim()
@@ -1407,7 +1393,11 @@ fn render_add(
             }
         })
         .collect::<Vec<_>>();
-    let mut body = vec![modal::filter_line(&add.filter, add.filter.len(), None)];
+    let mut body = vec![modal::filter_line(
+        add.filter.value(),
+        add.filter.cursor(),
+        add.filter.selection(),
+    )];
     let (start, end) = modal::list_window(rows.len(), add.cursor, 8);
     body.extend(modal::scroll_window(&rows, start, end));
     if let Some(notice) = deck.notice() {
@@ -1457,9 +1447,9 @@ fn render_switcher(
         .collect::<Vec<_>>();
     let (start, end) = modal::list_window(rows.len(), switcher.selected, 10);
     let mut body = vec![modal::filter_line(
-        &switcher.filter,
-        switcher.filter.len(),
-        None,
+        switcher.filter.value(),
+        switcher.filter.cursor(),
+        switcher.filter.selection(),
     )];
     body.extend(modal::scroll_window(&rows, start, end));
     if let Some(notice) = deck.notice() {
@@ -1880,7 +1870,7 @@ mod tests {
 
         let mut empty = ProjectSwitcher {
             selected: 0,
-            filter: String::new(),
+            filter: crate::presentation::widgets::TextInput::new(),
         };
         assert_eq!(empty.handle(&Key::Enter, &[]), OverlayIntent::Stay);
         assert_eq!(empty.handle(&Key::CtrlX, &[]), OverlayIntent::Stay);
@@ -1931,7 +1921,7 @@ mod tests {
         let deck = WorkspaceDeck::from_snapshots(&snapshots).unwrap();
         let switcher = ProjectSwitcher {
             selected: 0,
-            filter: "rev".to_owned(),
+            filter: crate::presentation::widgets::TextInput::with_value("rev"),
         };
         let visible = switcher.visible(deck.slots());
         assert_eq!(visible.len(), 2);
@@ -2497,6 +2487,43 @@ mod tests {
         assert_eq!(
             deck.handle_overlay_key(&Key::Enter),
             OverlayIntent::Activate(PathBuf::from("/app-v2"))
+        );
+    }
+
+    #[test]
+    fn add_workspace_and_switcher_support_text_input_editing_and_backtab() {
+        let alpha = snapshot("alpha", "/alpha");
+        let beta = snapshot("beta", "/beta").workspace;
+        let mut deck = WorkspaceDeck::from_snapshots(&[alpha]).unwrap();
+        deck.open_add(&[beta]);
+
+        // BackTab switches to Directory mode, supports caret/delete editing, and BackTab returns.
+        assert_eq!(deck.handle_overlay_key(&Key::BackTab), OverlayIntent::Stay);
+        deck.handle_overlay_key(&Key::Paste("/tmp/xfoo".into()));
+        deck.handle_overlay_key(&Key::Home);
+        deck.handle_overlay_key(&Key::Right);
+        deck.handle_overlay_key(&Key::Right);
+        deck.handle_overlay_key(&Key::Right);
+        deck.handle_overlay_key(&Key::Right);
+        deck.handle_overlay_key(&Key::Right);
+        deck.handle_overlay_key(&Key::Delete); // deletes 'x' -> "/tmp/foo"
+        let _ = render_overlay(&deck, 24, 80, &vec![String::new(); 24]);
+        assert_eq!(
+            deck.handle_overlay_key(&Key::Enter),
+            OverlayIntent::Add(vec![PathBuf::from("/tmp/foo")])
+        );
+
+        // Registered mode filter also supports caret editing and BackTab.
+        deck.handle_overlay_key(&Key::BackTab);
+        deck.handle_overlay_key(&Key::Paste("bxta".into()));
+        deck.handle_overlay_key(&Key::Left);
+        deck.handle_overlay_key(&Key::Left);
+        deck.handle_overlay_key(&Key::Backspace);
+        deck.handle_overlay_key(&Key::Char('e'));
+        let _ = render_overlay(&deck, 24, 80, &vec![String::new(); 24]);
+        assert_eq!(
+            deck.handle_overlay_key(&Key::Enter),
+            OverlayIntent::Add(vec![PathBuf::from("/beta")])
         );
     }
 }

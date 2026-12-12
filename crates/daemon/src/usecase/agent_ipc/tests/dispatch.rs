@@ -794,6 +794,11 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     );
     assert!(runtime.authenticate_mcp_child_connection(&credential, 9003, "start-c", reconnect));
     assert_eq!(runtime.mcp_caller("forged"), None);
+    assert_eq!(runtime.mcp_caller_workspace("forged"), None);
+    assert_eq!(
+        runtime.mcp_caller_workspace(&credential),
+        Some(admission.terminal.workspace_id)
+    );
     let run_id = OperationId::parse(&operation).unwrap();
     assert_eq!(
         runtime
@@ -818,6 +823,7 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     );
     runtime.exit(&admission.terminal, 0).unwrap();
     assert_eq!(runtime.mcp_caller(&credential), None);
+    assert_eq!(runtime.mcp_caller_workspace(&credential), None);
     assert!(!runtime.authenticate_mcp_child_connection(&credential, 9003, "start-c", reconnect));
     let inbox = runtime.dispatch_store().inbox(&caller).unwrap();
     assert_eq!(inbox.len(), 1);
@@ -2012,15 +2018,20 @@ fn root_director_wakes_only_exact_owner_without_crosstalk_or_shared_queue_and_no
     let t0 = std::time::Instant::now();
     pty_mut(&mut runtime).writes.clear();
     pty_mut(&mut runtime).selected = None;
+    // Before the resumed Claude Director signals Ready/Ended (startup or active Running turn),
+    // PTY reminders must be skipped so input is not lost during startup or mid-turn.
+    let notified_before = runtime.inbox_wake_notified.clone();
     runtime.notify_unread_inbox_reports(t0);
-    assert_eq!(
-        pty(&runtime).writes,
-        [] as [u8; 0],
-        "resumed Claude Director must wait for SessionStart Ready before receiving unread wake"
-    );
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    assert_eq!(runtime.inbox_wake_notified, notified_before);
+    runtime
+        .report_agent_phase(&cred_resumed_a, AgentPhase::Running)
+        .unwrap();
+    runtime.notify_unread_inbox_reports(t0);
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    assert_eq!(runtime.inbox_wake_notified, notified_before);
 
     // Transient PTY write failure on Ready must NOT record notification so the next pass retries immediately.
-    let notified_before = runtime.inbox_wake_notified.clone();
     pty_mut(&mut runtime).write_failure = true;
     runtime
         .report_agent_phase(&cred_resumed_a, AgentPhase::Ready)
@@ -2030,6 +2041,20 @@ fn root_director_wakes_only_exact_owner_without_crosstalk_or_shared_queue_and_no
     runtime.notify_unread_inbox_reports(t0);
     assert_eq!(pty(&runtime).selected, Some(resumed_a.terminal));
     assert!(String::from_utf8_lossy(&pty(&runtime).writes).contains("done-w3"));
+
+    // Transient dispatch inbox read error must preserve `inbox_wake_notified` instead of wiping dedup state.
+    let notified_after_delivery = runtime.inbox_wake_notified.clone();
+    assert!(!notified_after_delivery.is_empty());
+    let blocker = tempfile::NamedTempFile::new().unwrap();
+    let saved_dispatch = std::mem::replace(
+        &mut runtime.dispatch,
+        usagi_core::infrastructure::store::dispatch::DispatchStore::new(blocker.path()),
+    );
+    pty_mut(&mut runtime).writes.clear();
+    runtime.notify_unread_inbox_reports(t0 + std::time::Duration::from_secs(10));
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    assert_eq!(runtime.inbox_wake_notified, notified_after_delivery);
+    runtime.dispatch = saved_dispatch;
 
     // Within 300s grace window, reminder is deduplicated.
     pty_mut(&mut runtime).writes.clear();
@@ -2056,6 +2081,67 @@ fn root_director_wakes_only_exact_owner_without_crosstalk_or_shared_queue_and_no
     runtime.notify_unread_inbox_reports(t0 + std::time::Duration::from_secs(700));
     assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
     assert!(runtime.inbox_wake_notified.is_empty());
+
+    // Cover `try_mcp_dispatch_context` / `unread_inbox_for_caller` returning `Ok(None)`
+    // for (1) an unbound MCP caller (no binding for its operation) and
+    // (2) a caller whose agent workspace disagrees with the runtime workspace.
+    let unbound_cred = "unbound-mcp-cred".to_owned();
+    let unbound_op = OperationId::new();
+    let resumed_runtime = runtime.mcp_callers[&cred_resumed_a].runtime.clone();
+    runtime.mcp_callers.insert(
+        unbound_cred.clone(),
+        McpCaller {
+            runtime: resumed_runtime.clone(),
+            operation: unbound_op,
+            child: None,
+        },
+    );
+    assert_eq!(
+        runtime.try_mcp_dispatch_context(&unbound_cred).unwrap(),
+        None
+    );
+    runtime.notify_unread_inbox_reports(t0 + std::time::Duration::from_secs(710));
+    runtime.mcp_callers.remove(&unbound_cred);
+
+    let other_ws = WorkspaceId::new();
+    let foreign_agent = runtime
+        .dispatch
+        .upsert_agent_by_runtime_model(
+            other_ws,
+            None,
+            AgentProfileId::new("claude").unwrap(),
+            ModelSelector::new("director").unwrap(),
+        )
+        .unwrap();
+    let mismatch_op = OperationId::new();
+    runtime
+        .dispatch
+        .upsert_binding(DispatchBinding {
+            run_id: mismatch_op,
+            caller: CallerRef {
+                session_id: None,
+                agent_id: foreign_agent.agent_id,
+            },
+            worker: WorkerRef {
+                session_id: None,
+                agent_id: foreign_agent.agent_id,
+            },
+        })
+        .unwrap();
+    let mismatch_cred = "mismatch-ws-cred".to_owned();
+    runtime.mcp_callers.insert(
+        mismatch_cred.clone(),
+        McpCaller {
+            runtime: resumed_runtime,
+            operation: mismatch_op,
+            child: None,
+        },
+    );
+    assert_eq!(
+        runtime.try_mcp_dispatch_context(&mismatch_cred).unwrap(),
+        None
+    );
+    runtime.mcp_callers.remove(&mismatch_cred);
 
     // Verify cross-session Manager NoReport notice wording ("report to your caller").
     let mgr_session = SessionId::new();

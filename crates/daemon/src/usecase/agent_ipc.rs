@@ -109,6 +109,13 @@ pub trait SessionScopeResolver {
         workspace: WorkspaceId,
         session: Option<SessionId>,
     ) -> Result<ResolvedAgentScope, ScopeResolveError>;
+
+    /// Sessions marked `keep_alive` across adopted workspaces. `None` indicates
+    /// the keep-alive state could not be inspected and capacity eviction must
+    /// fail closed rather than risking sleeping a protected session.
+    fn kept_alive_sessions(&self) -> Option<BTreeSet<SessionId>> {
+        Some(BTreeSet::new())
+    }
 }
 
 /// The safe admission returned for a launched or replayed Agent operation.
@@ -1057,6 +1064,17 @@ impl AgentRuntime {
             .map(|_| caller.operation)
     }
 
+    /// Resolves the canonical workspace ID of a live MCP caller's owning Agent runtime.
+    #[must_use]
+    pub fn mcp_caller_workspace(&self, credential: &str) -> Option<WorkspaceId> {
+        let caller = self.mcp_callers.get(credential)?;
+        self.coordinator
+            .record_for(&caller.runtime)
+            .ok()
+            .filter(|record| record.state == super::runtime::RuntimeState::Running)
+            .map(|_| caller.runtime.terminal.workspace_id)
+    }
+
     /// Claims the one MCP child slot whose OS parent is the live Agent process
     /// and whose process group is inherited or self-led. The bearer crosses
     /// only this authenticated IPC response and is thereafter fenced to the
@@ -1192,11 +1210,14 @@ impl AgentRuntime {
     }
 
     /// Refuses unauthenticated privileged IPC requests originating from a
-    /// currently running managed Agent runtime or its descendant tree.
+    /// currently running managed Agent runtime, its descendant tree, or any
+    /// peer lacking positive host-client authentication (such as a sandboxed
+    /// agent child that double-forked / called `setsid()` to shed ancestry).
     pub fn authorize_peer_request(
         &self,
         peer_pid: u32,
         ancestors: &[(u32, u32)],
+        human_authenticated: bool,
         body: &serde_json::Value,
     ) -> Result<(), ProtocolError> {
         let kind = body.get("kind").and_then(serde_json::Value::as_str);
@@ -1235,6 +1256,12 @@ impl AgentRuntime {
             return Err(ProtocolError::new(
                 ErrorCode::PermissionDenied,
                 "sandboxed agent processes must authenticate with a daemon-issued MCP credential",
+            ));
+        }
+        if !human_authenticated {
+            return Err(ProtocolError::new(
+                ErrorCode::PermissionDenied,
+                "privileged daemon requests require host client authentication or a daemon-issued MCP credential",
             ));
         }
         Ok(())
@@ -1278,34 +1305,46 @@ impl AgentRuntime {
     /// verifies the durable Agent ownership sidecar before returning it.
     #[must_use]
     pub fn mcp_dispatch_context(&self, credential: &str) -> Option<AuthenticatedDispatchCaller> {
-        let mcp = self.mcp_callers.get(credential)?;
-        let record = self
-            .coordinator
-            .record_for(&mcp.runtime)
-            .ok()
-            .filter(|record| record.state == super::runtime::RuntimeState::Running)?;
+        self.try_mcp_dispatch_context(credential).ok().flatten()
+    }
+
+    pub(super) fn try_mcp_dispatch_context(
+        &self,
+        credential: &str,
+    ) -> anyhow::Result<Option<AuthenticatedDispatchCaller>> {
+        let Some((mcp, record)) = self.mcp_callers.get(credential).and_then(|mcp| {
+            self.coordinator
+                .record_for(&mcp.runtime)
+                .ok()
+                .filter(|record| record.state == super::runtime::RuntimeState::Running)
+                .map(|record| (mcp, record))
+        }) else {
+            return Ok(None);
+        };
         let workspace_id = record.runtime.terminal.workspace_id;
         let run_id = mcp.operation;
-        let binding = self.dispatch.binding(run_id).ok()??;
+        let Some(binding) = self.dispatch.binding(run_id)? else {
+            return Ok(None);
+        };
         let caller = CallerRef {
             session_id: binding.worker.session_id,
             agent_id: binding.worker.agent_id,
         };
-        let terminal_scope = TerminalLaunchScope {
+        if self.dispatch.workspace_for_agent(caller.agent_id)? != Some(workspace_id) {
+            return Ok(None);
+        }
+        Ok(Some(AuthenticatedDispatchCaller {
             workspace_id,
-            session_id: record.runtime.session_id,
-            worktree_id: record.runtime.terminal.worktree_id,
-        };
-        (self.dispatch.workspace_for_agent(caller.agent_id).ok()?? == workspace_id).then_some(
-            AuthenticatedDispatchCaller {
+            run_id,
+            continuation: record.continuation,
+            caller,
+            runtime: mcp.runtime.clone(),
+            terminal_scope: TerminalLaunchScope {
                 workspace_id,
-                run_id,
-                continuation: record.continuation,
-                caller,
-                runtime: mcp.runtime.clone(),
-                terminal_scope,
+                session_id: record.runtime.session_id,
+                worktree_id: record.runtime.terminal.worktree_id,
             },
-        )
+        }))
     }
 }
 
@@ -1365,12 +1404,22 @@ impl AgentRuntime {
         &mut self,
         runtime_ids: &BTreeSet<String>,
     ) -> Result<usize, ProtocolError> {
-        let slept = self
+        let result = self
             .coordinator
             .sleep_agents(runtime_ids, &mut *self.store, &mut *self.pty)
-            .map_err(map_runtime_error)?;
-        self.clear_runtime_tracking(runtime_ids);
-        Ok(slept)
+            .map_err(map_runtime_error);
+        let non_running = runtime_ids
+            .iter()
+            .filter(|id| {
+                self.coordinator.records().all(|record| {
+                    record.runtime.agent_runtime_id.as_str() != **id
+                        || record.state != super::runtime::RuntimeState::Running
+                })
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        self.clear_runtime_tracking(&non_running);
+        result
     }
 
     /// Sleeps every quiescent resumable Agent across `sessions`, skipping any
@@ -2099,6 +2148,10 @@ impl AgentRuntime {
                 ))
         ) {
             self.pty.release(terminal);
+            self.mcp_callers
+                .retain(|_, caller| caller.runtime.agent_runtime_id != runtime.agent_runtime_id);
+            self.reported_phases.remove(&runtime.agent_runtime_id);
+            self.last_activity_ms.remove(&runtime.agent_runtime_id);
         }
         result.map_err(map_runtime_error)?;
 
@@ -2131,10 +2184,6 @@ impl AgentRuntime {
             Err(error) => Err(error.clone()),
         };
         self.synthesize_no_report(&runtime)?;
-        self.mcp_callers
-            .retain(|_, caller| caller.runtime.agent_runtime_id != runtime.agent_runtime_id);
-        self.reported_phases.remove(&runtime.agent_runtime_id);
-        self.last_activity_ms.remove(&runtime.agent_runtime_id);
         self.prune_operations(Utc::now());
         Ok(())
     }

@@ -7,7 +7,9 @@ use usagi_core::{
     infrastructure::persistence::json_file,
     usecase::claude_sandbox::SandboxMode,
 };
-use usagi_daemon::infrastructure::unix_transport::ensure_private_dir_all;
+use usagi_daemon::infrastructure::unix_transport::{
+    ensure_client_auth_dir, ensure_private_dir_all,
+};
 use usagi_daemon::usecase::{
     agy::{AgyProvision, AgyProvisionFailure, AgyProvisioner},
     runtime::{ProvisionContext, SpawnProvision},
@@ -18,17 +20,20 @@ use super::{
     agent_writable_roots, claude_sandbox, claude_sandbox_launcher, configured_environment,
     configured_mcp_tools, effective_role_instruction, insert_root_git_environment,
     launch_allowlist, launch_environment, launch_system_prompt, mcp_environment, paths,
-    prompt_scope, sandbox_mode, session_git_policy, shell_quote, validate_claude_sandbox_policy,
+    prompt_scope, sandbox_mode, session_git_policy, validate_claude_sandbox_policy,
     validate_isolated_sandbox_root, validate_owned_directory,
 };
 
 mod alias;
+mod documents;
 mod security;
 #[cfg(test)]
 pub(in crate::runtime::daemon) use alias::agy_workspace_alias_name;
 pub(in crate::runtime::daemon) use alias::{
     agy_arguments_for_integration, publish_agy_workspace_alias,
 };
+use documents::agy_integration_root;
+pub(in crate::runtime::daemon) use documents::agy_workspace_documents;
 #[cfg(test)]
 pub(in crate::runtime::daemon) use security::agentapi_repair_mode;
 pub(in crate::runtime::daemon) use security::prepare_agy_writable_paths;
@@ -54,23 +59,22 @@ impl AgyProvisioner for RootAgyProvisioner {
         &mut self,
         context: &ProvisionContext,
     ) -> Result<AgyProvision, AgyProvisionFailure> {
+        let fail = || AgyProvisionFailure::MaterializationFailed;
         let (working_directory, workspace_root) =
-            super::working_directories(&self.workspaces, context)
-                .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
+            super::working_directories(&self.workspaces, context).map_err(|()| fail())?;
         let mode = sandbox_mode(context);
         let role =
             effective_role_instruction(&self.workspaces, &self.data_home, &workspace_root, context)
-                .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
+                .map_err(|()| fail())?;
         let tools = context
             .inject_mcp
             .then(|| configured_mcp_tools(&self.data_home.selected(), &workspace_root))
             .transpose()
-            .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
+            .map_err(|()| fail())?;
         let user = configured_environment(self.environment.as_ref(), &workspace_root)
-            .map_err(|_| AgyProvisionFailure::MaterializationFailed)?;
+            .map_err(|_| fail())?;
         let session_git = if mode == SandboxMode::Session {
-            session_git_policy(&workspace_root, &working_directory)
-                .map_err(|()| AgyProvisionFailure::MaterializationFailed)?
+            session_git_policy(&workspace_root, &working_directory).map_err(|()| fail())?
         } else {
             None
         };
@@ -82,8 +86,9 @@ impl AgyProvisioner for RootAgyProvisioner {
             DefaultModel::Agy,
             &self.data_home,
             super::memory_workspace_for_tools(tools.as_ref(), context.scope.workspace_id),
+            Some(&workspace_root),
         )
-        .map_err(|_| AgyProvisionFailure::MaterializationFailed)?;
+        .map_err(|_| fail())?;
         sandbox_roots.extend(prepare_agy_writable_paths(self.sandbox_home.as_deref())?);
         sandbox_roots.sort();
         sandbox_roots.dedup();
@@ -100,8 +105,7 @@ impl AgyProvisioner for RootAgyProvisioner {
             passthrough: self.sandbox_passthrough,
             read_only_roots: &read_only_roots,
         };
-        validate_claude_sandbox_policy(&policy)
-            .map_err(|_| AgyProvisionFailure::MaterializationFailed)?;
+        validate_claude_sandbox_policy(&policy).map_err(|_| fail())?;
         let (arguments, integration) = agy_workspace_arguments(
             &self.data_home,
             context.scope.workspace_id,
@@ -111,19 +115,18 @@ impl AgyProvisioner for RootAgyProvisioner {
             &policy,
             &working_directory,
         )
-        .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
+        .map_err(|()| fail())?;
         read_only_roots.extend(integration);
         let mut spawn = SpawnProvision::new(
             launch_environment(
                 &user,
-                mcp_environment(context, &self.data_home, &workspace_root)
-                    .map_err(|()| AgyProvisionFailure::MaterializationFailed)?,
+                mcp_environment(context, &self.data_home, &workspace_root).map_err(|()| fail())?,
             ),
             arguments,
         );
-        let protected_root = workspace_root
-            .canonicalize()
-            .map_err(|_| AgyProvisionFailure::MaterializationFailed)?;
+        let protected_root = workspace_root.canonicalize().map_err(|_| fail())?;
+        let deny_read_root =
+            ensure_client_auth_dir(&self.data_home.selected()).map_err(|_| fail())?;
         let launcher = claude_sandbox_launcher(
             &self.mcp_command,
             mode,
@@ -134,11 +137,12 @@ impl AgyProvisioner for RootAgyProvisioner {
                 tmpdir: self.sandbox_tmpdir.as_deref(),
                 home: self.sandbox_home.as_deref(),
                 cache_dir: self.sandbox_cache_dir.as_deref(),
+                deny_read_root: Some(&deny_read_root),
             },
             &sandbox_roots,
             &read_only_roots,
         )
-        .map_err(|()| AgyProvisionFailure::MaterializationFailed)?;
+        .map_err(|()| fail())?;
         spawn.set_sandbox_launcher(launcher);
         if mode == SandboxMode::Root {
             insert_root_git_environment(&mut spawn);
@@ -183,92 +187,6 @@ pub(in crate::runtime::daemon) fn agy_workspace_arguments(
     let integration = materialize_agy_workspace(data_home, workspace, command, enabled)?;
     let alias = publish_agy_workspace_alias(policy.workspace_root, &integration)?;
     agy_arguments_for_integration(working_directory, &alias, &integration)
-}
-
-fn agy_integration_root(
-    data_home: &paths::DataHome,
-    workspace: usagi_core::domain::id::WorkspaceId,
-    inject_mcp: bool,
-) -> Result<PathBuf, ()> {
-    let selected = data_home.selected().canonicalize().map_err(|_| ())?;
-    let integration = selected
-        .join("agent-integrations")
-        .join(workspace.to_string())
-        .join("agy");
-    Ok(if inject_mcp {
-        integration.join("workspace")
-    } else {
-        integration.join("prompt-only")
-    })
-}
-
-/// Provider-native workspace configuration documents loaded by Antigravity CLI.
-#[must_use]
-pub(in crate::runtime::daemon) fn agy_workspace_documents(
-    command: &str,
-    inject_mcp: bool,
-) -> (serde_json::Value, serde_json::Value) {
-    let hook = |event: &str, phase: &str| {
-        format!(
-            "{} agent-phase {phase} --hook-event {event}",
-            shell_quote(command)
-        )
-    };
-    let mcp = if inject_mcp {
-        serde_json::json!({
-            "mcpServers": {
-                "usagi": {
-                    "command": command,
-                    "args": ["mcp"]
-                }
-            }
-        })
-    } else {
-        serde_json::json!({"mcpServers":{}})
-    };
-    let mut hooks = if inject_mcp {
-        serde_json::json!({
-            "usagi-runtime": {
-                "PreInvocation": [{
-                    "type": "command",
-                    "command": hook("PreInvocation", "running"),
-                    "timeout": 10
-                }],
-                "PreToolUse": [{
-                    "matcher": "*",
-                    "hooks": [{
-                        "type": "command",
-                        "command": hook("PreToolUse", "running"),
-                        "timeout": 10
-                    }]
-                }],
-                "PostToolUse": [{
-                    "matcher": "*",
-                    "hooks": [{
-                        "type": "command",
-                        "command": hook("PostToolUse", "waiting"),
-                        "timeout": 10
-                    }]
-                }],
-                "Stop": [{
-                    "type": "command",
-                    "command": hook("Stop", "ended"),
-                    "timeout": 3
-                }]
-            }
-        })
-    } else {
-        serde_json::json!({"usagi-runtime":{"PreInvocation":[]}})
-    };
-    hooks["usagi-runtime"]["PreInvocation"]
-        .as_array_mut()
-        .expect("literal PreInvocation is an array")
-        .push(serde_json::json!({
-            "type":"command",
-            "command":format!("{} agy-system-prompt", shell_quote(command)),
-            "timeout":3
-        }));
-    (mcp, hooks)
 }
 
 /// Writes usagi's dedicated Antigravity workspace configuration beneath daemon-private data and

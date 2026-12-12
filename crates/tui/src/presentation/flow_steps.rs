@@ -120,6 +120,83 @@ pub(super) fn welcome_action(action: MenuAction) -> WelcomeStep {
     }
 }
 
+fn step_config_close_confirm(
+    config: &mut Config,
+    choice: crate::usecase::application::controller::NoteCloseChoice,
+    key: &Key,
+    settings: &mut dyn SettingsPort,
+) -> ConfigStep {
+    use crate::usecase::application::controller::NoteCloseChoice;
+    match key {
+        Key::Left | Key::BackTab => {
+            config.shift_close_confirm(false);
+            ConfigStep::Stay
+        }
+        Key::Right | Key::Tab => {
+            config.shift_close_confirm(true);
+            ConfigStep::Stay
+        }
+        Key::Escape | Key::Char('k' | 'K') => {
+            config.dismiss_close_confirm();
+            ConfigStep::Stay
+        }
+        Key::Char('d' | 'D') => discard_config_draft(config),
+        Key::Char('s' | 'S') => save_config_draft(config, settings),
+        Key::Enter => match choice {
+            NoteCloseChoice::Save => save_config_draft(config, settings),
+            NoteCloseChoice::Discard => discard_config_draft(config),
+            NoteCloseChoice::KeepEditing => {
+                config.dismiss_close_confirm();
+                ConfigStep::Stay
+            }
+        },
+        _ => ConfigStep::Stay,
+    }
+}
+
+fn discard_config_draft(config: &mut Config) -> ConfigStep {
+    if config.is_editing_environment() {
+        config.cancel_environment();
+        ConfigStep::Stay
+    } else if config.is_editing_setup_commands() {
+        config.cancel_setup_commands();
+        ConfigStep::Stay
+    } else if config.is_editing_cache_cleanup() {
+        config.cancel_cache_cleanup();
+        ConfigStep::Stay
+    } else {
+        config.dismiss_close_confirm();
+        ConfigStep::Back
+    }
+}
+
+fn save_config_draft(config: &mut Config, settings: &mut dyn SettingsPort) -> ConfigStep {
+    config.dismiss_close_confirm();
+    if config.is_editing_environment() {
+        if settings.background_operations() {
+            return ConfigStep::SaveSource;
+        }
+        config.save_environment(settings);
+        ConfigStep::Stay
+    } else if config.is_editing_setup_commands() {
+        if settings.background_operations() {
+            return ConfigStep::SaveSource;
+        }
+        config.save_setup_commands(settings);
+        ConfigStep::Stay
+    } else if config.is_editing_cache_cleanup() {
+        if settings.background_operations() {
+            return ConfigStep::SaveSource;
+        }
+        config.save_cache_cleanup(settings);
+        ConfigStep::Stay
+    } else if config.begin_save_dirty() {
+        ConfigStep::Save
+    } else {
+        ConfigStep::Stay
+    }
+}
+
 /// Config 画面のキー処理。Save は dirty な Save 行でのみ有効で、Enter は save フローを
 /// 開始（loading）する。保存中の再入力は `begin_save` が弾く。
 pub(super) fn step_config(
@@ -127,6 +204,9 @@ pub(super) fn step_config(
     key: Key,
     settings: &mut dyn SettingsPort,
 ) -> ConfigStep {
+    if let Some(choice) = config.close_confirm() {
+        return step_config_close_confirm(config, choice, &key, settings);
+    }
     if config.is_selecting_team() {
         match key {
             Key::Left | Key::Char('h') => config.cycle_team_card(false),
@@ -144,7 +224,8 @@ pub(super) fn step_config(
             Key::Management {
                 action: AppKey::SaveRoles,
                 ..
-            } if config.scope() == usagi_core::usecase::settings::SettingsScope::Global => {
+            }
+            | Key::Char('\u{13}') => {
                 if settings.background_operations() {
                     return ConfigStep::SaveSource;
                 }
@@ -156,7 +237,13 @@ pub(super) fn step_config(
                 }
                 config.save_environment(settings);
             }
-            Key::Escape => config.cancel_environment(),
+            Key::Escape => {
+                if config.is_environment_dirty() {
+                    config.open_close_confirm();
+                } else {
+                    config.cancel_environment();
+                }
+            }
             _ => config.edit_environment(key),
         }
         return ConfigStep::Stay;
@@ -192,7 +279,14 @@ pub(super) fn step_config(
         Key::Enter if config.open_cache_cleanup(settings) => ConfigStep::Stay,
         Key::Enter if config.open_team_picker() => ConfigStep::Stay,
         Key::Enter if config.begin_save() => ConfigStep::Save,
-        Key::Escape => ConfigStep::Back,
+        Key::Escape => {
+            if config.is_dirty() {
+                config.open_close_confirm();
+                ConfigStep::Stay
+            } else {
+                ConfigStep::Back
+            }
+        }
         Key::Quit | Key::CtrlQ => ConfigStep::Quit,
         _ => ConfigStep::Stay,
     }
@@ -247,6 +341,7 @@ pub(super) fn step_welcome(welcome: &mut Welcome, key: Key) -> WelcomeStep {
         | Key::SelectEnd
         | Key::Backspace
         | Key::Tab
+        | Key::BackTab
         | Key::CtrlD
         | Key::CtrlX
         | Key::Help
@@ -262,23 +357,81 @@ pub(super) fn step_welcome(welcome: &mut Welcome, key: Key) -> WelcomeStep {
     }
 }
 
+fn step_new_close_confirm(
+    form: &mut New,
+    choice: crate::usecase::application::controller::NoteCloseChoice,
+    key: &Key,
+) -> NewStep {
+    use crate::usecase::application::controller::NoteCloseChoice;
+    match key {
+        Key::Left | Key::BackTab => {
+            form.shift_close_confirm(false);
+            NewStep::Stay
+        }
+        Key::Right | Key::Tab => {
+            form.shift_close_confirm(true);
+            NewStep::Stay
+        }
+        Key::Escape | Key::Char('k' | 'K') => {
+            form.dismiss_close_confirm();
+            NewStep::Stay
+        }
+        Key::Char('d' | 'D') => {
+            form.dismiss_close_confirm();
+            NewStep::Back
+        }
+        Key::Char('s' | 'S') => submit_new_from_confirm(form),
+        Key::Enter => match choice {
+            NoteCloseChoice::Save => submit_new_from_confirm(form),
+            NoteCloseChoice::Discard => {
+                form.dismiss_close_confirm();
+                NewStep::Back
+            }
+            NoteCloseChoice::KeepEditing => {
+                form.dismiss_close_confirm();
+                NewStep::Stay
+            }
+        },
+        Key::Quit | Key::CtrlQ => NewStep::Quit,
+        _ => NewStep::Stay,
+    }
+}
+
+fn submit_new_from_confirm(form: &mut New) -> NewStep {
+    form.dismiss_close_confirm();
+    match form.to_request() {
+        Ok(request) => NewStep::Create(request),
+        Err(error) => {
+            form.set_notice(Some(error.message().to_owned()));
+            NewStep::Stay
+        }
+    }
+}
+
+fn step_new_creating(form: &mut New, key: &Key) -> NewStep {
+    match key {
+        Key::Escape => NewStep::Back,
+        Key::Quit | Key::CtrlQ => NewStep::Quit,
+        Key::Other | Key::Resize => {
+            form.advance_create_animation();
+            NewStep::Stay
+        }
+        _ => NewStep::Stay,
+    }
+}
+
 /// New 画面のキー処理（純粋）。矢印キーでフィールドを移り、←→ でモード切替（モード選択時）または
 /// キャレット移動、文字入力・Backspace で編集、Esc で welcome へ戻り、`Ctrl-C` で終了する。
 /// フォームの確定（作成）は作成処理が入るまで留まる。
 pub(super) fn step_new(form: &mut New, key: Key) -> NewStep {
     if form.is_creating() {
-        return match key {
-            Key::Escape => NewStep::Back,
-            Key::Quit | Key::CtrlQ => NewStep::Quit,
-            Key::Other | Key::Resize => {
-                form.advance_create_animation();
-                NewStep::Stay
-            }
-            _ => NewStep::Stay,
-        };
+        return step_new_creating(form, &key);
+    }
+    if let Some(choice) = form.close_confirm() {
+        return step_new_close_confirm(form, choice, &key);
     }
     match key {
-        Key::Up => {
+        Key::Up | Key::BackTab => {
             form.focus_prev();
             NewStep::Stay
         }
@@ -340,20 +493,21 @@ pub(super) fn step_new(form: &mut New, key: Key) -> NewStep {
             }
             NewStep::Stay
         }
-        Key::Escape => NewStep::Back,
+        Key::Escape => {
+            if form.is_dirty() {
+                form.open_close_confirm();
+                NewStep::Stay
+            } else {
+                NewStep::Back
+            }
+        }
         Key::Quit | Key::CtrlQ => NewStep::Quit,
         Key::Tab => form
             .begin_directory_completion()
             .map_or(NewStep::Stay, NewStep::CompleteDirectory),
         // Enter は入力を検証して作成へ進む。必須項目が欠けていれば安全なメッセージを
         // notice に出し、同画面に留まって draft を保つ。
-        Key::Enter => match form.to_request() {
-            Ok(request) => NewStep::Create(request),
-            Err(error) => {
-                form.set_notice(Some(error.message().to_owned()));
-                NewStep::Stay
-            }
-        },
+        Key::Enter => submit_new_from_confirm(form),
         Key::CtrlD
         | Key::CtrlX
         | Key::Help
@@ -407,11 +561,14 @@ pub(super) fn step_new_horizontal(form: &mut New, right: bool) {
 pub(super) fn step_open(open: &mut Open, key: Key) -> OpenStep {
     if open.unregistering_path().is_some() {
         return match key {
-            Key::Left | Key::Right | Key::Tab => {
+            Key::Left | Key::Right | Key::Tab | Key::BackTab => {
                 open.toggle_unregister_choice();
                 OpenStep::Stay
             }
-            Key::Char('y' | 'Y') | Key::Enter => open
+            Key::Char('y' | 'Y') => open
+                .accept_unregister()
+                .map_or(OpenStep::Stay, OpenStep::ConfirmUnregister),
+            Key::Enter => open
                 .confirm_unregister()
                 .map_or(OpenStep::Stay, OpenStep::ConfirmUnregister),
             Key::Char('n' | 'N') | Key::Escape => {
@@ -424,8 +581,19 @@ pub(super) fn step_open(open: &mut Open, key: Key) -> OpenStep {
     }
     if open.cleanup_confirming() {
         return match key {
-            Key::Char('y') | Key::Enter => OpenStep::ConfirmCleanup,
-            Key::Char('n') | Key::Escape => {
+            Key::Left | Key::Right | Key::Tab | Key::BackTab => {
+                open.toggle_cleanup_choice();
+                OpenStep::Stay
+            }
+            Key::Char('y' | 'Y') => OpenStep::ConfirmCleanup,
+            Key::Enter => {
+                if open.confirm_cleanup() {
+                    OpenStep::ConfirmCleanup
+                } else {
+                    OpenStep::Stay
+                }
+            }
+            Key::Char('n' | 'N') | Key::Escape => {
                 open.cancel_cleanup();
                 OpenStep::Stay
             }
@@ -495,7 +663,7 @@ pub(super) fn step_open(open: &mut Open, key: Key) -> OpenStep {
                 OpenStep::Choose(paths)
             }
         }
-        Key::Tab => {
+        Key::Tab | Key::BackTab => {
             open.cycle_view();
             OpenStep::Stay
         }

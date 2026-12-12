@@ -106,7 +106,12 @@ fn body(projection: DaemonProjection<'_>, body_height: usize) -> Vec<String> {
         body_height.saturating_sub(FIXED_RUNTIME_BODY_ROWS),
     ));
     lines.push(String::new());
-    lines.push(modal::footer("↑/↓: select  Enter: run  Esc: close"));
+    let footer = if control.confirming_stop().is_some() {
+        "Enter: select  y: stop  Esc/n: cancel  ←→/Tab: choose"
+    } else {
+        "↑/↓: select  Enter: run  Esc: close"
+    };
+    lines.push(modal::footer(footer));
     modal::fixed_body(lines, body_height)
 }
 
@@ -126,6 +131,12 @@ fn action_line(control: &DaemonControlState) -> String {
 }
 
 fn action_result_line(control: &DaemonControlState) -> String {
+    if let Some(confirm) = control.confirming_stop() {
+        return modal::content_line(
+            &format!("Stop daemon?  {}", modal::confirm_yes_no_buttons(confirm)),
+            INNER_WIDTH,
+        );
+    }
     if let Some(action) = control.pending() {
         return modal::content_line(
             &Role::Accent
@@ -426,6 +437,23 @@ mod tests {
         assert!(strip(&action_result_line(state.daemon_control())).contains("restart complete"));
 
         let _ = update(&mut state, AppEvent::Key(AppKey::Char('x')));
+        assert_eq!(state.daemon_control().confirming_stop(), Some(false));
+        let confirm_frame = render_over(
+            24,
+            80,
+            &vec!["background".to_owned(); 24],
+            projection(
+                Some(&metrics(1)),
+                DaemonHealth::Ok,
+                SessionStateCounts::default(),
+                0,
+                None,
+                state.daemon_control(),
+            ),
+        )
+        .join("\n");
+        assert!(strip(&confirm_frame).contains("Stop daemon?"));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('y')));
         let _ = update(
             &mut state,
             AppEvent::Backend(BackendEvent::DaemonControlFinished {

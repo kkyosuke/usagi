@@ -2635,10 +2635,16 @@ fn hook_identity_accepts_exec_form_direct_children_and_legacy_inherited_groups()
 
     for body in [
         serde_json::json!({"kind": "mcp_child_claim"}),
+        serde_json::json!({"kind": "codex_session_capture"}),
+        serde_json::json!({"kind": "agent_phase_report"}),
         serde_json::json!({"kind": "agent_inventory", "caller_context": {"credential": credential}}),
         serde_json::json!({"kind": "session", "action": "list", "payload": {"_caller_credential": credential}}),
     ] {
-        assert!(runtime.authorize_peer_request(4321, &[], &body).is_ok());
+        assert!(
+            runtime
+                .authorize_peer_request(4321, &[], false, &body)
+                .is_ok()
+        );
     }
     for body in [
         serde_json::json!({"kind": "session"}),
@@ -2647,9 +2653,26 @@ fn hook_identity_accepts_exec_form_direct_children_and_legacy_inherited_groups()
         serde_json::json!({"kind": "session", "action": "clean", "payload": {"_caller_credential": credential}}),
         serde_json::json!({"kind": "terminal", "caller_context": {"credential": credential}}),
     ] {
+        // Managed agent descendants are rejected even if human_authenticated were somehow true.
         assert_eq!(
             runtime
-                .authorize_peer_request(9050, &[(9020, 9050), (4321, 9020)], &body)
+                .authorize_peer_request(9050, &[(9020, 9050), (4321, 9020)], true, &body)
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+    }
+    // An orphaned double-fork / setsid() sandbox child has no matching ancestry
+    // (`ancestors: &[]`), yet still cannot obtain the host-client auth token.
+    for body in [
+        serde_json::json!({"kind": "session"}),
+        serde_json::json!({"kind": "terminal"}),
+        serde_json::json!({"kind": "user_decision"}),
+        serde_json::json!({"kind": "agent"}),
+    ] {
+        assert_eq!(
+            runtime
+                .authorize_peer_request(9002, &[], false, &body)
                 .unwrap_err()
                 .code,
             ErrorCode::PermissionDenied
@@ -2660,9 +2683,21 @@ fn hook_identity_accepts_exec_form_direct_children_and_legacy_inherited_groups()
             .authorize_peer_request(
                 9002,
                 &[(8999, 9002)],
+                true,
                 &serde_json::json!({"kind": "session"})
             )
             .is_ok()
+    );
+}
+
+#[test]
+fn sanitize_wake_summary_strips_ansi_osc_controls_and_caps_length() {
+    let raw = "ok \x1b[31;1mred\x1b[0m \x1b]0;title\x07 \x1b]52;c;abc\x1b\\ \x1bc \r\n\t\x03\u{202e}done\x1b";
+    assert_eq!(AgentRuntime::sanitize_wake_summary(raw), "ok red done");
+    let long = "a".repeat(250);
+    assert_eq!(
+        AgentRuntime::sanitize_wake_summary(&long).chars().count(),
+        200
     );
 }
 

@@ -377,9 +377,9 @@ pub(super) fn render_home_material(material: &HomeFrameMaterial) -> Vec<String> 
             super::widgets::modal::ConfirmationModal::from_confirm_selected(*confirm),
             ConfirmationView::confirmation(
                 &title,
-                52,
+                56,
                 heading,
-                "Previous removal failed. Changes may be discarded.",
+                "Uncommitted changes and unmerged commits will be lost.",
             ),
         );
     }
@@ -1644,7 +1644,8 @@ pub(super) fn drive_workspace_controller(
         }
         if knowledge_job.is_none()
             && knowledge_port.is_some()
-            && let Some((token, request)) = deck.take_knowledge_request()
+            && let Some((token, request)) =
+                deck.take_knowledge_request_due(std::time::Instant::now())
         {
             knowledge_job = Some(super::knowledge_search::spawn(
                 knowledge_port
@@ -2618,7 +2619,7 @@ impl EntryFrameMaterial {
             Screen::Welcome => EntryForm::Welcome(welcome.clone()),
             Screen::Open => EntryForm::Open(open.clone()),
             Screen::New => EntryForm::New(new_form.clone()),
-            Screen::Config => EntryForm::Config(config_form.clone()),
+            Screen::Config => EntryForm::Config(Box::new(config_form.clone())),
         };
         Self {
             height,
@@ -2792,7 +2793,7 @@ pub(crate) fn run_screen_graph_with_backend_and_notice(
         let explicit_remove = matches!(&key, Key::Char('y' | 'Y'));
         if let Some(prompt) = missing_workspace_prompt.as_mut() {
             match key {
-                Key::Left | Key::Right | Key::Tab => {
+                Key::Left | Key::Right | Key::Tab | Key::BackTab => {
                     prompt.confirmation.toggle();
                 }
                 Key::Char('y' | 'Y') | Key::Enter

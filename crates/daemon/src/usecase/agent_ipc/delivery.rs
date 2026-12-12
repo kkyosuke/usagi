@@ -733,24 +733,69 @@ impl AgentRuntime {
             })
     }
 
+    pub(super) fn sanitize_wake_summary(raw: &str) -> String {
+        const MAX_CHARS: usize = 200;
+        let mut stripped = String::with_capacity(raw.len().min(MAX_CHARS));
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for next in chars.by_ref() {
+                            if ('@'..='~').contains(&next) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(next) = chars.next() {
+                            if next == '\x07' {
+                                break;
+                            }
+                            if next == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        chars.next();
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            if ch.is_whitespace() {
+                stripped.push(' ');
+            } else if usagi_core::domain::presentation_text::presentation_character_is_safe(ch) {
+                stripped.push(ch);
+            }
+        }
+        let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed.chars().take(MAX_CHARS).collect()
+    }
+
     fn child_report_wake_notice(
         delivered_to: &CallerRef,
         run_id: OperationId,
         kind: InboxKind,
         summary: &str,
     ) -> String {
+        let safe_summary = Self::sanitize_wake_summary(summary);
         match (delivered_to.session_id.is_none(), kind) {
             (true, InboxKind::NoReport) => format!(
                 "A delegated child stopped without reporting (run {run_id}). Read agent_inbox, inspect the session status, acknowledge with agent_inbox_ack, and decide whether to retry or report to the user."
             ),
             (true, InboxKind::Completed | InboxKind::Failed) => format!(
-                "A child report is ready (run {run_id}). Read agent_inbox, verify and integrate the result, acknowledge with agent_inbox_ack, and report to the user. Summary: {summary}"
+                "A child report is ready (run {run_id}). Read agent_inbox, verify and integrate the result, acknowledge with agent_inbox_ack, and report to the user. Summary: {safe_summary}"
             ),
             (false, InboxKind::NoReport) => format!(
                 "A delegated child stopped without reporting (run {run_id}). Read your session inbox, inspect the child session, and decide whether to retry or report to your caller."
             ),
             (false, InboxKind::Completed | InboxKind::Failed) => format!(
-                "A child report is ready (run {run_id}). Read your session inbox, verify the result, aggregate all required children, then report only to your caller. Summary: {summary}"
+                "A child report is ready (run {run_id}). Read your session inbox, verify the result, aggregate all required children, then report only to your caller. Summary: {safe_summary}"
             ),
         }
     }
@@ -815,10 +860,26 @@ impl AgentRuntime {
         }
     }
 
+    fn unread_inbox_for_caller(
+        &self,
+        credential: &str,
+    ) -> anyhow::Result<Option<CallerUnreadInbox>> {
+        let Some(context) = self.try_mcp_dispatch_context(credential)? else {
+            return Ok(None);
+        };
+        let unread = self
+            .dispatch
+            .inbox(&context.caller)?
+            .into_iter()
+            .filter(|message| !message.read && message.from.agent_id != context.caller.agent_id)
+            .collect();
+        Ok(Some(CallerUnreadInbox { context, unread }))
+    }
+
     /// Delivers unread child-report reminders to exact live Agents (including
     /// Directors and Managers resumed after a child completed while stopped)
-    /// once they reach `Ready` or `Ended`, without resetting idle-sleep timers
-    /// or cross-talking across Directors.
+    /// once they reach `Ready` or `Ended`, without resetting idle-sleep timers,
+    /// interrupting busy/unready Agents, or cross-talking across Directors.
     pub fn notify_unread_inbox_reports(&mut self, now: Instant) {
         self.notify_unread_inbox_reports_for(None, now);
     }
@@ -831,27 +892,22 @@ impl AgentRuntime {
         const RETRY_AFTER: Duration = Duration::from_secs(300);
 
         let mut unread_runs = std::collections::BTreeSet::new();
+        let mut had_read_error = false;
         let mut deliveries = Vec::new();
-        let callers: Vec<_> = self
-            .mcp_callers
-            .iter()
-            .filter_map(|(credential, caller)| {
-                let runtime_id = caller.runtime.agent_runtime_id;
-                if only_runtime.is_some_and(|target| target != runtime_id) {
-                    return None;
+        for (credential, caller) in &self.mcp_callers {
+            let runtime_id = caller.runtime.agent_runtime_id;
+            if only_runtime.is_some_and(|target| target != runtime_id) {
+                continue;
+            }
+            let loaded = match self.unread_inbox_for_caller(credential) {
+                Ok(Some(loaded)) => loaded,
+                Ok(None) => continue,
+                Err(_) => {
+                    had_read_error = true;
+                    continue;
                 }
-                self.mcp_dispatch_context(credential)
-                    .map(|context| (runtime_id, context))
-            })
-            .collect();
-        for (runtime_id, context) in callers {
-            let unread: Vec<InboxMessage> = self
-                .dispatch
-                .inbox(&context.caller)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|message| !message.read && message.from.agent_id != context.caller.agent_id)
-                .collect();
+            };
+            let CallerUnreadInbox { context, unread } = loaded;
             for message in &unread {
                 unread_runs.insert(message.run_id);
             }
@@ -881,7 +937,7 @@ impl AgentRuntime {
             let run_ids: Vec<OperationId> = pending.iter().map(|message| message.run_id).collect();
             deliveries.push((context.run_id, run_ids, notice));
         }
-        if only_runtime.is_none() {
+        if only_runtime.is_none() && !had_read_error {
             self.inbox_wake_notified
                 .retain(|run_id, _| unread_runs.contains(run_id));
         }
@@ -896,4 +952,9 @@ impl AgentRuntime {
             }
         }
     }
+}
+
+struct CallerUnreadInbox {
+    context: super::AuthenticatedDispatchCaller,
+    unread: Vec<InboxMessage>,
 }

@@ -14,12 +14,14 @@ mod preview;
 mod pull_requests;
 mod rename;
 mod restore_plan;
+mod roles;
 pub use diff::{
     DiffDocument, DiffFile, DiffFileStatus, DiffLine, DiffLineKind, DiffMode, DiffOverlay,
     DiffPaneFocus,
 };
 pub use rename::RenameSessionForm;
 pub use restore_plan::{RestoreItemStatus, RestorePlanEntry, RestorePlanOverlayState};
+pub use roles::{ROLE_EDITOR_VIEWPORT_LINES, RoleEditor, RoleEditorScope};
 
 use chrono::{DateTime, Utc};
 
@@ -185,83 +187,6 @@ pub struct SessionRoleProjection {
     pub agent_status: Option<usagi_core::domain::agent::AgentStatus>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoleEditorScope {
-    Global,
-    Workspace,
-}
-
-pub const ROLE_EDITOR_VIEWPORT_LINES: usize = 14;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoleEditor {
-    scope: RoleEditorScope,
-    source: String,
-    scroll_top: usize,
-    error: Option<SafeError>,
-    loading: bool,
-    saving: bool,
-}
-
-impl RoleEditor {
-    fn loading(scope: RoleEditorScope) -> Self {
-        Self {
-            scope,
-            source: String::new(),
-            scroll_top: 0,
-            error: None,
-            loading: true,
-            saving: false,
-        }
-    }
-    #[must_use]
-    pub const fn scope(&self) -> RoleEditorScope {
-        self.scope
-    }
-    #[must_use]
-    pub fn source(&self) -> &str {
-        &self.source
-    }
-    #[must_use]
-    pub const fn scroll_top(&self) -> usize {
-        self.scroll_top
-    }
-    #[must_use]
-    pub fn error(&self) -> Option<&SafeError> {
-        self.error.as_ref()
-    }
-    #[must_use]
-    pub const fn is_loading(&self) -> bool {
-        self.loading
-    }
-    #[must_use]
-    pub const fn is_saving(&self) -> bool {
-        self.saving
-    }
-
-    fn max_scroll_top(&self) -> usize {
-        self.source
-            .lines()
-            .count()
-            .saturating_sub(ROLE_EDITOR_VIEWPORT_LINES)
-    }
-
-    fn follow_tail(&mut self) {
-        self.scroll_top = self.max_scroll_top();
-    }
-
-    fn scroll_up(&mut self, lines: usize) {
-        self.scroll_top = self.scroll_top.saturating_sub(lines);
-    }
-
-    fn scroll_down(&mut self, lines: usize) {
-        self.scroll_top = self
-            .scroll_top
-            .saturating_add(lines)
-            .min(self.max_scroll_top());
-    }
-}
-
 impl CreateSessionForm {
     /// 表示中 session の name を与えて空の form を作る。同名検出に使う。
     #[must_use]
@@ -385,8 +310,10 @@ impl CreateSessionForm {
     /// 同名は即座に
     /// 行の下の error として見せる。draft は決して失わない。
     fn revalidate(&mut self) {
-        if usagi_core::domain::github_source::GitHubSourceRef::parse_inline(&self.name).is_some() {
-            self.error = None;
+        if let Some(parsed) =
+            usagi_core::domain::github_source::GitHubSourceRef::parse_inline(&self.name)
+        {
+            self.error = parsed.err().map(|_| Notice::new("invalid PR/Issue ref"));
             return;
         }
         self.error = validate_session_name_live(&self.name, &self.existing);
@@ -502,6 +429,7 @@ pub struct EnvironmentEditor {
     entries: Vec<EnvironmentEntry>,
     /// Shared Config/Home multiline source editing state.
     source: EnvironmentSourceEditor,
+    initial_source: String,
     error: Option<SafeError>,
     /// `true` while the initial read is in flight, before any values have
     /// refluxed. Distinguishes "still loading" from "loaded, but empty".
@@ -509,6 +437,7 @@ pub struct EnvironmentEditor {
     /// `true` while a save is in flight. Local edits and re-saves are ignored
     /// until the owning port refluxes, so a save can never be double-submitted.
     saving: bool,
+    close_confirm: Option<NoteCloseChoice>,
 }
 
 /// Last observed inbox, unread markers, and completions still awaiting an
@@ -554,6 +483,7 @@ pub struct DecisionEditor {
     follow_freeform: bool,
     freeform: String,
     error: Option<SafeError>,
+    close_confirm: Option<NoteCloseChoice>,
 }
 
 impl DecisionEditor {
@@ -575,7 +505,12 @@ impl DecisionEditor {
             follow_freeform: input_freeform,
             freeform: String::new(),
             error: None,
+            close_confirm: None,
         }
+    }
+    #[must_use]
+    pub const fn close_confirm(&self) -> Option<NoteCloseChoice> {
+        self.close_confirm
     }
     #[must_use]
     pub fn option_checked(&self, id: &str) -> bool {
@@ -794,9 +729,11 @@ impl EnvironmentEditor {
             scope,
             entries: Vec::new(),
             source: EnvironmentSourceEditor::default(),
+            initial_source: String::new(),
             error: None,
             loading: true,
             saving: false,
+            close_confirm: None,
         }
     }
 
@@ -838,6 +775,16 @@ impl EnvironmentEditor {
     #[must_use]
     pub const fn is_saving(&self) -> bool {
         self.saving
+    }
+    /// Whether the editor holds unsaved changes relative to the last loaded snapshot.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        !self.loading && self.source.value() != self.initial_source
+    }
+    /// Active unsaved-draft close confirmation choice, if open.
+    #[must_use]
+    pub const fn close_confirm(&self) -> Option<NoteCloseChoice> {
+        self.close_confirm
     }
     /// Whether the editor is accepting local edits and saves (neither the
     /// initial read nor a save is in flight).
@@ -1122,6 +1069,7 @@ pub struct DaemonControlState {
     selected: DaemonAction,
     pending: Option<(DaemonAction, PendingToken)>,
     result: Option<Result<Notice, SafeError>>,
+    confirming_stop: Option<bool>,
 }
 
 impl Default for DaemonControlState {
@@ -1130,6 +1078,7 @@ impl Default for DaemonControlState {
             selected: DaemonAction::Restart,
             pending: None,
             result: None,
+            confirming_stop: None,
         }
     }
 }
@@ -1151,6 +1100,11 @@ impl DaemonControlState {
     #[must_use]
     pub const fn result(&self) -> Option<&Result<Notice, SafeError>> {
         self.result.as_ref()
+    }
+
+    #[must_use]
+    pub const fn confirming_stop(&self) -> Option<bool> {
+        self.confirming_stop
     }
 }
 
@@ -1325,8 +1279,10 @@ pub struct AppState {
     /// the process. The presentation layer projects this into the shared choice
     /// widget, keeping that widget out of this usecase-layer state.
     exit_choice: ExitChoice,
-    /// Stable failed-delete target and focused answer (`true` = Yes).
+    /// Stable failed-delete or Switch-Ctrl-X target and focused answer (`true` = Yes).
     force_remove_confirmation: Option<(SessionId, bool)>,
+    /// True when the confirmation was opened via Enter on a Failed/Delete row.
+    force_remove_requires_failed_delete: bool,
 }
 
 /// The three answers the workspace exit prompt accepts.
@@ -1519,6 +1475,7 @@ impl AppState {
             ctrl_c_grace: false,
             exit_choice: ExitChoice::Quit,
             force_remove_confirmation: None,
+            force_remove_requires_failed_delete: false,
         }
     }
 
@@ -1808,7 +1765,7 @@ impl AppState {
     /// checkout. A session with no lifecycle projection is treated as usable;
     /// a `Failed` row reports `false`, so attach is not offered.
     #[must_use]
-    fn session_can_use(&self, session: SessionId) -> bool {
+    pub(crate) fn session_can_use(&self, session: SessionId) -> bool {
         self.session_lifecycles
             .get(&session)
             .is_none_or(|lifecycle| lifecycle.capabilities().can_use)
@@ -2132,8 +2089,12 @@ pub enum AppKey {
     Enter,
     /// Move to the next field in a local form.
     Tab,
+    /// Move to the previous field or button in a local form/confirmation.
+    BackTab,
     /// Delete the final character in the selected local form field.
     Backspace,
+    /// Delete the grapheme after the cursor in an active local text editor.
+    Delete,
     /// Insert one bracketed-paste payload into the focused Home input.
     Paste(String),
     /// Ctrl-A / terminals that decode it as Home while Home is in Switch mode.
@@ -2147,6 +2108,13 @@ pub enum AppKey {
     /// Home navigation. Inside a create form it is deliberately inert: this
     /// string-only reducer has no byte cursor, and must never reopen the form.
     Home,
+    /// End navigation in an active local text editor.
+    End,
+    /// Shift+arrow / Shift+Home/End text selection keys in local text editors.
+    SelectLeft,
+    SelectRight,
+    SelectHome,
+    SelectEnd,
     /// 最前面の overlay を閉じる。Home の mode は変えない。
     Escape,
     /// Management-screen Ctrl-C. It is ignored in Switch mode; live Ctrl-C is
@@ -2297,8 +2265,11 @@ pub fn classify_management_input(input: LiveInput) -> Option<AppKey> {
             Some(AppKey::CtrlX)
         }
         KeyCode::Home => Some(AppKey::CtrlA),
+        KeyCode::End => Some(AppKey::End),
+        KeyCode::Delete => Some(AppKey::Delete),
         KeyCode::Enter => Some(AppKey::Enter),
         KeyCode::Tab => Some(AppKey::Tab),
+        KeyCode::BackTab => Some(AppKey::BackTab),
         KeyCode::Backspace => Some(AppKey::Backspace),
         KeyCode::Escape => Some(AppKey::Escape),
         KeyCode::PageUp => Some(AppKey::PageUp),
@@ -3316,6 +3287,8 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
             decision_id,
             error,
         } => update_decision_error(state, workspace, decision_id, error),
+        BackendEvent::RolesLoaded { scope, source } => roles::loaded(state, scope, &source),
+        BackendEvent::RolesError { scope, error } => roles::error(state, scope, &error),
         event @ (BackendEvent::NotesLoaded { .. }
         | BackendEvent::NotesSaved { .. }
         | BackendEvent::NotesError { .. }
@@ -3323,8 +3296,6 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
         | BackendEvent::EnvironmentLoaded { .. }
         | BackendEvent::EnvironmentSaved { .. }
         | BackendEvent::EnvironmentError { .. }
-        | BackendEvent::RolesLoaded { .. }
-        | BackendEvent::RolesError { .. }
         | BackendEvent::PullRequestsLoaded { .. }
         | BackendEvent::PullRequestsError { .. }
         | BackendEvent::PreviewLoaded { .. }
@@ -3676,9 +3647,11 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
                     .map(|entry| (entry.name.clone(), entry.value.clone()))
                     .collect::<EnvBindings>();
                 editor.source.replace(format_env_bindings(&bindings));
+                editor.initial_source = editor.source.value().to_owned();
                 editor.error = None;
                 editor.loading = false;
                 editor.saving = false;
+                editor.close_confirm = None;
             }
         }
         BackendEvent::EnvironmentSaved {
@@ -3702,6 +3675,7 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
                 editor.error = None;
                 editor.loading = false;
                 editor.saving = false;
+                editor.close_confirm = None;
             }
         }
         BackendEvent::EnvironmentError { scope, error } => {
@@ -3713,30 +3687,7 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
                 editor.error = Some(error.clone());
                 editor.loading = false;
                 editor.saving = false;
-            }
-        }
-        BackendEvent::RolesLoaded { scope, source } => {
-            if let Some(editor) = state
-                .role_editor
-                .as_mut()
-                .filter(|editor| editor.scope == *scope)
-            {
-                editor.source.clone_from(source);
-                editor.follow_tail();
-                editor.error = None;
-                editor.loading = false;
-                editor.saving = false;
-            }
-        }
-        BackendEvent::RolesError { scope, error } => {
-            if let Some(editor) = state
-                .role_editor
-                .as_mut()
-                .filter(|editor| editor.scope == *scope)
-            {
-                editor.error = Some(error.clone());
-                editor.loading = false;
-                editor.saving = false;
+                editor.close_confirm = None;
             }
         }
         BackendEvent::PullRequestsLoaded {
@@ -4131,23 +4082,51 @@ fn commit_exit_choice(state: &mut AppState, choice: ExitChoice) -> Vec<Effect> {
     choice.effects()
 }
 
-/// Close the failed-delete prompt and, only for an affirmative answer, retry
+/// Whether `session` is eligible for force-removal, returning `Some(purge_orphan)`.
+fn session_eligible_for_force_remove(
+    state: &AppState,
+    session: SessionId,
+    requires_failed_delete: bool,
+) -> Option<bool> {
+    if !state.sessions.contains(&session) {
+        return None;
+    }
+    let failed_delete = state
+        .session_lifecycles
+        .get(&session)
+        .is_some_and(|projection| {
+            projection.lifecycle == SessionLifecycle::Failed
+                && projection.failure_stage == Some(FailureStage::Delete)
+        });
+    if requires_failed_delete {
+        return failed_delete.then_some(false);
+    }
+    let integrity_orphan = state
+        .session_lifecycles
+        .get(&session)
+        .is_some_and(|projection| {
+            projection.lifecycle == SessionLifecycle::Failed
+                && projection.failure_stage == Some(FailureStage::Integrity)
+        });
+    if integrity_orphan {
+        return Some(true);
+    }
+    (failed_delete || state.session_can_remove(session)).then_some(false)
+}
+
+/// Close the force-remove prompt and, only for an affirmative answer, dispatch
 /// the exact stable session with force. A refreshed/missing target fails closed.
 fn commit_force_remove(state: &mut AppState, confirmed: bool) -> Vec<Effect> {
     let target = state
         .force_remove_confirmation
         .take()
         .map(|(session, _)| session);
+    let requires_failed_delete = state.force_remove_requires_failed_delete;
+    state.force_remove_requires_failed_delete = false;
     state.overlay = None;
-    let Some(session) = target.filter(|session| {
-        state.sessions.contains(session)
-            && state
-                .session_lifecycles
-                .get(session)
-                .is_some_and(|projection| {
-                    projection.lifecycle == SessionLifecycle::Failed
-                        && projection.failure_stage == Some(FailureStage::Delete)
-                })
+    let Some((session, purge_orphan)) = target.and_then(|session| {
+        session_eligible_for_force_remove(state, session, requires_failed_delete)
+            .map(|purge_orphan| (session, purge_orphan))
     }) else {
         return Vec::new();
     };
@@ -4159,28 +4138,23 @@ fn commit_force_remove(state: &mut AppState, confirmed: bool) -> Vec<Effect> {
         session,
         force: true,
         force_delete_branch: true,
-        purge_orphan: false,
+        purge_orphan,
     }]
 }
 
-/// Drop a confirmation as soon as its daemon-authoritative delete failure is no
-/// longer present. This prevents a stale modal from retargeting a refreshed row.
+/// Drop a confirmation as soon as its daemon-authoritative target is no longer
+/// eligible. This prevents a stale modal from retargeting a refreshed row.
 fn reconcile_force_remove_confirmation(state: &mut AppState) {
     let Some((session, _)) = state.force_remove_confirmation else {
         return;
     };
-    let still_failed_delete = state.sessions.contains(&session)
-        && state
-            .session_lifecycles
-            .get(&session)
-            .is_some_and(|projection| {
-                projection.lifecycle == SessionLifecycle::Failed
-                    && projection.failure_stage == Some(FailureStage::Delete)
-            });
-    if still_failed_delete {
+    if session_eligible_for_force_remove(state, session, state.force_remove_requires_failed_delete)
+        .is_some()
+    {
         return;
     }
     state.force_remove_confirmation = None;
+    state.force_remove_requires_failed_delete = false;
     if state.overlay == Some(Overlay::ForceRemoveConfirmation) {
         state.overlay = None;
     }
@@ -4495,7 +4469,7 @@ fn update_overlay(state: &mut AppState, overlay: Overlay, key: AppKey) -> Vec<Ef
                 state.exit_choice = state.exit_choice.shifted(true);
                 Vec::new()
             }
-            AppKey::Left => {
+            AppKey::Left | AppKey::BackTab => {
                 state.exit_choice = state.exit_choice.shifted(false);
                 Vec::new()
             }
@@ -4510,7 +4484,7 @@ fn update_overlay(state: &mut AppState, overlay: Overlay, key: AppKey) -> Vec<Ef
                     .force_remove_confirmation
                     .is_some_and(|(_, confirm)| confirm),
             ),
-            AppKey::Left | AppKey::Right | AppKey::Tab => {
+            AppKey::Left | AppKey::Right | AppKey::Tab | AppKey::BackTab => {
                 if let Some((_, confirm)) = state.force_remove_confirmation.as_mut() {
                     *confirm = !*confirm;
                 }
@@ -4519,17 +4493,8 @@ fn update_overlay(state: &mut AppState, overlay: Overlay, key: AppKey) -> Vec<Ef
             _ => Vec::new(),
         },
         Overlay::Notes => notes::key(state, &key),
-        Overlay::Environment => {
-            if matches!(key, AppKey::Escape) {
-                state.overlay = None;
-                state.note_editor = None;
-                state.environment_editor = None;
-                Vec::new()
-            } else {
-                update_editor_key(state, &key).unwrap_or_default()
-            }
-        }
-        Overlay::Roles => update_role_editor(state, &key),
+        Overlay::Environment => update_environment_overlay(state, &key),
+        Overlay::Roles => roles::update_role_editor(state, &key),
         Overlay::CreateSession => update_create_session_form(state, &key),
         Overlay::RenameSession => rename::key(state, &key),
         // Dismissal is handled by the early Enter/Escape/Ctrl-C branch above; any
@@ -4555,13 +4520,112 @@ fn update_overlay(state: &mut AppState, overlay: Overlay, key: AppKey) -> Vec<Ef
     }
 }
 
+fn update_environment_overlay(state: &mut AppState, key: &AppKey) -> Vec<Effect> {
+    if let Some(choice) = state
+        .environment_editor
+        .as_ref()
+        .and_then(EnvironmentEditor::close_confirm)
+    {
+        return match key {
+            AppKey::Left | AppKey::BackTab => {
+                if let Some(editor) = state.environment_editor.as_mut() {
+                    editor.close_confirm = Some(choice.shifted(false));
+                }
+                Vec::new()
+            }
+            AppKey::Right | AppKey::Tab => {
+                if let Some(editor) = state.environment_editor.as_mut() {
+                    editor.close_confirm = Some(choice.shifted(true));
+                }
+                Vec::new()
+            }
+            AppKey::Escape | AppKey::Char('k' | 'K') => {
+                if let Some(editor) = state.environment_editor.as_mut() {
+                    editor.close_confirm = None;
+                }
+                Vec::new()
+            }
+            AppKey::Char('d' | 'D') => {
+                state.overlay = None;
+                state.note_editor = None;
+                state.environment_editor = None;
+                Vec::new()
+            }
+            AppKey::Char('s' | 'S') => {
+                if let Some(editor) = state.environment_editor.as_mut() {
+                    editor.close_confirm = None;
+                }
+                save_environment_source(state, true)
+            }
+            AppKey::Enter => match choice {
+                NoteCloseChoice::Save => {
+                    if let Some(editor) = state.environment_editor.as_mut() {
+                        editor.close_confirm = None;
+                    }
+                    save_environment_source(state, true)
+                }
+                NoteCloseChoice::Discard => {
+                    state.overlay = None;
+                    state.note_editor = None;
+                    state.environment_editor = None;
+                    Vec::new()
+                }
+                NoteCloseChoice::KeepEditing => {
+                    if let Some(editor) = state.environment_editor.as_mut() {
+                        editor.close_confirm = None;
+                    }
+                    Vec::new()
+                }
+            },
+            _ => Vec::new(),
+        };
+    }
+    if matches!(key, AppKey::Escape) {
+        if let Some(editor) = state.environment_editor.as_mut()
+            && !editor.is_busy()
+            && editor.is_dirty()
+        {
+            editor.close_confirm = Some(NoteCloseChoice::KeepEditing);
+            return Vec::new();
+        }
+        state.overlay = None;
+        state.note_editor = None;
+        state.environment_editor = None;
+        Vec::new()
+    } else {
+        update_editor_key(state, key).unwrap_or_default()
+    }
+}
+
 fn update_daemon_control(state: &mut AppState, key: &AppKey) -> Vec<Effect> {
+    if let Some(confirm) = state.daemon_control.confirming_stop {
+        return match key {
+            AppKey::Left | AppKey::Right | AppKey::Tab | AppKey::BackTab => {
+                state.daemon_control.confirming_stop = Some(!confirm);
+                Vec::new()
+            }
+            AppKey::Char('y' | 'Y') => submit_daemon_action(state, DaemonAction::Stop),
+            AppKey::Enter => {
+                if confirm {
+                    submit_daemon_action(state, DaemonAction::Stop)
+                } else {
+                    state.daemon_control.confirming_stop = None;
+                    Vec::new()
+                }
+            }
+            AppKey::Char('n' | 'N') | AppKey::Escape => {
+                state.daemon_control.confirming_stop = None;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+    }
     match key {
         AppKey::Escape => {
             state.overlay = None;
             Vec::new()
         }
-        AppKey::Up | AppKey::Left if state.daemon_control.pending.is_none() => {
+        AppKey::Up | AppKey::Left | AppKey::BackTab if state.daemon_control.pending.is_none() => {
             state.daemon_control.selected = state.daemon_control.selected.shifted(-1);
             state.daemon_control.result = None;
             Vec::new()
@@ -4578,10 +4642,19 @@ fn update_daemon_control(state: &mut AppState, key: &AppKey) -> Vec<Effect> {
             submit_daemon_action(state, DaemonAction::Restart)
         }
         AppKey::Char('x' | 'X') if state.daemon_control.pending.is_none() => {
-            submit_daemon_action(state, DaemonAction::Stop)
+            state.daemon_control.selected = DaemonAction::Stop;
+            state.daemon_control.confirming_stop = Some(false);
+            state.daemon_control.result = None;
+            Vec::new()
         }
         AppKey::Enter if state.daemon_control.pending.is_none() => {
-            submit_daemon_action(state, state.daemon_control.selected)
+            if state.daemon_control.selected == DaemonAction::Stop {
+                state.daemon_control.confirming_stop = Some(false);
+                state.daemon_control.result = None;
+                Vec::new()
+            } else {
+                submit_daemon_action(state, state.daemon_control.selected)
+            }
         }
         _ => Vec::new(),
     }
@@ -4593,80 +4666,12 @@ fn submit_daemon_action(state: &mut AppState, action: DaemonAction) -> Vec<Effec
     state.daemon_control.selected = action;
     state.daemon_control.pending = Some((action, token));
     state.daemon_control.result = None;
+    state.daemon_control.confirming_stop = None;
     vec![Effect::DaemonControl {
         workspace: state.workspace,
         action,
         token,
     }]
-}
-
-fn update_role_editor(state: &mut AppState, key: &AppKey) -> Vec<Effect> {
-    let Some(editor) = state.role_editor.as_mut() else {
-        state.overlay = None;
-        return Vec::new();
-    };
-    match key {
-        AppKey::Escape => {
-            state.overlay = None;
-            state.role_editor = None;
-            Vec::new()
-        }
-        AppKey::ToggleRoleScope | AppKey::Tab if !editor.loading && !editor.saving => {
-            let scope = match editor.scope {
-                RoleEditorScope::Global => RoleEditorScope::Workspace,
-                RoleEditorScope::Workspace => RoleEditorScope::Global,
-            };
-            *editor = RoleEditor::loading(scope);
-            vec![Effect::LoadRoles { scope }]
-        }
-        AppKey::SaveRoles if !editor.loading && !editor.saving => {
-            editor.saving = true;
-            vec![Effect::SaveRoles {
-                scope: editor.scope,
-                source: editor.source.clone(),
-            }]
-        }
-        AppKey::Up if !editor.loading && !editor.saving => {
-            editor.scroll_up(1);
-            Vec::new()
-        }
-        AppKey::Down if !editor.loading && !editor.saving => {
-            editor.scroll_down(1);
-            Vec::new()
-        }
-        AppKey::PageUp if !editor.loading && !editor.saving => {
-            editor.scroll_up(ROLE_EDITOR_VIEWPORT_LINES);
-            Vec::new()
-        }
-        AppKey::PageDown if !editor.loading && !editor.saving => {
-            editor.scroll_down(ROLE_EDITOR_VIEWPORT_LINES);
-            Vec::new()
-        }
-        AppKey::Enter if !editor.loading && !editor.saving => {
-            editor.source.push('\n');
-            editor.follow_tail();
-            editor.error = None;
-            Vec::new()
-        }
-        AppKey::Backspace if !editor.loading && !editor.saving => {
-            editor.source.pop();
-            editor.follow_tail();
-            editor.error = None;
-            Vec::new()
-        }
-        AppKey::Paste(text) if !editor.loading && !editor.saving => {
-            editor.source.push_str(text);
-            editor.error = None;
-            Vec::new()
-        }
-        AppKey::Char(character) if !editor.loading && !editor.saving && !character.is_control() => {
-            editor.source.push(*character);
-            editor.follow_tail();
-            editor.error = None;
-            Vec::new()
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// Resolve global quit chords at the frontmost-overlay boundary. Returning
@@ -4753,12 +4758,32 @@ fn update_decisions_overlay(state: &mut AppState, key: AppKey) -> Vec<Effect> {
         }
         return Vec::new();
     }
-    if overlay
-        .editor
-        .as_ref()
-        .is_some_and(|editor| editor.confirmation.is_none() && !editor.discard_confirmation())
+    if let Some(editor) = overlay.editor.as_mut()
+        && let Some(choice) = editor.close_confirm
+    {
+        return match decision::update_close_confirm(
+            editor.decision.owner.workspace_id,
+            editor,
+            choice,
+            &key,
+        ) {
+            decision::DecisionCloseOutcome::KeepOpen(effects) => effects,
+            decision::DecisionCloseOutcome::Discard => {
+                overlay.editor = None;
+                overlay.exact = None;
+                Vec::new()
+            }
+        };
+    }
+    if let Some(editor) = overlay.editor.as_mut()
+        && editor.confirmation.is_none()
+        && !editor.discard_confirmation()
         && matches!(&key, AppKey::Escape)
     {
+        if editor.has_unsaved_draft() {
+            editor.close_confirm = Some(NoteCloseChoice::KeepEditing);
+            return Vec::new();
+        }
         overlay.editor = None;
         overlay.exact = None;
         return Vec::new();
@@ -4772,7 +4797,7 @@ fn update_decisions_overlay(state: &mut AppState, key: AppKey) -> Vec<Effect> {
         &state.decisions
     };
     match key {
-        AppKey::Tab => {
+        AppKey::Tab | AppKey::BackTab => {
             overlay.show_answers = !overlay.show_answers;
             overlay.selected = 0;
             return vec![Effect::RefreshDecisions {
@@ -5089,11 +5114,18 @@ fn update_management_key(state: &mut AppState, key: AppKey) -> Vec<Effect> {
         | AppKey::CtrlX
         | AppKey::Escape
         | AppKey::Tab
+        | AppKey::BackTab
         | AppKey::Left
         | AppKey::Right
         | AppKey::Backspace
+        | AppKey::Delete
         | AppKey::Paste(_)
         | AppKey::Home
+        | AppKey::End
+        | AppKey::SelectLeft
+        | AppKey::SelectRight
+        | AppKey::SelectHome
+        | AppKey::SelectEnd
         | AppKey::Char(_)
         | AppKey::CtrlC
         | AppKey::CtrlQ
@@ -5177,11 +5209,18 @@ fn update_root_terminal_drawer_key(state: &mut AppState, key: &AppKey) -> Vec<Ef
         | AppKey::NextSession
         | AppKey::Escape
         | AppKey::Tab
+        | AppKey::BackTab
         | AppKey::Left
         | AppKey::Right
         | AppKey::Backspace
+        | AppKey::Delete
         | AppKey::Paste(_)
         | AppKey::Home
+        | AppKey::End
+        | AppKey::SelectLeft
+        | AppKey::SelectRight
+        | AppKey::SelectHome
+        | AppKey::SelectEnd
         | AppKey::Char(_)
         | AppKey::CtrlA
         | AppKey::CtrlO
@@ -5226,44 +5265,23 @@ fn update_root_terminal_drawer_key(state: &mut AppState, key: &AppKey) -> Vec<Ef
     }
 }
 
-/// Request removal for Switch's selected session and keep the cursor on that
-/// stable identity while the presentation turns the row into a loading skeleton.
-/// Snapshot reconciliation moves it only after the daemon removes the row.
+/// Request confirmation before force-removing Switch's selected session.
 ///
-/// Ctrl-X is a force removal: it discards an uncommitted worktree and an
-/// unmerged branch for the exact selected identity. The safe variant it
-/// replaced refused nearly every real session — Git rejects `worktree remove`
-/// while the tree carries untracked build output, and rejects `branch -d`
-/// unless the branch is merged into the local base or the daemon can prove a
-/// squash merge from its PR inventory — so the usual outcome was a
-/// `failed/delete` row that then needed a second, forced attempt anyway.
-///
-/// `purge_orphan` stays reserved for a daemon-diagnosed integrity orphan: the
-/// daemon rejects that acknowledgement for any other row.
-fn remove_selected_session(state: &AppState) -> Vec<Effect> {
+/// Ctrl-X discards an uncommitted worktree and an unmerged branch for the exact
+/// selected identity, so it opens [`Overlay::ForceRemoveConfirmation`] with the
+/// safe `[ no ]` choice selected by default. Confirmation commits the exact
+/// `SessionId` and re-checks eligibility before dispatching.
+fn remove_selected_session(state: &mut AppState) -> Vec<Effect> {
     let Selection::Target(Target::Session(session)) = state.selected else {
         return Vec::new();
     };
-    let integrity_orphan = state
-        .session_lifecycles
-        .get(&session)
-        .is_some_and(|projection| {
-            projection.lifecycle == SessionLifecycle::Failed
-                && projection.failure_stage == Some(FailureStage::Integrity)
-        });
-    if !state.sessions.contains(&session) {
+    if session_eligible_for_force_remove(state, session, false).is_none() {
         return Vec::new();
     }
-    if !integrity_orphan && !state.session_can_remove(session) {
-        return Vec::new();
-    }
-    vec![Effect::RemoveSession {
-        workspace: state.workspace,
-        session,
-        force: true,
-        force_delete_branch: true,
-        purge_orphan: integrity_orphan,
-    }]
+    state.force_remove_confirmation = Some((session, false));
+    state.force_remove_requires_failed_delete = false;
+    state.overlay = Some(Overlay::ForceRemoveConfirmation);
+    Vec::new()
 }
 
 fn update_editor_key(state: &mut AppState, key: &AppKey) -> Option<Vec<Effect>> {
@@ -5292,14 +5310,9 @@ fn update_environment_source_key(
         return None;
     }
     match key {
-        AppKey::Tab => {
+        AppKey::Tab | AppKey::BackTab => {
             if let Some(editor) = editable_environment(state, environment_open) {
-                if editor.scope == EnvScope::Global {
-                    return Some(Vec::new());
-                }
-                editor
-                    .source
-                    .toggle_save_focus(editor.scope != EnvScope::Global);
+                editor.source.toggle_save_focus(true);
                 editor.error = None;
             }
             Some(Vec::new())
@@ -5315,6 +5328,27 @@ fn update_environment_source_key(
         AppKey::Backspace => {
             if let Some(editor) = editable_environment(state, environment_open) {
                 editor.source.backspace();
+                editor.error = None;
+            }
+            Some(Vec::new())
+        }
+        AppKey::Delete => {
+            if let Some(editor) = editable_environment(state, environment_open) {
+                editor.source.delete_forward();
+                editor.error = None;
+            }
+            Some(Vec::new())
+        }
+        AppKey::Home | AppKey::CtrlA => {
+            if let Some(editor) = editable_environment(state, environment_open) {
+                editor.source.move_edge(false);
+                editor.error = None;
+            }
+            Some(Vec::new())
+        }
+        AppKey::End => {
+            if let Some(editor) = editable_environment(state, environment_open) {
+                editor.source.move_edge(true);
                 editor.error = None;
             }
             Some(Vec::new())
@@ -5472,12 +5506,17 @@ fn open_artifact_path(state: &mut AppState, target: Target, path: String) -> Vec
     if !available {
         return Vec::new();
     }
-    let _ = open_artifacts(state, target, "");
-    state
-        .preview_overlay
-        .as_mut()
-        .unwrap()
-        .set_files(vec![path], Vec::new());
+    let mut overlay = PreviewOverlay::loading(target, Vec::new());
+    overlay.file_filter = match target {
+        Target::Root(_) => PreviewFileFilter::AllArtifacts,
+        Target::Session(_) => PreviewFileFilter::Artifacts,
+    };
+    overlay.set_files(vec![path], Vec::new());
+    state.closeup_action_forced = false;
+    state.overlay = Some(Overlay::Preview);
+    state.preview_overlay = Some(overlay);
+    state.pr_overlay = None;
+    state.notice = None;
     preview::update_preview_overlay(state, &AppKey::Enter)
 }
 
@@ -6134,7 +6173,8 @@ fn activate_selected(state: &mut AppState) -> Vec<Effect> {
                         && projection.failure_stage == Some(FailureStage::Delete)
                 }) =>
         {
-            state.force_remove_confirmation = Some((session, true));
+            state.force_remove_confirmation = Some((session, false));
+            state.force_remove_requires_failed_delete = true;
             state.overlay = Some(Overlay::ForceRemoveConfirmation);
             Vec::new()
         }
@@ -6160,6 +6200,7 @@ fn activate_selected(state: &mut AppState) -> Vec<Effect> {
                 overlay.requested = overlay.requested.or(overlay.exact);
             }
             state.force_remove_confirmation = None;
+            state.force_remove_requires_failed_delete = false;
             Vec::new()
         }
         // Root and stale session selections are not Home rows and cannot open a
@@ -6212,6 +6253,10 @@ fn update_create_session_form(state: &mut AppState, key: &AppKey) -> Vec<Effect>
         }
         AppKey::Tab => {
             form.move_role(false);
+            Vec::new()
+        }
+        AppKey::BackTab => {
+            form.move_role(true);
             Vec::new()
         }
         AppKey::Char(character) if !character.is_control() => {

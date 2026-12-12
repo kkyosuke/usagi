@@ -938,6 +938,7 @@ fn legacy_client_hello() -> usagi_core::infrastructure::ipc::ClientHello {
         required_capabilities: Vec::new(),
         build: build("old"),
         workspace: None,
+        client_auth: None,
     }
 }
 

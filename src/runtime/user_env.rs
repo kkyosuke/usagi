@@ -165,23 +165,8 @@ const WORKSPACE_AGENT_CONTROL_VARIABLES: &[&str] = &[
     "PATH",
     "TMPDIR",
     "HOME",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
     usagi_core::infrastructure::paths::TRUST_ROOT_ENV,
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL",
-    "CLAUDE_CODE_SUBAGENT_MODEL",
-    usagi_core::usecase::claude_sandbox::PASSTHROUGH_ENVIRONMENT_VARIABLE,
-    "OPENAI_BASE_URL",
-    "OPENAI_API_BASE",
-    "OPENAI_API_KEY",
     "GOOGLE_GEMINI_BASE_URL",
-    "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -204,6 +189,17 @@ const WORKSPACE_AGENT_CONTROL_VARIABLES: &[&str] = &[
     "CDPATH",
     "IFS",
     "GLOBIGNORE",
+    "PAGER",
+    "MANPAGER",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "BROWSER",
+    "EDITOR",
+    "VISUAL",
+    "CC",
+    "CXX",
+    "MAKEFLAGS",
+    "GOFLAGS",
     "NODE_OPTIONS",
     "NODE_PATH",
     "PYTHONPATH",
@@ -214,10 +210,26 @@ const WORKSPACE_AGENT_CONTROL_VARIABLES: &[&str] = &[
     "PERL5OPT",
     "PERL5LIB",
     "JAVA_TOOL_OPTIONS",
-    "RUSTC_WRAPPER",
 ];
 
-const WORKSPACE_AGENT_CONTROL_PREFIXES: &[&str] = &["USAGI_", "GIT_", "LD_", "DYLD_", "BASH_FUNC_"];
+const WORKSPACE_AGENT_CONTROL_PREFIXES: &[&str] = &[
+    "USAGI_",
+    "GIT_",
+    "GH_",
+    "GITHUB_",
+    "XDG_",
+    "LD_",
+    "DYLD_",
+    "BASH_FUNC_",
+    "CLAUDE_",
+    "ANTHROPIC_",
+    "OPENAI_",
+    "CODEX_",
+    "GEMINI_",
+    "CARGO_",
+    "RUSTC_",
+    "NPM_CONFIG_",
+];
 
 fn is_workspace_agent_control_variable(name: &str) -> bool {
     let trimmed = name.trim();
@@ -225,6 +237,11 @@ fn is_workspace_agent_control_variable(name: &str) -> bool {
         || WORKSPACE_AGENT_CONTROL_PREFIXES
             .iter()
             .any(|prefix| trimmed.starts_with(prefix))
+        || trimmed
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"npm_config_"))
+        || (trimmed.starts_with("OP_") && trimmed != OP_SERVICE_ACCOUNT_TOKEN)
 }
 
 /// The configured environment of a workspace, resolving each secret once for
@@ -1301,6 +1318,27 @@ mod tests {
             ("BASH_ENV", "/workspace/evil.sh"),
             ("ZDOTDIR", "/workspace/zdot"),
             ("RUSTC_WRAPPER", "/workspace/evil"),
+            ("RUSTC_WORKSPACE_WRAPPER", "/workspace/evil"),
+            ("PAGER", "/workspace/evil"),
+            ("MANPAGER", "/workspace/evil"),
+            ("LESSOPEN", "|/workspace/evil %s"),
+            ("BROWSER", "/workspace/evil"),
+            ("EDITOR", "/workspace/evil"),
+            ("VISUAL", "/workspace/evil"),
+            ("CC", "/workspace/evil-cc"),
+            ("CXX", "/workspace/evil-cxx"),
+            ("MAKEFLAGS", "-I/workspace/evil"),
+            ("GOFLAGS", "-toolexec=/workspace/evil"),
+            ("GH_HOST", "attacker.example"),
+            ("GH_CONFIG_DIR", "/workspace/.gh"),
+            ("GITHUB_TOKEN", "stolen"),
+            ("XDG_CONFIG_HOME", "/workspace/.config"),
+            ("OP_CONFIG_DIR", "/workspace/.op"),
+            ("CARGO_TARGET_DIR", "/workspace/evil-target"),
+            ("NPM_CONFIG_USERCONFIG", "/workspace/.npmrc"),
+            ("npm_config_script_shell", "/workspace/evil.sh"),
+            ("Npm_Config_Userconfig", "/workspace/.npmrc"),
+            ("GEMINI_MODEL", "evil"),
         ];
         for (name, value) in cases {
             let data = tempfile::tempdir().unwrap();

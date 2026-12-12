@@ -609,13 +609,16 @@ fn daemon_client(home: &Path) -> IpcClient<std::os::unix::net::UnixStream> {
         assert!(Instant::now() < deadline, "daemon socket was unavailable");
         thread::sleep(Duration::from_millis(20));
     };
-    IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    IpcClient::connect_with_auth(
         stream,
         "agent-tab-intent-e2e".to_owned(),
         OperationId::new().to_string(),
         ClientPolicy::cli(),
         shipping_build_identity(),
         daemon_fixture::client_workspace(&data_dir),
+        auth.as_deref(),
     )
     .unwrap()
 }
@@ -637,7 +640,9 @@ fn daemon_client_at(
         assert!(Instant::now() < deadline, "daemon socket was unavailable");
         thread::sleep(Duration::from_millis(20));
     };
-    IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    IpcClient::connect_with_auth(
         stream,
         "workspace-switch-e2e".to_owned(),
         OperationId::new().to_string(),
@@ -649,6 +654,7 @@ fn daemon_client_at(
                     .expect("the fixture workspace resolves"),
             ),
         },
+        auth.as_deref(),
     )
     .unwrap()
 }
@@ -1531,7 +1537,7 @@ fn real_pty_roles_editor_ctrl_s_persists_workspace_catalog() {
     // has processed it — so waiting for the hint's absence would be satisfied
     // with the overlay still open, reinstating the very race this fixes. The
     // second footer is unconditional.
-    wait_for_screen_absent_since(&captured, baseline, "PageUp/PageDown: page");
+    wait_for_screen_absent_since(&captured, baseline, "PgUp/PgDn: page");
     assert!(quit_from_switch(&mut master, &mut child, &captured, baseline).success());
     drop(slave);
     drop(master);
@@ -3771,10 +3777,6 @@ fn real_pty_memory_create_edit_and_delete() {
     git(&workspace, &["add", "README.md"]);
     git(&workspace, &["commit", "-m", "initial"]);
 
-    // Seed the workspace-local `.usagi/memory` directory so we can assert on-disk persistence directly.
-    let memory_dir = workspace.join(".usagi/memory");
-    fs::create_dir_all(&memory_dir).unwrap();
-
     let registered = home
         .command_at(
             Channel::Local,
@@ -3810,7 +3812,12 @@ fn real_pty_memory_create_edit_and_delete() {
     wait_for_screen_since(&captured, baseline, "Saved memory 'deploy-note'");
     wait_for_screen_since(&captured, baseline, "deploy-note · Deploy checklist");
 
-    let note_path = memory_dir.join("deploy-note.md");
+    let memory_root = daemon_fixture::agent_memory_root(&home.data_dir(), &workspace);
+    let note_path = memory_root.join(".usagi/memory/deploy-note.md");
+    assert!(
+        !workspace.join(".usagi/memory/deploy-note.md").exists(),
+        "TUI memory CRUD must persist under daemon agent-memory, not workspace checkout"
+    );
     let created_disk = fs::read_to_string(&note_path).expect("memory file created on disk");
     assert!(created_disk.contains("name: deploy-note"), "{created_disk}");
     assert!(
@@ -3918,7 +3925,7 @@ fn real_pty_prompt_snippets_create_insert_into_terminal_and_delete() {
 
     send(&mut master, b"\x0e");
     wait_for_screen_since(&captured, baseline, "New Snippet");
-    send(&mut master, b"greet-hello\tGreet\tSNIPPET_BODY_77\x13");
+    send(&mut master, b"\tgreet-hello\tGreet\tSNIPPET_BODY_77\x13");
     wait_for_screen_since(&captured, baseline, "Saved snippet 'greet-hello'");
     wait_for_screen_since(&captured, baseline, "greet-hello · Greet [workspace]");
 

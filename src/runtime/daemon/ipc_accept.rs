@@ -165,11 +165,23 @@ pub(super) fn spawn_ipc_server(
     // it once handed off and idle (including a promoted standby sharing a
     // fence with its custody worker). An aliased singleton guard passes `None`.
     initial_fence: Option<Arc<FileWorkspaceFence>>,
+    precreated_client_auth: Option<
+        Arc<usagi_daemon::infrastructure::unix_transport::ClientAuthTokenGuard>,
+    >,
     shutdown: Arc<ShutdownRequest>,
 ) -> std::io::Result<std::thread::JoinHandle<SecureUnixListener>> {
     let owner = daemon_process.clone();
     let daemon_generation = usagi_core::domain::id::DaemonGeneration::parse(&generation.0)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let client_auth = match precreated_client_auth {
+        Some(guard) => guard,
+        None => Arc::new(
+            usagi_daemon::infrastructure::unix_transport::create_client_auth_token(
+                data_dir,
+                &generation.0,
+            )?,
+        ),
+    };
     // The workspaces this daemon holds. The one it was started in is registered
     // with the fence `serve` already took for the process's lifetime; any later
     // one acquires its own before it becomes a tenant.
@@ -201,6 +213,7 @@ pub(super) fn spawn_ipc_server(
         daemon_dir: data_dir.join("daemon"),
         initial: initial.root().to_path_buf(),
         gate: gate.clone(),
+        expected_client_auth: Some(Arc::clone(&client_auth)),
     });
     let workspaces: Workspaces = tenants.clone();
     // The inventory is a whole-snapshot document, so exactly one generation may
@@ -461,6 +474,7 @@ pub(super) fn spawn_ipc_server(
         server,
         IpcAcceptContext {
             data_dir: data_dir.to_path_buf(),
+            client_auth,
             initial,
             tenants,
             workspaces,
@@ -624,6 +638,7 @@ where
 /// argument list as new daemon capabilities are introduced.
 pub(super) struct IpcAcceptContext {
     pub(super) data_dir: PathBuf,
+    pub(super) client_auth: Arc<usagi_daemon::infrastructure::unix_transport::ClientAuthTokenGuard>,
     pub(super) initial: usagi_daemon::usecase::tenant::Tenant<SharedSessionRuntime>,
     pub(super) tenants: Arc<TenantRegistry<FileWorkspaceFences, SystemTenantOpener>>,
     pub(super) workspaces: Workspaces,
@@ -658,6 +673,7 @@ pub(super) fn start_ipc_accept_loop(
 ) -> std::io::Result<std::thread::JoinHandle<SecureUnixListener>> {
     let IpcAcceptContext {
         data_dir,
+        client_auth,
         initial,
         tenants,
         workspaces,
@@ -736,6 +752,18 @@ pub(super) fn start_ipc_accept_loop(
                             drop(stream);
                             continue;
                         }
+                        let Some(pre_handshake_permit) = pre_handshake.try_admit() else {
+                            // No hello has been read, so sending a framed protocol
+                            // error here would invent a new wire state. Closing the
+                            // sole accepted descriptor is the compatible, minimum-
+                            // resource refusal. The message contains no peer or
+                            // workspace material.
+                            ErrorLog::record(
+                                "daemon pre-handshake connection refused: capacity exhausted",
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let Ok(peer_pid) = peer_pid(&stream) else {
                             ErrorLog::record(
                                 "daemon connection refused: peer process identity unavailable",
@@ -768,18 +796,6 @@ pub(super) fn start_ipc_accept_loop(
                             lineage: peer_ancestors.first().copied(),
                             ancestors: peer_ancestors.clone(),
                         };
-                        let Some(pre_handshake_permit) = pre_handshake.try_admit() else {
-                            // No hello has been read, so sending a framed protocol
-                            // error here would invent a new wire state. Closing the
-                            // sole accepted descriptor is the compatible, minimum-
-                            // resource refusal. The message contains no peer or
-                            // workspace material.
-                            ErrorLog::record(
-                                "daemon pre-handshake connection refused: capacity exhausted",
-                            );
-                            drop(stream);
-                            continue;
-                        };
                         let server = server.clone();
                         // The workspace this connection acts on is decided by its
                         // handshake, below: every session command it issues
@@ -805,6 +821,7 @@ pub(super) fn start_ipc_accept_loop(
                         let pipeline_metrics = Arc::clone(&pipeline_metrics);
                         let connection_fence = Arc::clone(&fence);
                         let connection_data_dir = data_dir.clone();
+                        let connection_client_auth = Arc::clone(&client_auth);
                         let connection_cleanup = disconnected.clone();
                         let connection_shutdown = Arc::clone(&shutdown);
                         // A worker without a shutdown half cannot participate in
@@ -860,6 +877,8 @@ pub(super) fn start_ipc_accept_loop(
                                     cleanup: connection_cleanup,
                                     peer_pid: peer_process.pid,
                                     peer_ancestors: &peer_ancestors,
+                                    expected_client_auth: Some(connection_client_auth.token()),
+                                    human_authenticated: AtomicBool::new(false),
                                     agent: Some(&agent_launch),
                                 };
                                 let admitted =
@@ -1025,7 +1044,7 @@ pub(super) fn start_ipc_accept_loop(
                                             DaemonRequest::McpChildClaim => dispatch_mcp_child_claim(&agent_launch, &bound, &connection_data_dir, &peer_process, connection, request_id, &request, hello),
                                             DaemonRequest::Rollover { .. } => dispatch_rollover(&connection_data_dir, connection_fence.as_ref(), &agent_launch, &bound, &connection_tenants, &tenant_terminal, request_id, request, hello),
                                             DaemonRequest::Tenant { .. } => tenant_control::dispatch(&connection_tenants, &tenant_terminal, &agent_launch, request_id, request, hello),
-                                            DaemonRequest::Session { .. } => dispatch_session(&SessionDispatchContext { bound: &bound, teardown: &teardown, agent: &agent_launch, cache_jobs: &cache_jobs, pr_inventory: &pr_inventory, launch_client: Some(&launch_client) }, request_id, request, hello),
+                                            DaemonRequest::Session { .. } => dispatch_session(&SessionDispatchContext { bound: &bound, teardown: &teardown, agent: &agent_launch, terminal: &terminal, cache_jobs: &cache_jobs, pr_inventory: &pr_inventory, launch_client: Some(&launch_client) }, request_id, request, hello),
                                             DaemonRequest::Agent { .. }
                                             | DaemonRequest::AgentInventory { .. }
                                             | DaemonRequest::AgentWorkspaceObservation { .. }
@@ -1067,9 +1086,10 @@ pub(super) fn start_ipc_accept_loop(
                                 drop(reader);
                                 drop(writer);
                                 drop(completion_guard);
-                                if let Some(observer) = metrics_observer
-                                    && let Ok(mut broker) = metrics.try_lock()
-                                {
+                                if let Some(observer) = metrics_observer {
+                                    let mut broker = metrics
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     broker.unsubscribe(observer.subscription());
                                 }
                                 if let Err(error) = result
@@ -1327,6 +1347,7 @@ impl DaemonReady for IpcReady<'_> {
                 Some(custody),
                 RuntimeHydration::All,
                 self.initial_fence.clone(),
+                None,
                 Arc::clone(&self.shutdown),
             )
         })?;

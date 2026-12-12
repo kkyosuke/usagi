@@ -594,6 +594,7 @@ fn sgr_params_contain_conceal(params: &str) -> bool {
 /// equality; output still preserves the original SGR placement in each glyph's
 /// `text`.
 fn update_active_style(active_style: &mut String, sequence: &str) -> bool {
+    const ACTIVE_STYLE_MAX_BYTES: usize = usagi_core::usecase::vt_screen::STYLE_BYTES_MAX;
     if !is_renderable_escape(sequence) {
         return false;
     }
@@ -601,7 +602,12 @@ fn update_active_style(active_style: &mut String, sequence: &str) -> bool {
     if params.is_empty() || params.split(';').any(|param| param == "0") {
         active_style.clear();
     } else {
-        active_style.push_str(sequence);
+        if active_style.len().saturating_add(sequence.len()) > ACTIVE_STYLE_MAX_BYTES {
+            active_style.clear();
+        }
+        if sequence.len() <= ACTIVE_STYLE_MAX_BYTES {
+            active_style.push_str(sequence);
+        }
     }
     true
 }
@@ -980,6 +986,10 @@ mod tests {
         }
         assert!(update_active_style(&mut style, "\u{1b}[38;5;8m"));
         assert!(update_active_style(&mut style, "\u{1b}[38;2;8;8;8m"));
+        for _ in 0..400 {
+            assert!(update_active_style(&mut style, "\u{1b}[38;2;1;2;3m"));
+        }
+        assert!(style.len() <= usagi_core::usecase::vt_screen::STYLE_BYTES_MAX);
     }
 
     #[test]
@@ -1086,5 +1096,21 @@ mod tests {
 
         assert_eq!(diff.spans.len(), 1);
         assert_eq!(diff.spans[0].row, 0);
+    }
+
+    #[test]
+    fn update_active_style_caps_accumulated_and_oversized_sequences() {
+        let mut active = String::new();
+        for _ in 0..80 {
+            assert!(update_active_style(&mut active, "\u{1b}[31m"));
+        }
+        assert!(active.len() <= usagi_core::usecase::vt_screen::STYLE_BYTES_MAX);
+
+        let oversized = format!(
+            "\u{1b}[{}1m",
+            "31;".repeat(usagi_core::usecase::vt_screen::STYLE_BYTES_MAX)
+        );
+        assert!(update_active_style(&mut active, &oversized));
+        assert_eq!(active, "");
     }
 }
