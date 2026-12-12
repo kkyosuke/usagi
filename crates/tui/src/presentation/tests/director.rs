@@ -3274,7 +3274,9 @@ fn director_header_status_aggregates_root_and_delegated_hierarchy_without_human_
 
     let workspace = WorkspaceId::new();
     let director = AgentContinuationRef::new();
+    let human_agent = AgentContinuationRef::new();
     let id_human = SessionId::new();
+    let id_human_child = SessionId::new();
     let id_mgr = SessionId::new();
     let id_leaf_wait = SessionId::new();
     let id_creating = SessionId::new();
@@ -3288,6 +3290,7 @@ fn director_header_status_aggregates_root_and_delegated_hierarchy_without_human_
     let id_great_grandchild = SessionId::new();
     let all_ids = vec![
         id_human,
+        id_human_child,
         id_mgr,
         id_leaf_wait,
         id_creating,
@@ -3302,6 +3305,7 @@ fn director_header_status_aggregates_root_and_delegated_hierarchy_without_human_
     ];
     let names = [
         "human",
+        "human-child",
         "mgr",
         "leaf-wait",
         "creating",
@@ -3338,6 +3342,17 @@ fn director_header_status_aggregates_root_and_delegated_hierarchy_without_human_
     view.set_session_roles(BTreeMap::from([
         // Human session with a Running agent must NOT be counted in Director badge.
         (id_human, role(None, None, None, Some(AgentStatus::Running))),
+        // Child delegated from a human-created session (has creator_continuation + parent_session_id,
+        // but NO director_continuation) must also NOT inflate the Director badge.
+        (
+            id_human_child,
+            role(
+                Some(id_human),
+                None,
+                Some(human_agent),
+                Some(AgentStatus::Running),
+            ),
+        ),
         // Direct Director child (Manager) running via AgentStatus::Running.
         (
             id_mgr,

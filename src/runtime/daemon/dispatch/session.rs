@@ -335,7 +335,10 @@ pub(super) fn dispatch_session_action(
                 .lock()
                 .map_err(|_| SessionRuntimeError::Storage)?
                 .prompt_with_caller(workspace, target, prompt, mode, delegation)
-                .map_err(|error| SessionRuntimeError::Delivery(error.message))?;
+                .map_err(|error| SessionRuntimeError::AgentFailure {
+                    code: error.code,
+                    message: error.message,
+                })?;
             reply(
                 serde_json::json!({"name": name, "delivered_to": delivery.delivered_to, "queued": delivery.queued}),
             )

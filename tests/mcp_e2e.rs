@@ -3560,6 +3560,10 @@ while IFS= read -r _line; do :; done
         .as_str()
         .expect("live session_prompt on completed delegated run must fail");
     assert!(
+        completed_prompt_err.contains("RevisionConflict"),
+        "{completed_prompt_err}"
+    );
+    assert!(
         completed_prompt_err.contains("session_sleep"),
         "{completed_prompt_err}"
     );

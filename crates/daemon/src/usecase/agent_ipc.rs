@@ -551,6 +551,11 @@ impl AgentRuntime {
             .collect::<BTreeSet<_>>();
         self.operations
             .retain(|operation, _| !operation_ids.contains(operation));
+        for caller in self.mcp_callers.values() {
+            if runtime_ids.contains(&caller.runtime.agent_runtime_id) {
+                self.unreported_end_reminded.remove(&caller.operation);
+            }
+        }
         self.mcp_callers
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id));
         self.reported_phases
@@ -1343,6 +1348,11 @@ impl AgentRuntime {
     }
 
     pub(super) fn clear_runtime_tracking(&mut self, runtime_ids: &BTreeSet<String>) {
+        for caller in self.mcp_callers.values() {
+            if runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()) {
+                self.unreported_end_reminded.remove(&caller.operation);
+            }
+        }
         self.mcp_callers
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()));
         self.reported_phases

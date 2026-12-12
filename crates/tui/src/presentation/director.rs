@@ -266,8 +266,9 @@ pub(super) fn director_header_status(
     let mut included = roles
         .iter()
         .filter_map(|(id, role)| {
-            (role.director_continuation.is_some() || role.creator_continuation.is_some())
-                .then_some(*id)
+            (role.director_continuation.is_some()
+                || (role.parent_session_id.is_none() && role.creator_continuation.is_some()))
+            .then_some(*id)
         })
         .collect::<std::collections::BTreeSet<_>>();
     loop {

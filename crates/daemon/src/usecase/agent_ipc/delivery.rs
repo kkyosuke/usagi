@@ -601,13 +601,15 @@ impl AgentRuntime {
         if !active_run {
             return Ok(());
         }
-        let already_reported = self
+        if let Some(existing) = self
             .dispatch
             .inbox(&binding.caller)
             .map_err(map_dispatch_storage_error)?
-            .iter()
-            .any(|message| message.run_id == run_id);
-        if already_reported {
+            .into_iter()
+            .find(|message| message.run_id == run_id)
+        {
+            self.unreported_end_reminded.remove(&run_id);
+            self.reconcile_report_status(&binding, existing.kind, existing.result.as_ref())?;
             return Ok(());
         }
         let active_parents = self
@@ -661,10 +663,14 @@ impl AgentRuntime {
             )
             .map_err(map_dispatch_storage_error)?;
         self.dispatch
-            .transition_run(run_id, RunStatus::NoReport, Some(Utc::now()))
-            .map_err(map_dispatch_storage_error)?;
-        self.dispatch
-            .transition_agent(binding.worker.agent_id, AgentStatus::Idle, None)
+            .reconcile_report_outcome(
+                run_id,
+                binding.worker.agent_id,
+                RunStatus::NoReport,
+                AgentStatus::Idle,
+                Utc::now(),
+                None,
+            )
             .map_err(map_dispatch_storage_error)?;
         self.wake_caller_for_report(
             &binding.caller,
@@ -700,19 +706,19 @@ impl AgentRuntime {
         }
     }
 
-    fn live_caller_runtime(
+    pub(super) fn live_caller_runtime(
         &self,
         workspace: WorkspaceId,
         session: Option<SessionId>,
         agent_id: AgentId,
     ) -> Option<(AgentRuntimeId, bool)> {
-        let worker = self
+        let run = self
             .dispatch
             .agent_in_workspace(workspace, agent_id)
             .ok()
             .flatten()
-            .filter(|agent| agent.session_id == session)?;
-        let run = worker.current_run?;
+            .filter(|agent| agent.session_id == session)
+            .and_then(|worker| worker.current_run)?;
         self.coordinator
             .records()
             .find(|record| {

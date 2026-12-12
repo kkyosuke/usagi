@@ -2776,11 +2776,33 @@ fn unreported_delegated_turn_end_reminds_once_escalates_on_second_end_and_skips_
             },
         )
         .unwrap();
+    runtime.unreported_end_reminded.insert(precommitted_op);
     pty_mut(&mut runtime).writes.clear();
     runtime
         .report_agent_phase(&precommitted_cred, AgentPhase::Ended)
         .unwrap();
     assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    assert!(!runtime.unreported_end_reminded.contains(&precommitted_op));
+    assert_eq!(
+        runtime
+            .dispatch_store()
+            .run(precommitted_op)
+            .unwrap()
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+
+    // 5. Closing or sleeping a reminded runtime prunes its stale reminder entry.
+    assert!(runtime.unreported_end_reminded.contains(&mgr_op));
+    runtime.clear_runtime_tracking(&std::collections::BTreeSet::from([mgr
+        .runtime
+        .agent_runtime_id
+        .as_str()]));
+    assert!(!runtime.unreported_end_reminded.contains(&mgr_op));
+    pty_mut(&mut runtime).terminate_success = true;
+    runtime.unreported_end_reminded.insert(precommitted_op);
+    assert_eq!(runtime.close_session(precommitted_session).unwrap(), 1);
     assert!(!runtime.unreported_end_reminded.contains(&precommitted_op));
 }
 
@@ -3166,4 +3188,18 @@ fn wake_delivery_defers_while_caller_is_busy_or_booting_and_flushes_on_ended_or_
     agy.report_agent_phase(&agy_cred, AgentPhase::Ended)
         .unwrap();
     assert!(String::from_utf8_lossy(&pty(&agy).writes).contains("agy-deferred"));
+
+    // `live_caller_runtime` matches only the exact (session, agent_id) live runtime.
+    assert_eq!(
+        agy.live_caller_runtime(agy_ws, None, agy_ctx.caller.agent_id),
+        Some((agy_dir.runtime.agent_runtime_id, false))
+    );
+    assert_eq!(
+        agy.live_caller_runtime(agy_ws, Some(agy_child_session), agy_ctx.caller.agent_id),
+        None
+    );
+    assert_eq!(
+        agy.live_caller_runtime(agy_ws, None, usagi_core::domain::id::AgentId::new()),
+        None
+    );
 }
