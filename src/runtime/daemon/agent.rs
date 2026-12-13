@@ -512,6 +512,8 @@ pub(super) fn spawn_decision_maintenance(
             let worker_health =
                 shutdown.monitor_background_worker(BackgroundWorker::DecisionMaintenance);
             let mut notified = BTreeMap::new();
+            let inbox_wake_interval = tick.saturating_mul(8);
+            let mut last_inbox_wake: Option<std::time::Instant> = None;
             while !shutdown.is_requested() {
                 if let Some(_lease) = super::active_cleanup_lease(&gate) {
                     let now = std::time::Instant::now();
@@ -519,11 +521,21 @@ pub(super) fn spawn_decision_maintenance(
                     if unread.as_ref().is_some_and(BTreeMap::is_empty) {
                         notified.clear();
                     }
-                    if let Ok(mut runtime) = agent.owner.try_lock() {
+                    let has_unread_decisions =
+                        unread.as_ref().is_some_and(|unread| !unread.is_empty());
+                    let inbox_wake_due = last_inbox_wake.is_none_or(|previous| {
+                        now.saturating_duration_since(previous) >= inbox_wake_interval
+                    });
+                    if (has_unread_decisions || inbox_wake_due)
+                        && let Ok(mut runtime) = agent.owner.try_lock()
+                    {
                         if let Some(unread) = unread.as_ref().filter(|unread| !unread.is_empty()) {
                             runtime.notify_decision_answers(unread, &mut notified, now);
                         }
-                        runtime.notify_unread_inbox_reports(now);
+                        if inbox_wake_due {
+                            runtime.notify_unread_inbox_reports(now);
+                            last_inbox_wake = Some(now);
+                        }
                     }
                 }
                 if shutdown.wait_for_tick(tick) {

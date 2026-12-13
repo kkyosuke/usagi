@@ -175,24 +175,25 @@ fn resolve_git_target<'a>(
     (root.to_path_buf(), relative)
 }
 
-fn has_tracked_files(
+type TrackedFilesCache = std::collections::BTreeMap<PathBuf, Vec<PathBuf>>;
+
+fn load_tracked_files(
     io: &impl CacheTreeIo,
     git: &impl GitRunner,
-    root: &Path,
-    relative: &Path,
-) -> io::Result<bool> {
-    let (repo_root, repo_relative) = resolve_git_target(io, root, relative);
+    repo_root: &Path,
+    allow_missing_repo: bool,
+) -> io::Result<Vec<PathBuf>> {
     // A literal pathspec is still case-sensitive on a case-insensitive filesystem.
     // Compare index spelling with filesystem identity, including tracked gitlinks
     // that are ancestors of the selected directory.
     let result = git
-        .run(&repo_root, &["ls-files", "-z", "--"])
+        .run(repo_root, &["ls-files", "-z", "--"])
         .map_err(io::Error::other)?;
     if !result.success {
         // A root without a repository tracks nothing, so its own retired
         // entries stay purgeable. Any other path still fails closed.
-        if relative.starts_with(".usagi/cache-trash") && io.node(&repo_root.join(".git")).is_err() {
-            return Ok(false);
+        if allow_missing_repo && io.node(&repo_root.join(".git")).is_err() {
+            return Ok(Vec::new());
         }
         return Err(io::Error::other("could not verify cache files against Git"));
     }
@@ -201,9 +202,23 @@ fn has_tracked_files(
     if result.stdout.contains('\u{fffd}') {
         return Err(io::Error::other("could not decode tracked cache paths"));
     }
+    Ok(result
+        .stdout
+        .split_terminator('\0')
+        .map(PathBuf::from)
+        .collect())
+}
+
+fn tracked_files_overlap(
+    io: &impl CacheTreeIo,
+    repo_root: &Path,
+    repo_relative: &Path,
+    tracked_files: &[PathBuf],
+) -> io::Result<bool> {
     let depth = repo_relative.components().count();
     let mut checked = std::collections::BTreeSet::new();
-    for tracked in result.stdout.split_terminator('\0').map(Path::new) {
+    for tracked in tracked_files {
+        let tracked = tracked.as_path();
         if tracked.starts_with(repo_relative) || repo_relative.starts_with(tracked) {
             return Ok(true);
         }
@@ -223,6 +238,35 @@ fn has_tracked_files(
     Ok(false)
 }
 
+fn has_tracked_files_cached(
+    io: &impl CacheTreeIo,
+    git: &impl GitRunner,
+    cache: &mut TrackedFilesCache,
+    root: &Path,
+    relative: &Path,
+) -> io::Result<bool> {
+    let (repo_root, repo_relative) = resolve_git_target(io, root, relative);
+    let tracked_files = match cache.entry(repo_root.clone()) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(load_tracked_files(io, git, &repo_root, false)?)
+        }
+    };
+    tracked_files_overlap(io, &repo_root, repo_relative, tracked_files)
+}
+
+fn has_tracked_files(
+    io: &impl CacheTreeIo,
+    git: &impl GitRunner,
+    root: &Path,
+    relative: &Path,
+) -> io::Result<bool> {
+    let (repo_root, repo_relative) = resolve_git_target(io, root, relative);
+    let allow_missing_repo = relative.starts_with(".usagi/cache-trash");
+    let tracked_files = load_tracked_files(io, git, &repo_root, allow_missing_repo)?;
+    tracked_files_overlap(io, &repo_root, repo_relative, &tracked_files)
+}
+
 fn discover_candidates(
     io: &impl CacheTreeIo,
     git: &impl GitRunner,
@@ -235,6 +279,7 @@ fn discover_candidates(
     let mut candidates = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut ancestors = std::collections::BTreeSet::new();
+    let mut tracked_cache = TrackedFilesCache::new();
     for (scope, name) in scopes {
         let Ok(scope) = scope else { continue };
         let Ok(root) = session_directory(io, workspace, &scope.path) else {
@@ -244,7 +289,7 @@ fn discover_candidates(
             let Ok(path) = cache_directory(io, &root, relative) else {
                 continue;
             };
-            let tracked = has_tracked_files(io, git, &root, relative)?;
+            let tracked = has_tracked_files_cached(io, git, &mut tracked_cache, &root, relative)?;
             let Ok(usage) = session_cache::measure(io, &path) else {
                 continue;
             };
@@ -300,7 +345,6 @@ struct CacheObservation {
 struct DetachmentContext<'a> {
     workspace: &'a Path,
     root: &'a Path,
-    executable: &'a Path,
     scanned: &'a CacheObservation,
     current: &'a CacheObservation,
     generations: (
@@ -309,14 +353,34 @@ struct DetachmentContext<'a> {
     ),
 }
 
-fn detach_revalidated(
+fn detach_revalidated_verified(
     io: &impl CacheMutationIo,
-    git: &impl GitRunner,
     context: &DetachmentContext<'_>,
     candidate: &CacheCandidate,
 ) -> io::Result<Option<PathBuf>> {
     // Configuration may have been changed or disabled during the slow scan.
     // A process may also have started and exited without remaining live.
+    if context.generations.0 != 1
+        || !generations_quiet(&context.generations.1)
+        || context.current.policy != context.scanned.policy
+        || context.current.activity != context.scanned.activity
+        || protected(&context.current.activity.0, candidate.session)
+        || protected(&context.current.activity.1, candidate.session)
+    {
+        return Ok(None);
+    }
+    let root = session_directory(io, context.workspace, context.root)?;
+    detach_directory_verified(io, &root, &candidate.path, candidate.usage.identity)
+}
+
+#[cfg(test)]
+fn detach_revalidated(
+    io: &impl CacheMutationIo,
+    git: &impl GitRunner,
+    context: &DetachmentContext<'_>,
+    executable: &Path,
+    candidate: &CacheCandidate,
+) -> io::Result<Option<PathBuf>> {
     if context.generations.0 != 1
         || !generations_quiet(&context.generations.1)
         || context.current.policy != context.scanned.policy
@@ -333,7 +397,7 @@ fn detach_revalidated(
         &root,
         &candidate.path,
         candidate.usage.identity,
-        context.executable,
+        executable,
     )
 }
 
@@ -405,6 +469,28 @@ impl SessionCacheIo for SystemSessionCaches<'_> {
 
     #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=session_cache_cleanup_reports_usage_and_keeps_the_session
     fn detach(&mut self, candidate: &CacheCandidate) -> io::Result<Option<PathBuf>> {
+        // Resolve the session path under a brief session lock, then run the slow
+        // Git and executable safety checks before acquiring daemon-wide locks so
+        // `git ls-files` (30s timeout) can never stall other workspaces.
+        let prechecked_root = {
+            let runtime = lock_owner(self.bound.sessions())?;
+            runtime
+                .session_scope_by_id(candidate.session)
+                .map_err(session_error)?
+                .path
+        };
+        let verified_root =
+            session_directory(&SystemCacheTree, self.bound.tenant.root(), &prechecked_root)?;
+        if !verify_detach_safe(
+            &SystemCacheTree,
+            &SystemGit,
+            &verified_root,
+            &candidate.path,
+            candidate.usage.identity,
+            &self.executable,
+        )? {
+            return Ok(None);
+        }
         let policy = WorkspaceSessionConfig::load(self.bound.tenant.root())
             .map_err(io::Error::other)?
             .cache_cleanup()
@@ -417,6 +503,9 @@ impl SessionCacheIo for SystemSessionCaches<'_> {
         let scope = runtime
             .session_scope_by_id(candidate.session)
             .map_err(session_error)?;
+        if scope.path != prechecked_root {
+            return Ok(None);
+        }
         let current = CacheObservation {
             policy,
             activity: (
@@ -424,22 +513,21 @@ impl SessionCacheIo for SystemSessionCaches<'_> {
                 terminal.cache_cleanup_activity(workspace),
             ),
         };
-        drop(runtime);
-        drop(terminal);
-        drop(agent);
-        detach_revalidated(
+        let detached = detach_revalidated_verified(
             &SystemCacheTree,
-            &SystemGit,
             &DetachmentContext {
                 workspace: self.bound.tenant.root(),
                 root: &scope.path,
-                executable: &self.executable,
                 scanned: &self.observation,
                 current: &current,
                 generations,
             },
             candidate,
-        )
+        );
+        drop(runtime);
+        drop(terminal);
+        drop(agent);
+        detached
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=session_cache_fs_keeps_tracked_and_symlinked_directories
@@ -448,23 +536,33 @@ impl SessionCacheIo for SystemSessionCaches<'_> {
     }
 }
 
-fn detach_directory(
-    io: &impl CacheMutationIo,
+fn verify_detach_safe(
+    io: &impl CacheTreeIo,
     git: &impl GitRunner,
     root: &Path,
     relative: &Path,
     identity: (u64, u64),
     executable: &Path,
+) -> io::Result<bool> {
+    let path = cache_directory(io, root, relative)?;
+    Ok(io.node(&path)?.usage.identity == identity
+        && !has_tracked_files(io, git, root, relative)?
+        && !contains_executable(io, &path, executable)?)
+}
+
+fn detach_directory_verified(
+    io: &impl CacheMutationIo,
+    root: &Path,
+    relative: &Path,
+    identity: (u64, u64),
 ) -> io::Result<Option<PathBuf>> {
     let path = cache_directory(io, root, relative)?;
-    if io.node(&path)?.usage.identity != identity
-        || has_tracked_files(io, git, root, relative)?
-        || contains_executable(io, &path, executable)?
-    {
+    if io.node(&path)?.usage.identity != identity {
         return Ok(None);
     }
     // Keep the detached tree in the same filesystem. Renaming is short; slow
-    // removal happens after the runtime locks are released.
+    // Git checks already ran unlocked and slow removal happens after the locks
+    // are released.
     let state = root.join(".usagi");
     match io.create_directory(&state) {
         Ok(()) => {}
@@ -482,6 +580,21 @@ fn detach_directory(
     let destination = trash.join(usagi_core::domain::id::OperationId::new().to_string());
     io.rename_directory(&path, &destination)?;
     Ok(Some(destination))
+}
+
+#[cfg(test)]
+fn detach_directory(
+    io: &impl CacheMutationIo,
+    git: &impl GitRunner,
+    root: &Path,
+    relative: &Path,
+    identity: (u64, u64),
+    executable: &Path,
+) -> io::Result<Option<PathBuf>> {
+    if !verify_detach_safe(io, git, root, relative, identity, executable)? {
+        return Ok(None);
+    }
+    detach_directory_verified(io, root, relative, identity)
 }
 
 trait CacheMaintenanceIo: SessionCacheIo {
@@ -1081,11 +1194,11 @@ mod tests {
                 &DetachmentContext {
                     workspace: Path::new("/workspace"),
                     root,
-                    executable: Path::new("/bin/usagi"),
                     scanned: &scanned,
                     current,
                     generations: quiet_generations(),
                 },
+                Path::new("/bin/usagi"),
                 candidate,
             )
         };
@@ -1132,11 +1245,11 @@ mod tests {
                     &DetachmentContext {
                         workspace: Path::new("/workspace"),
                         root,
-                        executable: Path::new("/bin/usagi"),
                         scanned: &busy,
                         current: &busy,
                         generations: quiet_generations(),
                     },
+                    Path::new("/bin/usagi"),
                     &candidate
                 )
                 .unwrap(),
@@ -1150,14 +1263,56 @@ mod tests {
                 &DetachmentContext {
                     workspace: Path::new("/workspace"),
                     root: Path::new("/elsewhere"),
-                    executable: Path::new("/bin/usagi"),
                     scanned: &scanned,
                     current: &scanned,
                     generations: quiet_generations(),
                 },
+                Path::new("/bin/usagi"),
                 &candidate
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn detach_revalidated_verified_rechecks_context_and_identity() {
+        let tree = FakeTree::fixture();
+        let root = Path::new("/workspace/.usagi/sessions/fixture");
+        let candidate = fixture_candidate();
+        let scanned = CacheObservation {
+            policy: policy(),
+            activity: (Vec::new(), Vec::new()),
+        };
+        let mut changed = scanned.clone();
+        changed.activity.0 = activity(Some(candidate.session), TerminalRuntimeState::Exited);
+        let stale_context = DetachmentContext {
+            workspace: Path::new("/workspace"),
+            root,
+            scanned: &scanned,
+            current: &changed,
+            generations: quiet_generations(),
+        };
+        assert_eq!(
+            detach_revalidated_verified(&tree, &stale_context, &candidate).unwrap(),
+            None
+        );
+        let matching_context = DetachmentContext {
+            workspace: Path::new("/workspace"),
+            root,
+            scanned: &scanned,
+            current: &scanned,
+            generations: quiet_generations(),
+        };
+        let mut replaced = candidate.clone();
+        replaced.usage.identity = (0, 0);
+        assert_eq!(
+            detach_revalidated_verified(&tree, &matching_context, &replaced).unwrap(),
+            None
+        );
+        assert!(
+            detach_revalidated_verified(&tree, &matching_context, &candidate)
+                .unwrap()
+                .is_some()
         );
     }
 
@@ -1424,11 +1579,11 @@ mod tests {
                     &DetachmentContext {
                         workspace: Path::new("/workspace"),
                         root: Path::new("/workspace/.usagi/sessions/fixture"),
-                        executable: Path::new("/bin/usagi"),
                         scanned: &scanned,
                         current: &scanned,
                         generations,
                     },
+                    Path::new("/bin/usagi"),
                     &fixture_candidate()
                 )
                 .unwrap(),
@@ -1749,5 +1904,49 @@ mod tests {
             .to_string(),
             ""
         );
+    }
+
+    #[test]
+    fn discover_candidates_caches_git_ls_files_per_repository_root() {
+        struct CountingGit {
+            calls: RefCell<usize>,
+        }
+        impl GitRunner for CountingGit {
+            fn run(
+                &self,
+                _cwd: &Path,
+                _args: &[&str],
+            ) -> anyhow::Result<usagi_core::infrastructure::git::GitOutput> {
+                *self.calls.borrow_mut() += 1;
+                Ok(usagi_core::infrastructure::git::GitOutput {
+                    success: true,
+                    stdout: "src/main.rs\0".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let tree = FakeTree::fixture();
+        tree.directory("/workspace/.usagi/sessions/fixture/node_modules", 99);
+        let git = CountingGit {
+            calls: RefCell::new(0),
+        };
+        let scopes = vec![(
+            Ok(scope("/workspace/.usagi/sessions/fixture")),
+            "fixture".to_owned(),
+        )];
+        let activity = (Vec::new(), Vec::new());
+        let candidates = discover_candidates(
+            &tree,
+            &git,
+            Path::new("/workspace"),
+            scopes,
+            &[PathBuf::from("target"), PathBuf::from("node_modules")],
+            &activity,
+            Path::new("/unrelated-usagi-cache-test-executable"),
+        )
+        .unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(*git.calls.borrow(), 1);
     }
 }

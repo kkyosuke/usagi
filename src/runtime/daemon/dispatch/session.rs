@@ -632,7 +632,22 @@ pub(super) fn dispatch_session_action(
             let (name, keep_alive) =
                 parse_keep_alive_request(payload, authenticated_caller.is_some())?;
             let id = target_session(&name)?;
+            // Acquire Agent then terminal runtime locks before the session lock
+            // (canonical `Agent -> terminal -> session scope` order) so enabling
+            // `keep_alive` cannot race with idle/capacity Agent sleep or idle
+            // Terminal close.
+            let agent_guard = context
+                .agent
+                .owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let terminal_guard = context
+                .terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             set_session_keep_alive(bound.sessions(), id, keep_alive)?;
+            drop(terminal_guard);
+            drop(agent_guard);
             let list_payload = if let Some(credential) = payload.get("_caller_credential") {
                 serde_json::json!({ "_caller_credential": credential })
             } else {
