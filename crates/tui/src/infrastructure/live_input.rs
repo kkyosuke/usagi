@@ -82,7 +82,6 @@ pub fn terminal_copy_key(input: &LiveInput) -> Option<Key> {
 /// process-wide classifier has already reserved the `Ctrl-O` prefix, so this
 /// preserves the prior mapping for every other key and text/paste payload.
 #[must_use]
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=production_input_classifier_contract
 pub fn passthrough_key(input: &LiveInput, bytes: Vec<u8>) -> Key {
     let key = match input {
         LiveInput::Key(key) => key,
@@ -328,6 +327,148 @@ mod tests {
                 ),
                 Key::Passthrough(_)
             ));
+        }
+    }
+
+    #[test]
+    fn passthrough_key_covers_non_key_live_input_variants_and_modifiers() {
+        use crate::usecase::terminal_input::{PointerEvent, PointerKind};
+
+        assert_eq!(
+            passthrough_key(&LiveInput::Raw(b"\r".to_vec()), b"\r".to_vec()),
+            Key::Enter
+        );
+        assert_eq!(
+            passthrough_key(&LiveInput::Raw(b"\n".to_vec()), b"\n".to_vec()),
+            Key::Enter
+        );
+        assert_eq!(
+            passthrough_key(&LiveInput::Text("\r".into()), b"\r".to_vec()),
+            Key::Enter
+        );
+        assert_eq!(
+            passthrough_key(&LiveInput::Text("\n".into()), b"\n".to_vec()),
+            Key::Enter
+        );
+        assert_eq!(
+            passthrough_key(&LiveInput::Paste(b"hi".to_vec()), b"hi".to_vec()),
+            Key::Paste("hi".into())
+        );
+        assert_eq!(
+            passthrough_key(&LiveInput::Raw(b"abc".to_vec()), b"abc".to_vec()),
+            Key::Passthrough(b"abc".to_vec())
+        );
+        assert_eq!(
+            passthrough_key(&LiveInput::Text("xyz".into()), b"xyz".to_vec()),
+            Key::Passthrough(b"xyz".to_vec())
+        );
+        assert_eq!(
+            passthrough_key(&LiveInput::Mouse { column: 1, row: 1 }, vec![]),
+            Key::Other
+        );
+        assert_eq!(
+            passthrough_key(
+                &LiveInput::WheelUp {
+                    column: 1,
+                    row: 1,
+                    notches: 1,
+                },
+                vec![],
+            ),
+            Key::Other
+        );
+        assert_eq!(
+            passthrough_key(
+                &LiveInput::WheelDown {
+                    column: 1,
+                    row: 1,
+                    notches: 1,
+                },
+                vec![],
+            ),
+            Key::Other
+        );
+        assert_eq!(
+            passthrough_key(
+                &LiveInput::Pointer(PointerEvent {
+                    kind: PointerKind::Down,
+                    column: 1,
+                    row: 1,
+                }),
+                vec![],
+            ),
+            Key::Other
+        );
+    }
+
+    #[test]
+    fn passthrough_key_covers_every_key_code_and_modifier_branch() {
+        let plain = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let press = |code, mods, bytes: Vec<u8>| {
+            passthrough_key(
+                &LiveInput::Key(KeyEvent::new(code, mods, KeyEventKind::Press)),
+                bytes,
+            )
+        };
+        assert_eq!(
+            passthrough_key(
+                &LiveInput::Key(KeyEvent::new(
+                    KeyCode::Char('a'),
+                    plain,
+                    KeyEventKind::Release
+                )),
+                vec![b'a'],
+            ),
+            Key::Other
+        );
+        assert_eq!(
+            press(KeyCode::Char('\u{1}'), plain, vec![1]),
+            Key::LineStart
+        );
+        assert_eq!(press(KeyCode::Char('\u{5}'), plain, vec![5]), Key::LineEnd);
+        for (code, expected) in [
+            (KeyCode::Right, Key::SelectRight),
+            (KeyCode::Home, Key::SelectHome),
+            (KeyCode::End, Key::SelectEnd),
+            (KeyCode::BackTab, Key::BackTab),
+        ] {
+            assert_eq!(press(code, shift, vec![]), expected);
+        }
+        assert_eq!(press(KeyCode::BackTab, plain, vec![]), Key::BackTab);
+        assert_eq!(
+            press(KeyCode::Char('s'), ctrl, vec![0x13]),
+            Key::Management {
+                action: AppKey::SaveRoles,
+                passthrough: vec![0x13],
+            }
+        );
+        assert_eq!(press(KeyCode::Char('A'), shift, vec![b'A']), Key::Char('A'));
+        for (code, expected) in [
+            (KeyCode::Up, Key::Up),
+            (KeyCode::Down, Key::Down),
+            (KeyCode::PageUp, Key::PageUp),
+            (KeyCode::PageDown, Key::PageDown),
+            (KeyCode::Left, Key::Left),
+            (KeyCode::Right, Key::Right),
+            (KeyCode::Home, Key::Home),
+            (KeyCode::End, Key::End),
+            (KeyCode::Delete, Key::Delete),
+            (KeyCode::Enter, Key::Enter),
+            (KeyCode::Tab, Key::Tab),
+            (KeyCode::Backspace, Key::Backspace),
+            (KeyCode::Escape, Key::Escape),
+            (KeyCode::Char('z'), Key::Char('z')),
+            (KeyCode::Unknown, Key::Other),
+        ] {
+            assert_eq!(press(code, plain, vec![]), expected);
         }
     }
 }

@@ -3319,4 +3319,138 @@ mod tests {
                 .contains("manager, reviewer, worker")
         );
     }
+
+    #[test]
+    fn session_sleep_and_agent_inventory_enforce_caller_context_and_reject_spoofed_fields() {
+        let valid_sleep = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"session_sleep","arguments":{"name":"alpha"}}}"#;
+        let mut client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"slept": 1}))),
+            requests: vec![],
+        };
+        let input = initialized_input(&format!("{valid_sleep}\n"));
+        let mut out = Vec::new();
+        serve_with_client_and_caller(
+            input.as_bytes(),
+            &mut out,
+            "9.9.9",
+            &mut client,
+            "real-caller-token",
+        )
+        .unwrap();
+        assert_eq!(client.requests.len(), 1);
+        assert!(matches!(
+            &client.requests[0],
+            DaemonRequest::Session {
+                action: usagi_core::infrastructure::ipc::SessionAction::Sleep,
+                payload,
+                ..
+            } if payload["name"] == "alpha" && payload["_caller_credential"] == "real-caller-token"
+        ));
+
+        // Client-supplied `_caller_credential` is rejected at schema validation.
+        let spoofed = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"session_sleep","arguments":{"name":"alpha","_caller_credential":"spoofed"}}}"#;
+        let mut spoof_client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({}))),
+            requests: vec![],
+        };
+        let mut spoof_out = Vec::new();
+        serve_with_client_and_caller(
+            initialized_input(&format!("{spoofed}\n")).as_bytes(),
+            &mut spoof_out,
+            "9.9.9",
+            &mut spoof_client,
+            "real-caller-token",
+        )
+        .unwrap();
+        assert_eq!(spoof_client.requests.len(), 0);
+        assert!(String::from_utf8(spoof_out).unwrap().contains("-32602"));
+
+        // Without caller credential, session_sleep forwards without `_caller_credential`.
+        let mut unauth_client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"slept": 0}))),
+            requests: vec![],
+        };
+        let mut unauth_out = Vec::new();
+        super::serve_with_client(
+            input.as_bytes(),
+            &mut unauth_out,
+            "9.9.9",
+            &mut unauth_client,
+        )
+        .unwrap();
+        assert_eq!(unauth_client.requests.len(), 1);
+        assert!(matches!(
+            &unauth_client.requests[0],
+            DaemonRequest::Session {
+                action: usagi_core::infrastructure::ipc::SessionAction::Sleep,
+                payload,
+                ..
+            } if payload["name"] == "alpha" && payload.get("_caller_credential").is_none()
+        ));
+    }
+
+    #[test]
+    fn agent_resume_inventory_enforces_caller_context_and_workspace_id() {
+        let workspace = usagi_core::domain::id::WorkspaceId::new();
+        let inv_req = format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"agent_resume_inventory","arguments":{{"workspace_id":"{workspace}"}}}}}}"#
+        );
+        let inv_input = initialized_input(&format!("{inv_req}\n"));
+        let mut auth_inv = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"runtimes": []}))),
+            requests: vec![],
+        };
+        let mut auth_inv_out = Vec::new();
+        serve_with_client_and_caller(
+            inv_input.as_bytes(),
+            &mut auth_inv_out,
+            "9.9.9",
+            &mut auth_inv,
+            "inv-token",
+        )
+        .unwrap();
+        assert!(matches!(
+            &auth_inv.requests[0],
+            DaemonRequest::AgentInventory {
+                workspace: actual,
+                caller_context: Some(ctx),
+            } if *actual == workspace && ctx.credential == "inv-token"
+        ));
+
+        let mut unauth_inv = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"runtimes": []}))),
+            requests: vec![],
+        };
+        let mut unauth_inv_out = Vec::new();
+        super::serve_with_client(
+            inv_input.as_bytes(),
+            &mut unauth_inv_out,
+            "9.9.9",
+            &mut unauth_inv,
+        )
+        .unwrap();
+        assert!(matches!(
+            &unauth_inv.requests[0],
+            DaemonRequest::AgentInventory {
+                workspace: actual,
+                caller_context: None,
+            } if *actual == workspace
+        ));
+
+        let bad_inv_req = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"agent_resume_inventory","arguments":{"workspace_id":"not-a-uuid"}}}"#;
+        let mut bad_inv_client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({}))),
+            requests: vec![],
+        };
+        let mut bad_inv_out = Vec::new();
+        super::serve_with_client(
+            initialized_input(&format!("{bad_inv_req}\n")).as_bytes(),
+            &mut bad_inv_out,
+            "9.9.9",
+            &mut bad_inv_client,
+        )
+        .unwrap();
+        assert_eq!(bad_inv_client.requests.len(), 0);
+        assert!(String::from_utf8(bad_inv_out).unwrap().contains("-32602"));
+    }
 }

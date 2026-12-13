@@ -1033,6 +1033,8 @@ impl ProcessResourceSampler {
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=dispatch_metrics_reads_the_process_resource_sample
 fn process_resource_usage() -> Option<(u64, u64)> {
+    // SAFETY: `libc::rusage` is a plain C POD struct where all-zero bytes are valid,
+    // and `&raw mut usage` points to writable aligned storage for `RUSAGE_SELF`.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) } != 0 {
         return None;
@@ -1591,6 +1593,7 @@ impl FsRecordFile {
         let (temporary, mut file) = self.create_private_temporary()?;
         let result = (|| {
             let metadata = file.metadata()?;
+            // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
             if !metadata.is_file()
                 || metadata.uid() != unsafe { libc::geteuid() }
                 || metadata.nlink() != 1
@@ -1649,6 +1652,7 @@ impl FsRecordFile {
             Err(error) => return Err(error),
         };
         let metadata = file.metadata()?;
+        // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
         if !metadata.is_file()
             || metadata.uid() != unsafe { libc::geteuid() }
             || metadata.nlink() != 1

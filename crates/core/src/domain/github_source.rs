@@ -762,4 +762,35 @@ mod tests {
             }))
         );
     }
+
+    #[test]
+    fn parse_positive_number_rejects_leading_plus_sign_across_parse_and_inline() {
+        assert_eq!(
+            GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "+1"),
+            Err(GitHubSourceParseError::InvalidReference)
+        );
+        assert_eq!(
+            GitHubSourceRef::parse(GitHubSourceKind::PullRequest, "#+1"),
+            Err(GitHubSourceParseError::InvalidReference)
+        );
+        assert_eq!(
+            GitHubSourceRef::parse(GitHubSourceKind::Issue, "+42"),
+            Err(GitHubSourceParseError::InvalidReference)
+        );
+        assert_eq!(
+            GitHubSourceRef::parse(
+                GitHubSourceKind::PullRequest,
+                "https://github.com/owner/repo/pull/+1"
+            ),
+            Err(GitHubSourceParseError::InvalidReference)
+        );
+        assert_eq!(
+            GitHubSourceRef::parse_inline("pr#+1"),
+            Some(Err(GitHubSourceParseError::InvalidReference))
+        );
+        assert_eq!(
+            GitHubSourceRef::parse_inline("issue#+42"),
+            Some(Err(GitHubSourceParseError::InvalidReference))
+        );
+    }
 }

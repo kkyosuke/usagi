@@ -88,6 +88,64 @@ def inline_metadata(line)
   match[1].scan(/([a-z_]+)=([^\s]+)/).to_h
 end
 
+def has_type_or_const_generic?(param_list)
+  param_list.split(",").any? do |param|
+    token = param.strip
+    !token.empty? && !token.start_with?("'")
+  end
+end
+
+def generic_header?(header)
+  return true if header.match?(/\bwhere\b/)
+  return true if header.match?(/:\s*(?:&(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?(?:mut\s+)?)?impl\b/)
+
+  if (match = header.match(/\bimpl\s*<([^>]+)>/))
+    return has_type_or_const_generic?(match[1])
+  end
+  if (match = header.match(/\b(?:fn|struct|enum|trait|union)\s+[A-Za-z_][A-Za-z0-9_]*\s*<([^>]+)>/))
+    return has_type_or_const_generic?(match[1])
+  end
+  false
+end
+
+def enclosing_generic_impl?(lines, index)
+  attr_indent = lines[index][/^\s*/].length
+  return false if attr_indent.zero?
+
+  (index - 1).downto(0) do |i|
+    raw = lines[i]
+    code = raw.sub(%r{//.*$}, "").rstrip
+    stripped = code.strip
+    next if stripped.empty?
+
+    indent = raw[/^\s*/].length
+    next if indent >= attr_indent
+    next if stripped == "{" || stripped.start_with?("where")
+
+    header = lines[i, 12].to_a.map { |l| l.sub(%r{//.*$}, "").strip }.join(" ")
+    header = header.split("{", 2).first.to_s
+    return header.match?(/\bimpl\b/) && generic_header?(header)
+  end
+  false
+end
+
+def generic_item?(lines, index, inner)
+  return true if inner
+
+  snippet = +""
+  lines[index, 40].to_a.each do |line|
+    code = line.sub(%r{//.*$}, "").strip
+    next if code.empty? || code.start_with?("#")
+
+    snippet << " " << code
+    break if code.include?("{") || code.include?(";")
+  end
+  header = snippet.split(/[{;]/, 2).first.to_s
+  return true if generic_header?(header)
+
+  header.match?(/\bfn\s+/) && enclosing_generic_impl?(lines, index)
+end
+
 def scan(root)
   occurrences = Hash.new(0)
   errors = []
@@ -105,7 +163,8 @@ def scan(root)
       line = lines[index]
       next unless line.match?(ATTRIBUTE)
 
-      symbol = symbol_after(lines, index, line.lstrip.start_with?("#!["))
+      inner = line.lstrip.start_with?("#![")
+      symbol = symbol_after(lines, index, inner)
       unless symbol
         errors << "#{relative}:#{index + 1}: cannot determine the attributed symbol"
         next
@@ -117,6 +176,7 @@ def scan(root)
         "symbol" => symbol,
         "occurrence" => occurrences[key],
         "line" => index + 1,
+        "generic" => generic_item?(lines, index, inner),
         "inline" => inline_metadata(line) || inline_metadata(lines[index + 1].to_s)
       }
     end.compact
@@ -290,11 +350,15 @@ def validate(options, records, scan_errors)
   source_keys = records.map { |record| record_key(record) }
   records.each do |record|
     location = "#{record['path']}:#{record['line']}"
+    metadata = record["inline"] || by_key[record_key(record)]
     if record["inline"]
       errors.concat(validate_metadata(record["inline"], location, options.today))
       errors << "#{location}: inline exception must not also be in the allowlist" if by_key.key?(record_key(record))
     elsif !by_key.key?(record_key(record))
       errors << "#{location}: unregistered coverage(off) for #{record['symbol']} occurrence #{record['occurrence']}"
+    end
+    if metadata && metadata["reason"] == "generic_monomorphization" && !record["generic"]
+      errors << "#{location}: generic_monomorphization requires a generic item or method in a generic impl"
     end
   end
   by_key.each_key do |key|

@@ -685,6 +685,7 @@ pub(crate) fn repair_non_lifecycle_doctor_state(data_dir: &Path) {
 #[cfg(unix)]
 pub(super) fn repair_owned_node_permissions(path: &Path, is_dir: bool, mode: u32) {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
     let euid = unsafe { libc::geteuid() };
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;

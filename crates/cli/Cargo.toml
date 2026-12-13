@@ -24,8 +24,6 @@ anyhow.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-# update のテストで GitRunner のフェイクを書くため（seam の戻り値が anyhow::Result）。
-anyhow.workspace = true
 tempfile.workspace = true
 
 [lints]

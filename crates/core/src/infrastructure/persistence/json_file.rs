@@ -234,6 +234,7 @@ fn make_temp_private(_file: &fs::File) -> std::io::Result<()> {
 fn identify_open_temp(file: &fs::File) -> std::io::Result<TempIdentity> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
+    // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
     if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -261,6 +262,7 @@ fn identify_open_temp(file: &fs::File) -> std::io::Result<TempIdentity> {
 fn verify_open_temp(file: &fs::File) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
+    // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.nlink() != 1
@@ -298,6 +300,7 @@ fn verify_path_identity(
 ) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let opened = file.metadata()?;
+    // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
     if path_metadata.dev() != identity.device
         || path_metadata.ino() != identity.inode
         || opened.dev() != identity.device

@@ -1506,6 +1506,79 @@ mod tests {
             organization_session_at(18, 100, &projection, col, target_row),
             Some(ids[14])
         );
+
+        // Exact inner_left / inner_right / footer boundaries on scrolled drawer.
+        let scrolled_drawer = geometry(18, 100);
+        let inner_left = cell(scrolled_drawer.left + 2);
+        let inner_right = cell(scrolled_drawer.left + scrolled_drawer.width - 2);
+        let footer_row = cell(scrolled_drawer.top + scrolled_drawer.height - 3);
+        assert_eq!(
+            organization_session_at(18, 100, &projection, inner_left - 1, target_row),
+            None
+        );
+        assert_eq!(
+            organization_session_at(18, 100, &projection, inner_left, target_row),
+            Some(ids[14])
+        );
+        assert_eq!(
+            organization_session_at(18, 100, &projection, inner_right - 1, target_row),
+            Some(ids[14])
+        );
+        assert_eq!(
+            organization_session_at(18, 100, &projection, inner_right, target_row),
+            None
+        );
+        assert_eq!(
+            organization_session_at(18, 100, &projection, col, footer_row),
+            None
+        );
+
+        // Scrolled conversations list where BOTH `show_above` and `show_below`
+        // indicators are present, plus tight heights crossing `row_count + 3 < height`
+        // and `row_count + 2 < height` boundaries: hit-test must match rendered rows.
+        let mut many_conv = projection.clone();
+        many_conv.conversations = (0..10)
+            .map(|i| DirectorConversation {
+                label: format!("Director #{i}"),
+                selected: i == 5,
+            })
+            .collect();
+        many_conv.organization = vec![
+            DirectorOrganizationRow {
+                depth: 0,
+                label: "Director".into(),
+                status: "active".into(),
+                session_id: None,
+            },
+            DirectorOrganizationRow {
+                depth: 1,
+                label: "target-child".into(),
+                status: "running".into(),
+                session_id: Some(worker_a),
+            },
+        ];
+        many_conv.organization_cursor = 1;
+        for height in [14, 15, 16, 20] {
+            let rendered = render_over(height, 100, &[], &many_conv);
+            let rendered_plain: Vec<String> =
+                rendered.iter().map(|line| strip_ansi(line)).collect();
+            let child_row = cell(
+                rendered_plain
+                    .iter()
+                    .position(|line| line.contains("target-child"))
+                    .expect("target-child row rendered"),
+            );
+            assert_eq!(
+                organization_session_at(height, 100, &many_conv, col, child_row),
+                Some(worker_a),
+                "height={height} row={child_row}"
+            );
+            assert_eq!(
+                organization_session_at(height, 100, &many_conv, col, child_row - 1),
+                None,
+                "director root row above target-child at height={height}"
+            );
+        }
     }
 
     #[test]

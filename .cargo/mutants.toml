@@ -1,0 +1,23 @@
+# Configuration for `cargo-mutants` (run via `bash scripts/mutants.sh`).
+# Focuses mutation testing on pure domain/usecase/guard logic and excludes
+# real-IO / integration test harnesses whose timing is non-deterministic.
+
+timeout_multiplier = 3.0
+minimum_test_timeout = 30.0
+
+exclude_globs = [
+    "tests/**",
+    "crates/*/tests/**",
+    "src/runtime/**/tests.rs",
+    "crates/**/tests/**",
+    "crates/**/tests.rs",
+    "crates/core/src/test_support.rs",
+    "crates/daemon/src/test_support.rs",
+]
+
+# Skip formatting/display-only methods whose output is visual polish rather than
+# a security or state-machine invariant.
+exclude_re = [
+    "impl .*fmt::Display for",
+    "impl .*fmt::Debug for",
+]

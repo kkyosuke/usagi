@@ -14,6 +14,8 @@ use std::time::Duration;
 
 #[path = "support/daemon.rs"]
 mod daemon_fixture;
+#[path = "support/git.rs"]
+mod git_fixture;
 
 const ORIGINAL: &[u8] = b"authority-sentinel\n";
 
@@ -67,18 +69,7 @@ fn run_in_session_with_roots(
 }
 
 fn git(repo: &Path, arguments: &[&str]) -> String {
-    let output = Command::new("git")
-        .args(arguments)
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {}: {}",
-        arguments.join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    git_fixture::output(repo, arguments)
 }
 
 fn run_in_root(root: &Path, script: &str) -> Output {
@@ -299,7 +290,7 @@ fn retire_bootstrap_brokers(repo: &Path, data: &Path, fixture: &Path) {
 fn session_scope_preserves_sibling_tracked_source_and_daemon_authority_for_path_alias_matrix() {
     let _guard = daemon_fixture::heavy_e2e_lock();
     let fixture = fixture_root();
-    let _ = fs::remove_dir_all(&fixture);
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
     let own = fixture.join("sessions/a");
     let sibling = fixture.join("sessions/b/sentinel");
     let tracked = fixture.join("memory/630.md");
@@ -357,8 +348,6 @@ fn session_scope_preserves_sibling_tracked_source_and_daemon_authority_for_path_
             String::from_utf8_lossy(&allowed.stderr)
         );
     }
-
-    let _ = fs::remove_dir_all(&fixture);
 }
 
 #[test]
@@ -367,7 +356,7 @@ fn session_scope_can_commit_without_granting_the_main_ref() {
     let protected = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("claude-sandbox-session-git");
-    let _ = fs::remove_dir_all(&protected);
+    let _cleanup = RemoveDirGuard::clean_new(protected.clone());
     fs::create_dir_all(protected.join(".usagi/sessions")).unwrap();
     git(&protected, &["init", "--quiet"]);
     git(&protected, &["config", "user.name", "fixture"]);
@@ -434,7 +423,6 @@ fn session_scope_can_commit_without_granting_the_main_ref() {
         &[],
     );
     if !output.status.success() && sandbox_backend_unavailable(&output) {
-        let _ = fs::remove_dir_all(&protected);
         return;
     }
     assert!(
@@ -461,8 +449,6 @@ fn session_scope_can_commit_without_granting_the_main_ref() {
         git(&worktree, &["branch", "--show-current"]),
         "usagi-tmp/commit/topic"
     );
-
-    let _ = fs::remove_dir_all(&protected);
 }
 
 /// A root coordinator must be able to write the state its own CLI needs. The
@@ -475,7 +461,7 @@ fn root_scope_grants_only_the_state_directory_of_the_agent_it_launches() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("agent-root-state-scope");
-    let _ = fs::remove_dir_all(&fixture);
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
     let repo = fixture.join("repo");
     let home = fixture.join("home");
     let bin = fixture.join("bin");
@@ -528,8 +514,6 @@ fn root_scope_grants_only_the_state_directory_of_the_agent_it_launches() {
         }
         fs::remove_file(granted).unwrap();
     }
-
-    let _ = fs::remove_dir_all(&fixture);
 }
 
 #[test]
@@ -539,7 +523,7 @@ fn agy_grants_only_conversation_state_in_the_shipping_sandbox() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("agy-global-config-read-only");
-    let _ = fs::remove_dir_all(&fixture);
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
     let repo = fixture.join("repo");
     let home = fixture.join("home");
     let bin = fixture.join("bin");
@@ -673,7 +657,6 @@ fn agy_grants_only_conversation_state_in_the_shipping_sandbox() {
         &[&integration],
     );
     if !output.status.success() && sandbox_backend_unavailable(&output) {
-        let _ = fs::remove_dir_all(&fixture);
         return;
     }
     assert!(
@@ -719,8 +702,6 @@ fn agy_grants_only_conversation_state_in_the_shipping_sandbox() {
     assert!(!state.join("settings-moved.json").exists());
     assert!(!home.join(".gemini/antigravity-cli-moved").exists());
     assert!(!home.join(".gemini-moved").exists());
-
-    let _ = fs::remove_dir_all(&fixture);
 }
 
 #[test]
@@ -729,7 +710,7 @@ fn claude_global_config_atomic_save_preserves_other_existing_home_entries() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("claude-global-config-prefix");
-    let _ = fs::remove_dir_all(&fixture);
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
     let repo = fixture.join("repo");
     let home = fixture.join("home");
     let bin = fixture.join("bin");
@@ -761,7 +742,6 @@ fn claude_global_config_atomic_save_preserves_other_existing_home_entries() {
 
     let saved = run_agent_in_root(&repo, &home, &program);
     if !saved.status.success() && sandbox_backend_unavailable(&saved) {
-        let _ = fs::remove_dir_all(&fixture);
         return;
     }
     assert!(
@@ -792,8 +772,6 @@ fn claude_global_config_atomic_save_preserves_other_existing_home_entries() {
     let new_dotfile = run_agent_in_root(&repo, &home, &program);
     assert!(!new_dotfile.status.success());
     assert!(!home.join(".zshenv").exists());
-
-    let _ = fs::remove_dir_all(&fixture);
 }
 
 #[test]
@@ -802,20 +780,9 @@ fn root_scope_keeps_checkout_and_git_common_dir_byte_identical() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("agent-root-read-only");
-    let _ = fs::remove_dir_all(&fixture);
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
     fs::create_dir_all(&fixture).unwrap();
-    let git = |args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(&fixture)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
+    let git = |args: &[&str]| git_fixture::run(&fixture, args);
     git(&["init", "--quiet"]);
     git(&["config", "user.name", "fixture"]);
     git(&["config", "user.email", "fixture@example.invalid"]);
@@ -879,8 +846,6 @@ fn root_scope_keeps_checkout_and_git_common_dir_byte_identical() {
         );
         assert!(!pwned.exists());
     }
-
-    let _ = fs::remove_dir_all(&fixture);
 }
 
 struct RemoveDirGuard(PathBuf);
@@ -895,7 +860,10 @@ impl RemoveDirGuard {
 impl Drop for RemoveDirGuard {
     fn drop(&mut self) {
         if self.0.exists() {
-            daemon_fixture::reap(&self.0.join("d"));
+            let data = self.0.join("d");
+            if data.exists() {
+                daemon_fixture::reap(&data);
+            }
             let _ = fs::remove_dir_all(&self.0);
         }
     }
@@ -928,18 +896,7 @@ fn root_scope_cold_starts_through_the_out_of_sandbox_broker() {
             .output()
             .unwrap()
     };
-    let git = |arguments: &[&str]| {
-        let output = Command::new("git")
-            .args(arguments)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
+    let git = |arguments: &[&str]| git_fixture::run(&repo, arguments);
     git(&["init", "--quiet"]);
     git(&["config", "user.name", "fixture"]);
     git(&["config", "user.email", "fixture@example.invalid"]);

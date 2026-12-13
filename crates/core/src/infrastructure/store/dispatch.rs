@@ -5516,8 +5516,7 @@ mod tests {
     }
 
     #[test]
-    fn active_delegation_parents_tracks_only_active_non_self_children_and_reserve_checks_exact_caller()
-     {
+    fn active_delegation_parents_tracks_only_active_non_self_children() {
         let tmp = tempfile::tempdir().unwrap();
         let store = DispatchStore::new(tmp.path());
         let workspace = WorkspaceId::new();
@@ -5532,19 +5531,13 @@ mod tests {
             current_run: None,
         };
         let dir_a = make_agent(None, "claude");
-        let dir_b = make_agent(None, "claude");
         let worker = make_agent(Some(child_session), "codex");
-        for agent in [&dir_a, &dir_b, &worker] {
+        for agent in [&dir_a, &worker] {
             store.upsert_agent(workspace, agent.clone()).unwrap();
         }
-
         let caller_a = CallerRef {
             session_id: None,
             agent_id: dir_a.agent_id,
-        };
-        let caller_b = CallerRef {
-            session_id: None,
-            agent_id: dir_b.agent_id,
         };
 
         // Self-binding (root Director's own run) must NOT count as having an active child.
@@ -5571,7 +5564,78 @@ mod tests {
             .unwrap();
         assert!(store.active_delegation_parents().unwrap().is_empty());
 
-        // Active child delegated by Director A puts ONLY Director A in active_delegation_parents.
+        // Active Running and Preparing child runs protect ONLY their parent until completed.
+        for status in [RunStatus::Running, RunStatus::Preparing] {
+            let child_run = OperationId::new();
+            store
+                .upsert_run(DispatchRun {
+                    run_id: child_run,
+                    agent_id: worker.agent_id,
+                    prompt: "child-task".into(),
+                    started_at: now(),
+                    ended_at: None,
+                    status,
+                })
+                .unwrap();
+            store
+                .upsert_binding(DispatchBinding {
+                    run_id: child_run,
+                    caller: caller_a.clone(),
+                    worker: WorkerRef {
+                        session_id: Some(child_session),
+                        agent_id: worker.agent_id,
+                    },
+                })
+                .unwrap();
+            assert_eq!(
+                store.active_delegation_parents().unwrap(),
+                std::collections::BTreeSet::from([dir_a.agent_id])
+            );
+            store
+                .transition_run(child_run, RunStatus::Completed, None)
+                .unwrap();
+            assert!(store.active_delegation_parents().unwrap().is_empty());
+        }
+    }
+
+    fn register_test_agent(
+        store: &DispatchStore,
+        workspace: WorkspaceId,
+        session_id: Option<SessionId>,
+        runtime: &str,
+    ) -> Agent {
+        let agent = Agent {
+            agent_id: AgentId::new(),
+            session_id,
+            runtime: AgentProfileId::new(runtime).unwrap(),
+            model: ModelSelector::new("default").unwrap(),
+            status: AgentStatus::Running,
+            current_run: None,
+        };
+        store.upsert_agent(workspace, agent.clone()).unwrap();
+        agent
+    }
+
+    #[test]
+    fn reserve_delegation_enforces_exact_concurrency_workspace_isolation_and_exact_caller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DispatchStore::new(tmp.path());
+        let workspace = WorkspaceId::new();
+        let child_session = SessionId::new();
+
+        let dir_a = register_test_agent(&store, workspace, None, "claude");
+        let dir_b = register_test_agent(&store, workspace, None, "claude");
+        let worker = register_test_agent(&store, workspace, Some(child_session), "codex");
+        let caller_a = CallerRef {
+            session_id: None,
+            agent_id: dir_a.agent_id,
+        };
+        let caller_b = CallerRef {
+            session_id: None,
+            agent_id: dir_b.agent_id,
+        };
+
+        // Active child run: replay returns AlreadyAdmitted ONLY for caller_a, never sibling caller_b.
         let child_run = OperationId::new();
         assert_eq!(
             store.reserve_delegation(&caller_a, child_run, 1).unwrap(),
@@ -5599,13 +5663,6 @@ mod tests {
             .unwrap();
         store.release_delegation(child_run).unwrap();
         assert_eq!(
-            store.active_delegation_parents().unwrap(),
-            std::collections::BTreeSet::from([dir_a.agent_id])
-        );
-
-        // Retrying the same operation_id returns AlreadyAdmitted ONLY for the exact caller_a,
-        // NOT for another root Director (caller_b) sharing session_id = None.
-        assert_eq!(
             store.reserve_delegation(&caller_a, child_run, 1).unwrap(),
             DelegationReservationOutcome::AlreadyAdmitted
         );
@@ -5614,11 +5671,60 @@ mod tests {
             DelegationReservationOutcome::LimitReached
         );
 
-        // Once the child run finishes, Director A is no longer protected as an active parent.
+        // Another workspace's reservation must not consume `workspace`'s concurrency slots.
+        let other_dir = register_test_agent(&store, WorkspaceId::new(), None, "claude");
+        let other_caller = CallerRef {
+            session_id: None,
+            agent_id: other_dir.agent_id,
+        };
+        let other_op = OperationId::new();
+        assert_eq!(
+            store
+                .reserve_delegation(&other_caller, other_op, 1)
+                .unwrap(),
+            DelegationReservationOutcome::Reserved
+        );
+
+        // Exact concurrency boundary (`active + queued + reserved >= max_concurrency`).
+        let second_op = OperationId::new();
+        assert_eq!(
+            store.reserve_delegation(&caller_a, second_op, 2).unwrap(),
+            DelegationReservationOutcome::Reserved
+        );
+        assert_eq!(
+            store
+                .reserve_delegation(&caller_a, OperationId::new(), 2)
+                .unwrap(),
+            DelegationReservationOutcome::LimitReached
+        );
+        store.release_delegation(second_op).unwrap();
+
+        // Queued prompt replay returns AlreadyAdmitted ONLY for the exact caller (`caller_a`).
+        let queued_op = OperationId::new();
         store
-            .transition_run(child_run, RunStatus::Completed, None)
+            .queue_delegated_prompt(
+                workspace,
+                Some(child_session),
+                "queued-task".to_owned(),
+                Utc::now(),
+                caller_a.clone(),
+                queued_op,
+            )
             .unwrap();
-        assert!(store.active_delegation_parents().unwrap().is_empty());
+        assert_eq!(
+            store.reserve_delegation(&caller_a, queued_op, 2).unwrap(),
+            DelegationReservationOutcome::AlreadyAdmitted
+        );
+        assert_eq!(
+            store.reserve_delegation(&caller_b, queued_op, 2).unwrap(),
+            DelegationReservationOutcome::LimitReached
+        );
+        assert_eq!(
+            store.reserve_delegation(&caller_b, queued_op, 3).unwrap(),
+            DelegationReservationOutcome::Reserved
+        );
+        store.release_delegation(queued_op).unwrap();
+        store.release_delegation(other_op).unwrap();
     }
 
     #[test]
