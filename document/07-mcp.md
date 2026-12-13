@@ -49,8 +49,7 @@ MCP 入口の文法・usage error・終了 status は
 [2. アーキテクチャの process argv contract](02-architecture.md#process-argv-contract) を正本とする。
 
 daemon-provisioned MCP child は起動直後の同じ IPC connection で一度だけ caller slot を claim する。daemon は
-Unix peer PID、親 PID、process group を kernel から取得し、live Agent provider の直系 child で、process group が
-provider を継承するか child 自身を leader とする独立 group であり、まだ別 PID に claim されていない場合だけ
+Unix peer PID、祖先 PID チェーン（wrapper 経由の孫プロセスを含む）、process group を kernel から取得し、live Agent provider から途切れない process-group lineage を保つ子孫であり、まだ別 PID に claim されていない場合だけ
 process-local credential と daemon が caller session から解決した exact store root を返す。credential は MCP child の memory と
 daemon の memory にだけ置き、Agent の environment / argv / terminal stream には渡さない。以後の
 dispatch/agent tool と `user_decision_*` は credential に加えて claim 済み peer PID、live runtime、generation、
@@ -151,6 +150,7 @@ serve ループが応答するメソッドは次のとおり。1 行 = 1 メッ�
 | 手動 `usagi mcp`（caller credential なし） | workspace 全体の session 管理・明示再開を案内し、caller credential を要する Agent 固有操作は daemon 起動 Agent 内専用で拒否されることを明示する |
 | `memory_enabled = true` / `false` | 有効時のみ `memory_*` の使い分けを含める。無効時は存在しないことも含めて言及しない |
 | 実行可能な runtime/model の有無 | 認証済み Agent かつ 1 組以上ある場合だけ `session_delegate_brief` を案内し、0 件なら言及しない（`session_dispatch` は既存 `id` 再利用として案内する） |
+| 実効 session role カタログの有無 | session scope の role が定義されていれば有効な role ID 一覧を案内し、未設定時は `role` 引数を省略するよう案内する |
 
 `instructions` は簡潔な地図と横断ルールにとどめ、末尾で詳細リファレンス `usagi://guides/orchestration` の
 `resources/read` へ誘導する。引数スキーマの正本は `tools/list`、checkout 安全境界と role policy の正本は daemon が
@@ -165,7 +165,11 @@ registry から導出し、本書へ転記しない。
 接続開始時に descriptor registry を一度だけ検証し、runtime/model snapshot を反映した実効 schema とともに
 保持する。`tools/list` と `tools/call` はこの同じ集合・schema を参照するため、掲載された tool は必ず
 1 つの実行経路と caller policy を持つ。request ごとの引数検証・caller policy 適用は毎回行い、
-設定・runtime availability の変更は再接続時に反映する。`tools/call` の実挙動は次のとおりである。
+設定・runtime availability の変更は再接続時に反映する。また `tools/list` では `session_create` /
+`session_delegate_brief` の `role` と `session_dispatch` の `session.role` に接続時点の有効な session role 一覧を
+`enum` として付与する（認証済み root caller に明示的な `delegation` block がある場合は `delegation.child_roles` で絞り込み、`delegation.enabled = false` または `child_roles = []` なら空にする。未設定の場合は `enum` を付けず省略案内のみを載せ、壊れた `roles.toml` の場合はファイル本文や `instructions` を含まない安全な診断を `ErrorLog` へ記録した上で同じく省略案内へ縮退し、MCP 起動を止めずに
+daemon 側の live fail-closed 検証を権威とする）。`tools/call` 側は文字列型のみを検査し、接続中の `roles.toml` 更新を
+再接続なしに daemon へ通す。`tools/call` の実挙動は次のとおりである。
 
 MCP server は起動時に Global と Workspace の `memory_enabled` を解決し、server lifetime 中は
 同じ availability snapshot を使う。`memory_enabled = false` では `memory_*` の adapter を descriptor registry に登録しない。無効な tool は `tools/list` に
@@ -188,21 +192,22 @@ trusted root、daemon は登録済み workspace root を権威にする。この
 
 | tool | 実挙動 |
 |---|---|
-| `session_create` | daemon IPC を通じて session lifecycle store と worktree を操作する。`pr` / `issue` 指定時は `name` 省略可で GitHub PR/Issue メタデータから命名・初期メモ投入（`pr` は head fetch して base 設定）を行う。認証済み Agent による作成では exact caller を durable な creator として固定する |
+| `session_create` | daemon IPC を通じて session lifecycle store と worktree を操作する。`pr` / `issue` 指定時は `name` 省略可で GitHub PR/Issue メタデータから命名・初期メモ投入（`pr` は head fetch して base 設定）を行う。認証済み Agent による作成では delegation policy を検査し、exact caller を durable な creator として固定する。応答の 1 行目は `accepted operation ...` を維持し、作成確定時は `created_session` / `session_id`（必要に応じ `source`）の JSON を添える |
 | `session_remove` | 認証済み Agent では自身が作成した session だけ、削除を **受理**して返す。worktree の撤去は daemon の teardown worker が完了させる（[session lifecycle の受理契約](#session-lifecycle-の受理契約)） |
+| `session_sleep` | `name` 指定必須で対象 session の live Agent を sleep し、worktree・branch・履歴を保持したまま停止する（認証済み Agent では自身が作成した session に限定。一括 `--all` sleep は CLI `usagi session sleep --all` のみ）。完了後にまだ稼働中の worker へ `session_dispatch` で新規 run を再投入する前段として使う |
 | `session_list` / `session_status` | 認証済み Agent では自身が作成した session だけを lifecycle snapshot から返す。`session_status` は agent phase と worktree の branch/status/dirty/merged も投影する |
-| `session_prompt` | 認証済み Agent が作成した session の live PTY または durable queue にだけ配送する。`live`（既定）は handshake で fence した対象 PTY へ prompt と Enter キーを配送して即時実行し、live Agent が無ければ失敗する。prompt 本文と Enter は別の書き込みに分けて間を空け、provider が貼り付けの一部として Enter を改行扱いしないようにする（daemon が live Agent へ送る通知 prompt もすべてこの配送を使う）。`queue` は次回 Agent launch まで待たせることを明示した場合だけ使う。停止中の Agent を起動する入口は `session_dispatch` とする |
+| `session_prompt` | 認証済み Agent が作成した session の live PTY または durable queue にだけ配送する。`live`（既定）は handshake で fence した対象 PTY へ prompt と Enter キーを配送して即時実行し、live Agent が無ければ失敗する。認証済み caller が既に完了（`Completed` / `Failed` / `NoReport`）した delegated run の live worker へ `live` を送った場合は、同一 run からは 2 回目の `agent_complete` を発火できないため `revision_conflict` で拒否し `session_sleep` 後の `session_dispatch` を案内する（実行中 run への追指示と手動操作の `live` 送信は許可する）。prompt 本文と Enter は別の書き込みに分けて間を空け、provider が貼り付けの一部として Enter を改行扱いしないようにする（daemon が live Agent へ送る通知 prompt もすべてこの配送を使う）。`queue` は次回 Agent launch まで待たせることを明示した場合だけ使い、認証済み caller の provenance も記録する。停止中の Agent を起動する入口は `session_dispatch` とする |
 | `agent_resume_inventory` | 認証済み Agent が作成した session の Agent inventory から provider ID を含まない safe metadata と opaque な exact resume target を列挙する |
 | `session_resume` | `agent_resume_inventory` が返した、自身が作成した session の exact target を受け取り、新しい daemon-owned Agent runtime を明示的に起動する。AGY は optional な `headless_prompt`（非空・NUL 不可）で新しい turn を headless 実行する。省略時は対話再開。`usagi session` の subcommand 名 `resume-inventory` / `resume-exact` とは wire 名が異なる |
-| `session_delegate_brief` | session を作成し、認証済み caller が一意に選択した worker へ brief を直ちに dispatch する。失敗時は作成した session を巻き戻す（[delegation の atomicity](#delegation-の-atomicity)） |
+| `session_delegate_brief` | session を作成（任意で `name` / `base_ref` / `pr` / `issue` / `role` を指定可能）し、認証済み caller が一意に選択した worker へ brief を直ちに dispatch して `name` / `run_id` / `agent_id` / `terminal`（必要に応じ `source`）を返す。worker へ渡す prompt には完了時の `agent_complete` / `agent_fail` 呼び出しを明記する。失敗時は作成した session を巻き戻す（[delegation の atomicity](#delegation-の-atomicity)） |
 | `session_pr` | daemon-owned PR inventory の revision、PR entry、merged 集約を返す。`name` 省略時は caller credential から同一 session の stable identity を解決し、credential が無ければ cwd / branch から推測せず拒否する。認証済み Agent が `name` を明示する場合は自身が作成した session だけを読める |
-| `session_complete` | 認証済み session Agent の成功報告を dispatch binding が示す直近 caller の durable inbox へ配送する。binding の無い session では root を推測せず拒否する |
+| `session_complete` | 認証済み session Agent の成功報告を dispatch binding が示す直近 caller の durable inbox へ配送する。binding の無い session では root を推測せず拒否する。重複報告時は `already_reported: true` を返す |
 | `session_note_*` / `session_todo_*` / `session_decision_*` | 認証済み MCP child 自身の session ID に属する machine-local scratchpad を core usecase 経由で読み書きする（[保存先](#session-scratchpad)） |
 | `user_decision_request` / `user_decision_get` / `user_decision_ack` / `user_decision_list` / `user_decision_resolve` / `user_decision_cancel` / `user_decision_expire` | caller credential を daemon 側の live Agent runtime と照合し、credential から一括解決した workspace/run/caller が handshake workspace と一致するときだけ user-decision store を操作する。request は durable な pending decision を作成して即時に返し、回答は get で観測する。agent 経路は作成した owner/run の decision と、exact resume で引き継いだ同じ会話の decision だけを操作できる |
 | `artifact_publish` | 認証済み session の `source`（例 `.work/spec.md`）、`purpose`（確認点、512 UTF-8 bytes まで）、任意の `assets`（source の親基準の相対パス、256件まで）を受け取り、公開ファイルの絶対 `path` を返す。合計64 MiBまで。[保存と登録形式](05-daemon.md#session-artifacts-と削除前の保管) |
 | `terminal_list` / `terminal_read` | caller credential から daemon が解決した exact workspace/session/worktree scope の generic terminal だけを列挙・観測する。`terminal_read` は semantic screen checkpoint から ANSI-free の末尾を返し、attach、subscription、input、resize を行わない |
 | `memory_*` | daemon data home 内の workspace 専用共有 store を core usecase 経由で操作する |
-| `session_dispatch` / `session_get` / `agent_list` / `agent_get` / `agent_complete` / `agent_fail` / `agent_inbox` / `agent_inbox_ack` | caller credential を live Agent runtime と照合する。session/agent の作成・再利用・観測は caller が作成した session に限定し、report/inbox は authenticated current run と保存済み binding に限定する |
+| `session_dispatch` / `session_get` / `agent_list` / `agent_get` / `agent_complete` / `agent_fail` / `agent_inbox` / `agent_inbox_ack` | caller credential を live Agent runtime と照合する。session/agent の作成・再利用・観測は caller が作成した session に限定し、report/inbox は authenticated current run と保存済み binding に限定する。`agent_complete` / `agent_fail` は初回確定時に `already_reported: false`、同一 run への重複報告時に `already_reported: true` を返す。`agent_list` は `starting` / `running` / `idle` / `exited` / `failed` の各 status で絞り込める |
 
 ### Session scratchpad
 
@@ -464,9 +469,9 @@ workspace の `.usagi/config.toml` に対応する model allowlist があり、p
 だけが MCP schema に現れる。daemon が provision した MCP child は `USAGI_WORKSPACE_ROOT` の trusted root から
 allowlist を読み、session worktree の cwd に machine-local config がなくても workspace と同じ schema を公開する。
 daemon の spawn 直前の再検証も同じ workspace root を権威とし、session worktree は worker の cwd としてだけ使う。
-workspace config 自体が未作成なら、PATH 上にある各 runtime の `default` を provider-default として使う。
+workspace config 自体が未作成、または `[agents]` テーブルを省略している（例: `[session]` のみを記述している）なら、PATH 上にある各 runtime の `default` を provider-default として使う。
 `default` はモデル名の指定ではなく、CLI のモデル選択に任せる selector であり、起動時には model flag を渡さない。
-config が存在するのに読めない、または runtime/model 設定が不正な場合は空へ fail closed し、
+config が存在するのに読めない、空の `[agents]` を明示している、または runtime/model 設定が不正な場合は空へ fail closed し、
 暗黙の fallback は行わない。
 
 設定済み workspace で AGY を委譲先に加える場合は、既存の設定に次の allowlist を追加する。
@@ -536,9 +541,8 @@ daemon が起動した Agent の MCP child は、OS process lineage で claim �
 credential と同時に、`memory` tool family が有効な場合に限り memory 用の workspace 共有 root を受け取り、接続中は固定する（`memory_enabled = false` のときは `agent-memory/<workspace-id>` を作成・sandbox マウントせず、claim 応答でも `memory_root` を省略する）。
 memory root は Git 追跡外の daemon data home `agent-memory/<workspace-id>` であり、同じ workspace の
 root/session caller が共有する。provider が MCP child を
-別の cwd から起動しても保存先は変わらない。手動の未認証、または store root を返さない旧 daemon と接続した
-`usagi mcp` は、互換経路として従来どおり cwd を使う。成功時は usecase の結果 JSON を MCP の text content に入れて
-返し、作成・更新・削除は応答前に store root 配下の source Markdown へ永続化される。派生 index / TOC
+別の cwd から起動しても保存先は変わらない。手動の未認証 `usagi mcp` でも、カレントディレクトリ（または `USAGI_WORKSPACE_ROOT`）が採用済み workspace またはその配下の session worktree に属する場合は同じ `agent-memory/<workspace-id>` へ解決し、未初期化のときは旧 `<repo>/.usagi/memory/` を一度だけ atomic に移行する。未採用ディレクトリまたは store root を返さない旧 daemon 接続時だけ互換経路として cwd を使う。成功時は usecase の結果 JSON を MCP の text content に入れて
+返し、作成・更新・削除は応答前に store root 配下の source Markdown へ永続化される。`memory_save` / `memory_get` は TUI と共通の上限（name 128 文字 / title 256 文字 / body 256 KiB）と正規・非正規ファイル名フォールバックに従い、派生 index / TOC
 の refresh failure は committed source の成功応答を error に変えず、dirty marker により次の
 read で自己修復する。commit point と retry の正本は
 [2. アーキテクチャ](02-architecture.md#markdown-永続化の-commit-contract)を参照。
@@ -570,13 +574,9 @@ daemon が認証済み caller と実際の入口から記録し、request payloa
 
 handoff は session・worktree・role assignment を新設または変更しない。新規 selector は同じ runtime/model の Agent が
 いても別 identity を作る。既存 Agent への handoff は停止中だけを受理し、自分自身・別 session・実行中 peer は拒否する。
-稼働中 peer とのやり取りには message を使う。handoff は異なる runtime を明示的に許可するが、runtime/model allowlist、
-実行数上限、既存 session role の delegation policy は維持する。
-role の `max_depth` は [session 階層](10-session-roles.md) の制約であり、同じ session 内の handoff の再帰回数ではない。
-handoff でも既存の admission と同じ `caller の session depth + 1` を上限と比較するため、上限に達した session では拒否する。
-`max_concurrency` は同じ親 session の Agent 間で共有する。
+稼働中 peer とのやり取りには message を使う。handoff は異なる runtime を明示的に許可し、新しい子 session を作らないため cross-session の role delegation policy（`delegation.enabled` / `child_roles` / `max_depth`）ではなく、runtime/model allowlist と実行数上限で制御する。
 `session_dispatch` も同じ Agent ID の live runtime を重ねて起動しない。通常の新規 selector は既存 tuple を再利用するため、
-選ばれた Agent が稼働中なら拒否する。別 identity を明示的に起動する入口は `agent_handoff` とする。
+選ばれた Agent が稼働中なら拒否し、`session_prompt` または `session_sleep` 後の再 dispatch を案内する。別 identity を明示的に起動する入口は `agent_handoff` とする。
 exact resume は保存済み source binding の Agent ID を保持し、同じ runtime/model の別 peer に mailbox を付け替えない。
 
 kind は `message` / `review_request` / `approved` / `changes_requested`。

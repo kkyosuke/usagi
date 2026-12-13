@@ -1010,13 +1010,8 @@ fn missing_workspace_prompt_summarizes_multiple_paths() {
 #[test]
 fn missing_workspace_prompt_keyboard_controls_are_complete() {
     let alpha = ws("alpha");
-    let mut cancel_term = FakeTerminal::with_keys(&[
-        Key::Char('o'),
-        Key::Enter,
-        Key::Right,
-        Key::Enter,
-        Key::Quit,
-    ]);
+    let mut cancel_term =
+        FakeTerminal::with_keys(&[Key::Char('o'), Key::Enter, Key::Enter, Key::Quit]);
     let mut cancel_loader = FakeLoader {
         missing: vec![alpha.path.clone()],
         ..FakeLoader::default()
@@ -1031,8 +1026,13 @@ fn missing_workspace_prompt_keyboard_controls_are_complete() {
     .unwrap();
     assert_eq!(cancel_loader.cleanup_calls, 0);
 
-    let mut enter_term =
-        FakeTerminal::with_keys(&[Key::Char('o'), Key::Enter, Key::Enter, Key::Quit]);
+    let mut enter_term = FakeTerminal::with_keys(&[
+        Key::Char('o'),
+        Key::Enter,
+        Key::Right,
+        Key::Enter,
+        Key::Quit,
+    ]);
     let mut enter_loader = FakeLoader {
         missing: vec![alpha.path.clone()],
         cleanup_removed: vec![alpha.path.clone()],
@@ -2691,13 +2691,18 @@ mod knowledge_cancellation {
         fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
             unreachable!("no document is selected")
         }
-        fn load_memory(&mut self, _: &str) -> Result<EditableMemory, String> {
+        fn load_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<EditableMemory, String> {
             unreachable!("no memory is edited")
         }
-        fn save_memory(&mut self, _: &EditableMemory, _: bool) -> Result<EditableMemory, String> {
+        fn save_memory(
+            &mut self,
+            _: &EditableMemory,
+            _: bool,
+            _: Arc<AtomicBool>,
+        ) -> Result<EditableMemory, String> {
             unreachable!("no memory is saved")
         }
-        fn delete_memory(&mut self, _: &str) -> Result<bool, String> {
+        fn delete_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
             unreachable!("no memory is deleted")
         }
     }
@@ -3371,19 +3376,20 @@ mod knowledge_save_guard {
         fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
             unreachable!("no document read")
         }
-        fn load_memory(&mut self, _: &str) -> Result<EditableMemory, String> {
+        fn load_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<EditableMemory, String> {
             unreachable!("no memory load")
         }
         fn save_memory(
             &mut self,
             memory: &EditableMemory,
             _: bool,
+            _: Arc<AtomicBool>,
         ) -> Result<EditableMemory, String> {
             self.save_started.send(()).unwrap();
             self.release_save.lock().unwrap().recv().unwrap();
             Ok(memory.clone())
         }
-        fn delete_memory(&mut self, _: &str) -> Result<bool, String> {
+        fn delete_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
             unreachable!("no memory delete")
         }
     }
@@ -3901,7 +3907,8 @@ mod snippets_frame {
         let mut inner = FakeTerminal::with_keys(&[
             Key::Live(LiveTerminalAction::OpenSnippets),
             Key::Other,
-            Key::Char('\u{e}'), // New Snippet draft
+            Key::Char('\u{e}'), // New Snippet draft (starts on Scope)
+            Key::Tab,           // Scope -> Id
             Key::Paste("guard-snip".into()),
             Key::Live(LiveTerminalAction::OpenKnowledgeSearch),
             Key::Live(LiveTerminalAction::ActivateWorkspace(2)),

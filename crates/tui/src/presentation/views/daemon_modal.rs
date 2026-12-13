@@ -17,7 +17,6 @@ use crate::usecase::application::controller::{DaemonAction, DaemonControlState};
 
 const INNER_WIDTH: usize = 60;
 const MAX_BODY_HEIGHT: usize = 30;
-const FIXED_RUNTIME_BODY_ROWS: usize = 16;
 const MEBIBYTE: u64 = 1_048_576;
 
 /// Presentation-safe row derived from the daemon-authoritative Agent inventory.
@@ -87,27 +86,49 @@ fn body(projection: DaemonProjection<'_>, body_height: usize) -> Vec<String> {
         runtimes,
         control,
     } = projection;
-    let mut lines = vec![modal::heading("Status")];
-    lines.push(status_line(metrics, health));
-    lines.push(build_line(metrics, client_build));
-    lines.push(metric_line(metrics));
-    lines.push(session_line(sessions, session_total));
-    lines.push(String::new());
-    lines.push(modal::caption("Lifecycle actions (non-force)"));
-    lines.push(action_line(control));
-    lines.push(action_result_line(control));
-    lines.push(String::new());
-    lines.push(modal::caption("Agent capacity"));
-    lines.push(agent_capacity_line(metrics));
-    lines.push(String::new());
-    lines.push(modal::caption("Agent runtimes"));
-    lines.extend(runtime_lines(
-        runtimes,
-        body_height.saturating_sub(FIXED_RUNTIME_BODY_ROWS),
-    ));
-    lines.push(String::new());
-    lines.push(modal::footer("↑/↓: select  Enter: run  Esc: close"));
-    modal::fixed_body(lines, body_height)
+    let footer = modal::footer(if control.confirming_stop().is_some() {
+        "Enter: select  y: stop  Esc/n: cancel  ←→/Tab: choose"
+    } else {
+        "↑/↓: select  Enter: run  Esc: close"
+    });
+    if body_height == 0 {
+        return Vec::new();
+    }
+    let content_budget = body_height.saturating_sub(1);
+    let mut lines = if content_budget < 9 {
+        vec![
+            status_line(metrics, health),
+            action_line(control),
+            action_result_line(control),
+        ]
+    } else {
+        vec![
+            modal::heading("Status"),
+            status_line(metrics, health),
+            build_line(metrics, client_build),
+            metric_line(metrics),
+            session_line(sessions, session_total),
+            String::new(),
+            modal::caption("Lifecycle actions (non-force)"),
+            action_line(control),
+            action_result_line(control),
+        ]
+    };
+    if lines.len() + 3 <= content_budget {
+        lines.push(String::new());
+        lines.push(modal::caption("Agent capacity"));
+        lines.push(agent_capacity_line(metrics));
+    }
+    if lines.len() + 2 < content_budget {
+        lines.push(String::new());
+        lines.push(modal::caption("Agent runtimes"));
+        let runtime_budget = content_budget.saturating_sub(lines.len() + 1);
+        lines.extend(runtime_lines(runtimes, runtime_budget));
+    }
+    lines.truncate(content_budget);
+    lines.resize(content_budget, String::new());
+    lines.push(footer);
+    lines
 }
 
 fn action_line(control: &DaemonControlState) -> String {
@@ -126,6 +147,12 @@ fn action_line(control: &DaemonControlState) -> String {
 }
 
 fn action_result_line(control: &DaemonControlState) -> String {
+    if let Some(confirm) = control.confirming_stop() {
+        return modal::content_line(
+            &format!("Stop daemon?  {}", modal::confirm_yes_no_buttons(confirm)),
+            INNER_WIDTH,
+        );
+    }
     if let Some(action) = control.pending() {
         return modal::content_line(
             &Role::Accent
@@ -426,6 +453,23 @@ mod tests {
         assert!(strip(&action_result_line(state.daemon_control())).contains("restart complete"));
 
         let _ = update(&mut state, AppEvent::Key(AppKey::Char('x')));
+        assert_eq!(state.daemon_control().confirming_stop(), Some(false));
+        let confirm_frame = render_over(
+            24,
+            80,
+            &vec!["background".to_owned(); 24],
+            projection(
+                Some(&metrics(1)),
+                DaemonHealth::Ok,
+                SessionStateCounts::default(),
+                0,
+                None,
+                state.daemon_control(),
+            ),
+        )
+        .join("\n");
+        assert!(strip(&confirm_frame).contains("Stop daemon?"));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('y')));
         let _ = update(
             &mut state,
             AppEvent::Backend(BackendEvent::DaemonControlFinished {
@@ -685,5 +729,45 @@ mod tests {
         assert!(bounded.contains("↓ 5 more"));
         assert!(!bounded.contains("scope-2"));
         assert_eq!(runtime_lines(Some(&rows), 0), [] as [String; 0]);
+
+        let control = DaemonControlState::default();
+        let short = strip(
+            &render_over(
+                14,
+                80,
+                &vec![" ".repeat(80); 14],
+                projection(
+                    Some(&metrics(2)),
+                    DaemonHealth::Ok,
+                    SessionStateCounts::default(),
+                    1,
+                    Some(&rows),
+                    &control,
+                ),
+            )
+            .join("\n"),
+        );
+        assert!(short.contains("Start"));
+        assert!(short.contains("Esc: close"));
+
+        let compact_danger = strip(
+            &render_over(
+                11,
+                80,
+                &vec![" ".repeat(80); 11],
+                projection(
+                    Some(&metrics(2)),
+                    DaemonHealth::Danger(HealthReason::DaemonUnresponsive),
+                    SessionStateCounts::default(),
+                    1,
+                    Some(&rows),
+                    &control,
+                ),
+            )
+            .join("\n"),
+        );
+        assert!(compact_danger.contains("daemon unresponsive"));
+        assert!(compact_danger.contains("Start"));
+        assert!(compact_danger.contains("Esc: close"));
     }
 }

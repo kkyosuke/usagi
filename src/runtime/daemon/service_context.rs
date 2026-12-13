@@ -96,6 +96,8 @@ pub(super) mod real_io {
         // Resolve the private lookup APIs before changing any process state.
         // Kernel port APIs and libSystem's cached bootstrap port are stable;
         // the two lookup symbols are checked so missing SPI fails explicitly.
+        // SAFETY: Both symbol names are static NUL-terminated C string literals,
+        // and `RTLD_DEFAULT` is a valid `dlsym` handle on Darwin.
         let root = available_symbol(
             unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"bootstrap_get_root".as_ptr()) },
             "bootstrap_get_root",

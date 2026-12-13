@@ -43,6 +43,8 @@ use usagi_daemon::infrastructure::unix_transport::{
 /// daemon の起動はすべて共有 fixture 経由にする（cwd の fixture 固定と exact reap）。
 #[path = "support/daemon.rs"]
 mod daemon_fixture;
+#[path = "support/git.rs"]
+mod git_fixture;
 
 use daemon_fixture::{Channel, usagi_command};
 
@@ -88,20 +90,7 @@ fn channel_data_dir(home: &Path) -> PathBuf {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .env("PATH", FIXTURE_SYSTEM_PATH)
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        // Hooks export these for their own worktree. Fixture repositories
-        // must not inherit them, or parallel coverage runs mutate the parent.
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .status()
-        .expect("git must start for the temporary fixture repository");
-    assert!(status.success(), "git {args:?} failed");
+    git_fixture::run_with_path(repo, FIXTURE_SYSTEM_PATH, args);
 }
 
 fn fixture_repo() -> tempfile::TempDir {
@@ -537,7 +526,10 @@ fn client_ready(
         if daemon_dir.exists()
             && let Ok(stream) = connect_current(data_dir)
         {
-            match IpcClient::connect(
+            let auth = usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(
+                data_dir,
+            );
+            match IpcClient::connect_with_auth(
                 stream,
                 // A canonical, process-stable client incarnation, exactly as the
                 // composition root declares. The daemon keys durable per-client
@@ -548,6 +540,7 @@ fn client_ready(
                 ClientPolicy::cli(),
                 shipping_build_identity(),
                 daemon_fixture::client_workspace(data_dir),
+                auth.as_deref(),
             ) {
                 Ok(client) => return client,
                 // A socket that closes without a framed answer is a *transport*
@@ -3111,13 +3104,16 @@ fn root_restart_rolls_over_two_real_generic_ptys_without_a_readiness_retry() {
     );
     let stream = connect_current(&data_dir)
         .expect("restart returns with a successor that accepts a connection");
-    let mut successor = IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    let mut successor = IpcClient::connect_with_auth(
         stream,
         client_incarnation().to_owned(),
         OperationId::new().to_string(),
         ClientPolicy::cli(),
         shipping_build_identity(),
         daemon_fixture::client_workspace(&data_dir),
+        auth.as_deref(),
     )
     .expect("restart returns with a successor that completes the first handshake");
     successor
@@ -3158,13 +3154,18 @@ fn root_restart_rolls_over_two_real_generic_ptys_without_a_readiness_retry() {
         .expect("the draining owner remains addressable");
     let stream = connect_generation(&data_dir, old_endpoint)
         .expect("the TUI can reconnect to the draining endpoint");
-    let mut reopened = IpcClient::connect(
+    let old_auth = usagi_daemon::infrastructure::unix_transport::read_generation_client_auth_token(
+        &data_dir,
+        &old_endpoint.generation.as_str(),
+    );
+    let mut reopened = IpcClient::connect_with_auth(
         stream,
         client_incarnation().to_owned(),
         OperationId::new().to_string(),
         ClientPolicy::tui(),
         shipping_build_identity(),
         daemon_fixture::client_workspace(&data_dir),
+        old_auth.as_deref(),
     )
     .expect("the draining owner completes an ordinary handshake");
     let reopened_subscription = attach(&mut reopened, &reopened_terminal);
@@ -3487,13 +3488,16 @@ fn managed_update_preserves_multiple_workspace_connections_when_a_terminal_is_li
             fs::canonicalize(second.path()).unwrap(),
         ),
     };
-    let mut second_client = IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    let mut second_client = IpcClient::connect_with_auth(
         connect_current(&data_dir).unwrap(),
         client_incarnation().to_owned(),
         OperationId::new().to_string(),
         ClientPolicy::cli(),
         shipping_build_identity(),
         selected_second.clone(),
+        auth.as_deref(),
     )
     .expect("the same owner adopts the second workspace");
     let second_scope = available_scope(&mut second_client);
@@ -3622,13 +3626,16 @@ fn managed_update_preserves_multiple_workspace_connections_when_a_terminal_is_li
             String::from_utf8_lossy(&listed.stderr)
         );
     }
-    let mut reopened = IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    let mut reopened = IpcClient::connect_with_auth(
         connect_current(&data_dir).unwrap(),
         client_incarnation().to_owned(),
         OperationId::new().to_string(),
         ClientPolicy::cli(),
         shipping_build_identity(),
         selected_second.clone(),
+        auth.as_deref(),
     )
     .expect("the second project still opens without a workspace ownership conflict");
     assert_eq!(daemon_pid(&data_dir), old_pid);
@@ -3677,13 +3684,16 @@ fn managed_update_preserves_multiple_workspace_connections_when_a_terminal_is_li
     drop((first_client, second_client, reopened));
     wait_for_dead(worker_pid);
     assert_ne!(daemon_pid(&data_dir), old_pid);
-    let mut successor_second = IpcClient::connect(
+    let successor_auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    let mut successor_second = IpcClient::connect_with_auth(
         connect_current(&data_dir).unwrap(),
         client_incarnation().to_owned(),
         OperationId::new().to_string(),
         ClientPolicy::cli(),
         shipping_build_identity(),
         selected_second,
+        successor_auth.as_deref(),
     )
     .expect("the idle predecessor released the second project's workspace fence");
     assert_eq!(available_scope(&mut successor_second).0, second_scope.0);
@@ -3713,7 +3723,9 @@ fn managed_update_defers_multi_workspace_agents_without_suggesting_a_handoff() {
     let (workspace, session, _) = available_scope(&mut owner);
     let _ = launch(&mut owner, workspace, session, None);
     wait_for_spawns(&agent_spawns, 1);
-    let mut second_client = IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    let mut second_client = IpcClient::connect_with_auth(
         connect_current(&data_dir).unwrap(),
         client_incarnation().to_owned(),
         OperationId::new().to_string(),
@@ -3724,6 +3736,7 @@ fn managed_update_defers_multi_workspace_agents_without_suggesting_a_handoff() {
                 fs::canonicalize(second.path()).unwrap(),
             ),
         },
+        auth.as_deref(),
     )
     .unwrap();
     assert_ne!(available_scope(&mut second_client).0, workspace);
@@ -3857,7 +3870,9 @@ fn managed_update_restarts_agents_across_workspaces_and_reports_progress() {
     let mut owner = client(&data_dir);
     let first_scope = available_scope(&mut owner);
     let _ = launch(&mut owner, first_scope.0, first_scope.1, None);
-    let mut second_client = IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    let mut second_client = IpcClient::connect_with_auth(
         connect_current(&data_dir).unwrap(),
         client_incarnation().to_owned(),
         OperationId::new().to_string(),
@@ -3868,6 +3883,7 @@ fn managed_update_restarts_agents_across_workspaces_and_reports_progress() {
                 fs::canonicalize(second.path()).unwrap(),
             ),
         },
+        auth.as_deref(),
     )
     .unwrap();
     let second_scope = available_scope(&mut second_client);
@@ -3916,7 +3932,11 @@ fn managed_update_restarts_agents_across_workspaces_and_reports_progress() {
             (first.path(), first_scope, "fixture-first"),
             (second.path(), second_scope, "fixture-second"),
         ] {
-            let mut current = IpcClient::connect(
+            let current_auth =
+                usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(
+                    &data_dir,
+                );
+            let mut current = IpcClient::connect_with_auth(
                 connect_current(&data_dir).unwrap(),
                 client_incarnation().to_owned(),
                 OperationId::new().to_string(),
@@ -3927,6 +3947,7 @@ fn managed_update_restarts_agents_across_workspaces_and_reports_progress() {
                         fs::canonicalize(root).unwrap(),
                     ),
                 },
+                current_auth.as_deref(),
             )
             .unwrap();
             let reply = current

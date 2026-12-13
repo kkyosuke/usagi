@@ -34,7 +34,7 @@ fn faded_title_line(width: usize, step: usize) -> String {
         return String::new();
     }
     if step > TITLE_FADE.len() {
-        return mascot_screen::centered_line(width, TITLE, Role::Success.style().bold());
+        return mascot_screen::centered_line(width, TITLE, mascot_screen::title_style());
     }
     mascot_screen::centered_line(
         width,
@@ -121,8 +121,17 @@ mod tests {
 
     #[test]
     fn final_title_matches_welcome_success_style() {
-        let frame = render(24, 80, FRAMES - 1);
-        let title = frame.iter().find(|line| line.contains(TITLE)).unwrap();
-        assert!(title.contains("1;32m"));
+        use crate::presentation::views::welcome::{self, Welcome};
+
+        for (height, width) in [(0, 0), (20, 41), (24, 80), (47, 101)] {
+            let splash = render(height, width, FRAMES - 1);
+            let welcome = welcome::render(height, width, &Welcome::empty(), chrono::Utc::now());
+            let row = welcome
+                .iter()
+                .position(|line| line.contains(TITLE))
+                .unwrap();
+            assert_eq!(splash[row], welcome[row]);
+            assert!(welcome[row].contains("\u{1b}[1;32mUSAGI\u{1b}[0m"));
+        }
     }
 }

@@ -236,6 +236,34 @@ mod tests {
             candidate("idle", 2, 1),
         ];
         assert_eq!(plan(&policy, &protected, 1), vec![1]);
+
+        // Exact `hours * 3600` boundary (kills `>=` -> `>`, `*` -> `+`/`/`):
+        // 3599s old stays, 3600s old expires.
+        let boundary = vec![
+            candidate("just-fresh", 10, 10_000 - 3599),
+            candidate("exact-edge", 10, 10_000 - 3600),
+        ];
+        let age_policy = SessionCachePolicy {
+            max_age_hours: Some(1),
+            max_bytes: None,
+            ..SessionCachePolicy::default()
+        };
+        assert_eq!(plan(&age_policy, &boundary, 10_000), vec![1]);
+
+        // With `max_age_hours = Some(0)`, `now.saturating_sub(modified) == 0 >= 0`
+        // for both `modified == now` and `modified > now`, so `usage.modified <= now`
+        // is what prevents future-timestamped caches from expiring (kills `&&` -> `||`,
+        // `<=` -> `<`, and deleting `usage.modified <= now`).
+        let zero_hour = SessionCachePolicy {
+            max_age_hours: Some(0),
+            max_bytes: None,
+            ..SessionCachePolicy::default()
+        };
+        let clock_edge = vec![
+            candidate("equal-now", 10, 500),
+            candidate("future-clock", 10, 501),
+        ];
+        assert_eq!(plan(&zero_hour, &clock_edge, 500), vec![0]);
     }
 
     #[derive(Default)]

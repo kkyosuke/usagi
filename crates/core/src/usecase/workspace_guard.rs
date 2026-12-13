@@ -244,9 +244,7 @@ fn root_simple_command_is_read_only(command: &str) -> bool {
         return false;
     }
     if basename == "gh" {
-        return matches!(tokens.get(1).map(String::as_str), Some("pr"))
-            && matches!(tokens.get(2).map(String::as_str), Some("view" | "list"))
-            && !gh_opens_browser(&tokens);
+        return gh_command_is_read_only(&tokens);
     }
     if basename == "sleep" {
         if tokens.len() != 2 {
@@ -304,8 +302,8 @@ fn git_command_is_read_only(git_tokens: &[String]) -> bool {
             || token.starts_with("--paginate")
             || token.starts_with("--ext-d")
             || token.starts_with("--textc")
-            || token.starts_with("--show-sig")
-    });
+            || token.starts_with("--show-si")
+    }) || git_args_trigger_gpg_format(subcommand_args);
     let reflog_mutates = subcommand == "reflog"
         && subcommand_args
             .iter()
@@ -349,6 +347,41 @@ fn git_command_is_read_only(git_tokens: &[String]) -> bool {
         && !unsafe_option
         && !reflog_mutates
         && diff_helpers_disabled
+}
+
+fn format_value_triggers_gpg(value: &str) -> bool {
+    value.contains("%G") || value.contains("%(contents:signature") || value.contains("%(signature")
+}
+
+fn is_git_format_flag(flag: &str) -> bool {
+    ["--format", "--pretty", "--tformat"]
+        .iter()
+        .any(|full| flag.len() >= 3 && full.starts_with(flag))
+}
+
+fn git_args_trigger_gpg_format(subcommand_args: &[String]) -> bool {
+    let mut args = subcommand_args.iter();
+    while let Some(token) = args.next() {
+        if token == "--" {
+            break;
+        }
+        if let Some((flag, value)) = token.split_once('=')
+            && is_git_format_flag(flag)
+        {
+            if format_value_triggers_gpg(value) {
+                return true;
+            }
+            continue;
+        }
+        if is_git_format_flag(token)
+            && args
+                .next()
+                .is_some_and(|value| format_value_triggers_gpg(value))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn diff_helpers_disabled_in_args(subcommand_args: &[String]) -> bool {
@@ -420,22 +453,61 @@ fn git_arg_cannot_consume_next_token(token: &str) -> bool {
             ))
 }
 
-/// Match the browser flag as gh parses it, including grouped short flags.
-/// Argument-taking flags end a short group and consume their following value.
-fn gh_opens_browser(tokens: &[String]) -> bool {
+/// Read-only `gh` commands permitted in root coordinator mode.
+///
+/// Allows PR and issue inspection (`view`, `list`, `diff`, `checks`) within the
+/// current workspace repository while rejecting browser-opening (`--web` / `-w`),
+/// blocking watch flags (`--watch`), cross-repository targeting (`-R` / `--repo`
+/// / external URLs), and raw escape sequences (`--allow-escape-sequences`).
+fn gh_command_is_read_only(tokens: &[String]) -> bool {
+    let allowed = matches!(
+        (
+            tokens.get(1).map(String::as_str),
+            tokens.get(2).map(String::as_str),
+        ),
+        (Some("pr"), Some("view" | "list" | "diff" | "checks"))
+            | (Some("issue"), Some("view" | "list"))
+    );
+    allowed && !gh_has_disallowed_flags(tokens)
+}
+
+fn token_targets_external_url(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git://")
+        || lower.starts_with("github.com/")
+}
+
+/// Match browser-opening (`--web` / `-w`), blocking watch (`--watch`),
+/// cross-repo targeting (`-R` / `--repo` / external URLs), or raw escape
+/// output (`--allow-escape-sequences`) flags as `gh` parses them, including
+/// grouped short flags. Argument-taking flags end a short group and consume
+/// their following value.
+fn gh_has_disallowed_flags(tokens: &[String]) -> bool {
     let mut arguments = tokens.iter().skip(3);
     while let Some(token) = arguments.next() {
         if token == "--" {
-            break;
+            return arguments.any(|positional| token_targets_external_url(positional));
         }
-        if token == "--web" || token.starts_with("--web=") {
+        if token == "--web"
+            || token.starts_with("--web=")
+            || token == "--watch"
+            || token.starts_with("--watch=")
+            || token == "--repo"
+            || token.starts_with("--repo=")
+            || token == "--allow-escape-sequences"
+            || token.starts_with("--allow-escape-sequences=")
+            || token_targets_external_url(token)
+        {
             return true;
         }
         if matches!(
             token.as_str(),
-            "--repo"
-                | "--jq"
+            "--jq"
                 | "--template"
+                | "--json"
                 | "--assignee"
                 | "--author"
                 | "--base"
@@ -444,6 +516,13 @@ fn gh_opens_browser(tokens: &[String]) -> bool {
                 | "--limit"
                 | "--search"
                 | "--state"
+                | "--exclude"
+                | "--color"
+                | "--interval"
+                | "--app"
+                | "--mention"
+                | "--milestone"
+                | "--type"
         ) {
             arguments.next();
             continue;
@@ -452,10 +531,10 @@ fn gh_opens_browser(tokens: &[String]) -> bool {
             continue;
         };
         for (offset, flag) in flags.char_indices() {
-            if flag == 'w' {
+            if matches!(flag, 'w' | 'R') {
                 return true;
             }
-            if "RqtAaBHLlSs".contains(flag) {
+            if "qtAaBHLlSseim".contains(flag) {
                 if offset + flag.len_utf8() == flags.len() {
                     arguments.next();
                 }
@@ -917,18 +996,41 @@ mod tests {
             "gh pr view 1 -cw",
             "gh pr view 1 -w=true",
             "gh pr list -w",
+            "gh pr diff 1 -w",
+            "gh pr diff 1 --web",
+            "gh pr diff 1 -e '*.lock' -w",
+            "gh pr checks 1 --watch",
+            "gh pr checks 1 --watch=true",
+            "gh pr checks 1 -w",
+            "gh pr checks 1 -i 5 --watch",
+            "gh issue view 42 --web",
+            "gh issue view 42 -cw",
+            "gh issue list --web",
+            "gh issue list -w",
+            "gh issue create --title x",
+            "gh issue edit 42",
+            "gh pr merge 1",
+            "gh pr review 1 --approve",
+            "gh pr view 1 -Rowner/web",
+            "gh pr view 1 -R owner/web",
         ] {
             assert!(!root_command_is_read_only(command), "allowed {command}");
         }
         for command in [
-            "gh pr view 1 -Rowner/web",
-            "gh pr view 1 -R owner/web",
             "gh pr view 1 -ctw",
             "gh pr view 1 -t -w",
             "gh pr view 1 --template -w",
             "gh pr view 1 --help",
             "gh pr list --search web",
             "gh pr list -- -w",
+            "gh pr diff 123",
+            "gh pr diff 123 --name-only --exclude '*.lock'",
+            "gh pr diff 123 --color never -e -w",
+            "gh pr checks 123 --required --json name,state",
+            "gh pr checks 123 -i 10 --jq .",
+            "gh issue view 42 -c --json title,body,comments",
+            "gh issue list --label bug --milestone -w --state open",
+            "gh issue list -m -w --limit 20",
         ] {
             assert!(root_command_is_read_only(command), "denied {command}");
         }
@@ -1048,6 +1150,7 @@ mod tests {
             "git log --raw main",
             "git log --name-only main",
             "git show --no-ext-diff --no-textconv --show-sig HEAD",
+            "git show --no-ext-diff --no-textconv --show-si HEAD",
             "git diff --ext-d HEAD",
             "git diff --no-ext-diff --no-textconv -C /tmp HEAD",
             "git diff --no-ext-diff --no-textconv --git-dir=/tmp HEAD",
@@ -1061,6 +1164,31 @@ mod tests {
             "git log -S --no-ext-diff --no-textconv main",
             "git diff -DS --no-ext-diff -DS --no-textconv HEAD~1",
             "git blame -nS --no-ext-diff -nL --no-textconv src/main.rs",
+            "git log --format=%GG HEAD",
+            "git log --form=%GG HEAD",
+            "git log --format %GS HEAD",
+            "git log --form %GS HEAD",
+            "git log --pretty=format:%(contents:signature) HEAD",
+            "git log --pret=format:%G? HEAD",
+            "git log --pretty %G? HEAD",
+            "git log --tformat=%GK HEAD",
+            "git log --tfor=%GK HEAD",
+            "git log --tformat %GF HEAD",
+            "git for-each-ref --f=%(signature) refs/heads/main",
+            "git for-each-ref --form=%(signature) refs/heads/main",
+            "git for-each-ref --format=%(signature:grade) refs/heads/main",
+            "gh pr view 1 -R other/repo",
+            "gh pr view 1 --repo other/repo",
+            "gh pr view 1 --repo=other/repo",
+            "gh pr list -L10 -R other/repo",
+            "gh pr diff 1 --allow-escape-sequences",
+            "gh pr diff 1 --allow-escape-sequences=true",
+            "gh pr view https://github.com/other/repo/pull/1",
+            "gh issue view -- https://github.com/other/repo/issues/1",
+            "gh issue view github.com/other/repo/issues/1",
+            "gh pr view ssh://github.com/other/repo/pull/1",
+            "gh pr view git://github.com/other/repo/pull/1",
+            "gh pr view http://github.com/other/repo/pull/1",
         ] {
             assert!(!root_command_is_read_only(command), "allowed {command}");
         }
@@ -1070,8 +1198,12 @@ mod tests {
             "git log -n5 -p --no-ext-diff --no-textconv main",
             "git log --unified=0 -p --no-ext-diff --no-textconv main",
             "git log --remerge-diff --no-ext-diff --no-textconv main",
+            "git log --format=%H HEAD",
+            "git log --pretty oneline -- --format=%GG",
             "git diff HEAD --no-ext-diff --no-textconv",
             "git log -n 5 main",
+            "gh pr view 42 --json title",
+            "gh issue view -- 42",
             "git grep -n needle -- -Osh",
         ] {
             // Note: `-Osh` is denied even after `--` because subcommand_args is fail-closed;
@@ -1081,6 +1213,36 @@ mod tests {
             } else {
                 assert!(root_command_is_read_only(command), "denied {command}");
             }
+        }
+    }
+
+    #[test]
+    fn gh_disallowed_flags_distinguish_grouped_short_flags_argument_values_and_positionals() {
+        for denied in [
+            "gh pr view 42 -cw",
+            "gh pr view 42 -cR other/repo",
+            "gh pr view 42 -w",
+            "gh pr view 42 --web",
+            "gh pr view 42 --web=true",
+            "gh pr checks 42 --watch",
+            "gh pr checks 42 --watch=1",
+            "gh pr view 42 -q . -w",
+            "gh pr view 42 --json title -w",
+            "gh pr view -- https://github.com/other/repo/pull/42",
+            "gh issue view 42 -- github.com/other/repo/issues/42",
+        ] {
+            assert!(!root_command_is_read_only(denied), "allowed {denied}");
+        }
+        for allowed in [
+            "gh pr view 42 -qw",
+            "gh pr view 42 -qR",
+            "gh pr view 42 -q -w",
+            "gh pr view 42 --json -w",
+            "gh pr view 42 --jq --web",
+            "gh pr view -- -w",
+            "gh pr view -- --repo=other/repo",
+        ] {
+            assert!(root_command_is_read_only(allowed), "denied {allowed}");
         }
     }
 

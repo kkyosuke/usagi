@@ -43,13 +43,19 @@ pub struct RestorePlanModal {
     pub feedback: Option<String>,
 }
 
-fn body(state: &RestorePlanModal) -> Vec<String> {
+fn body(state: &RestorePlanModal, body_height: usize) -> Vec<String> {
     let mut lines = vec![format!(
         "{}{}{}",
         modal::footer("Space: toggle  ·  a: all  ·  "),
         Role::Feature.style().bold().paint("Enter: restore"),
         modal::footer("  ·  r: refresh  ·  Esc: close"),
     )];
+    let feedback_row = state.feedback.as_ref().map(|message| {
+        Role::Warning.style().paint(&format!(
+            "  {}",
+            widgets::clip_to_width(message, INNER_WIDTH.saturating_sub(2))
+        ))
+    });
     if state.loading {
         lines.push(modal::empty_notice("Loading workspace restore plan…"));
     } else if let Some(error) = &state.error {
@@ -97,8 +103,6 @@ fn body(state: &RestorePlanModal) -> Vec<String> {
                 modal::content_line(&format!("{marker} {check} {styled}"), INNER_WIDTH)
             })
             .collect::<Vec<_>>();
-        let (start, end) = modal::list_window(rows.len(), state.cursor, 9);
-        lines.extend(modal::scroll_window(&rows, start, end));
         let focused = &state.rows[state.cursor.min(state.rows.len() - 1)];
         let detail = match &focused.status {
             RestoreRowStatus::Failed(message) => Some(Role::Danger.style().paint(&format!(
@@ -112,18 +116,19 @@ fn body(state: &RestorePlanModal) -> Vec<String> {
                 ))
             }),
         };
+        let tail_rows = usize::from(detail.is_some()) + if feedback_row.is_some() { 2 } else { 0 };
+        let list_capacity = body_height.saturating_sub(1 + tail_rows).clamp(1, 11);
+        lines.extend(modal::bounded_list_rows(&rows, state.cursor, list_capacity));
         if let Some(detail) = detail {
             lines.push(detail);
         }
     }
-    lines.push(String::new());
-    lines.push(match &state.feedback {
-        Some(message) => Role::Warning.style().paint(&format!(
-            "  {}",
-            widgets::clip_to_width(message, INNER_WIDTH.saturating_sub(2))
-        )),
-        None => String::new(),
-    });
+    if let Some(feedback) = feedback_row {
+        if lines.len() + 2 <= body_height {
+            lines.push(String::new());
+        }
+        lines.push(feedback);
+    }
     lines
 }
 
@@ -134,6 +139,7 @@ pub fn render_over(
     base: &[String],
     state: &RestorePlanModal,
 ) -> Vec<String> {
+    let reserved = modal::reserved_body_height(height, width, BODY_HEIGHT);
     modal::render_body_over(
         height,
         width,
@@ -141,7 +147,7 @@ pub fn render_over(
         "Restore workspace surfaces",
         INNER_WIDTH,
         BODY_HEIGHT,
-        body(state),
+        body(state, reserved),
     )
 }
 
@@ -340,5 +346,39 @@ mod tests {
         );
         assert!(failed_focus.contains("scope unavailable"));
         assert!(failed_focus.contains("1 failed"));
+
+        let short_restore = strip_ansi(
+            &render_over(
+                12,
+                96,
+                &vec![" ".repeat(96); 12],
+                &RestorePlanModal {
+                    loading: false,
+                    error: None,
+                    rows: Vec::new(),
+                    cursor: 0,
+                    feedback: None,
+                },
+            )
+            .join("\n"),
+        );
+        assert!(short_restore.contains("Enter: restore"));
+
+        let tight_feedback = strip_ansi(
+            &render_over(
+                9,
+                96,
+                &vec![" ".repeat(96); 9],
+                &RestorePlanModal {
+                    loading: false,
+                    error: None,
+                    rows: Vec::new(),
+                    cursor: 0,
+                    feedback: Some("1 failed".to_owned()),
+                },
+            )
+            .join("\n"),
+        );
+        assert!(tight_feedback.contains("1 failed"));
     }
 }

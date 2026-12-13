@@ -509,16 +509,42 @@ pub(super) fn dispatch_agent_tool(
                             ProtocolError::new(code, error.safe_message())
                         })?;
                 }
-                let _delegation_permit = authorize_delegation(
-                    bound,
-                    agent,
-                    &caller,
-                    Some(&serde_json::json!(requested_role)),
-                    &operation_id,
-                )
-                .map_err(|error| {
-                    ProtocolError::new(ErrorCode::PermissionDenied, error.safe_message())
-                })?;
+                let _delegation_permit = if handoff {
+                    None
+                } else {
+                    Some(
+                        authorize_delegation(
+                            bound,
+                            agent,
+                            &caller,
+                            Some(&serde_json::json!(requested_role)),
+                            Some(&session_name),
+                            Some(&operation_id),
+                        )
+                        .map_err(|error| {
+                            ProtocolError::new(ErrorCode::PermissionDenied, error.safe_message())
+                        })?,
+                    )
+                };
+                if !handoff
+                    && let DispatchAgentIntent::New {
+                        ref runtime,
+                        ref model,
+                    } = selected
+                {
+                    agent
+                        .lock()
+                        .map_err(|_| {
+                            ProtocolError::new(ErrorCode::Unavailable, "agent owner is unavailable")
+                        })?
+                        .preflight_dispatch(
+                            &operation_id,
+                            &input.prompt,
+                            runtime,
+                            model,
+                            bound.tenant.root(),
+                        )?;
+                }
                 let created_body = if let Some(snapshot) = handoff_snapshot {
                     snapshot
                 } else {
@@ -795,7 +821,10 @@ pub(super) fn dispatch_agent_tool(
 
                 Ok((
                     ResponseOutcome::Ok,
-                    serde_json::json!({"delivered_to": delivery.delivered_to}),
+                    serde_json::json!({
+                        "delivered_to": delivery.delivered_to,
+                        "already_reported": !delivery.accepted,
+                    }),
                 ))
             }
             DispatchToolAction::AgentInbox => {
@@ -1796,6 +1825,7 @@ pub(super) struct SessionDispatchContext<'a> {
     pub(super) bound: &'a ConnectionWorkspace,
     pub(super) teardown: &'a TeardownSignal,
     pub(super) agent: &'a SharedAgentRuntime,
+    pub(super) terminal: &'a SharedTerminalRuntime,
     pub(super) cache_jobs: &'a usagi_daemon::usecase::session_cache_jobs::CacheJobs,
     pub(super) pr_inventory: &'a SharedPrInventory,
     pub(super) launch_client: Option<&'a AgentLaunchClient>,
@@ -1847,10 +1877,12 @@ pub(super) fn mcp_claim_response_body(
     credential: &str,
     store_root: &Path,
     memory_root: Option<&Path>,
+    is_root: bool,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
         "credential": credential,
         "store_root": paths::wire_workspace_root(store_root),
+        "is_root": is_root,
     });
     if let Some(memory_root) = memory_root {
         body["memory_root"] = serde_json::Value::String(paths::wire_workspace_root(memory_root));
@@ -1882,16 +1914,16 @@ pub(super) fn dispatch_mcp_child_claim(
                 "invalid MCP child claim",
             ));
         }
-        let (credential, session_id) = {
+        let (credential, session_id, caller_workspace_id) = {
             let mut runtime = agent
                 .lock()
                 .map_err(|_| unavailable("agent owner is unavailable"))?;
-            let (parent_pid, process_group) = peer_process.lineage.ok_or_else(|| {
-                ProtocolError::new(
+            if peer_process.ancestors.is_empty() {
+                return Err(ProtocolError::new(
                     ErrorCode::OwnershipUnknown,
                     "MCP child process lineage is unavailable",
-                )
-            })?;
+                ));
+            }
             let peer_start_identity =
                 peer_process
                     .process_start_identity
@@ -1902,11 +1934,10 @@ pub(super) fn dispatch_mcp_child_claim(
                             "MCP child process identity is unavailable",
                         )
                     })?;
-            let credential = runtime.claim_mcp_child(
+            let credential = runtime.claim_mcp_child_with_ancestors(
                 peer_process.pid,
                 peer_start_identity,
-                parent_pid,
-                process_group,
+                &peer_process.ancestors,
                 connection,
                 &|pid, expected_identity| match process_start_identity(pid) {
                     Ok(actual_identity) => actual_identity == expected_identity,
@@ -1914,28 +1945,34 @@ pub(super) fn dispatch_mcp_child_claim(
                 },
             )?;
             let session_id = runtime.caller_session(&credential);
-            (credential, session_id)
+            let caller_workspace_id = runtime
+                .mcp_caller_workspace(&credential)
+                .ok_or_else(|| unavailable("claimed MCP caller workspace is unavailable"))?;
+            (credential, session_id, caller_workspace_id)
         };
-        let store_root = if let Some(session_id) = session_id {
-            bound
-                .sessions()
-                .lock()
-                .map_err(|_| unavailable("MCP caller session scope is unavailable"))?
-                .session_scope_by_id(session_id)
-                .map_err(|_| unavailable("MCP caller session scope is unavailable"))?
-                .path
-        } else {
-            bound.tenant.root().to_path_buf()
-        };
+        if caller_workspace_id != bound.tenant.workspace_id() {
+            return Err(ProtocolError::new(
+                ErrorCode::PermissionDenied,
+                "MCP child workspace does not match claimed Agent runtime",
+            ));
+        }
+        let claimed_tenant = bound
+            .workspaces
+            .workspace(caller_workspace_id)
+            .ok_or_else(|| unavailable("claimed Agent workspace is unavailable"))?;
+        // Always load MCP policy from the claimed Agent's canonical workspace
+        // root (read-only to agents), never from a client-chosen workspace or
+        // an agent-writable session worktree.
+        let store_root = claimed_tenant.root().to_path_buf();
         let memory_enabled =
-            super::agent_provisioning::configured_mcp_tools(data_dir, bound.tenant.root())
+            super::agent_provisioning::configured_mcp_tools(data_dir, claimed_tenant.root())
                 .map_err(|()| unavailable("agent memory settings are unavailable"))?
                 .families
                 .memory;
         let memory_root = if memory_enabled {
             let root = data_dir
                 .join("agent-memory")
-                .join(bound.tenant.workspace_id().to_string())
+                .join(claimed_tenant.workspace_id().to_string())
                 .canonicalize()
                 .map_err(|_| unavailable("agent memory store is unavailable"))?;
             validate_owned_directory(&root)
@@ -1944,14 +1981,14 @@ pub(super) fn dispatch_mcp_child_claim(
         } else {
             None
         };
-        Ok((credential, store_root, memory_root))
+        Ok((credential, store_root, memory_root, session_id.is_none()))
     })();
     match result {
-        Ok((credential, store_root, memory_root)) => envelope(
+        Ok((credential, store_root, memory_root, is_root)) => envelope(
             hello,
             request_id,
             ResponseOutcome::Ok,
-            mcp_claim_response_body(&credential, &store_root, memory_root.as_deref()),
+            mcp_claim_response_body(&credential, &store_root, memory_root.as_deref(), is_root),
         ),
         Err(error) => envelope(
             hello,

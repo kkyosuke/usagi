@@ -51,16 +51,37 @@ impl AgentRuntime {
     }
 
     /// Frees one slot at saturation by sleeping the oldest completed turn that
-    /// can be resumed exactly. Running, waiting, and merely ready Agents are
-    /// never selected automatically.
-    pub(super) fn sleep_one_for_capacity(&mut self) -> Result<bool, ProtocolError> {
+    /// can be resumed exactly. Running, waiting, merely ready Agents,
+    /// `keep_alive` sessions, and parents awaiting active delegated children
+    /// are never selected automatically. Session workers are preferred over
+    /// root Directors. Fails closed (`Ok(false)`) when `excluded` is `None`.
+    pub(super) fn sleep_one_for_capacity(
+        &mut self,
+        scope: &dyn SessionScopeResolver,
+    ) -> Result<bool, ProtocolError> {
         if !self.coordinator.concurrency().is_saturated() {
             return Ok(false);
         }
+        let Some(excluded) = scope.kept_alive_sessions() else {
+            return Ok(false);
+        };
+        let active_parents = self
+            .dispatch
+            .active_delegation_parents()
+            .map_err(map_dispatch_storage_error)?;
         let records = self.coordinator.records().collect::<Vec<_>>();
-        let mut candidate = None;
+        let mut candidate: Option<&crate::usecase::runtime::DurableRuntimeRecord> = None;
         for record in &records {
-            let eligible = record.state == crate::usecase::runtime::RuntimeState::Running
+            let kept_alive = record
+                .runtime
+                .session_id
+                .is_some_and(|session_id| excluded.contains(&session_id));
+            let waiting_on_children = self
+                .agent_id_for_record(record)
+                .is_some_and(|agent_id| active_parents.contains(&agent_id));
+            let eligible = !kept_alive
+                && !waiting_on_children
+                && record.state == crate::usecase::runtime::RuntimeState::Running
                 && self
                     .reported_phases
                     .get(&record.runtime.agent_runtime_id)
@@ -69,9 +90,15 @@ impl AgentRuntime {
             if !eligible {
                 continue;
             }
+            let key = (
+                record.runtime.session_id.is_none(),
+                record.operation.operation_id,
+            );
             match candidate {
                 None => candidate = Some(record),
-                Some(old) if record.operation.operation_id < old.operation.operation_id => {
+                Some(old)
+                    if key < (old.runtime.session_id.is_none(), old.operation.operation_id) =>
+                {
                     candidate = Some(record);
                 }
                 Some(_) => {}
@@ -192,7 +219,7 @@ impl AgentRuntime {
         let mut reserved_worker = worker.clone();
         reserved_worker.status = AgentStatus::Starting;
         reserved_worker.current_run = Some(operation);
-        self.sleep_one_for_capacity()?;
+        self.sleep_one_for_capacity(scope)?;
         self.dispatch
             .reserve_admission_for_workspace(
                 launch.workspace,
@@ -414,9 +441,7 @@ impl AgentRuntime {
         };
         let superseded = [source.runtime.clone()];
         let source_binding = self
-            .dispatch
-            .binding(source.operation.operation_id)
-            .map_err(map_dispatch_storage_error)?
+            .source_binding_for_resume(source)?
             .ok_or_else(dispatch_binding_unavailable)?;
         let decision_authority = self.user_decision_authority_for_record(source, &records)?;
         let authorization = RuntimeAuthorization {
@@ -447,7 +472,7 @@ impl AgentRuntime {
         worker.status = AgentStatus::Starting;
         worker.current_run = Some(operation);
         let caller = decision_authority.owner.caller;
-        self.sleep_one_for_capacity()?;
+        self.sleep_one_for_capacity(scope)?;
         self.dispatch
             .reserve_admission(
                 worker.clone(),
@@ -644,8 +669,24 @@ impl AgentRuntime {
                 selected_model,
             )
             .map_err(map_dispatch_storage_error)?;
-        if !self.peer_is_stopped_except(worker.agent_id, None)? {
-            // Ordinary launches must not steal a live peer's identity either.
+        let root_has_prior_conversation = intent.session.is_none()
+            && (self
+                .dispatch
+                .runs()
+                .map_err(map_dispatch_storage_error)?
+                .iter()
+                .any(|run| run.agent_id == worker.agent_id)
+                || self.coordinator.records().any(|record| {
+                    record
+                        .launch_provenance
+                        .as_ref()
+                        .and_then(|provenance| provenance.agent_id)
+                        == Some(worker.agent_id)
+                }));
+        if !self.peer_is_stopped_except(worker.agent_id, None)? || root_has_prior_conversation {
+            // Ordinary launches must not steal a live peer's identity, and a
+            // fresh root Director must never steal an exited Director's
+            // mailbox, session ownership, or exact-resume identity.
             worker.agent_id = AgentId::new();
         }
         let fresh_identity = !existing_agents.contains(&worker.agent_id);
@@ -676,7 +717,7 @@ impl AgentRuntime {
             }),
             user_decision_owner_aliases: Vec::new(),
         };
-        self.sleep_one_for_capacity()?;
+        self.sleep_one_for_capacity(scope)?;
         self.dispatch
             .reserve_admission_for_workspace(
                 intent.workspace,

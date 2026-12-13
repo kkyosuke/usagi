@@ -283,6 +283,7 @@ fn prune_workspace_registry_entry(
     workspace_registry: &mut WorkspaceRegistry,
     registry: &Registry,
     lifecycles: &[crate::domain::session_lifecycle::WorkspaceLifecycleState],
+    had_unreadable: bool,
 ) -> bool {
     let before_agents = workspace_registry.agent_workspaces.len();
     workspace_registry.agent_workspaces.retain(|agent_id, _| {
@@ -301,12 +302,26 @@ fn prune_workspace_registry_entry(
         return true;
     }
     let mut protected = BTreeSet::new();
+    let loaded_workspaces: BTreeSet<WorkspaceId> =
+        lifecycles.iter().map(|state| state.workspace_id).collect();
     for state in lifecycles {
         protected.extend(
             state
                 .sessions
                 .iter()
                 .map(|session| (state.workspace_id, session.session_id)),
+        );
+    }
+    if had_unreadable {
+        // An unreadable workspace lifecycle could not be inspected; protect
+        // every lineage belonging to an unloaded workspace rather than
+        // deleting live parentage under partial visibility.
+        protected.extend(
+            workspace_registry
+                .lineages
+                .iter()
+                .filter(|lineage| !loaded_workspaces.contains(&lineage.workspace))
+                .map(|lineage| (lineage.workspace, lineage.session)),
         );
     }
     for prompt in &workspace_registry.prompts {
@@ -1003,7 +1018,7 @@ impl DispatchStore {
         let registry = self.load_registry()?;
         if registry.bindings.iter().any(|binding| {
             binding.run_id == operation_id
-                && binding.caller.session_id == caller.session_id
+                && binding.caller == *caller
                 && workspace_registry
                     .agent_workspaces
                     .get(&binding.worker.agent_id)
@@ -1014,7 +1029,7 @@ impl DispatchStore {
                 && prompt
                     .caller
                     .as_ref()
-                    .is_some_and(|parent| parent.session_id == caller.session_id)
+                    .is_some_and(|parent| parent == caller)
         }) {
             return Ok(DelegationReservationOutcome::AlreadyAdmitted);
         }
@@ -1076,6 +1091,32 @@ impl DispatchStore {
         Ok(DelegationReservationOutcome::Reserved)
     }
 
+    /// Returns every parent `AgentId` that currently has at least one active
+    /// (`Preparing` or `Running`) delegated child run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when durable dispatch state cannot be read.
+    pub fn active_delegation_parents(&self) -> Result<std::collections::BTreeSet<AgentId>> {
+        let _lock = StoreLock::acquire(&self.dir)?;
+        let registry = self.load_registry()?;
+        let active_runs: std::collections::BTreeSet<OperationId> = registry
+            .runs
+            .iter()
+            .filter(|run| matches!(run.status, RunStatus::Preparing | RunStatus::Running))
+            .map(|run| run.run_id)
+            .collect();
+        Ok(registry
+            .bindings
+            .iter()
+            .filter(|binding| {
+                binding.caller.agent_id != binding.worker.agent_id
+                    && active_runs.contains(&binding.run_id)
+            })
+            .map(|binding| binding.caller.agent_id)
+            .collect())
+    }
+
     /// Releases a transient delegation slot after publication or failure.
     ///
     /// # Errors
@@ -1120,31 +1161,60 @@ impl DispatchStore {
 
     fn load_workspace_lifecycles(
         &self,
-    ) -> Result<Vec<crate::domain::session_lifecycle::WorkspaceLifecycleState>> {
+    ) -> Result<(
+        Vec<crate::domain::session_lifecycle::WorkspaceLifecycleState>,
+        bool,
+    )> {
         let mut states = Vec::new();
+        let mut had_unreadable = false;
         for workspace in workspace_state::adopted(&self.dir)? {
-            if let Some(state) = DaemonLifecycleStore::new(workspace.dir()).load()? {
-                states.push(state);
+            match DaemonLifecycleStore::new(workspace.dir()).load() {
+                Ok(Some(state)) => states.push(state),
+                Ok(None) => {}
+                Err(error) => {
+                    had_unreadable = true;
+                    crate::infrastructure::error_log::ErrorLog::record(&format!(
+                        "skipping unreadable workspace lifecycle {}: {error:#}",
+                        workspace.dir().display()
+                    ));
+                }
             }
         }
-        if let Some(legacy) = DaemonLifecycleStore::new(&self.dir).load()?
-            && states
-                .iter()
-                .all(|state| state.workspace_id != legacy.workspace_id)
-        {
-            states.push(legacy);
+        match DaemonLifecycleStore::new(&self.dir).load() {
+            Ok(Some(legacy))
+                if states
+                    .iter()
+                    .all(|state| state.workspace_id != legacy.workspace_id) =>
+            {
+                states.push(legacy);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                had_unreadable = true;
+                crate::infrastructure::error_log::ErrorLog::record(&format!(
+                    "skipping unreadable legacy workspace lifecycle {}: {error:#}",
+                    self.dir.display()
+                ));
+            }
         }
-        Ok(states)
+        Ok((states, had_unreadable))
     }
 
     fn load_workspace_lifecycle(
         &self,
         workspace_id: WorkspaceId,
     ) -> Result<Option<crate::domain::session_lifecycle::WorkspaceLifecycleState>> {
-        Ok(self
-            .load_workspace_lifecycles()?
+        let (states, had_unreadable) = self.load_workspace_lifecycles()?;
+        if let Some(state) = states
             .into_iter()
-            .find(|state| state.workspace_id == workspace_id))
+            .find(|state| state.workspace_id == workspace_id)
+        {
+            return Ok(Some(state));
+        }
+        if had_unreadable {
+            anyhow::bail!("workspace lifecycle {workspace_id} could not be read");
+        }
+        Ok(None)
     }
 
     fn managed_session_parent(
@@ -1922,9 +1992,14 @@ impl DispatchStore {
             owned_registry = self.load_registry()?;
             &owned_registry
         };
-        let lifecycles = self.load_workspace_lifecycles()?;
+        let (lifecycles, had_unreadable) = self.load_workspace_lifecycles()?;
         while serialized_document_len(workspace_registry)? > self.limits.workspace_registry_bytes {
-            if !prune_workspace_registry_entry(workspace_registry, registry, &lifecycles) {
+            if !prune_workspace_registry_entry(
+                workspace_registry,
+                registry,
+                &lifecycles,
+                had_unreadable,
+            ) {
                 anyhow::bail!("dispatch workspace registry capacity is exhausted");
             }
         }
@@ -5027,7 +5102,8 @@ mod tests {
         assert!(prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            &[]
+            &[],
+            false
         ));
         assert!(!workspace_registry.agent_workspaces.contains_key(&orphan));
         assert!(
@@ -5048,7 +5124,8 @@ mod tests {
         assert!(!prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            &[]
+            &[],
+            false
         ));
     }
 
@@ -5122,7 +5199,8 @@ mod tests {
         assert!(prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            std::slice::from_ref(&lifecycle)
+            std::slice::from_ref(&lifecycle),
+            false
         ));
         assert!(
             !workspace_registry
@@ -5133,8 +5211,66 @@ mod tests {
         assert!(!prune_workspace_registry_entry(
             &mut workspace_registry,
             &registry,
-            std::slice::from_ref(&lifecycle)
+            std::slice::from_ref(&lifecycle),
+            false
         ));
+    }
+
+    #[test]
+    fn workspace_registry_pruning_protects_unloaded_workspaces_when_lifecycles_are_partial() {
+        use crate::domain::session_lifecycle::WorkspaceLifecycleState;
+        let loaded_ws = WorkspaceId::new();
+        let corrupt_ws = WorkspaceId::new();
+        let retired_in_loaded = SessionId::new();
+        let live_in_corrupt = SessionId::new();
+        let lifecycle = WorkspaceLifecycleState::new(loaded_ws, now());
+        let registry = Registry::default();
+        let mut workspace_registry = WorkspaceRegistry {
+            lineages: vec![
+                SessionLineage {
+                    workspace: corrupt_ws,
+                    session: live_in_corrupt,
+                    parent: None,
+                },
+                SessionLineage {
+                    workspace: loaded_ws,
+                    session: retired_in_loaded,
+                    parent: None,
+                },
+            ],
+            ..WorkspaceRegistry::default()
+        };
+        assert!(prune_workspace_registry_entry(
+            &mut workspace_registry,
+            &registry,
+            std::slice::from_ref(&lifecycle),
+            true
+        ));
+        assert!(
+            !workspace_registry
+                .lineages
+                .iter()
+                .any(|item| item.session == retired_in_loaded)
+        );
+        assert!(
+            workspace_registry
+                .lineages
+                .iter()
+                .any(|item| item.session == live_in_corrupt)
+        );
+        assert!(!prune_workspace_registry_entry(
+            &mut workspace_registry,
+            &registry,
+            std::slice::from_ref(&lifecycle),
+            true
+        ));
+        assert!(prune_workspace_registry_entry(
+            &mut workspace_registry,
+            &registry,
+            std::slice::from_ref(&lifecycle),
+            false
+        ));
+        assert_eq!(workspace_registry.lineages.len(), 0);
     }
 
     #[test]
@@ -5336,6 +5472,259 @@ mod tests {
             store.session_parent(legacy_ws, legacy_child_id).unwrap(),
             Some(legacy_parent_id)
         );
+    }
+
+    #[test]
+    fn load_workspace_lifecycles_skips_corrupt_adopted_and_legacy_files() {
+        use crate::domain::session_lifecycle::{ManagedSession, WorkspaceLifecycleState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon_dir = tmp.path().join("daemon");
+        let healthy_root = tmp.path().join("repo-healthy");
+        let corrupt_root = tmp.path().join("repo-corrupt");
+        let empty_root = tmp.path().join("repo-empty");
+        for dir in [&daemon_dir, &healthy_root, &corrupt_root, &empty_root] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let healthy_dir = workspace_state::resolve(&daemon_dir, &healthy_root).unwrap();
+        let corrupt_dir = workspace_state::resolve(&daemon_dir, &corrupt_root).unwrap();
+        let _empty_dir = workspace_state::resolve(&daemon_dir, &empty_root).unwrap();
+
+        let healthy_ws = WorkspaceId::new();
+        let parent = ManagedSession::adopt_available("healthy-parent".into(), now());
+        let mut child = ManagedSession::adopt_available("healthy-child".into(), now());
+        child.parent_session_id = Some(parent.session_id);
+        let (parent_id, child_id) = (parent.session_id, child.session_id);
+        let mut lifecycle = WorkspaceLifecycleState::new(healthy_ws, now());
+        lifecycle.sessions = vec![parent, child];
+        DaemonLifecycleStore::new(healthy_dir.dir())
+            .initialize(&lifecycle, &healthy_root)
+            .unwrap();
+
+        // Corrupt adopted workspace and corrupt legacy file must be skipped without aborting healthy ones.
+        fs::write(corrupt_dir.dir().join("sessions.json"), "{corrupt").unwrap();
+        fs::write(daemon_dir.join("sessions.json"), "{corrupt").unwrap();
+
+        let store = DispatchStore::new(&daemon_dir);
+        assert_eq!(
+            store.session_parent(healthy_ws, child_id).unwrap(),
+            Some(parent_id)
+        );
+        // Looking up a workspace whose lifecycle could not be loaded must fail
+        // closed rather than silently treating it as absent.
+        assert!(store.load_workspace_lifecycle(WorkspaceId::new()).is_err());
+    }
+
+    #[test]
+    fn active_delegation_parents_tracks_only_active_non_self_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DispatchStore::new(tmp.path());
+        let workspace = WorkspaceId::new();
+        let child_session = SessionId::new();
+
+        let make_agent = |session_id, runtime| Agent {
+            agent_id: AgentId::new(),
+            session_id,
+            runtime: AgentProfileId::new(runtime).unwrap(),
+            model: ModelSelector::new("default").unwrap(),
+            status: AgentStatus::Running,
+            current_run: None,
+        };
+        let dir_a = make_agent(None, "claude");
+        let worker = make_agent(Some(child_session), "codex");
+        for agent in [&dir_a, &worker] {
+            store.upsert_agent(workspace, agent.clone()).unwrap();
+        }
+        let caller_a = CallerRef {
+            session_id: None,
+            agent_id: dir_a.agent_id,
+        };
+
+        // Self-binding (root Director's own run) must NOT count as having an active child.
+        let self_run = OperationId::new();
+        store
+            .upsert_run(DispatchRun {
+                run_id: self_run,
+                agent_id: dir_a.agent_id,
+                prompt: "self-run".into(),
+                started_at: now(),
+                ended_at: None,
+                status: RunStatus::Running,
+            })
+            .unwrap();
+        store
+            .upsert_binding(DispatchBinding {
+                run_id: self_run,
+                caller: caller_a.clone(),
+                worker: WorkerRef {
+                    session_id: None,
+                    agent_id: dir_a.agent_id,
+                },
+            })
+            .unwrap();
+        assert!(store.active_delegation_parents().unwrap().is_empty());
+
+        // Active Running and Preparing child runs protect ONLY their parent until completed.
+        for status in [RunStatus::Running, RunStatus::Preparing] {
+            let child_run = OperationId::new();
+            store
+                .upsert_run(DispatchRun {
+                    run_id: child_run,
+                    agent_id: worker.agent_id,
+                    prompt: "child-task".into(),
+                    started_at: now(),
+                    ended_at: None,
+                    status,
+                })
+                .unwrap();
+            store
+                .upsert_binding(DispatchBinding {
+                    run_id: child_run,
+                    caller: caller_a.clone(),
+                    worker: WorkerRef {
+                        session_id: Some(child_session),
+                        agent_id: worker.agent_id,
+                    },
+                })
+                .unwrap();
+            assert_eq!(
+                store.active_delegation_parents().unwrap(),
+                std::collections::BTreeSet::from([dir_a.agent_id])
+            );
+            store
+                .transition_run(child_run, RunStatus::Completed, None)
+                .unwrap();
+            assert!(store.active_delegation_parents().unwrap().is_empty());
+        }
+    }
+
+    fn register_test_agent(
+        store: &DispatchStore,
+        workspace: WorkspaceId,
+        session_id: Option<SessionId>,
+        runtime: &str,
+    ) -> Agent {
+        let agent = Agent {
+            agent_id: AgentId::new(),
+            session_id,
+            runtime: AgentProfileId::new(runtime).unwrap(),
+            model: ModelSelector::new("default").unwrap(),
+            status: AgentStatus::Running,
+            current_run: None,
+        };
+        store.upsert_agent(workspace, agent.clone()).unwrap();
+        agent
+    }
+
+    #[test]
+    fn reserve_delegation_enforces_exact_concurrency_workspace_isolation_and_exact_caller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DispatchStore::new(tmp.path());
+        let workspace = WorkspaceId::new();
+        let child_session = SessionId::new();
+
+        let dir_a = register_test_agent(&store, workspace, None, "claude");
+        let dir_b = register_test_agent(&store, workspace, None, "claude");
+        let worker = register_test_agent(&store, workspace, Some(child_session), "codex");
+        let caller_a = CallerRef {
+            session_id: None,
+            agent_id: dir_a.agent_id,
+        };
+        let caller_b = CallerRef {
+            session_id: None,
+            agent_id: dir_b.agent_id,
+        };
+
+        // Active child run: replay returns AlreadyAdmitted ONLY for caller_a, never sibling caller_b.
+        let child_run = OperationId::new();
+        assert_eq!(
+            store.reserve_delegation(&caller_a, child_run, 1).unwrap(),
+            DelegationReservationOutcome::Reserved
+        );
+        store
+            .upsert_run(DispatchRun {
+                run_id: child_run,
+                agent_id: worker.agent_id,
+                prompt: "child-task".into(),
+                started_at: now(),
+                ended_at: None,
+                status: RunStatus::Running,
+            })
+            .unwrap();
+        store
+            .upsert_binding(DispatchBinding {
+                run_id: child_run,
+                caller: caller_a.clone(),
+                worker: WorkerRef {
+                    session_id: Some(child_session),
+                    agent_id: worker.agent_id,
+                },
+            })
+            .unwrap();
+        store.release_delegation(child_run).unwrap();
+        assert_eq!(
+            store.reserve_delegation(&caller_a, child_run, 1).unwrap(),
+            DelegationReservationOutcome::AlreadyAdmitted
+        );
+        assert_eq!(
+            store.reserve_delegation(&caller_b, child_run, 1).unwrap(),
+            DelegationReservationOutcome::LimitReached
+        );
+
+        // Another workspace's reservation must not consume `workspace`'s concurrency slots.
+        let other_dir = register_test_agent(&store, WorkspaceId::new(), None, "claude");
+        let other_caller = CallerRef {
+            session_id: None,
+            agent_id: other_dir.agent_id,
+        };
+        let other_op = OperationId::new();
+        assert_eq!(
+            store
+                .reserve_delegation(&other_caller, other_op, 1)
+                .unwrap(),
+            DelegationReservationOutcome::Reserved
+        );
+
+        // Exact concurrency boundary (`active + queued + reserved >= max_concurrency`).
+        let second_op = OperationId::new();
+        assert_eq!(
+            store.reserve_delegation(&caller_a, second_op, 2).unwrap(),
+            DelegationReservationOutcome::Reserved
+        );
+        assert_eq!(
+            store
+                .reserve_delegation(&caller_a, OperationId::new(), 2)
+                .unwrap(),
+            DelegationReservationOutcome::LimitReached
+        );
+        store.release_delegation(second_op).unwrap();
+
+        // Queued prompt replay returns AlreadyAdmitted ONLY for the exact caller (`caller_a`).
+        let queued_op = OperationId::new();
+        store
+            .queue_delegated_prompt(
+                workspace,
+                Some(child_session),
+                "queued-task".to_owned(),
+                Utc::now(),
+                caller_a.clone(),
+                queued_op,
+            )
+            .unwrap();
+        assert_eq!(
+            store.reserve_delegation(&caller_a, queued_op, 2).unwrap(),
+            DelegationReservationOutcome::AlreadyAdmitted
+        );
+        assert_eq!(
+            store.reserve_delegation(&caller_b, queued_op, 2).unwrap(),
+            DelegationReservationOutcome::LimitReached
+        );
+        assert_eq!(
+            store.reserve_delegation(&caller_b, queued_op, 3).unwrap(),
+            DelegationReservationOutcome::Reserved
+        );
+        store.release_delegation(queued_op).unwrap();
+        store.release_delegation(other_op).unwrap();
     }
 
     #[test]

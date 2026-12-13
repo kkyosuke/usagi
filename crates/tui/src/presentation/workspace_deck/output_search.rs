@@ -222,16 +222,28 @@ pub(super) fn render(
     base: &[String],
 ) -> Vec<String> {
     let inner = modal::modal_inner_width(width, 100);
-    let mut body = vec![
-        modal::filter_line(
-            search.input.value(),
-            search.input.cursor(),
-            search.input.selection(),
-        ),
-        search.status.clone(),
-        "Caps: 16 projects; each 64 terminals / 20k rows / 2 MiB / 100 hits".into(),
-    ];
-    let visible = height.saturating_sub(15).clamp(1, 8);
+    let reserved = modal::reserved_body_height(height, width, height);
+    let mut body = vec![modal::filter_line(
+        search.input.value(),
+        search.input.cursor(),
+        search.input.selection(),
+    )];
+    let tail_footer = 1 + usize::from(deck.notice().is_some());
+    if reserved >= body.len() + tail_footer + 2 {
+        body.push(search.status.clone());
+    }
+    if reserved >= body.len() + tail_footer + 2 {
+        body.push("Caps: 16 projects; each 64 terminals / 20k rows / 2 MiB / 100 hits".into());
+    }
+    let has_preview = search.hits.get(search.cursor).is_some();
+    let preview_reserve = if has_preview && reserved >= body.len() + tail_footer + 5 {
+        4
+    } else {
+        0
+    };
+    let visible = reserved
+        .saturating_sub(body.len() + tail_footer + preview_reserve)
+        .clamp(1, 8);
     let (start, end) = modal::list_window(search.hits.len(), search.cursor, visible);
     for (index, hit) in search.hits.iter().enumerate().take(end).skip(start) {
         body.push(format!(
@@ -242,25 +254,35 @@ pub(super) fn render(
             sanitize_presentation_line(&hit.found.text)
         ));
     }
-    if let Some(hit) = search.hits.get(search.cursor) {
+    if let Some(hit) = search.hits.get(search.cursor)
+        && reserved > body.len() + tail_footer
+    {
         body.push(sanitize_presentation_line(&format!(
             "{} · retained {} rows, scanned {}",
             hit.path.display(),
             hit.source.retained_rows,
             hit.source.scanned_rows,
         )));
-        body.extend([
+        let remaining_preview = reserved.saturating_sub(body.len() + tail_footer).min(3);
+        let preview_lines = [
             format!("  {}", sanitize_presentation_line(&hit.found.before)),
             format!("> {}", sanitize_presentation_line(&hit.found.text)),
             format!("  {}", sanitize_presentation_line(&hit.found.after)),
-        ]);
+        ];
+        if remaining_preview >= 3 {
+            body.extend(preview_lines);
+        } else if remaining_preview >= 1 {
+            body.push(preview_lines[1].clone());
+        }
     }
     if let Some(notice) = deck.notice() {
         body.push(modal::error_line(notice, inner));
     }
-    body.push(modal::footer(
-        "Enter open match · Tab refresh · Esc cancel · ↑↓ / PgUp PgDn",
-    ));
+    let footer = modal::footer("Enter open match · Tab refresh · Esc cancel · ↑↓ / PgUp PgDn");
+    if reserved > 0 && body.len() >= reserved {
+        body.truncate(reserved - 1);
+    }
+    body.push(footer);
     modal::render_body_over(
         height,
         width,

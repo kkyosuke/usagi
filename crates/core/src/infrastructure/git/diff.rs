@@ -27,6 +27,13 @@ fn run(runner: &dyn GitRunner, repo: &Path, args: &[&str]) -> Result<super::runn
     runner.run(repo, args)
 }
 
+fn safe_git_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.chars().any(char::is_control)
+        && !name.chars().any(char::is_whitespace)
+}
+
 /// Inspect a worktree without changing it.
 ///
 /// `origin/HEAD` is preferred so the result follows the remote integration
@@ -44,7 +51,7 @@ pub fn diff_status(runner: &dyn GitRunner, repo: &Path) -> Result<Option<DiffSta
         return Ok(None);
     }
     let branch = branch.stdout.trim();
-    if branch.is_empty() || branch == "HEAD" {
+    if !safe_git_ref_name(branch) || branch == "HEAD" {
         return Ok(None);
     }
 
@@ -55,7 +62,7 @@ pub fn diff_status(runner: &dyn GitRunner, repo: &Path) -> Result<Option<DiffSta
     )?;
     let base = if remote.success {
         let name = remote.stdout.trim();
-        (!name.is_empty()).then(|| name.to_owned())
+        safe_git_ref_name(name).then(|| name.to_owned())
     } else {
         Some("main".to_owned())
     };
@@ -68,7 +75,14 @@ pub fn diff_status(runner: &dyn GitRunner, repo: &Path) -> Result<Option<DiffSta
     let counts = run(
         runner,
         repo,
-        &["rev-list", "--left-right", "--count", &range],
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            "--end-of-options",
+            &range,
+            "--",
+        ],
     )?;
     if !counts.success {
         return Ok(None);
@@ -90,7 +104,9 @@ pub fn diff_status(runner: &dyn GitRunner, repo: &Path) -> Result<Option<DiffSta
             "--no-textconv",
             "--numstat",
             "--merge-base",
+            "--end-of-options",
             &base,
+            "--",
         ],
     )?;
     if !stat.success {
@@ -125,7 +141,8 @@ mod tests {
     struct BrokenGit;
 
     struct BrokenAfter {
-        successful_calls: Cell<usize>,
+        fail_at: usize,
+        calls: Cell<usize>,
     }
 
     impl GitRunner for BrokenGit {
@@ -137,23 +154,24 @@ mod tests {
     impl BrokenAfter {
         fn new(successful_calls: usize) -> Self {
             Self {
-                successful_calls: Cell::new(successful_calls),
+                fail_at: successful_calls,
+                calls: Cell::new(0),
             }
         }
     }
 
     impl GitRunner for BrokenAfter {
         fn run(&self, _repo: &Path, _args: &[&str]) -> Result<super::super::runner::GitOutput> {
-            let remaining = self.successful_calls.get();
-            if remaining == 0 {
+            let call = self.calls.get();
+            if call >= self.fail_at {
                 return Err(anyhow!("git is unavailable"));
             }
-            self.successful_calls.set(remaining - 1);
+            self.calls.set(call + 1);
             Ok(super::super::runner::GitOutput {
                 success: true,
-                stdout: match remaining {
-                    3 => "topic".to_owned(),
-                    2 => "origin/main".to_owned(),
+                stdout: match call {
+                    0 => "topic".to_owned(),
+                    1 => "origin/main".to_owned(),
                     _ => "1 1".to_owned(),
                 },
                 stderr: String::new(),
@@ -181,8 +199,47 @@ mod tests {
         );
         assert_eq!(
             git.calls.borrow()[2],
-            vec!["rev-list", "--left-right", "--count", "origin/main...topic"]
+            vec![
+                "rev-list",
+                "--left-right",
+                "--count",
+                "--end-of-options",
+                "origin/main...topic",
+                "--"
+            ]
         );
+        assert_eq!(
+            git.calls.borrow()[3],
+            vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--numstat",
+                "--merge-base",
+                "--end-of-options",
+                "origin/main",
+                "--"
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_option_like_or_control_char_branch_and_base_names() {
+        let repo = Path::new("/repo");
+        for bad_branch in ["--ext-diff\n", "-p\n", "feat\x07bad\n", "feat bad\n"] {
+            let git = FakeGitRunner::new(vec![ok(bad_branch)]);
+            assert_eq!(diff_status(&git, repo).unwrap(), None);
+            assert_eq!(git.calls.borrow().len(), 1);
+        }
+        for bad_base in [
+            "--output=/tmp/pwn\n",
+            "origin/main\x1b\n",
+            "origin/bad name\n",
+        ] {
+            let git = FakeGitRunner::new(vec![ok("topic\n"), ok(bad_base)]);
+            assert_eq!(diff_status(&git, repo).unwrap(), None);
+            assert_eq!(git.calls.borrow().len(), 2);
+        }
     }
 
     #[test]

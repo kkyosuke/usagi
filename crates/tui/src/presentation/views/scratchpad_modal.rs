@@ -299,6 +299,10 @@ pub fn render_environment_over(
     base: &[String],
     editor: &EnvironmentEditor,
 ) -> Vec<String> {
+    if let Some(choice) = editor.close_confirm() {
+        let body = modal::draft_close_prompt_lines(choice, INNER_WIDTH);
+        return modal::render_over(height, width, base, "Environment", INNER_WIDTH, &body);
+    }
     let scope = match editor.scope() {
         EnvScope::Global => usagi_core::usecase::settings::SettingsScope::Global,
         EnvScope::Workspace => usagi_core::usecase::settings::SettingsScope::Workspace,
@@ -313,7 +317,6 @@ pub fn render_environment_over(
             cursor: editor.cursor(),
             error: editor.error().map(|error| error.message.as_str()),
             save_focused: editor.is_save_focused(),
-            ctrl_s_save: true,
         },
     )
 }
@@ -327,6 +330,7 @@ pub fn render_roles_over(
     base: &[String],
     editor: &RoleEditor,
 ) -> Vec<String> {
+    let reserved = modal::reserved_body_height(height, width, 18);
     let scope = match editor.scope() {
         RoleEditorScope::Global => "global",
         RoleEditorScope::Workspace => "workspace",
@@ -334,23 +338,70 @@ pub fn render_roles_over(
     let mut lines = vec![modal::caption(&format!(
         "{scope} roles.toml · versioned TOML"
     ))];
+    if let Some(choice) = editor.close_confirm() {
+        lines.extend(modal::draft_close_prompt_lines(choice, INNER_WIDTH));
+        return modal::render_over(
+            height,
+            width,
+            base,
+            "Roles",
+            INNER_WIDTH,
+            &modal::fixed_body(lines, reserved),
+        );
+    }
+    let error = error_line(editor.error().map(|error| error.message.as_str()));
+    let chrome = 1 + usize::from(error.is_some()) + 2;
+    let viewport_lines = reserved
+        .saturating_sub(chrome)
+        .min(ROLE_EDITOR_VIEWPORT_LINES);
     if editor.is_loading() {
         lines.push(modal::empty_notice("(loading…)"));
-    } else {
+    } else if viewport_lines > 0 {
+        let source = editor.source();
+        let cursor = editor.cursor().min(source.len());
+        let cursor_line = source[..cursor]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        let cursor_line_start = source[..cursor].rfind('\n').map_or(0, |index| index + 1);
+        let start = if viewport_lines < ROLE_EDITOR_VIEWPORT_LINES
+            && cursor_line >= editor.scroll_top() + viewport_lines
+        {
+            cursor_line + 1 - viewport_lines
+        } else {
+            editor.scroll_top()
+        };
+        let content_width = INNER_WIDTH.saturating_sub(modal::BODY_INDENT_WIDTH);
+        let style = Role::Accent.style();
         lines.extend(
-            editor
-                .source()
-                .lines()
-                .skip(editor.scroll_top())
-                .take(ROLE_EDITOR_VIEWPORT_LINES)
-                .map(|line| {
+            source
+                .split('\n')
+                .enumerate()
+                .skip(start)
+                .take(viewport_lines)
+                .map(|(line_index, line)| {
                     let clean =
                         usagi_core::domain::presentation_text::sanitize_presentation_line(line);
-                    modal::content_line(&clean, INNER_WIDTH)
+                    let rendered = if line_index == cursor_line && !editor.is_saving() {
+                        let caret_offset =
+                            usagi_core::domain::presentation_text::sanitize_presentation_line(
+                                &line[..(cursor - cursor_line_start).min(line.len())],
+                            )
+                            .len();
+                        crate::presentation::widgets::windowed_block_caret(
+                            &clean,
+                            caret_offset,
+                            content_width,
+                            &style,
+                        )
+                    } else {
+                        clean
+                    };
+                    modal::content_line(&rendered, INNER_WIDTH)
                 }),
         );
     }
-    if let Some(line) = error_line(editor.error().map(|error| error.message.as_str())) {
+    if let Some(line) = error {
         lines.push(line);
     }
     lines.push(modal::footer(if editor.is_saving() {
@@ -358,14 +409,16 @@ pub fn render_roles_over(
     } else {
         "Ctrl-S: validate + save   Tab: scope   Esc: close"
     }));
-    lines.push(modal::footer("↑/↓: line   PageUp/PageDown: page"));
+    lines.push(modal::footer(
+        "←→↑↓: move   Home/End: edge   PgUp/PgDn: page",
+    ));
     modal::render_over(
         height,
         width,
         base,
         "Roles",
         INNER_WIDTH,
-        &modal::fixed_body(lines, 18),
+        &modal::fixed_body(lines, reserved),
     )
 }
 
@@ -814,6 +867,14 @@ mod tests {
         assert!(global_frame.contains("Ctrl-S: save"));
         assert!(global_frame.contains("[ Save ]"));
         assert!(!global_frame.contains("Tab: workspace"));
+
+        // Dirty Escape renders the shared Save / Discard / Keep editing modal.
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('X')));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        let confirm = render_environment_over(40, 80, &base(), state.environment_editor().unwrap())
+            .join("\n");
+        assert!(confirm.contains("Save changes before closing?"));
+        assert!(confirm.contains("[Keep editing]"));
     }
 
     #[test]
@@ -875,6 +936,27 @@ mod tests {
         let head = render_roles_over(24, 80, &base(), state.role_editor().unwrap()).join("\n");
         assert!(head.contains("line-00"));
         assert!(!head.contains("line-29"));
-        assert!(head.contains("PageUp/PageDown"));
+        assert!(head.contains("PgUp/PgDn"));
+
+        // Short height re-centers viewport on cursor line; ultra-short keeps footer without panic.
+        let short_tail = render_roles_over(
+            12,
+            80,
+            &vec![String::new(); 12],
+            state.role_editor().unwrap(),
+        )
+        .join("\n");
+        assert!(short_tail.contains("line-29"));
+        assert!(short_tail.contains("Ctrl-S: validate + save"));
+        let tiny = render_roles_over(9, 80, &vec![String::new(); 9], state.role_editor().unwrap())
+            .join("\n");
+        assert!(tiny.contains("Ctrl-S: validate + save"));
+
+        // Dirty Escape renders the shared Save / Discard / Keep editing modal.
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('!')));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        let confirm = render_roles_over(24, 80, &base(), state.role_editor().unwrap()).join("\n");
+        assert!(confirm.contains("Save changes before closing?"));
+        assert!(confirm.contains("[Keep editing]"));
     }
 }

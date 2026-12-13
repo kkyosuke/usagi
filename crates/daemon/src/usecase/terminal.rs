@@ -485,8 +485,11 @@ struct InputOperationRecord {
 #[derive(Debug)]
 struct InputOperationLedger {
     bounds: InputOperationBounds,
-    records: HashMap<(ClientId, OperationId), InputOperationRecord>,
-    order: VecDeque<(ClientId, OperationId)>,
+    records: HashMap<(ClientId, OperationId), (InputOperationRecord, u64)>,
+    order: VecDeque<(ClientId, OperationId, u64)>,
+    per_client_order: HashMap<ClientId, VecDeque<(OperationId, u64)>>,
+    per_client_counts: HashMap<ClientId, usize>,
+    next_seq: u64,
     bytes: usize,
 }
 
@@ -496,6 +499,9 @@ impl InputOperationLedger {
             bounds,
             records: HashMap::new(),
             order: VecDeque::new(),
+            per_client_order: HashMap::new(),
+            per_client_counts: HashMap::new(),
+            next_seq: 0,
             bytes: 0,
         }
     }
@@ -504,25 +510,72 @@ impl InputOperationLedger {
     /// indistinguishable from one never seen, which is why the client contract
     /// treats "unknown" as uncertainty rather than as permission to write again.
     fn expire(&mut self, now_ms: u64) {
-        let bounds = self.bounds;
-        let before = self.records.len();
-        self.records.retain(|_, record| {
-            let keep = now_ms.saturating_sub(record.recorded_at_ms) <= bounds.max_age_ms;
-            if !keep {
-                self.bytes = self.bytes.saturating_sub(record.bytes);
+        let max_age = self.bounds.max_age_ms;
+        while let Some(&(client, op, seq)) = self.order.front() {
+            let key = (client, op);
+            let Some((record, _)) = self
+                .records
+                .get(&key)
+                .filter(|(_, current_seq)| *current_seq == seq)
+            else {
+                self.order.pop_front();
+                continue;
+            };
+            if now_ms.saturating_sub(record.recorded_at_ms) <= max_age {
+                break;
             }
-            keep
-        });
-        if self.records.len() != before {
-            self.order
-                .retain(|queued| self.records.contains_key(queued));
+            self.order.pop_front();
+            self.remove_record(&key);
+            self.compact_client_order(client);
         }
     }
 
-    fn release(&mut self, key: &(ClientId, OperationId)) {
-        if let Some(record) = self.records.remove(key) {
+    fn remove_record(&mut self, key: &(ClientId, OperationId)) {
+        if let Some((record, _)) = self.records.remove(key) {
             self.bytes = self.bytes.saturating_sub(record.bytes);
-            self.order.retain(|queued| queued != key);
+            let remaining = self
+                .per_client_counts
+                .remove(&key.0)
+                .unwrap_or(0)
+                .saturating_sub(1);
+            if remaining > 0 {
+                self.per_client_counts.insert(key.0, remaining);
+            } else {
+                self.per_client_order.remove(&key.0);
+            }
+        }
+    }
+
+    fn remove_record_if_seq(&mut self, key: &(ClientId, OperationId), seq: u64) {
+        if self
+            .records
+            .get(key)
+            .is_some_and(|(_, current_seq)| *current_seq == seq)
+        {
+            self.remove_record(key);
+        }
+    }
+
+    fn compact_client_order(&mut self, client: ClientId) {
+        let live = self.per_client(client);
+        if let Some(queue) = self.per_client_order.get_mut(&client)
+            && queue.len() > live.saturating_mul(2)
+        {
+            queue.retain(|&(op, seq)| {
+                self.records
+                    .get(&(client, op))
+                    .is_some_and(|(_, current_seq)| *current_seq == seq)
+            });
+        }
+    }
+
+    fn compact_global_order(&mut self) {
+        if self.order.len() > self.records.len().saturating_mul(2) {
+            self.order.retain(|&(client, op, seq)| {
+                self.records
+                    .get(&(client, op))
+                    .is_some_and(|(_, current_seq)| *current_seq == seq)
+            });
         }
     }
 
@@ -536,7 +589,7 @@ impl InputOperationLedger {
     ) -> OperationLookup {
         self.expire(now_ms);
         match self.records.get(&(client, operation)) {
-            Some(record) if record.terminal == terminal && record.digest == digest => {
+            Some((record, _)) if record.terminal == terminal && record.digest == digest => {
                 OperationLookup::Recorded(record.ack.clone())
             }
             Some(_) => OperationLookup::Conflict,
@@ -556,8 +609,8 @@ impl InputOperationLedger {
         self.expire(now_ms);
         self.records
             .get(&(client, operation))
-            .filter(|record| record.terminal == terminal)
-            .map(|record| record.ack.clone())
+            .filter(|(record, _)| record.terminal == terminal)
+            .map(|(record, _)| record.ack.clone())
     }
 
     fn record(
@@ -572,41 +625,42 @@ impl InputOperationLedger {
             return;
         }
         let key = (client, operation);
-        self.release(&key);
+        self.remove_record(&key);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         self.bytes = self.bytes.saturating_add(record.bytes);
-        self.records.insert(key, record);
-        self.order.push_back(key);
+        self.records.insert(key, (record, seq));
+        self.order.push_back((client, operation, seq));
+        self.per_client_order
+            .entry(client)
+            .or_default()
+            .push_back((operation, seq));
+        *self.per_client_counts.entry(client).or_insert(0) += 1;
         self.enforce_bounds(client);
+        self.compact_client_order(client);
+        self.compact_global_order();
     }
 
     /// Releases oldest-first until every bound holds again.
-    ///
-    /// `records` and `order` are always mutated together, so an over-budget
-    /// ledger always has something to release; the lookups are part of the loop
-    /// conditions rather than defensive breaks that could never be taken.
     fn enforce_bounds(&mut self, client: ClientId) {
         while self.per_client(client) > self.bounds.max_operations_per_client
-            && let Some(oldest) = self
-                .order
-                .iter()
-                .find(|(owner, _)| *owner == client)
-                .copied()
+            && let Some((op, seq)) = self
+                .per_client_order
+                .get_mut(&client)
+                .and_then(VecDeque::pop_front)
         {
-            self.release(&oldest);
+            self.remove_record_if_seq(&(client, op), seq);
         }
         while (self.records.len() > self.bounds.max_operations
             || self.bytes > self.bounds.max_bytes)
-            && let Some(oldest) = self.order.front().copied()
+            && let Some((owner, op, seq)) = self.order.pop_front()
         {
-            self.release(&oldest);
+            self.remove_record_if_seq(&(owner, op), seq);
         }
     }
 
     fn per_client(&self, client: ClientId) -> usize {
-        self.records
-            .keys()
-            .filter(|(owner, _)| *owner == client)
-            .count()
+        self.per_client_counts.get(&client).copied().unwrap_or(0)
     }
 }
 

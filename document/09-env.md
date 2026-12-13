@@ -13,6 +13,7 @@ usagi が起動する Agent / terminal の子プロセスへ注入する環境�
 - [実効環境の合成](#実効環境の合成)
 - [secret の解決](#secret-の解決)
 - [注入のタイミングと優先順位](#注入のタイミングと優先順位)
+- [TUI 表示が参照する環境変数](#tui-表示が参照する環境変数)
 
 ## スコープと保存場所
 
@@ -50,10 +51,10 @@ global binding は利用者が管理する trusted baseline として扱い、�
 
 | 変数 | 拒否する理由 |
 |---|---|
-| `PATH` / `TMPDIR` / `HOME` / `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `USAGI_*`（`USAGI_CLAUDE_SANDBOX_PASSTHROUGH`・`USAGI_TRUST_ROOT`・`USAGI_HOME` など全 prefix） | Agent launcher と daemon が使う filesystem・IPC・sandbox の境界そのものを差し替えられる。private directory の検査境界は [daemon](05-daemon.md#private-directory-の検査起点) を参照 |
-| `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / `ANTHROPIC_DEFAULT_OPUS_MODEL` / `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_DEFAULT_FABLE_MODEL` / `CLAUDE_CODE_SUBAGENT_MODEL` / `OPENAI_BASE_URL` / `OPENAI_API_BASE` / `OPENAI_API_KEY` / `GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` | managed launch の宛先・アカウント・model を差し替えられる。`.usagi/settings.json` は repository に入るため、checkout 側が session の prompt・file 内容・credential を別の server へ送れてしまう |
+| `PATH` / `TMPDIR` / `HOME` / `XDG_*` / `USAGI_*`（`USAGI_CLAUDE_SANDBOX_PASSTHROUGH`・`USAGI_TRUST_ROOT`・`USAGI_HOME` など全 prefix） | Agent launcher と daemon が使う filesystem・IPC・sandbox の境界そのものを差し替えられる。private directory の検査境界は [daemon](05-daemon.md#private-directory-の検査起点) を参照 |
+| `ANTHROPIC_*` / `CLAUDE_*` / `OPENAI_*` / `CODEX_*` / `GEMINI_*` / `GOOGLE_GEMINI_BASE_URL` / `GOOGLE_API_KEY` / `GH_*` / `GITHUB_*` / `OP_*`（`OP_SERVICE_ACCOUNT_TOKEN` を除く） | managed launch の宛先・アカウント・model・CLI 認証設定を差し替えられる。`.usagi/settings.json` は repository に入るため、checkout 側が session の prompt・file 内容・credential を別の server へ送れてしまう |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`（小文字含む） / `SSL_CERT_FILE` / `SSL_CERT_DIR` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE` | TLS 検証や通信経路を差し替えて API トラフィックを中継・傍受できてしまう |
-| `GIT_*` / `LD_*` / `DYLD_*` / `BASH_FUNC_*` / `ZDOTDIR` / `BASH_ENV` / `ENV` / `SHELL` / `PROMPT_COMMAND` / `CDPATH` / `IFS` / `GLOBIGNORE` / `NODE_OPTIONS` / `NODE_PATH` / `PYTHONPATH` / `PYTHONSTARTUP` / `PYTHONHOME` / `RUBYOPT` / `RUBYLIB` / `PERL5OPT` / `PERL5LIB` / `JAVA_TOOL_OPTIONS` / `RUSTC_WRAPPER` | 動的リンカ、シェル初期化、git 実行境界、言語ランタイムの起動時フックを差し替えて任意コードを実行できてしまう |
+| `GIT_*` / `LD_*` / `DYLD_*` / `BASH_FUNC_*` / `ZDOTDIR` / `BASH_ENV` / `ENV` / `SHELL` / `PROMPT_COMMAND` / `CDPATH` / `IFS` / `GLOBIGNORE` / `PAGER` / `MANPAGER` / `LESSOPEN` / `LESSCLOSE` / `BROWSER` / `EDITOR` / `VISUAL` / `CC` / `CXX` / `MAKEFLAGS` / `GOFLAGS` / `NODE_OPTIONS` / `NODE_PATH` / `PYTHONPATH` / `PYTHONSTARTUP` / `PYTHONHOME` / `RUBYOPT` / `RUBYLIB` / `PERL5OPT` / `PERL5LIB` / `JAVA_TOOL_OPTIONS` / `CARGO_*` / `RUSTC_*` / `NPM_CONFIG_*`（大文字・小文字区別なし） | 動的リンカ、シェル初期化、pager/editor/browser、コンパイラ/ビルドツール、git 実行境界、言語ランタイムの起動時フックを差し替えて任意コードを実行できてしまう |
 
 binding と secret reference の resource 上限は domain の env policy が正本であり、global / workspace の各保存文書と
 合成後の launch admission が同じ検証を使う。
@@ -163,3 +164,12 @@ PTY を所有するのは daemon なので、**daemon が起動時に自分で 2
   transient system message に変換する。MCP を無効にした起動でも同じ system context を渡す。
 - durable な launch snapshot に載るのは**変数名の allowlist だけ**で、値・secret は載らない。
 - 反映は**新しく開く pane から**。既に動いている pane は起動時の環境を保ち続ける。
+
+## TUI 表示が参照する環境変数
+
+TUI 本体の配色・テーマ解決は次の環境変数を参照する（子プロセスへは設定 env として注入しない）。
+
+| 変数 | 役割 |
+|---|---|
+| `NO_COLOR` | 非空の値が設定されているとき、TUI の前景色・背景色 SGR をすべて省略し、太字・下線・反転などの文字装飾だけを保つ（[no-color.org](https://no-color.org/) 準拠） |
+| `COLORFGBG` | Theme 設定が `system` のとき末尾の背景色番号を解釈し、`7` または `15`（標準的なライト背景）ならライトパレット、それ以外はダークパレットを選ぶ |

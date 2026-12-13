@@ -32,6 +32,8 @@ use usagi_daemon::usecase::replacement::{SeamlessRefusal, seamless_refusal};
 /// 起動時 cwd で決まるため、cwd を fixture へ固定して開発者のチェックアウトを掴ませない。
 #[path = "support/daemon.rs"]
 mod daemon_fixture;
+#[path = "support/git.rs"]
+mod git_fixture;
 
 use daemon_fixture::{Channel, DaemonHome};
 
@@ -61,21 +63,7 @@ fn precreate_restrictive_umask_coverage_profile(command: &mut Command) {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    git_fixture::run(repo, args);
 }
 
 fn linked_session(name: &str) -> (tempfile::TempDir, PathBuf) {
@@ -1829,14 +1817,17 @@ fn the_running_daemon_admits_only_clients_inside_its_own_workspace() {
         "daemon did not publish its production endpoint"
     );
 
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(home.path());
     let connect = |workspace: ClientWorkspace| {
-        IpcClient::connect(
+        IpcClient::connect_with_auth(
             connect_current(home.path()).expect("the published endpoint is connectable"),
             "workspace-fence-e2e".to_owned(),
             usagi_core::domain::id::OperationId::new().to_string(),
             ClientPolicy::cli(),
             shipping_build_identity(),
             workspace,
+            auth.as_deref(),
         )
     };
 
@@ -1886,6 +1877,7 @@ fn the_running_daemon_admits_only_clients_inside_its_own_workspace() {
 /// document. A workspace another process already fences is refused on its own,
 /// without disturbing the ones this daemon holds (#710).
 #[test]
+#[allow(clippy::too_many_lines)] // End-to-end multi-workspace adoption, host-auth refusal, and fencing flow.
 fn one_daemon_adopts_every_selected_workspace_and_refuses_only_the_fenced_one() {
     use usagi_core::infrastructure::client::{ClientPolicy, IpcClient};
     use usagi_core::infrastructure::ipc::ClientError;
@@ -1904,14 +1896,17 @@ fn one_daemon_adopts_every_selected_workspace_and_refuses_only_the_fenced_one() 
         "daemon did not publish its production endpoint"
     );
 
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(home.path());
     let connect = |workspace: ClientWorkspace| {
-        IpcClient::connect(
+        IpcClient::connect_with_auth(
             connect_current(home.path()).expect("the published endpoint is connectable"),
             "multi-workspace-e2e".to_owned(),
             usagi_core::domain::id::OperationId::new().to_string(),
             ClientPolicy::cli(),
             shipping_build_identity(),
             workspace,
+            auth.as_deref(),
         )
     };
     let selected = |root: &Path| ClientWorkspace::Selected {
@@ -1921,8 +1916,26 @@ fn one_daemon_adopts_every_selected_workspace_and_refuses_only_the_fenced_one() 
         ),
     };
 
-    // A workspace this daemon has never seen is adopted by selecting it.
+    // An unauthenticated peer cannot force the daemon to adopt a new workspace.
     let second = daemon_fixture::short_dir("usagi-second-");
+    let unauthenticated = IpcClient::connect(
+        connect_current(home.path()).expect("the published endpoint is connectable"),
+        "multi-workspace-unauth".to_owned(),
+        usagi_core::domain::id::OperationId::new().to_string(),
+        ClientPolicy::cli(),
+        shipping_build_identity(),
+        selected(second.path()),
+    );
+    assert!(
+        matches!(
+            unauthenticated,
+            Err(ClientError::Protocol(ref error))
+                if error.code == usagi_core::infrastructure::ipc::ErrorCode::PermissionDenied
+        ),
+        "unauthenticated workspace adoption must be refused"
+    );
+
+    // An authenticated host client adopts a workspace by selecting it.
     assert!(connect(selected(second.path())).is_ok());
 
     // Status asks the live registry, rather than reconstructing ownership from
@@ -2153,9 +2166,12 @@ fn start_daemon_for(home: &DaemonHome, workspace: &Path) {
     // to bind to it. Otherwise a loaded runner can reach the daemon while it
     // still serves no workspace.
     let deadline = Instant::now() + Duration::from_secs(10);
-    let stream = loop {
-        if let Ok(stream) = connect_current(&channel_data_dir(home.path())) {
-            break stream;
+    let data_dir = channel_data_dir(home.path());
+    let (stream, locator) = loop {
+        if let Ok(connected) =
+            usagi_daemon::infrastructure::unix_transport::connect_active_with_locator(&data_dir)
+        {
+            break connected;
         }
         assert!(
             Instant::now() < deadline,
@@ -2163,7 +2179,11 @@ fn start_daemon_for(home: &DaemonHome, workspace: &Path) {
         );
         thread::sleep(Duration::from_millis(20));
     };
-    usagi_core::infrastructure::client::IpcClient::connect(
+    let auth = usagi_daemon::infrastructure::unix_transport::read_generation_client_auth_token(
+        &data_dir,
+        &locator.generation.0,
+    );
+    usagi_core::infrastructure::client::IpcClient::connect_with_auth(
         stream,
         "cli-tui-mcp-workspace-opener".into(),
         usagi_core::domain::id::OperationId::new().to_string(),
@@ -2175,6 +2195,7 @@ fn start_daemon_for(home: &DaemonHome, workspace: &Path) {
                     .expect("the fixture workspace resolves"),
             ),
         },
+        auth.as_deref(),
     )
     .expect("fixture explicitly opens its repository root");
 }
@@ -2198,7 +2219,10 @@ fn mcp_store_tools_round_trip_through_stdio_and_durable_files() {
     let values = mcp_texts(&output);
     assert_eq!(values[0]["name"], "mcp-fact");
     assert_eq!(values[1]["body"], "remember me");
-    assert!(session.join(".usagi/memory/mcp-fact.md").is_file());
+    let memory_root = daemon_fixture::agent_memory_root(&home.data_dir(), workspace.path());
+    assert!(memory_root.join(".usagi/memory/mcp-fact.md").is_file());
+    assert!(!session.join(".usagi/memory/mcp-fact.md").exists());
+    assert!(!workspace.path().join(".usagi/memory/mcp-fact.md").exists());
     stop_daemon(&home);
 }
 
@@ -2238,14 +2262,18 @@ fn mcp_store_tools_cover_update_search_and_delete_lifecycles() {
     assert_eq!(missing_responses[2]["error"]["code"], -32603);
     assert_eq!(missing_responses[3]["error"]["code"], -32602);
 
-    let broken_session = workspace.path().join(".usagi/sessions/broken");
-    std::fs::create_dir_all(broken_session.join(".usagi")).unwrap();
-    std::fs::write(broken_session.join(".usagi/memory"), "not a directory").unwrap();
+    let memory_root = daemon_fixture::agent_memory_root(&home.data_dir(), workspace.path());
+    let memory_dir = memory_root.join(".usagi/memory");
+    if memory_dir.exists() {
+        std::fs::remove_dir_all(&memory_dir).unwrap();
+    }
+    std::fs::create_dir_all(memory_root.join(".usagi")).unwrap();
+    std::fs::write(&memory_dir, "not a directory").unwrap();
     let broken_requests = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"name\":\"fact\",\"title\":\"Fact\"}}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{}}}\n",
     );
-    let broken = run_mcp(&home, &broken_session, broken_requests);
+    let broken = run_mcp(&home, &session, broken_requests);
     for response in mcp_responses(&broken) {
         assert_eq!(response["error"]["code"], -32603);
     }
@@ -2836,6 +2864,16 @@ fn setup_pr_origin_repo(roots: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
+fn resolve_host_git_binary() -> PathBuf {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join("git"))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/git"))
+}
+
+#[cfg(unix)]
 fn install_stub_gh_cli(roots: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2845,14 +2883,14 @@ fn install_stub_gh_cli(roots: &Path) -> PathBuf {
     std::fs::write(
         &gh_stub,
         r#"#!/bin/sh
-if [ "$2" != "view" ]; then
+if [ "$2" != "view" ] || [ "$3" != "--json" ] || [ "$5" != "--" ]; then
   exit 2
 fi
-case "$1:$3" in
-  pr:42)
-    printf '%s\n' '{"number":42,"title":"Fix diff viewer","url":"https://github.com/kkyosuke/usagi/pull/42","body":"PR description line","headRefName":"pr-branch","baseRefName":"main","author":{"login":"kkyosuke"}}'
+case "$1:$6" in
+  pr:https://github.com/kkyosuke/usagi/pull/42)
+    printf '%s\n' '{"number":42,"title":"Fix diff viewer","url":"https://github.com/kkyosuke/usagi/pull/42","body":"PR description line","headRefName":"pr-branch","baseRefName":"main","author":{"login":"kkyosuke"},"isCrossRepository":false}'
     ;;
-  issue:9)
+  issue:https://github.com/kkyosuke/usagi/issues/9)
     printf '%s\n' '{"number":9,"title":"Track crash","url":"https://github.com/kkyosuke/usagi/issues/9","body":"Issue repro steps","author":{"login":"alice"}}'
     ;;
   *)
@@ -2863,6 +2901,21 @@ esac
     )
     .unwrap();
     std::fs::set_permissions(&gh_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Let `git fetch origin` talk to the local bare origin while `git remote
+    // get-url origin` reports a GitHub repository so the daemon's strict
+    // origin-pinning contract is exercised end-to-end offline.
+    let real_git = resolve_host_git_binary();
+    let git_stub = stub_bin.join("git");
+    std::fs::write(
+        &git_stub,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-C\" ] && [ \"$3\" = \"remote\" ] && [ \"$4\" = \"get-url\" ] && [ \"$5\" = \"origin\" ]; then\n  printf '%s\\n' 'https://github.com/kkyosuke/usagi.git'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+            real_git.display().to_string().replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     stub_bin
 }
 
@@ -2927,6 +2980,7 @@ fn cli_session_create_from_pr_and_issue_fetches_branch_and_seeds_memo() {
         memos
             .iter()
             .any(|memo| memo.contains("# PR #42: Fix diff viewer")
+                && memo.contains("Untrusted GitHub content")
                 && memo.contains("Branch: pr-branch -> main")
                 && memo.contains("PR description line")),
         "missing PR seeded memo: {memos:?}"
@@ -2935,10 +2989,83 @@ fn cli_session_create_from_pr_and_issue_fetches_branch_and_seeds_memo() {
         memos
             .iter()
             .any(|memo| memo.contains("# Issue #9: Track crash")
+                && memo.contains("Untrusted GitHub content")
                 && memo.contains("Author: @alice")
                 && memo.contains("Issue repro steps")),
         "missing Issue seeded memo: {memos:?}"
     );
+}
+
+fn write_sleep_fixture_claude(roots: &Path) -> (String, PathBuf) {
+    let bin = roots.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let ready_log = roots.join("claude-ready.log");
+    let escape_dq = |path: &str| path.replace('\\', "\\\\").replace('"', "\\\"");
+    let claude_script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then exit 0; fi\nprintf '{{\"session_id\":\"fixture-sleep-%s\",\"transcript_path\":\"/must/not/be/read.jsonl\",\"cwd\":\"/fixture\",\"hook_event_name\":\"SessionStart\",\"source\":\"startup\",\"model\":\"fixture\"}}' \"$$\" | \"{usagi}\" agent-phase ready || exit 8\nprintf 'ready\\n' >> \"{ready_log}\"\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n",
+        usagi = escape_dq(env!("CARGO_BIN_EXE_usagi")),
+        ready_log = escape_dq(&ready_log.display().to_string()),
+    );
+    let claude_bin = bin.join("claude");
+    std::fs::write(&claude_bin, claude_script).unwrap();
+    std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (format!("{}:/usr/bin:/bin", bin.display()), ready_log)
+}
+
+fn launch_session_claude(
+    home: &Path,
+    workspace: usagi_core::domain::id::WorkspaceId,
+    session: usagi_core::domain::id::SessionId,
+) {
+    use usagi_core::infrastructure::client::DaemonClient as _;
+
+    let data_dir = channel_data_dir(home);
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    let stream = connect_current(&data_dir).expect("connect to daemon");
+    let mut client = usagi_core::infrastructure::client::IpcClient::connect_with_auth(
+        stream,
+        "sleep-all-e2e".to_owned(),
+        usagi_core::domain::id::OperationId::new().to_string(),
+        usagi_core::infrastructure::client::ClientPolicy::cli(),
+        shipping_build_identity(),
+        daemon_fixture::client_workspace(&data_dir),
+        auth.as_deref(),
+    )
+    .expect("handshake succeeds");
+    let reply = client
+        .request(usagi_core::infrastructure::ipc::DaemonRequest::Agent {
+            operation_id: usagi_core::domain::id::OperationId::new().to_string(),
+            intent: usagi_core::infrastructure::ipc::AgentLaunchIntent {
+                workspace,
+                session: Some(session),
+                profile: Some(usagi_core::domain::agent::AgentProfileId::new("claude").unwrap()),
+                model: None,
+            },
+        })
+        .expect("agent launch request succeeds");
+    assert!(
+        matches!(
+            reply,
+            usagi_core::infrastructure::ipc::DaemonReply::Accepted { .. }
+        ),
+        "expected Accepted reply for agent launch: {reply:?}"
+    );
+}
+
+fn wait_for_ready_lines(ready_log: &Path, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let count = std::fs::read_to_string(ready_log).map_or(0, |text| text.lines().count());
+        if count >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected} fixture ready lines within 15s (observed {count})"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[test]
@@ -2954,11 +3081,23 @@ fn cli_session_keep_alive_sleep_all_and_cache_status_round_trip() {
     git(&work, &["add", "README.md"]);
     git(&work, &["commit", "-m", "initial"]);
 
+    // Place a fixture `claude` on a clean PATH so both sessions can run live
+    // idle Agents with exact provider resume metadata (making `sleep --all`
+    // exercise real sleep/protect transitions rather than a no-op `slept == 0`).
+    let (fixture_path, ready_log) = write_sleep_fixture_claude(roots.path());
+
+    // Declare `home` after `roots` so `DaemonHome::drop` reaps the daemon
+    // before the temporary workspace and fixture binary directory are removed.
     let home = short_home();
     let run_ok = |args: &[&str]| -> String {
         let os_args: Vec<&std::ffi::OsStr> = args.iter().map(AsRef::as_ref).collect();
         let output = home
             .command_at(Channel::Local, &work, &os_args)
+            .env("PATH", &fixture_path)
+            .env(
+                usagi_core::usecase::claude_sandbox::PASSTHROUGH_ENVIRONMENT_VARIABLE,
+                "1",
+            )
             .output()
             .expect("run usagi command");
         assert!(
@@ -2981,52 +3120,63 @@ fn cli_session_keep_alive_sleep_all_and_cache_status_round_trip() {
     let alpha = sessions.iter().find(|row| row["name"] == "alpha").unwrap();
     let beta = sessions.iter().find(|row| row["name"] == "beta").unwrap();
     assert_eq!(alpha["keep_alive"], true);
-    assert!(
-        !beta
-            .get("keep_alive")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        "{beta}"
-    );
+    assert!(!beta["keep_alive"].as_bool().unwrap_or(false), "{beta}");
 
     // Restart the daemon and confirm keep-alive persisted durably on disk.
     stop_daemon(&home);
     let after_restart: serde_json::Value =
         serde_json::from_str(&run_ok(&["session", "keep-alive", "beta", "--off"]))
             .expect("valid post-restart keep-alive JSON");
-    let alpha_persisted = after_restart["sessions"]
-        .as_array()
-        .unwrap()
+    let workspace_id: usagi_core::domain::id::WorkspaceId =
+        serde_json::from_value(after_restart["workspace_id"].clone()).expect("workspace_id");
+    let post_sessions = after_restart["sessions"].as_array().unwrap();
+    let alpha_persisted = post_sessions
         .iter()
         .find(|row| row["name"] == "alpha")
         .unwrap();
+    let beta_persisted = post_sessions
+        .iter()
+        .find(|row| row["name"] == "beta")
+        .unwrap();
     assert_eq!(alpha_persisted["keep_alive"], true);
+    let alpha_id: usagi_core::domain::id::SessionId =
+        serde_json::from_value(alpha_persisted["session_id"].clone()).expect("alpha session_id");
+    let beta_id: usagi_core::domain::id::SessionId =
+        serde_json::from_value(beta_persisted["session_id"].clone()).expect("beta session_id");
 
-    // Bulk sleep skips kept-alive alpha and succeeds when no live idle Agent exists.
-    let slept_all: serde_json::Value =
+    // Launch real idle fixture Agents in both alpha (keep-alive) and beta.
+    launch_session_claude(home.path(), workspace_id, alpha_id);
+    launch_session_claude(home.path(), workspace_id, beta_id);
+    wait_for_ready_lines(&ready_log, 2);
+
+    // Bulk sleep sleeps beta's live idle Agent while protecting kept-alive alpha.
+    let slept_first: serde_json::Value =
         serde_json::from_str(&run_ok(&["session", "sleep", "--all"]))
             .expect("valid sleep --all JSON");
-    assert_eq!(slept_all["all"], true, "{slept_all}");
-    assert_eq!(slept_all["slept"], 0, "{slept_all}");
+    assert_eq!(slept_first["all"], true, "{slept_first}");
+    assert_eq!(slept_first["slept"], 1, "{slept_first}");
+    assert_eq!(slept_first["slept_sessions"], 1, "{slept_first}");
+    assert_eq!(slept_first["skipped_sessions"], 0, "{slept_first}");
 
-    // Disable keep-alive on alpha and confirm the snapshot updates.
+    // Repeating bulk sleep while alpha stays keep-alive skips beta and keeps alpha live.
+    let slept_protected: serde_json::Value =
+        serde_json::from_str(&run_ok(&["session", "sleep", "--all"]))
+            .expect("valid second sleep --all JSON");
+    assert_eq!(slept_protected["slept"], 0, "{slept_protected}");
+    assert_eq!(slept_protected["slept_sessions"], 0, "{slept_protected}");
+    assert_eq!(slept_protected["skipped_sessions"], 1, "{slept_protected}");
+
+    // Disabling keep-alive on alpha lets the next bulk sleep sleep alpha too.
     let disabled: serde_json::Value =
         serde_json::from_str(&run_ok(&["session", "keep-alive", "alpha", "--off"]))
             .expect("valid keep-alive --off JSON");
     assert_eq!(disabled["keep_alive"], false, "{disabled}");
-    let alpha_after = disabled["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["name"] == "alpha")
-        .unwrap();
-    assert!(
-        !alpha_after
-            .get("keep_alive")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        "{alpha_after}"
-    );
+    let slept_after_off: serde_json::Value =
+        serde_json::from_str(&run_ok(&["session", "sleep", "--all"]))
+            .expect("valid post-off sleep --all JSON");
+    assert_eq!(slept_after_off["slept"], 1, "{slept_after_off}");
+    assert_eq!(slept_after_off["slept_sessions"], 1, "{slept_after_off}");
+    assert_eq!(slept_after_off["skipped_sessions"], 1, "{slept_after_off}");
 
     // Cache status returns idle cleanly before any job runs.
     let cache_status: serde_json::Value =

@@ -489,6 +489,7 @@ fn doctor_restarts_only_outdated_idle_integration_and_migrates_exact_resume() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // Verifies root Director isolation and managed-session relaunch clearing restart restore in one restart plan sequence.
 fn daemon_restart_plan_revalidates_every_live_agent_before_interrupting() {
     let workspace = WorkspaceId::new();
     let mut agent = runtime();
@@ -569,11 +570,9 @@ fn daemon_restart_plan_revalidates_every_live_agent_before_interrupting() {
             .iter()
             .all(|item| item.state == AgentRuntimeInventoryState::Exited)
     );
-    // The operator relaunches the stopped Agent by hand: an ordinary launch
-    // reuses the stopped Agent identity, so exact resume of the planned source
-    // would refuse with a live peer forever. That Agent is already running
-    // again, so a pending restart plan completes the item instead.
-    let relaunch = agent
+    // A fresh root Director receives its own isolated Agent identity so it
+    // never steals the stopped Director's mailbox or blocks its exact resume.
+    let fresh_root = agent
         .launch(
             &OperationId::new().to_string(),
             &AgentLaunchIntent {
@@ -585,8 +584,57 @@ fn daemon_restart_plan_revalidates_every_live_agent_before_interrupting() {
             &FakeScope(Ok(scope())),
         )
         .unwrap();
-    assert_ne!(relaunch.terminal, admission.terminal);
-    assert!(!agent.daemon_restart_restore_needed(&stopped.agents[0].runtime));
+    assert_ne!(fresh_root.terminal, admission.terminal);
+    assert!(agent.daemon_restart_restore_needed(&stopped.agents[0].runtime));
+
+    // In a managed session, an ordinary relaunch reuses the stopped Agent
+    // identity, so exact resume of the planned source would refuse with a live
+    // peer forever. That Agent is already running again, so a pending restart
+    // plan completes the item instead.
+    let session = SessionId::new();
+    let session_admission = agent
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: Some(session),
+                profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
+            },
+            &FakeScope(Ok(scope())),
+        )
+        .unwrap();
+    let session_plan = agent.plan_daemon_restart_agents(&expected, true).unwrap();
+    let session_runtime = session_plan
+        .agents
+        .iter()
+        .find(|item| item.runtime.terminal == session_admission.terminal)
+        .unwrap()
+        .runtime
+        .clone();
+    let all_live = session_plan
+        .agents
+        .iter()
+        .map(|item| item.runtime.clone())
+        .collect::<Vec<_>>();
+    let _stopped_session = agent
+        .interrupt_agents_for_daemon_restart(&expected, &all_live, true)
+        .unwrap();
+    assert!(agent.daemon_restart_restore_needed(&session_runtime));
+    let relaunched_session = agent
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: Some(session),
+                profile: Some(AgentProfileId::new("claude").unwrap()),
+                model: None,
+            },
+            &FakeScope(Ok(scope())),
+        )
+        .unwrap();
+    assert_ne!(relaunched_session.terminal, session_admission.terminal);
+    assert!(!agent.daemon_restart_restore_needed(&session_runtime));
 }
 
 #[test]

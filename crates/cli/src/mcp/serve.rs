@@ -76,11 +76,21 @@ struct ServerCapabilities<'a> {
 struct ServerTools<'a> {
     runtime_models: &'a RuntimeModelSnapshot,
     families: McpToolFamilies,
+    session_roles: Vec<String>,
     entries: Vec<RegisteredTool>,
 }
 
 impl<'a> ServerTools<'a> {
+    #[cfg(test)]
     fn new(runtime_models: &'a RuntimeModelSnapshot, families: McpToolFamilies) -> Self {
+        Self::new_with_roles(runtime_models, families, Vec::new())
+    }
+
+    fn new_with_roles(
+        runtime_models: &'a RuntimeModelSnapshot,
+        families: McpToolFamilies,
+        session_roles: Vec<String>,
+    ) -> Self {
         let mut entries = tools::registry_with_families(families);
         for tool in &mut entries {
             if let Some(agent) = agent_selector_schema(runtime_models, tool.descriptor.route()) {
@@ -93,25 +103,112 @@ impl<'a> ServerTools<'a> {
         Self {
             runtime_models,
             families,
+            session_roles,
             entries,
         }
     }
 }
 
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Determines whether an authenticated MCP caller is operating in root scope.
+///
+/// Uses the daemon's authoritative `is_root` claim flag when available; on
+/// compatibility daemons that omit it, only treats the caller as root when
+/// `USAGI_WORKSPACE_ROOT` is explicitly set and resolves to the same path as
+/// `store_root`.
+fn infer_root_caller(
+    authoritative: Option<bool>,
+    store_root: &Path,
+    configured_workspace_root: Option<&Path>,
+) -> bool {
+    if let Some(is_root) = authoritative {
+        return is_root;
+    }
+    configured_workspace_root
+        .filter(|root| !root.as_os_str().is_empty())
+        .is_some_and(|workspace_root| {
+            canonical_or_owned(store_root) == canonical_or_owned(workspace_root)
+        })
+}
+
+/// Loads effective session-scoped role IDs in deterministic ascending order.
+///
+/// When serving an authenticated root caller whose resolved root role defines
+/// a `delegation` policy, the advertised list mirrors the daemon's
+/// `authorize_delegation` rules: `enabled = false` or empty `child_roles`
+/// advertises no roles, while a root role without a `delegation` block keeps
+/// all session-scoped roles. A malformed `roles.toml` logs a safe diagnostic
+/// without file contents and degrades to an empty advertisement rather than
+/// blocking MCP startup; the daemon remains the live fail-closed authority on
+/// mutating calls.
+fn load_session_roles(data_home: &Path, workspace_root: &Path, root_caller: bool) -> Vec<String> {
+    let catalog =
+        match usagi_core::infrastructure::role_catalog::load_effective(data_home, workspace_root) {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                usagi_core::infrastructure::error_log::ErrorLog::record_in(
+                    data_home,
+                    &format!(
+                        "MCP startup could not load role catalog: {}",
+                        error.safe_log_summary()
+                    ),
+                );
+                return Vec::new();
+            }
+        };
+    let root_policy = root_caller
+        .then(|| {
+            catalog
+                .resolve(None, usagi_core::domain::role::RoleScope::Root)
+                .ok()
+                .flatten()
+                .and_then(|id| catalog.roles.get(&id))
+                .and_then(|role| role.delegation.as_ref())
+        })
+        .flatten();
+    if let Some(policy) = root_policy {
+        if !policy.enabled {
+            return Vec::new();
+        }
+        return catalog
+            .roles
+            .iter()
+            .filter(|(id, role)| {
+                role.scopes
+                    .contains(&usagi_core::domain::role::RoleScope::Session)
+                    && policy.child_roles.contains(*id)
+            })
+            .map(|(id, _)| id.as_str().to_owned())
+            .collect();
+    }
+    catalog
+        .roles
+        .iter()
+        .filter(|(_, role)| {
+            role.scopes
+                .contains(&usagi_core::domain::role::RoleScope::Session)
+        })
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect()
+}
+
 #[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=mcp_e2e
 fn load_runtime_configuration(
     workspace_root: &Path,
-) -> io::Result<(RuntimeModelSnapshot, McpToolFamilies)> {
-    let global = Storage::open_default()
-        .map_err(configuration_io_error)?
-        .load_settings()
-        .map_err(configuration_io_error)?;
+    root_caller: bool,
+) -> io::Result<(RuntimeModelSnapshot, McpToolFamilies, Vec<String>)> {
+    let storage = Storage::open_default().map_err(configuration_io_error)?;
+    let global = storage.load_settings().map_err(configuration_io_error)?;
     let local = WorkspaceSettingsStore::new(workspace_root)
         .load()
         .map_err(configuration_io_error)?;
     let families = McpToolFamilies::from_settings(&global.with_local(&local));
     let snapshot = runtime_model_snapshot(workspace_root, &PathExecutableLocator);
-    Ok((snapshot, families))
+    let session_roles = load_session_roles(storage.dir(), workspace_root, root_caller);
+    Ok((snapshot, families, session_roles))
 }
 
 #[allow(clippy::needless_pass_by_value)] // Result::map_err transfers ownership to this function pointer.
@@ -148,30 +245,59 @@ fn serve(input: impl BufRead, out: &mut dyn Write, version: &str) -> io::Result<
 ///
 /// Returns only stdin/stdout IO errors; daemon failures are encoded as
 /// JSON-RPC responses so one failed tool call does not stop the server.
-#[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=default_serve_returns_a_structured_unavailable_error_for_session_tools
-pub fn serve_with_client(
+#[cfg(test)]
+fn serve_with_client(
     input: impl BufRead,
     out: &mut dyn Write,
     version: &str,
     client: &mut dyn DaemonClient,
 ) -> io::Result<()> {
+    serve_with_client_and_memory_root(input, out, version, client, None)
+}
+
+/// Serves line-oriented JSON-RPC through the supplied daemon client with an
+/// explicit `memory_root` override (used when manual `usagi mcp` runs inside an
+/// adopted workspace so it reads/writes the same daemon-managed `agent-memory`
+/// store as TUI and claimed agents).
+///
+/// # Errors
+///
+/// Returns only stdin/stdout IO errors; daemon failures are encoded as
+/// JSON-RPC responses so one failed tool call does not stop the server.
+#[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=default_serve_returns_a_structured_unavailable_error_for_session_tools
+pub fn serve_with_client_and_memory_root(
+    input: impl BufRead,
+    out: &mut dyn Write,
+    version: &str,
+    client: &mut dyn DaemonClient,
+    memory_root: Option<&Path>,
+) -> io::Result<()> {
     let store_root = std::env::current_dir()?;
     let workspace_root = resolve_workspace_root(
-        store_root.clone(),
+        store_root,
         std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
     );
-    let (snapshot, families) = load_runtime_configuration(&workspace_root)?;
+    let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root, false)?;
     serve_with_client_and_capabilities(
         input,
         out,
         version,
         client,
         ServerCapabilities {
-            tools: &ServerTools::new(&snapshot, families),
+            tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
             caller_credential: None,
-            memory_root: &store_root,
+            memory_root: memory_root.unwrap_or(&workspace_root),
         },
     )
+}
+
+/// Authenticated caller metadata returned by the daemon's `McpChildClaim`.
+#[derive(Clone, Copy, Debug)]
+pub struct ClaimedMcpCaller<'a> {
+    pub credential: &'a str,
+    pub store_root: &'a Path,
+    pub memory_root: Option<&'a Path>,
+    pub is_root: Option<bool>,
 }
 
 /// Serves one daemon-claimed MCP child. The credential is held only in this
@@ -190,85 +316,69 @@ pub fn serve_with_client_and_caller(
     caller_credential: &str,
 ) -> io::Result<()> {
     let store_root = std::env::current_dir()?;
-    let workspace_root = resolve_workspace_root(
-        store_root.clone(),
-        std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
-    );
-    let (snapshot, families) = load_runtime_configuration(&workspace_root)?;
+    let configured_workspace = std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from);
+    let root_caller = infer_root_caller(None, &store_root, configured_workspace.as_deref());
+    let workspace_root = resolve_workspace_root(store_root.clone(), configured_workspace);
+    let (snapshot, families, session_roles) =
+        load_runtime_configuration(&workspace_root, root_caller)?;
     serve_with_client_and_capabilities(
         input,
         out,
         version,
         client,
         ServerCapabilities {
-            tools: &ServerTools::new(&snapshot, families),
+            tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
             caller_credential: Some(caller_credential),
             memory_root: &store_root,
         },
     )
 }
 
-/// Compatibility path for a daemon-claimed MCP child that supplies one
-/// authenticated store root. Settings and memory operations are bound to that
-/// root even when the provider starts the child from another directory. Current
-/// daemons call [`serve_with_client_and_caller_at_roots`] with separate roots.
+/// Serves one claimed MCP child with a canonical repository root for settings
+/// and an optional daemon-owned, git-untracked root for cross-session memory.
 ///
-/// # Errors
-///
-/// Returns an I/O error when settings cannot be loaded or the MCP stream
-/// cannot be served.
-#[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=mcp_e2e
-pub fn serve_with_client_and_caller_at(
-    input: impl BufRead,
-    out: &mut dyn Write,
-    version: &str,
-    client: &mut dyn DaemonClient,
-    caller_credential: &str,
-    store_root: &Path,
-) -> io::Result<()> {
-    serve_with_client_and_caller_at_roots(
-        input,
-        out,
-        version,
-        client,
-        caller_credential,
-        store_root,
-        store_root,
-    )
-}
-
-/// Serves one claimed MCP child with a repository root for settings and a
-/// daemon-owned, git-untracked root for cross-session memory.
+/// Unlike manual `usagi mcp`, a claimed child never trusts `USAGI_WORKSPACE_ROOT`
+/// from its environment and forces `families.memory = false` whenever the daemon
+/// did not authorize a `memory_root`.
 ///
 /// # Errors
 ///
 /// Returns an I/O error when settings cannot be read or the stdio server fails.
 #[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=mcp_e2e
-pub fn serve_with_client_and_caller_at_roots(
+pub fn serve_with_client_and_caller_for_claimed_child(
     input: impl BufRead,
     out: &mut dyn Write,
     version: &str,
     client: &mut dyn DaemonClient,
-    caller_credential: &str,
-    store_root: &Path,
-    memory_root: &Path,
+    caller: ClaimedMcpCaller<'_>,
 ) -> io::Result<()> {
-    let workspace_root = resolve_workspace_root(
-        store_root.to_path_buf(),
-        std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
-    );
-    let (snapshot, families) = load_runtime_configuration(&workspace_root)?;
+    let root_caller = caller.is_root.unwrap_or(false);
+    let (snapshot, families, session_roles) =
+        load_runtime_configuration(caller.store_root, root_caller)?;
+    let families = apply_claimed_memory_policy(families, caller.memory_root.is_some());
     serve_with_client_and_capabilities(
         input,
         out,
         version,
         client,
         ServerCapabilities {
-            tools: &ServerTools::new(&snapshot, families),
-            caller_credential: Some(caller_credential),
-            memory_root,
+            tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
+            caller_credential: Some(caller.credential),
+            // When `memory_root` is `None`, `families.memory` is forced false so
+            // no memory tool is registered or dispatchable.
+            memory_root: caller.memory_root.unwrap_or(caller.store_root),
         },
     )
+}
+
+fn apply_claimed_memory_policy(
+    mut families: McpToolFamilies,
+    memory_enabled: bool,
+) -> McpToolFamilies {
+    if !memory_enabled {
+        families.memory = false;
+    }
+    families
 }
 
 /// As [`serve_with_client`], with a pre-captured runtime/model snapshot.
@@ -560,6 +670,7 @@ fn initialize_result(
         families: capabilities.tools.families,
         can_create_agent: capabilities.tools.runtime_models.can_create_agent(),
         caller_mode,
+        session_roles: &capabilities.tools.session_roles,
     });
     Ok(json!({
         "protocolVersion": negotiated,
@@ -569,6 +680,42 @@ fn initialize_result(
     }))
 }
 
+/// Enriches the advertised `role` field on `tools/list` with the live effective
+/// session role catalog (or omission guidance when no catalog is configured).
+///
+/// Validation on `tools/call` keeps the static string schema so edits to
+/// `roles.toml` take effect immediately on daemon calls without requiring an
+/// MCP reconnect.
+fn apply_session_role_schema(schema: &mut Value, route: ToolRoute, session_roles: &[String]) {
+    let pointer = match route {
+        ToolRoute::Session(SessionAction::Create | SessionAction::DelegateBrief) => {
+            "/properties/role"
+        }
+        ToolRoute::Dispatch(DispatchToolAction::Dispatch) => "/properties/session/properties/role",
+        _ => return,
+    };
+    let Some(role_schema) = schema.pointer_mut(pointer).and_then(Value::as_object_mut) else {
+        return;
+    };
+    if session_roles.is_empty() {
+        role_schema.insert(
+            "description".to_owned(),
+            json!(
+                "Optional session role ID. No session roles are currently configured in the role catalog; omit this field unless a role is added."
+            ),
+        );
+    } else {
+        role_schema.insert("enum".to_owned(), json!(session_roles));
+        role_schema.insert(
+            "description".to_owned(),
+            json!(format!(
+                "Optional session role ID from the active role catalog ({}). Omit to use the default session role.",
+                session_roles.join(", ")
+            )),
+        );
+    }
+}
+
 /// `tools/list` の結果（全 tool の name / description / inputSchema）。
 fn tools_list_result(tools: &ServerTools<'_>) -> Value {
     let listed: Vec<Value> = tools
@@ -576,10 +723,12 @@ fn tools_list_result(tools: &ServerTools<'_>) -> Value {
         .iter()
         .filter(|tool| tool_is_available(tools.runtime_models, tool.descriptor.route()))
         .map(|tool| {
+            let mut schema = tool.schema.clone();
+            apply_session_role_schema(&mut schema, tool.descriptor.route(), &tools.session_roles);
             json!({
                 "name": tool.descriptor.name(),
                 "description": tool.descriptor.description(),
-                "inputSchema": tool.schema,
+                "inputSchema": schema,
             })
         })
         .collect();
@@ -645,9 +794,13 @@ fn tools_call(
     {
         return protocol::error(id, error_code::INVALID_PARAMS, &message);
     }
-    if descriptor.route() == ToolRoute::Session(SessionAction::Create)
-        && let Err(message) = validate_session_create_arguments(&arguments)
-    {
+    if matches!(
+        descriptor.route(),
+        ToolRoute::Session(SessionAction::Create | SessionAction::DelegateBrief)
+    ) && let Err(message) = validate_session_source_arguments(
+        &arguments,
+        descriptor.route() == ToolRoute::Session(SessionAction::Create),
+    ) {
         return protocol::error(id, error_code::INVALID_PARAMS, message);
     }
     apply_caller_policy(
@@ -670,7 +823,10 @@ fn tools_call(
     )
 }
 
-fn validate_session_create_arguments(arguments: &Value) -> Result<(), &'static str> {
+fn validate_session_source_arguments(
+    arguments: &Value,
+    require_identifier: bool,
+) -> Result<(), &'static str> {
     use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
     use usagi_core::domain::session_lifecycle::validate_session_name;
 
@@ -710,7 +866,7 @@ fn validate_session_create_arguments(arguments: &Value) -> Result<(), &'static s
         GitHubSourceRef::parse(GitHubSourceKind::Issue, raw)
             .map_err(|_| "issue must be a valid GitHub Issue number or URL")?;
     }
-    if name.is_none() && pr.is_none() && issue.is_none() {
+    if require_identifier && name.is_none() && pr.is_none() && issue.is_none() {
         return Err("one of name, pr, or issue is required");
     }
     Ok(())
@@ -871,11 +1027,38 @@ fn session_tool_response(id: Value, reply: Result<DaemonReply, ClientError>) -> 
         Ok(DaemonReply::Accepted {
             operation_id,
             revision,
-            ..
-        }) => protocol::success(
-            id,
-            json!({"content":[{"type":"text","text":format!("accepted operation {operation_id} (revision {revision})")}]}),
-        ),
+            body,
+        }) => {
+            let summary = format!("accepted operation {operation_id} (revision {revision})");
+            let text = if let Some(created_session) =
+                body.get("created_session").and_then(Value::as_str)
+            {
+                let mut detail = serde_json::Map::new();
+                detail.insert("created_session".to_owned(), json!(created_session));
+                if let Some(session_id) = body
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .and_then(|sessions| {
+                        sessions
+                            .iter()
+                            .find(|session| {
+                                session.get("name").and_then(Value::as_str) == Some(created_session)
+                            })
+                            .and_then(|session| session.get("session_id"))
+                    })
+                    .cloned()
+                {
+                    detail.insert("session_id".to_owned(), session_id);
+                }
+                if let Some(source) = body.get("source").cloned() {
+                    detail.insert("source".to_owned(), source);
+                }
+                format!("{summary}\n{}", Value::Object(detail))
+            } else {
+                summary
+            };
+            protocol::success(id, json!({"content":[{"type":"text","text":text}]}))
+        }
         Ok(DaemonReply::Ok(value)) => protocol::success(
             id,
             json!({"content":[{"type":"text","text":value.to_string()}]}),
@@ -991,12 +1174,20 @@ mod tests {
     use super::{
         MAX_STDIO_MESSAGE_BYTES, PREFERRED_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
         ServerCapabilities, ServerState, ServerTools, agent_selector_schema, apply_caller_policy,
-        configuration_io_error, daemon_error_data, execute_tool, handle_line,
-        handle_line_with_client, normalize_caller_credential, read_bounded_line,
+        apply_claimed_memory_policy, configuration_io_error, daemon_error_data, execute_tool,
+        handle_line, handle_line_with_client, normalize_caller_credential, read_bounded_line,
         resolve_workspace_root, runtime_model_snapshot, serve, serve_with_client_and_caller,
         serve_with_client_and_features, serve_with_client_and_snapshot, session_tool_response,
         tools_call, tools_list_result,
     };
+
+    #[test]
+    fn claimed_memory_policy_forces_memory_off_when_daemon_omits_memory_root() {
+        let all = McpToolFamilies::all();
+        assert!(apply_claimed_memory_policy(all, true).memory);
+        let disabled = apply_claimed_memory_policy(all, false);
+        assert!(!disabled.memory);
+    }
     use crate::mcp::runtime_model::{
         ExecutableLocator, RuntimeModelSnapshot, WorkspaceAgentConfig,
     };
@@ -1341,7 +1532,8 @@ mod tests {
     fn tools_list_returns_every_tool_with_schema() {
         let v = call(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 44);
+        assert_eq!(tools.len(), 45);
+        assert!(tools.iter().any(|tool| tool["name"] == "session_sleep"));
         assert!(tools.iter().any(|tool| tool["name"] == "user_decision_ack"));
         // 各要素が name / description / inputSchema(object) を持つ。
         for tool in tools {
@@ -1349,6 +1541,89 @@ mod tests {
             assert!(tool["description"].as_str().is_some());
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
+    }
+
+    #[test]
+    fn session_tool_response_preserves_created_session_and_source_metadata() {
+        let reply = session_tool_response(
+            serde_json::json!(7),
+            Ok(DaemonReply::Accepted {
+                operation_id: "op-create".to_owned(),
+                revision: 9,
+                body: serde_json::json!({
+                    "created_session": "pr-42-fix-director",
+                    "sessions": [{"name": "pr-42-fix-director", "session_id": "sid-42"}],
+                    "source": {"kind": "pr", "number": 42, "title": "Fix director"}
+                }),
+            }),
+        );
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("accepted operation op-create (revision 9)\n"));
+        let detail: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(detail["created_session"], "pr-42-fix-director");
+        assert_eq!(detail["session_id"], "sid-42");
+        assert_eq!(detail["source"]["number"], 42);
+
+        let minimal = session_tool_response(
+            serde_json::json!(8),
+            Ok(DaemonReply::Accepted {
+                operation_id: "op-plain".to_owned(),
+                revision: 10,
+                body: serde_json::json!({
+                    "created_session": "plain-session"
+                }),
+            }),
+        );
+        let minimal_text = minimal["result"]["content"][0]["text"].as_str().unwrap();
+        let minimal_detail: Value =
+            serde_json::from_str(minimal_text.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(
+            minimal_detail,
+            serde_json::json!({"created_session": "plain-session"})
+        );
+    }
+
+    #[test]
+    fn session_delegate_brief_validates_source_combinations_before_daemon_call() {
+        let input = initialized_input(concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_delegate_brief\",\"arguments\":{\"brief\":\"x\",\"pr\":\"42\",\"issue\":\"7\",\"agent\":{\"runtime\":\"codex\",\"model\":\"default\"}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"session_delegate_brief\",\"arguments\":{\"brief\":\"x\",\"pr\":\"42\",\"base_ref\":\"main\",\"agent\":{\"runtime\":\"codex\",\"model\":\"default\"}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_delegate_brief\",\"arguments\":{\"brief\":\"x\",\"agent\":{\"runtime\":\"codex\",\"model\":\"default\"}}}}\n",
+        ));
+        let mut out = Vec::new();
+        let mut client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"name": "triage-1"}))),
+            requests: vec![],
+        };
+        let snapshot = RuntimeModelSnapshot::capture(
+            &WorkspaceAgentConfig::from_allowlists(vec![], vec!["default".into()]),
+            &FakeServeLocator(&["codex"]),
+        );
+        serve_with_client_and_features(
+            input.as_bytes(),
+            &mut out,
+            "9.9.9",
+            &mut client,
+            &snapshot,
+            McpToolFamilies::all(),
+        )
+        .unwrap();
+
+        let responses = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            responses[1]["error"]["code"],
+            super::error_code::INVALID_PARAMS
+        );
+        assert_eq!(
+            responses[2]["error"]["code"],
+            super::error_code::INVALID_PARAMS
+        );
+        assert!(responses[3].get("error").is_none(), "{}", responses[3]);
+        assert_eq!(client.requests.len(), 1);
     }
 
     #[test]
@@ -1383,7 +1658,8 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 40);
+        assert_eq!(names.len(), 41);
+        assert!(names.contains(&"session_sleep"));
         assert!(names.contains(&"user_decision_ack"));
         assert!(names.iter().all(|name| !name.starts_with("memory_")));
         for response in &responses[2..] {
@@ -2140,8 +2416,9 @@ mod tests {
     #[test]
     fn session_create_accepts_valid_pr_issue_and_name_variants_at_mcp_boundary() {
         assert!(
-            super::validate_session_create_arguments(
-                &serde_json::json!({"pr": "#42", "base_ref": null})
+            super::validate_session_source_arguments(
+                &serde_json::json!({"pr": "#42", "base_ref": null}),
+                true,
             )
             .is_ok()
         );
@@ -2746,5 +3023,434 @@ mod tests {
         });
         apply_caller_policy(CallerPolicy::SessionCredential, &mut spoofed, None);
         assert!(spoofed.get("_caller_credential").is_none());
+    }
+
+    #[test]
+    fn load_session_roles_reads_effective_session_roles_and_degrades_on_malformed_catalog() {
+        use usagi_core::domain::settings::{Settings, TeamTemplate};
+
+        let root = tempdir().unwrap();
+        let data_home = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&data_home).unwrap();
+        std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+        let save_template = |team_template| {
+            usagi_core::infrastructure::store::workspace::Storage::new(&data_home)
+                .save_settings(&Settings {
+                    team_template,
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+
+        let empty: [&str; 0] = [];
+        // Default TeamTemplate::None -> empty list.
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, false),
+            empty
+        );
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            empty
+        );
+
+        // Hierarchical template + custom session role -> both manual/session and root callers see custom role.
+        save_template(TeamTemplate::Hierarchical);
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            "version = 1\n[roles.qa-lead]\nsummary = \"QA\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+        )
+        .unwrap();
+        let expected = ["manager", "qa-lead", "reviewer", "worker"];
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, false),
+            expected
+        );
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            expected
+        );
+
+        // Pipeline template -> root caller is narrowed to director's child_roles (`planner`),
+        // while non-root callers still list all session-scoped roles.
+        std::fs::remove_file(workspace.join(".usagi/roles.toml")).unwrap();
+        save_template(TeamTemplate::Pipeline);
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            ["planner"]
+        );
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, false),
+            ["implementer", "planner", "tester"]
+        );
+
+        // Root policy with `child_roles` listing both a session role and a root-only role
+        // advertises only the session-scoped role.
+        save_template(TeamTemplate::None);
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            concat!(
+                "version = 1\n[defaults]\nroot = \"lead\"\n",
+                "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.lead.delegation]\nenabled = true\nchild_roles = [\"lead\", \"worker\"]\n",
+                "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+                "[roles.other]\nsummary = \"Other\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            ["worker"]
+        );
+
+        // Root policy with `delegation.enabled = false` advertises no session roles to root caller.
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            concat!(
+                "version = 1\n[defaults]\nroot = \"lead\"\n",
+                "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.lead.delegation]\nenabled = false\n",
+                "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            empty
+        );
+
+        // Root policy with `delegation.enabled = true` and empty `child_roles` is fail-closed (matches daemon `authorize_delegation`).
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            concat!(
+                "version = 1\n[defaults]\nroot = \"lead\"\n",
+                "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.lead.delegation]\nenabled = true\n",
+                "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            empty
+        );
+    }
+
+    #[test]
+    fn load_session_roles_keeps_legacy_unrestricted_root_and_logs_safe_diagnostic_on_error() {
+        let root = tempdir().unwrap();
+        let data_home = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&data_home).unwrap();
+        std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+        let empty: [&str; 0] = [];
+
+        // Root role with NO `[roles.<id>.delegation]` block preserves legacy permissive behavior.
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            concat!(
+                "version = 1\n[defaults]\nroot = \"lead\"\n",
+                "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
+                "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, true),
+            ["worker"]
+        );
+
+        // Malformed workspace roles.toml -> degrades to empty and logs a safe diagnostic under `data_home/logs` without leaking instructions.
+        let sentinel = "ROLE_SECRET_DO_NOT_LOG";
+        std::fs::write(
+            workspace.join(".usagi/roles.toml"),
+            format!(
+                "version = 1\n[roles.worker]\nsummary = \"W\"\nscopes = [\"session\"]\ninstructions = \"{sentinel}\\q\"\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, false),
+            empty
+        );
+        let log_contents = std::fs::read_dir(data_home.join("logs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .collect::<String>();
+        assert!(
+            log_contents
+                .contains("MCP startup could not load role catalog: malformed role catalog"),
+            "{log_contents}"
+        );
+        assert!(!log_contents.contains(sentinel), "{log_contents}");
+    }
+
+    #[test]
+    fn infer_root_caller_prefers_authoritative_flag_and_requires_explicit_workspace_root_on_fallback()
+     {
+        let root = tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let session = workspace.join(".usagi/sessions/s1");
+        std::fs::create_dir_all(&session).unwrap();
+
+        // Authoritative daemon flag always wins regardless of paths or env.
+        assert!(super::infer_root_caller(Some(true), &session, None));
+        assert!(!super::infer_root_caller(
+            Some(false),
+            &workspace,
+            Some(&workspace)
+        ));
+
+        // Legacy compat fallback (authoritative == None): never classifies as root when env is absent or empty.
+        assert!(!super::infer_root_caller(None, &workspace, None));
+        assert!(!super::infer_root_caller(
+            None,
+            &workspace,
+            Some(Path::new(""))
+        ));
+        assert!(!super::infer_root_caller(None, &session, Some(&workspace)));
+        assert!(super::infer_root_caller(None, &workspace, Some(&workspace)));
+        assert!(super::infer_root_caller(
+            None,
+            &workspace.join("."),
+            Some(&workspace)
+        ));
+
+        // Non-existent paths fall back to raw path comparison without panicking.
+        let missing = root.path().join("missing");
+        assert!(super::infer_root_caller(None, &missing, Some(&missing)));
+    }
+
+    #[test]
+    fn tools_list_and_initialize_advertise_configured_and_empty_session_roles() {
+        let snapshot = RuntimeModelSnapshot::capture(
+            &WorkspaceAgentConfig::from_runtime_allowlists([("claude", vec!["sonnet".into()])]),
+            &FakeServeLocator(&["claude"]),
+        );
+        let roles = vec![
+            "manager".to_owned(),
+            "reviewer".to_owned(),
+            "worker".to_owned(),
+        ];
+        let tools_with_roles =
+            ServerTools::new_with_roles(&snapshot, McpToolFamilies::all(), roles.clone());
+        let listed = tools_list_result(&tools_with_roles);
+        let entries = listed["tools"].as_array().unwrap();
+
+        for (name, pointer) in [
+            ("session_create", "/inputSchema/properties/role"),
+            ("session_delegate_brief", "/inputSchema/properties/role"),
+            (
+                "session_dispatch",
+                "/inputSchema/properties/session/properties/role",
+            ),
+        ] {
+            let tool = entries.iter().find(|entry| entry["name"] == name).unwrap();
+            let role_schema = tool.pointer(pointer).unwrap();
+            assert_eq!(role_schema["enum"], serde_json::json!(roles), "{name}");
+            assert!(
+                role_schema["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("manager, reviewer, worker"),
+                "{name}"
+            );
+        }
+
+        let tools_without_roles = ServerTools::new(&snapshot, McpToolFamilies::all());
+        let listed_empty = tools_list_result(&tools_without_roles);
+        let empty_entries = listed_empty["tools"].as_array().unwrap();
+        for (name, pointer) in [
+            ("session_create", "/inputSchema/properties/role"),
+            ("session_delegate_brief", "/inputSchema/properties/role"),
+            (
+                "session_dispatch",
+                "/inputSchema/properties/session/properties/role",
+            ),
+        ] {
+            let tool = empty_entries
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap();
+            let role_schema = tool.pointer(pointer).unwrap();
+            assert!(role_schema.get("enum").is_none(), "{name}");
+            assert!(
+                role_schema["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("No session roles are currently configured"),
+                "{name}"
+            );
+        }
+
+        // Defensive guard when a schema object lacks the role pointer.
+        let mut bare = serde_json::json!({});
+        super::apply_session_role_schema(
+            &mut bare,
+            ToolRoute::Session(usagi_core::infrastructure::ipc::SessionAction::Create),
+            &roles,
+        );
+        assert_eq!(bare, serde_json::json!({}));
+
+        // initialize.instructions reflects configured session roles via ServerCapabilities.
+        let mut state = ServerState::AwaitingInitialize;
+        let mut client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({}))),
+            requests: vec![],
+        };
+        let init_reply = handle_line_with_client(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "9.9.9",
+            &mut client,
+            ServerCapabilities {
+                tools: &tools_with_roles,
+                caller_credential: Some("cred"),
+                memory_root: Path::new("."),
+            },
+            &mut state,
+        )
+        .unwrap();
+        let init_json: Value = serde_json::from_str(&init_reply).unwrap();
+        assert!(
+            init_json["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("manager, reviewer, worker")
+        );
+    }
+
+    #[test]
+    fn session_sleep_and_agent_inventory_enforce_caller_context_and_reject_spoofed_fields() {
+        let valid_sleep = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"session_sleep","arguments":{"name":"alpha"}}}"#;
+        let mut client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"slept": 1}))),
+            requests: vec![],
+        };
+        let input = initialized_input(&format!("{valid_sleep}\n"));
+        let mut out = Vec::new();
+        serve_with_client_and_caller(
+            input.as_bytes(),
+            &mut out,
+            "9.9.9",
+            &mut client,
+            "real-caller-token",
+        )
+        .unwrap();
+        assert_eq!(client.requests.len(), 1);
+        assert!(matches!(
+            &client.requests[0],
+            DaemonRequest::Session {
+                action: usagi_core::infrastructure::ipc::SessionAction::Sleep,
+                payload,
+                ..
+            } if payload["name"] == "alpha" && payload["_caller_credential"] == "real-caller-token"
+        ));
+
+        // Client-supplied `_caller_credential` is rejected at schema validation.
+        let spoofed = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"session_sleep","arguments":{"name":"alpha","_caller_credential":"spoofed"}}}"#;
+        let mut spoof_client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({}))),
+            requests: vec![],
+        };
+        let mut spoof_out = Vec::new();
+        serve_with_client_and_caller(
+            initialized_input(&format!("{spoofed}\n")).as_bytes(),
+            &mut spoof_out,
+            "9.9.9",
+            &mut spoof_client,
+            "real-caller-token",
+        )
+        .unwrap();
+        assert_eq!(spoof_client.requests.len(), 0);
+        assert!(String::from_utf8(spoof_out).unwrap().contains("-32602"));
+
+        // Without caller credential, session_sleep forwards without `_caller_credential`.
+        let mut unauth_client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"slept": 0}))),
+            requests: vec![],
+        };
+        let mut unauth_out = Vec::new();
+        super::serve_with_client(
+            input.as_bytes(),
+            &mut unauth_out,
+            "9.9.9",
+            &mut unauth_client,
+        )
+        .unwrap();
+        assert_eq!(unauth_client.requests.len(), 1);
+        assert!(matches!(
+            &unauth_client.requests[0],
+            DaemonRequest::Session {
+                action: usagi_core::infrastructure::ipc::SessionAction::Sleep,
+                payload,
+                ..
+            } if payload["name"] == "alpha" && payload.get("_caller_credential").is_none()
+        ));
+    }
+
+    #[test]
+    fn agent_resume_inventory_enforces_caller_context_and_workspace_id() {
+        let workspace = usagi_core::domain::id::WorkspaceId::new();
+        let inv_req = format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"agent_resume_inventory","arguments":{{"workspace_id":"{workspace}"}}}}}}"#
+        );
+        let inv_input = initialized_input(&format!("{inv_req}\n"));
+        let mut auth_inv = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"runtimes": []}))),
+            requests: vec![],
+        };
+        let mut auth_inv_out = Vec::new();
+        serve_with_client_and_caller(
+            inv_input.as_bytes(),
+            &mut auth_inv_out,
+            "9.9.9",
+            &mut auth_inv,
+            "inv-token",
+        )
+        .unwrap();
+        assert!(matches!(
+            &auth_inv.requests[0],
+            DaemonRequest::AgentInventory {
+                workspace: actual,
+                caller_context: Some(ctx),
+            } if *actual == workspace && ctx.credential == "inv-token"
+        ));
+
+        let mut unauth_inv = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({"runtimes": []}))),
+            requests: vec![],
+        };
+        let mut unauth_inv_out = Vec::new();
+        super::serve_with_client(
+            inv_input.as_bytes(),
+            &mut unauth_inv_out,
+            "9.9.9",
+            &mut unauth_inv,
+        )
+        .unwrap();
+        assert!(matches!(
+            &unauth_inv.requests[0],
+            DaemonRequest::AgentInventory {
+                workspace: actual,
+                caller_context: None,
+            } if *actual == workspace
+        ));
+
+        let bad_inv_req = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"agent_resume_inventory","arguments":{"workspace_id":"not-a-uuid"}}}"#;
+        let mut bad_inv_client = RecordingClient {
+            reply: Ok(DaemonReply::Ok(serde_json::json!({}))),
+            requests: vec![],
+        };
+        let mut bad_inv_out = Vec::new();
+        super::serve_with_client(
+            initialized_input(&format!("{bad_inv_req}\n")).as_bytes(),
+            &mut bad_inv_out,
+            "9.9.9",
+            &mut bad_inv_client,
+        )
+        .unwrap();
+        assert_eq!(bad_inv_client.requests.len(), 0);
+        assert!(String::from_utf8(bad_inv_out).unwrap().contains("-32602"));
     }
 }

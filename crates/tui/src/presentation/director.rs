@@ -85,6 +85,25 @@ pub(super) fn handle_director_picker_input(
 
 /// Project the root pane entry into the frontmost Agent-only drawer.
 ///
+fn selected_interrupted_info(
+    tabs: &[PaneTab],
+    selected: Option<&TabSelection>,
+) -> (Option<String>, bool) {
+    tabs.iter()
+        .find_map(|tab| match tab {
+            PaneTab::Interrupted(interrupted)
+                if selected == Some(&TabSelection::Interrupted(interrupted.tab.continuation)) =>
+            {
+                Some((
+                    Some(interrupted.tab.safe_detail().to_owned()),
+                    interrupted.tab.resumable(),
+                ))
+            }
+            _ => None,
+        })
+        .unwrap_or((None, false))
+}
+
 /// Stable identity and selection remain in the pane/intent reducers. This
 /// adapter exposes only safe labels and the already-rendered VT rows.
 pub(super) fn director_drawer_projection(
@@ -141,17 +160,10 @@ pub(super) fn director_drawer_projection(
     {
         view.feedback = pane.error().map(str::to_owned);
     }
-    let interrupted_detail = if terminal_view.is_none() {
-        pane.tabs().iter().find_map(|tab| match tab {
-            PaneTab::Interrupted(interrupted)
-                if selected == Some(TabSelection::Interrupted(interrupted.tab.continuation)) =>
-            {
-                Some(interrupted.tab.safe_detail().to_owned())
-            }
-            _ => None,
-        })
+    let (interrupted_detail, interrupted_resumable) = if terminal_view.is_none() {
+        selected_interrupted_info(pane.tabs(), selected.as_ref())
     } else {
-        None
+        (None, false)
     };
     // Management routes do not draw `terminal_view`, but a root launch can
     // fail while an older live Director remains selected. Keep the pane-safe
@@ -185,6 +197,7 @@ pub(super) fn director_drawer_projection(
         organization_cursor: runtime.director_organization_cursor(),
         terminal_view,
         interrupted_detail,
+        interrupted_resumable,
         feedback,
         new: director_new_projection(runtime),
     }
@@ -225,22 +238,127 @@ pub(super) fn director_new_projection(runtime: &WorkspaceRuntime) -> DirectorNew
 fn organization_status(
     lifecycle: Option<usagi_core::domain::session_lifecycle::SessionLifecycle>,
     agent: Option<usagi_core::domain::agent::AgentStatus>,
+    agent_phase: Option<usagi_core::domain::session_lifecycle::AgentPhase>,
 ) -> &'static str {
     use usagi_core::domain::agent::AgentStatus;
-    use usagi_core::domain::session_lifecycle::SessionLifecycle;
+    use usagi_core::domain::session_lifecycle::{AgentPhase, SessionLifecycle};
     match lifecycle {
         Some(SessionLifecycle::Creating) => "creating",
         Some(SessionLifecycle::Initializing) => "initializing",
         Some(SessionLifecycle::Deleting) => "deleting",
         Some(SessionLifecycle::Failed) => "failed",
-        Some(SessionLifecycle::Available) | None => match agent {
-            Some(AgentStatus::Starting) => "starting",
-            Some(AgentStatus::Running) => "running",
-            Some(AgentStatus::Idle) => "waiting",
-            Some(AgentStatus::Exited) => "stopped",
-            Some(AgentStatus::Failed) => "failed",
-            None => "ready",
+        Some(SessionLifecycle::Available) | None => match (agent, agent_phase) {
+            (Some(AgentStatus::Failed), _) => "failed",
+            (_, Some(AgentPhase::Waiting)) => "waiting",
+            (Some(AgentStatus::Starting), _) => "starting",
+            (Some(AgentStatus::Running), _) | (_, Some(AgentPhase::Running)) => "running",
+            (Some(AgentStatus::Idle), _) => "waiting",
+            (Some(AgentStatus::Exited), _) => "stopped",
+            (None, _) => "ready",
         },
+    }
+}
+
+/// Computes compact background-activity and attention counts for the Home
+/// header's `[ ♛ Director ]` button from the root Director phase and every
+/// session descended from a Director conversation.
+pub(super) fn director_header_status(
+    ui: &WorkspaceIoRuntime,
+    state: &crate::usecase::application::controller::AppState,
+) -> super::views::workspace::DirectorHeaderStatus {
+    use crate::usecase::application::controller::TargetPhase;
+    use usagi_core::domain::agent::AgentStatus;
+    use usagi_core::domain::session_lifecycle::{AgentPhase, SessionLifecycle};
+
+    let mut status = super::views::workspace::DirectorHeaderStatus::default();
+    let root_state_phase = state.phase_for(Target::Root(state.workspace()));
+    let root_daemon_phase = ui.workspace.root_agent_phase();
+    if root_state_phase == TargetPhase::Waiting || root_daemon_phase == Some(AgentPhase::Waiting) {
+        status.waiting = status.waiting.saturating_add(1);
+    } else if root_state_phase == TargetPhase::Running
+        || root_daemon_phase == Some(AgentPhase::Running)
+    {
+        status.running = status.running.saturating_add(1);
+    }
+
+    let roles = ui.workspace.session_roles();
+    let mut included = roles
+        .iter()
+        .filter_map(|(id, role)| {
+            (role.director_continuation.is_some()
+                || (role.parent_session_id.is_none() && role.creator_continuation.is_some()))
+            .then_some(*id)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    loop {
+        let before = included.len();
+        for (id, role) in roles {
+            if role
+                .parent_session_id
+                .is_some_and(|parent| included.contains(&parent))
+            {
+                included.insert(*id);
+            }
+        }
+        if included.len() == before {
+            break;
+        }
+    }
+
+    let lifecycles = ui.workspace.session_lifecycles();
+    for session_id in ui.workspace.session_ids() {
+        if !included.contains(session_id) {
+            continue;
+        }
+        let lifecycle = lifecycles
+            .get(session_id)
+            .map(|projection| projection.lifecycle);
+        if lifecycle == Some(SessionLifecycle::Deleting) {
+            continue;
+        }
+        let role = roles.get(session_id);
+        let agent = role.and_then(|role| role.agent_status);
+        let role_phase = role.and_then(|role| role.agent_phase);
+        let phase = state.phase_for(Target::Session(*session_id));
+        if lifecycle == Some(SessionLifecycle::Failed) || agent == Some(AgentStatus::Failed) {
+            status.failed = status.failed.saturating_add(1);
+        } else if matches!(
+            lifecycle,
+            Some(SessionLifecycle::Creating | SessionLifecycle::Initializing)
+        ) {
+            status.running = status.running.saturating_add(1);
+        } else if phase == TargetPhase::Waiting || role_phase == Some(AgentPhase::Waiting) {
+            status.waiting = status.waiting.saturating_add(1);
+        } else if phase == TargetPhase::Running
+            || role_phase == Some(AgentPhase::Running)
+            || matches!(agent, Some(AgentStatus::Starting | AgentStatus::Running))
+        {
+            status.running = status.running.saturating_add(1);
+        }
+    }
+    status
+}
+
+fn append_organization_children(
+    parent: Option<SessionId>,
+    depth: usize,
+    members: &[(SessionId, Option<SessionId>, DirectorOrganizationRow)],
+    emitted: &mut std::collections::BTreeSet<SessionId>,
+    rows: &mut Vec<DirectorOrganizationRow>,
+) {
+    for (id, member_parent, row) in members {
+        if *member_parent == parent && emitted.insert(*id) {
+            let mut row = row.clone();
+            row.depth = depth;
+            rows.push(row);
+            append_organization_children(
+                Some(*id),
+                depth.saturating_add(1),
+                members,
+                emitted,
+                rows,
+            );
+        }
     }
 }
 
@@ -248,23 +366,6 @@ pub(super) fn director_organization(
     ui: &WorkspaceIoRuntime,
     continuation: Option<usagi_core::domain::id::AgentContinuationRef>,
 ) -> Vec<DirectorOrganizationRow> {
-    fn append_children(
-        parent: Option<SessionId>,
-        depth: usize,
-        members: &[(SessionId, Option<SessionId>, DirectorOrganizationRow)],
-        emitted: &mut std::collections::BTreeSet<SessionId>,
-        rows: &mut Vec<DirectorOrganizationRow>,
-    ) {
-        for (id, member_parent, row) in members {
-            if *member_parent == parent && emitted.insert(*id) {
-                let mut row = row.clone();
-                row.depth = depth;
-                rows.push(row);
-                append_children(Some(*id), depth.saturating_add(1), members, emitted, rows);
-            }
-        }
-    }
-
     let roles = ui.workspace.session_roles();
     let mut included = roles
         .iter()
@@ -312,14 +413,18 @@ pub(super) fn director_organization(
                 .get(session_id)
                 .map(|projection| projection.lifecycle),
             roles.get(session_id).and_then(|role| role.agent_status),
+            roles.get(session_id).and_then(|role| role.agent_phase),
         );
         let row = DirectorOrganizationRow {
             depth: 0,
             label: format!(
                 "{role_identity} · {}",
-                usagi_core::domain::presentation_text::sanitize_presentation_line(&session.name)
+                usagi_core::domain::presentation_text::sanitize_presentation_line(
+                    session.display_label()
+                )
             ),
             status: status.to_owned(),
+            session_id: Some(*session_id),
         };
         members.push((
             *session_id,
@@ -334,9 +439,10 @@ pub(super) fn director_organization(
         depth: 0,
         label: format!("{} Director", super::director_drawer::DIRECTOR_ICON),
         status: "active".into(),
+        session_id: None,
     }];
     let mut emitted = std::collections::BTreeSet::new();
-    append_children(None, 1, &members, &mut emitted, &mut rows);
+    append_organization_children(None, 1, &members, &mut emitted, &mut rows);
     // Corrupt or retention-truncated parentage is still visible, but never
     // allowed to form an unbounded/cyclic presentation walk.
     for (id, _, row) in members {
@@ -450,12 +556,12 @@ pub(super) fn is_director_new_click(
         }) => (*column, *row),
         _ => return false,
     };
+    let launching = runtime.state().director_launching().is_some();
     runtime.state().overlay().is_none()
         && runtime.state().director_drawer_open()
         && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Director)
         && matches!(runtime.state().director_new(), DirectorNew::Idle)
-        && runtime.state().director_launching().is_none()
-        && super::director_drawer::new_button_at(height, width, column, row, false)
+        && super::director_drawer::new_button_at(height, width, column, row, launching)
 }
 
 /// Resolve the Director's New button before route-local input.
@@ -467,6 +573,52 @@ pub(super) fn open_director_from_new_button(
 ) -> Option<Vec<Effect>> {
     is_director_new_click(key, runtime, height, width)
         .then(|| runtime.apply_event(AppEvent::Key(AppKey::OpenDirectorNew)))
+}
+
+/// Resolve a click or Enter press on a child session row inside
+/// `Director / Organization` into an immediate Closeup visit.
+pub(super) fn open_director_organization_session(
+    runtime: &mut WorkspaceRuntime,
+    key: &Key,
+    height: usize,
+    width: usize,
+    projection: &DirectorDrawerProjection,
+) -> Option<Vec<Effect>> {
+    if runtime.state().overlay().is_some()
+        || !runtime.state().director_drawer_open()
+        || runtime.state().workspace_drawer_focus() != Some(WorkspaceDrawerFocus::Director)
+        || runtime.state().director_launching().is_some()
+        || !matches!(runtime.state().director_new(), DirectorNew::Idle)
+        || runtime.state().director_route() != DirectorRoute::Organization
+    {
+        return None;
+    }
+    let session = match key {
+        Key::Click { column, row }
+        | Key::Pointer(PointerEvent {
+            kind: PointerKind::Down,
+            column,
+            row,
+        }) => super::director_drawer::organization_session_at(
+            height, width, projection, *column, *row,
+        )?,
+        Key::Enter => {
+            let index = projection
+                .organization_cursor
+                .min(projection.organization.len().saturating_sub(1));
+            projection.organization.get(index)?.session_id?
+        }
+        _ => return None,
+    };
+    if !runtime.state().session_can_use(session) {
+        return Some(Vec::new());
+    }
+    let mut effects = runtime.apply_event(AppEvent::Key(AppKey::ToggleDirectorDrawer));
+    if runtime.state().root_terminal_drawer_open() {
+        effects.extend(runtime.apply_event(AppEvent::Key(AppKey::ToggleRootTerminalDrawer)));
+    }
+    effects.extend(runtime.apply_event(AppEvent::VisitSession(session)));
+    Some(effects)
 }
 
 /// Apply a workspace-drawer header button while Director is open, before its
@@ -485,16 +637,11 @@ pub(super) fn apply_drawer_header_while_director_open(
         return None;
     }
     let header_key = workspace_drawer_header_key(key, width, home)?;
-    if runtime.state().root_terminal_drawer_open()
+    let full_width_shell_in_front = super::director_drawer::geometry(height, width).full_width
+        && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Terminal);
+    if full_width_shell_in_front
+        && runtime.state().root_terminal_drawer_open()
         && runtime.state().root_terminal_full_height()
-        && let Key::Click { column, .. }
-        | Key::Pointer(PointerEvent {
-            kind: PointerKind::Down,
-            column,
-            ..
-        }) = key
-        && usize::from(*column)
-            < super::views::workspace::root_terminal_available_width(height, width, true)
     {
         return None;
     }
@@ -513,10 +660,11 @@ pub(super) fn is_director_new_pointer(
         }
         _ => return false,
     };
+    let launching = runtime.state().director_launching().is_some();
     runtime.state().overlay().is_none()
         && runtime.state().director_drawer_open()
         && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Director)
-        && super::director_drawer::new_button_at(height, width, column, row, false)
+        && super::director_drawer::new_button_region_at(height, width, column, row, launching)
 }
 
 pub(super) fn complete_director_launch(

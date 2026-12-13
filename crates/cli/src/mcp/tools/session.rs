@@ -16,6 +16,7 @@ pub fn tools() -> Vec<ToolDescriptor> {
         ToolDescriptor::session(SessionList, SessionAction::List),
         ToolDescriptor::session(SessionStatus, SessionAction::Status),
         ToolDescriptor::session(SessionPrompt, SessionAction::Prompt),
+        ToolDescriptor::session(SessionSleep, SessionAction::Sleep),
         ToolDescriptor::session(SessionComplete, SessionAction::Complete),
         ToolDescriptor::session(SessionPr, SessionAction::Pr),
         ToolDescriptor::session(SessionRemove, SessionAction::Remove),
@@ -383,7 +384,7 @@ impl Tool for AgentList {
         "認証済み caller が作成した session に属する agent を session / status で絞り込み一覧する"
     }
     fn input_schema(&self) -> &'static str {
-        r#"{"type":"object","properties":{"session":{"type":"string"},"status":{"type":"string","enum":["idle","running","exited","failed"]}},"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"session":{"type":"string"},"status":{"type":"string","enum":["starting","idle","running","exited","failed"]}},"additionalProperties":false}"#
     }
 }
 pub struct AgentGet;
@@ -534,6 +535,21 @@ impl Tool for SessionPrompt {
     }
     fn input_schema(&self) -> &'static str {
         r#"{"type":"object","properties":{"name":{"type":"string"},"prompt":{"type":"string","minLength":1},"mode":{"type":"string","enum":["queue","live"]}},"required":["name","prompt"],"additionalProperties":false}"#
+    }
+}
+
+/// `session_sleep` — worktree を保持したまま対象 session の live Agent を停止する。
+pub struct SessionSleep;
+
+impl Tool for SessionSleep {
+    fn name(&self) -> &'static str {
+        "session_sleep"
+    }
+    fn description(&self) -> &'static str {
+        "認証済み caller が作成した session の worktree と履歴を保持したまま、稼働中の Agent runtime を明示停止（sleep）する。完了済みの live worker へ新しい run として session_dispatch を再投入する前に使う。name 必須。"
+    }
+    fn input_schema(&self) -> &'static str {
+        r#"{"type":"object","properties":{"name":{"type":"string","minLength":1}},"required":["name"],"additionalProperties":false}"#
     }
 }
 
@@ -710,11 +726,11 @@ impl Tool for SessionDelegateBrief {
         "session_delegate_brief"
     }
     fn description(&self) -> &'static str {
-        "新しい作業をセッションへ委譲して始めるときに使う。ブリーフから caller 所有のトリアージ/設計セッションを作成し、選択した agent へ直ちに実行を dispatch する。brief と agent（runtime と model）必須。既存 agent の id は指定できない（session はこの呼び出しが作るため）。"
+        "新しい作業（実装・調査・レビュー等）をセッションへ委譲して始めるときに使う。ブリーフから caller 所有のセッションを作成し、選択した agent へ直ちに実行を dispatch する。brief と agent（runtime と model）必須。任意の pr / issue / base_ref（pr と base_ref は併用不可）や role を指定できる。既存 agent の id は指定できない（session はこの呼び出しが作るため）。"
     }
     // `agent` は runtime/model だけの新規 agent selector である。作成前の session に
     // 既存 Agent が所属することはないため、`id` branch は公開しない（#611）。
     fn input_schema(&self) -> &'static str {
-        r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1},"name":{"type":"string"},"role":{"type":"string"},"agent":{"oneOf":[{"type":"object","properties":{"runtime":{"type":"string"},"model":{"type":"string"}},"required":["runtime","model"],"additionalProperties":false}]}},"required":["brief","agent"],"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1},"name":{"type":"string"},"role":{"type":"string"},"base_ref":{"type":"string"},"pr":{"type":"string"},"issue":{"type":"string"},"agent":{"oneOf":[{"type":"object","properties":{"runtime":{"type":"string"},"model":{"type":"string"}},"required":["runtime","model"],"additionalProperties":false}]}},"required":["brief","agent"],"additionalProperties":false}"#
     }
 }

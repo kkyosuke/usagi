@@ -272,6 +272,57 @@ pub(super) fn scroll(
     Vec::new()
 }
 
+pub(super) enum DecisionCloseOutcome {
+    KeepOpen(Vec<Effect>),
+    Discard,
+}
+
+pub(super) fn update_close_confirm(
+    workspace: WorkspaceId,
+    editor: &mut DecisionEditor,
+    choice: super::NoteCloseChoice,
+    key: &AppKey,
+) -> DecisionCloseOutcome {
+    let multiple = editor.decision.selection_mode == UserDecisionSelectionMode::Multiple;
+    match key {
+        AppKey::Left | AppKey::BackTab => {
+            editor.close_confirm = Some(choice.shifted(false));
+            DecisionCloseOutcome::KeepOpen(Vec::new())
+        }
+        AppKey::Right | AppKey::Tab => {
+            editor.close_confirm = Some(choice.shifted(true));
+            DecisionCloseOutcome::KeepOpen(Vec::new())
+        }
+        AppKey::Escape | AppKey::Char('k' | 'K') => {
+            editor.close_confirm = None;
+            DecisionCloseOutcome::KeepOpen(Vec::new())
+        }
+        AppKey::Char('d' | 'D') => {
+            editor.close_confirm = None;
+            DecisionCloseOutcome::Discard
+        }
+        AppKey::Char('s' | 'S') => {
+            editor.close_confirm = None;
+            DecisionCloseOutcome::KeepOpen(submit_decision(workspace, editor, multiple))
+        }
+        AppKey::Enter => match choice {
+            super::NoteCloseChoice::Save => {
+                editor.close_confirm = None;
+                DecisionCloseOutcome::KeepOpen(submit_decision(workspace, editor, multiple))
+            }
+            super::NoteCloseChoice::Discard => {
+                editor.close_confirm = None;
+                DecisionCloseOutcome::Discard
+            }
+            super::NoteCloseChoice::KeepEditing => {
+                editor.close_confirm = None;
+                DecisionCloseOutcome::KeepOpen(Vec::new())
+            }
+        },
+        _ => DecisionCloseOutcome::KeepOpen(Vec::new()),
+    }
+}
+
 pub(super) fn update_decision_editor(
     workspace: WorkspaceId,
     editor: &mut DecisionEditor,
@@ -297,11 +348,11 @@ pub(super) fn update_decision_editor(
                 .saturating_add(8)
                 .min(usagi_core::domain::user_decision::UserDecisionPolicy::DIAGRAM_MAX_BYTES);
         }
-        AppKey::Tab
+        AppKey::Tab | AppKey::BackTab
             if !editor.decision.options.is_empty()
                 && (editor.decision.allow_comment || editor.decision.allow_freeform) =>
         {
-            composition::cycle_input(editor);
+            composition::cycle_input(editor, matches!(key, AppKey::Tab));
         }
         AppKey::Char(' ') if multiple && !editor.input_freeform && !editor.input_comment => {
             toggle_decision_option(editor);

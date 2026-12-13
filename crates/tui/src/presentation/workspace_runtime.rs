@@ -136,6 +136,7 @@ pub struct WorkspaceRuntime {
     /// The entry is dropped when the launch completes, fails, or is cancelled.
     pane_focus_at_request: BTreeMap<OperationId, u64>,
     director_projection: DirectorDrawerProjection,
+    director_header_status: crate::presentation::views::workspace::DirectorHeaderStatus,
     director_organization_cursor: (Option<TabSelection>, usize),
     root_agent_selection: Option<TabSelection>,
     root_terminal_selection: Option<TabSelection>,
@@ -181,6 +182,8 @@ impl WorkspaceRuntime {
             modal_selection_mode,
             pane_focus_at_request: BTreeMap::new(),
             director_projection: DirectorDrawerProjection::default(),
+            director_header_status:
+                crate::presentation::views::workspace::DirectorHeaderStatus::default(),
             director_organization_cursor: (None, 0),
             root_agent_selection: None,
             root_terminal_selection: None,
@@ -479,6 +482,22 @@ impl WorkspaceRuntime {
     #[must_use]
     pub const fn director_projection(&self) -> &DirectorDrawerProjection {
         &self.director_projection
+    }
+
+    /// Replace presentation-only activity/attention counts for the Home header
+    /// `[ ♛ Director ]` button.
+    pub const fn set_director_header_status(
+        &mut self,
+        status: crate::presentation::views::workspace::DirectorHeaderStatus,
+    ) {
+        self.director_header_status = status;
+    }
+
+    #[must_use]
+    pub const fn director_header_status(
+        &self,
+    ) -> crate::presentation::views::workspace::DirectorHeaderStatus {
+        self.director_header_status
     }
 
     /// The organization viewport follows an anchor belonging to one exact
@@ -2388,6 +2407,7 @@ impl WorkspaceRuntime {
             .with_git_diffs(git_diffs)
             .with_terminal_view(home_terminal_view)
             .with_director_drawer(self.director_projection.clone())
+            .with_director_header_status(self.director_header_status)
             .with_root_terminal_drawer(root_terminal_projection)
             .with_overlay_modals(self.overview_modal.clone(), self.closeup_modal.clone());
         render_home(height, width, &projection)

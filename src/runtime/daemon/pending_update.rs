@@ -195,9 +195,14 @@ pub(super) fn continue_update() -> io::Result<()> {
         return Ok(());
     };
     record_worker_pid(&worker, std::process::id())?;
-    drain(&store, &worker, &mut retry_installed_binary, &mut || {
-        std::thread::sleep(RETRY_INTERVAL);
-    })
+    drain(
+        &store,
+        &worker,
+        &mut || retry_installed_binary(&data_dir),
+        &mut || {
+            std::thread::sleep(RETRY_INTERVAL);
+        },
+    )
 }
 
 fn record_worker_pid(mut worker: &File, pid: u32) -> io::Result<()> {
@@ -205,12 +210,16 @@ fn record_worker_pid(mut worker: &File, pid: u32) -> io::Result<()> {
     writeln!(worker, "{pid}")
 }
 
-fn retry_installed_binary() -> io::Result<Option<i32>> {
+fn retry_installed_binary(data_dir: &Path) -> io::Result<Option<i32>> {
     let request = usagi_cli::cli::commands::update::installer_request(false);
     let script = synchronization_script(&request)?;
     let mut child = Command::new("bash")
-        .args(["-s", "--", "--sync-daemon-only"])
+        .args(["--noprofile", "--norc", "-s", "--", "--sync-daemon-only"])
+        .current_dir(data_dir)
         .env("USAGI_MANAGED_UPDATE", "1")
+        .env_remove("BASH_ENV")
+        .env_remove("ENV")
+        .env_remove("USAGI_VERSION")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

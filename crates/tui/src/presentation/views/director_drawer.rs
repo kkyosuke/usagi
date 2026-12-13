@@ -10,6 +10,7 @@ use crate::presentation::views::workspace::TerminalViewProjection;
 use crate::presentation::widgets::{self, modal};
 use crate::usecase::application::controller::DirectorRoute;
 use crate::usecase::application::terminal_selection::TerminalPoint;
+use usagi_core::domain::id::SessionId;
 
 /// Desired lower bound while the drawer can coexist with a visible background.
 pub const MIN_DRAWER_WIDTH: usize = 56;
@@ -42,6 +43,8 @@ pub struct DirectorOrganizationRow {
     pub depth: usize,
     pub label: String,
     pub status: String,
+    /// Stable managed session target for child rows (`None` for root Director).
+    pub session_id: Option<SessionId>,
 }
 
 /// Presentation-safe state of the drawer's explicit `New` chooser.
@@ -74,6 +77,8 @@ pub struct DirectorDrawerProjection {
     pub terminal_view: Option<TerminalViewProjection>,
     /// Safe reason for a selected interrupted conversation, outside PTY output.
     pub interrupted_detail: Option<String>,
+    /// Whether the selected interrupted conversation can actually be resumed via Ctrl-O r.
+    pub interrupted_resumable: bool,
     /// Drawer feedback used when the selected conversation has no live terminal.
     pub feedback: Option<String>,
     pub new: DirectorNewProjection,
@@ -162,6 +167,33 @@ pub fn terminal_point_at(
     )
 }
 
+/// Whether a frame-cell pointer falls inside the right-aligned `New` /
+/// `Starting…` badge region, matching the exact rendered label width.
+#[must_use]
+pub fn new_button_region_at(
+    raw_height: usize,
+    raw_width: usize,
+    column: u16,
+    row: u16,
+    launching: bool,
+) -> bool {
+    let drawer = geometry(raw_height, raw_width);
+    if drawer.width < 4 || usize::from(row) != drawer.top.saturating_add(2) {
+        return false;
+    }
+    let inner_left = drawer.left.saturating_add(2);
+    let right = drawer.left.saturating_add(drawer.width).saturating_sub(2);
+    let label = if launching {
+        "[ Starting… ]"
+    } else {
+        "[ New ]"
+    };
+    let left = right
+        .saturating_sub(widgets::display_width(label))
+        .max(inner_left);
+    (left..right).contains(&usize::from(column))
+}
+
 /// Whether a frame-cell press lands on the drawer's right-aligned `New`
 /// affordance. The launch-in-progress label is inert.
 #[must_use]
@@ -172,17 +204,52 @@ pub fn new_button_at(
     row: u16,
     launching: bool,
 ) -> bool {
-    if launching {
-        return false;
+    !launching && new_button_region_at(raw_height, raw_width, column, row, false)
+}
+
+/// Resolve a frame-cell pointer click on the `Agent / Sessions` tree inside
+/// `Director / Organization` to its target managed `SessionId`.
+#[must_use]
+pub fn organization_session_at(
+    raw_height: usize,
+    raw_width: usize,
+    projection: &DirectorDrawerProjection,
+    column: u16,
+    row: u16,
+) -> Option<SessionId> {
+    if projection.route != DirectorRoute::Organization
+        || !matches!(projection.new, DirectorNewProjection::Ready)
+    {
+        return None;
     }
     let drawer = geometry(raw_height, raw_width);
-    if usize::from(row) != drawer.top.saturating_add(2) {
-        return false;
+    if drawer.width < 4 || drawer.height < 5 {
+        return None;
     }
-    let right = drawer.left.saturating_add(drawer.width).saturating_sub(2);
-    let label = "[ New ]";
-    let left = right.saturating_sub(widgets::display_width(label));
-    (left..right).contains(&usize::from(column))
+    let inner_left = drawer.left.saturating_add(2);
+    let inner_right = drawer.left.saturating_add(drawer.width).saturating_sub(2);
+    let col = usize::from(column);
+    if col < inner_left || col >= inner_right {
+        return None;
+    }
+    let body_top = drawer.top.saturating_add(2);
+    let body_height = drawer.height.saturating_sub(4);
+    let target_row = usize::from(row).checked_sub(body_top)?;
+    if target_row >= body_height.saturating_sub(1) {
+        return None;
+    }
+    let layout = organization_layout(body_height, projection)?;
+    let member_offset = target_row.checked_sub(layout.members_start_row)?;
+    let (start, end, show_above, _) = modal::bounded_list_window(
+        projection.organization.len(),
+        layout.cursor,
+        layout.capacity,
+    );
+    let item_offset = member_offset.checked_sub(usize::from(show_above))?;
+    let index = start.saturating_add(item_offset);
+    (index < end)
+        .then(|| projection.organization.get(index)?.session_id)
+        .flatten()
 }
 
 /// Render the drawer over a dimmed Home frame.
@@ -266,10 +333,20 @@ fn drawer_body(width: usize, height: usize, projection: &DirectorDrawerProjectio
 
     match projection.route {
         DirectorRoute::Console => {
-            let footer = "Ctrl-O b: Organization · Ctrl-O g: close";
             if let Some(view) = &projection.terminal_view {
-                return terminal_conversation_body(width, height, rows, view, footer);
+                return terminal_conversation_body(
+                    width,
+                    height,
+                    rows,
+                    view,
+                    "Ctrl-O b: Organization · Ctrl-O g: close",
+                );
             }
+            let footer = if projection.interrupted_resumable {
+                "Ctrl-O r resume · Ctrl-O b Org · Ctrl-O g close"
+            } else {
+                "Ctrl-O b: Organization · Ctrl-O g: close"
+            };
             if let Some(detail) = &projection.interrupted_detail {
                 rows.push(Style::new().dim().paint(detail));
             }
@@ -288,13 +365,111 @@ fn drawer_body(width: usize, height: usize, projection: &DirectorDrawerProjectio
     }
 }
 
+struct OrganizationMembersLayout {
+    cursor: usize,
+    members_start_row: usize,
+    capacity: usize,
+}
+
+fn organization_layout(
+    height: usize,
+    projection: &DirectorDrawerProjection,
+) -> Option<OrganizationMembersLayout> {
+    if projection.organization.is_empty() {
+        return None;
+    }
+    let selected = projection
+        .conversations
+        .iter()
+        .position(|conversation| conversation.selected)?;
+    let mut row_count = 2;
+    let content_capacity = height.saturating_sub(row_count + 1);
+    let list_capacity = content_capacity.saturating_sub(1).div_ceil(2).max(1);
+    if content_capacity > 1 {
+        row_count += 1;
+    }
+    let (start, end, show_above, show_below) =
+        modal::bounded_list_window(projection.conversations.len(), selected, list_capacity);
+    row_count += (end - start) + usize::from(show_above) + usize::from(show_below);
+    if row_count + 3 < height {
+        row_count += 1;
+    }
+    if row_count + 2 < height {
+        row_count += 1;
+    }
+    let capacity = height.saturating_sub(row_count + 1);
+    Some(OrganizationMembersLayout {
+        cursor: projection
+            .organization_cursor
+            .min(projection.organization.len() - 1),
+        members_start_row: row_count,
+        capacity,
+    })
+}
+
+fn focused_organization_session(projection: &DirectorDrawerProjection) -> Option<SessionId> {
+    let selected_conversation = projection
+        .conversations
+        .iter()
+        .any(|conversation| conversation.selected);
+    selected_conversation
+        .then(|| {
+            projection
+                .organization
+                .len()
+                .checked_sub(1)
+                .and_then(|last| {
+                    projection
+                        .organization
+                        .get(projection.organization_cursor.min(last))
+                })
+                .and_then(|row| row.session_id)
+        })
+        .flatten()
+}
+
+fn format_organization_member(
+    index: usize,
+    cursor: usize,
+    member_focused: bool,
+    member: &DirectorOrganizationRow,
+) -> String {
+    let marker = if index == cursor && member_focused {
+        "› "
+    } else {
+        "  "
+    };
+    let branch = if member.depth == 0 { "" } else { "└─ " };
+    let label = if index == cursor {
+        Role::Accent.style().bold().paint(&member.label)
+    } else {
+        member.label.clone()
+    };
+    format!(
+        "{marker}{}{}{}  {}",
+        "  ".repeat(member.depth),
+        branch,
+        label,
+        Style::new().dim().paint(&member.status)
+    )
+}
+
 fn organization_body(
     width: usize,
     height: usize,
     mut rows: Vec<String>,
     projection: &DirectorDrawerProjection,
 ) -> Vec<String> {
-    let mut footer_hint = "Ctrl-O n New · Enter Console · Esc close";
+    let selected_conversation = projection
+        .conversations
+        .iter()
+        .any(|conversation| conversation.selected);
+    let member_focused = focused_organization_session(projection).is_some();
+    let mut footer_hint = if member_focused {
+        "Ctrl-O n New · Enter Session · Esc close"
+    } else {
+        "Ctrl-O n New · Enter Console · Esc close"
+    };
     let content_capacity = height.saturating_sub(rows.len() + 1);
     if !projection.conversations.is_empty() {
         let selected = projection
@@ -312,7 +487,13 @@ fn organization_body(
             .conversations
             .iter()
             .map(|conversation| {
-                let marker = if conversation.selected { "›" } else { " " };
+                let marker = if !conversation.selected {
+                    " "
+                } else if member_focused {
+                    "·"
+                } else {
+                    "›"
+                };
                 format!("{marker} {}", conversation.label)
             })
             .collect::<Vec<_>>();
@@ -325,10 +506,6 @@ fn organization_body(
             rows.push(String::new());
         }
     }
-    let selected_conversation = projection
-        .conversations
-        .iter()
-        .any(|conversation| conversation.selected);
     if selected_conversation && !projection.organization.is_empty() {
         let cursor = projection
             .organization_cursor
@@ -343,15 +520,9 @@ fn organization_body(
         let members = projection
             .organization
             .iter()
-            .map(|member| {
-                let branch = if member.depth == 0 { "" } else { "└─ " };
-                format!(
-                    "{}{}{}  {}",
-                    "  ".repeat(member.depth),
-                    branch,
-                    member.label,
-                    Style::new().dim().paint(&member.status)
-                )
+            .enumerate()
+            .map(|(index, member)| {
+                format_organization_member(index, cursor, member_focused, member)
             })
             .collect::<Vec<_>>();
         let capacity = height.saturating_sub(rows.len() + 1);
@@ -669,6 +840,7 @@ mod tests {
                         depth: 0,
                         label: "Selected Director".into(),
                         status: "active".into(),
+                        session_id: None,
                     }],
                     ..DirectorDrawerProjection::default()
                 };
@@ -698,6 +870,7 @@ mod tests {
                 depth: 0,
                 label: "Director".into(),
                 status: "active".into(),
+                session_id: None,
             }],
             ..DirectorDrawerProjection::default()
         };
@@ -791,16 +964,19 @@ mod tests {
                     depth: 0,
                     label: "Director".into(),
                     status: "active".into(),
+                    session_id: None,
                 },
                 DirectorOrganizationRow {
                     depth: 1,
                     label: "triage (manager)".into(),
                     status: "waiting".into(),
+                    session_id: Some(SessionId::new()),
                 },
                 DirectorOrganizationRow {
                     depth: 2,
                     label: "implement (executor)".into(),
                     status: "stopped".into(),
+                    session_id: Some(SessionId::new()),
                 },
             ],
             ..DirectorDrawerProjection::default()
@@ -858,10 +1034,23 @@ mod tests {
 
     #[test]
     fn interrupted_console_shows_its_detail_and_recovery_feedback() {
-        for feedback in [None, Some("Resume was refused".to_owned())] {
+        for (resumable, feedback, expected_footer) in [
+            (
+                true,
+                None,
+                "Ctrl-O r resume · Ctrl-O b Org · Ctrl-O g close",
+            ),
+            (false, None, "Ctrl-O b: Organization · Ctrl-O g: close"),
+            (
+                true,
+                Some("Resume was refused".to_owned()),
+                "Resume was refused",
+            ),
+        ] {
             let projection = DirectorDrawerProjection {
                 route: DirectorRoute::Console,
                 interrupted_detail: Some("This Agent is interrupted".to_owned()),
+                interrupted_resumable: resumable,
                 feedback: feedback.clone(),
                 ..DirectorDrawerProjection::default()
             };
@@ -873,13 +1062,10 @@ mod tests {
                 .join("\n");
             assert!(text.contains("Director / Organization / Console"));
             assert!(text.contains("This Agent is interrupted"));
-            assert!(
-                text.contains(
-                    feedback
-                        .as_deref()
-                        .unwrap_or("Ctrl-O b: Organization · Ctrl-O g: close")
-                )
-            );
+            assert!(text.contains(expected_footer));
+            if !resumable {
+                assert!(!text.contains("Ctrl-O r resume"));
+            }
             assert!(frame.iter().all(|line| display_width(line) == 80));
         }
     }
@@ -1085,5 +1271,348 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn new_button_region_matches_launching_width_while_click_stays_inert() {
+        let cell = |value: usize| u16::try_from(value).unwrap();
+        let drawer = geometry(24, 100);
+        let row = cell(drawer.top + 2);
+        let right = drawer.left + drawer.width - 2;
+        let ready_left = right - widgets::display_width("[ New ]");
+        let launching_left = right - widgets::display_width("[ Starting… ]");
+        assert!(launching_left < ready_left);
+
+        // Ready badge spans `[ New ]` only.
+        assert!(!new_button_region_at(
+            24,
+            100,
+            cell(ready_left - 1),
+            row,
+            false
+        ));
+        assert!(new_button_region_at(24, 100, cell(ready_left), row, false));
+        assert!(new_button_region_at(24, 100, cell(right - 1), row, false));
+        assert!(!new_button_region_at(24, 100, cell(right), row, false));
+        assert!(new_button_at(24, 100, cell(ready_left), row, false));
+
+        // Launching badge spans the wider `[ Starting… ]` region for pointer
+        // suppression while remaining unclickable for `new_button_at`.
+        assert!(!new_button_region_at(
+            24,
+            100,
+            cell(launching_left - 1),
+            row,
+            true
+        ));
+        assert!(new_button_region_at(
+            24,
+            100,
+            cell(launching_left),
+            row,
+            true
+        ));
+        assert!(new_button_region_at(24, 100, cell(right - 1), row, true));
+        assert!(!new_button_at(24, 100, cell(launching_left), row, true));
+        assert!(!new_button_at(24, 100, cell(ready_left), row, true));
+        assert!(!new_button_region_at(
+            24,
+            100,
+            cell(ready_left),
+            row + 1,
+            false
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Covers exact row hit-testing, cursor highlight, bounds, tiny sizes, route/mode guards, and scrolled viewport in one projection.
+    fn organization_session_hit_testing_matches_rendered_rows_and_guards_boundaries() {
+        let cell = |value: usize| u16::try_from(value).unwrap();
+        let worker_a = SessionId::new();
+        let worker_b = SessionId::new();
+        let mut projection = DirectorDrawerProjection {
+            route: DirectorRoute::Organization,
+            conversations: vec![DirectorConversation {
+                label: "Director #1".into(),
+                selected: true,
+            }],
+            organization: vec![
+                DirectorOrganizationRow {
+                    depth: 0,
+                    label: "Director".into(),
+                    status: "active".into(),
+                    session_id: None,
+                },
+                DirectorOrganizationRow {
+                    depth: 1,
+                    label: "worker-a".into(),
+                    status: "running".into(),
+                    session_id: Some(worker_a),
+                },
+                DirectorOrganizationRow {
+                    depth: 1,
+                    label: "worker-b".into(),
+                    status: "waiting".into(),
+                    session_id: Some(worker_b),
+                },
+            ],
+            organization_cursor: 1,
+            ..DirectorDrawerProjection::default()
+        };
+
+        let frame = render_over(24, 100, &[], &projection);
+        let plain: Vec<String> = frame.iter().map(|line| strip_ansi(line)).collect();
+        let drawer = geometry(24, 100);
+        let col = cell(drawer.left + 3);
+        let director_row = cell(
+            plain
+                .iter()
+                .position(|line| line.contains("Director") && line.contains("active"))
+                .unwrap(),
+        );
+        let row_a_idx = plain
+            .iter()
+            .position(|line| line.contains("›   └─ worker-a"))
+            .expect("selected cursor row is marked with ›");
+        let row_a = cell(row_a_idx);
+        let row_b = cell(
+            plain
+                .iter()
+                .position(|line| line.contains("    └─ worker-b"))
+                .expect("unselected sibling row keeps plain indent"),
+        );
+        assert!(frame[row_a_idx].contains("\u{1b}[1;"));
+
+        // Exact hit testing on rendered rows.
+        assert_eq!(
+            organization_session_at(24, 100, &projection, col, director_row),
+            None
+        );
+        assert_eq!(
+            organization_session_at(24, 100, &projection, col, row_a),
+            Some(worker_a)
+        );
+        assert_eq!(
+            organization_session_at(24, 100, &projection, col, row_b),
+            Some(worker_b)
+        );
+
+        // Outside drawer bounds, on border, above body, on footer, or below rows.
+        assert_eq!(
+            organization_session_at(24, 100, &projection, cell(drawer.left + 1), row_a),
+            None
+        );
+        assert_eq!(
+            organization_session_at(
+                24,
+                100,
+                &projection,
+                cell(drawer.left + drawer.width - 2),
+                row_a
+            ),
+            None
+        );
+        assert_eq!(
+            organization_session_at(24, 100, &projection, col, cell(drawer.top + 1)),
+            None
+        );
+        assert_eq!(
+            organization_session_at(
+                24,
+                100,
+                &projection,
+                col,
+                cell(drawer.top + drawer.height - 3)
+            ),
+            None
+        );
+        assert_eq!(
+            organization_session_at(24, 100, &projection, col, row_b + 1),
+            None
+        );
+
+        // Tiny terminal dimensions return None cleanly.
+        assert_eq!(organization_session_at(4, 100, &projection, col, 2), None);
+        assert_eq!(organization_session_at(24, 3, &projection, 1, 2), None);
+        // Short height where content_capacity <= 1 and separator/headings drop.
+        assert_eq!(organization_session_at(7, 100, &projection, col, 3), None);
+        assert_eq!(organization_session_at(8, 100, &projection, col, 5), None);
+        // Medium short height where list fits without blank separator / heading.
+        assert_eq!(organization_session_at(10, 100, &projection, col, 6), None);
+
+        // Route / new-mode / empty / unselected guards.
+        let mut console = projection.clone();
+        console.route = DirectorRoute::Console;
+        assert_eq!(organization_session_at(24, 100, &console, col, row_a), None);
+        let mut choosing = projection.clone();
+        choosing.new = DirectorNewProjection::Launching;
+        assert_eq!(
+            organization_session_at(24, 100, &choosing, col, row_a),
+            None
+        );
+        let mut empty_org = projection.clone();
+        empty_org.organization.clear();
+        assert_eq!(
+            organization_session_at(24, 100, &empty_org, col, row_a),
+            None
+        );
+        let mut no_selected = projection.clone();
+        no_selected.conversations[0].selected = false;
+        assert_eq!(
+            organization_session_at(24, 100, &no_selected, col, row_a),
+            None
+        );
+
+        // Scrolled organization list with `show_above` indicator.
+        let ids: Vec<SessionId> = (0..18).map(|_| SessionId::new()).collect();
+        projection.organization = std::iter::once(DirectorOrganizationRow {
+            depth: 0,
+            label: "Director".into(),
+            status: "active".into(),
+            session_id: None,
+        })
+        .chain(
+            ids.iter()
+                .enumerate()
+                .map(|(i, id)| DirectorOrganizationRow {
+                    depth: 1,
+                    label: format!("scrolled-{i:02}"),
+                    status: "running".into(),
+                    session_id: Some(*id),
+                }),
+        )
+        .collect();
+        projection.organization_cursor = 15;
+        let scrolled_frame = render_over(18, 100, &[], &projection);
+        let scrolled_plain: Vec<String> =
+            scrolled_frame.iter().map(|line| strip_ansi(line)).collect();
+        let above_row = cell(
+            scrolled_plain
+                .iter()
+                .position(|line| line.contains(" more"))
+                .expect("scrolled list shows above indicator"),
+        );
+        let target_row = cell(
+            scrolled_plain
+                .iter()
+                .position(|line| line.contains("scrolled-14"))
+                .expect("cursor member is rendered"),
+        );
+        assert_eq!(
+            organization_session_at(18, 100, &projection, col, above_row),
+            None
+        );
+        assert_eq!(
+            organization_session_at(18, 100, &projection, col, target_row),
+            Some(ids[14])
+        );
+
+        // Exact inner_left / inner_right / footer boundaries on scrolled drawer.
+        let scrolled_drawer = geometry(18, 100);
+        let inner_left = cell(scrolled_drawer.left + 2);
+        let inner_right = cell(scrolled_drawer.left + scrolled_drawer.width - 2);
+        let footer_row = cell(scrolled_drawer.top + scrolled_drawer.height - 3);
+        assert_eq!(
+            organization_session_at(18, 100, &projection, inner_left - 1, target_row),
+            None
+        );
+        assert_eq!(
+            organization_session_at(18, 100, &projection, inner_left, target_row),
+            Some(ids[14])
+        );
+        assert_eq!(
+            organization_session_at(18, 100, &projection, inner_right - 1, target_row),
+            Some(ids[14])
+        );
+        assert_eq!(
+            organization_session_at(18, 100, &projection, inner_right, target_row),
+            None
+        );
+        assert_eq!(
+            organization_session_at(18, 100, &projection, col, footer_row),
+            None
+        );
+
+        // Scrolled conversations list where BOTH `show_above` and `show_below`
+        // indicators are present, plus tight heights crossing `row_count + 3 < height`
+        // and `row_count + 2 < height` boundaries: hit-test must match rendered rows.
+        let mut many_conv = projection.clone();
+        many_conv.conversations = (0..10)
+            .map(|i| DirectorConversation {
+                label: format!("Director #{i}"),
+                selected: i == 5,
+            })
+            .collect();
+        many_conv.organization = vec![
+            DirectorOrganizationRow {
+                depth: 0,
+                label: "Director".into(),
+                status: "active".into(),
+                session_id: None,
+            },
+            DirectorOrganizationRow {
+                depth: 1,
+                label: "target-child".into(),
+                status: "running".into(),
+                session_id: Some(worker_a),
+            },
+        ];
+        many_conv.organization_cursor = 1;
+        for height in [14, 15, 16, 20] {
+            let rendered = render_over(height, 100, &[], &many_conv);
+            let rendered_plain: Vec<String> =
+                rendered.iter().map(|line| strip_ansi(line)).collect();
+            let child_row = cell(
+                rendered_plain
+                    .iter()
+                    .position(|line| line.contains("target-child"))
+                    .expect("target-child row rendered"),
+            );
+            assert_eq!(
+                organization_session_at(height, 100, &many_conv, col, child_row),
+                Some(worker_a),
+                "height={height} row={child_row}"
+            );
+            assert_eq!(
+                organization_session_at(height, 100, &many_conv, col, child_row - 1),
+                None,
+                "director root row above target-child at height={height}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_drawer_clamps_new_button_and_organization_shows_single_active_cursor() {
+        assert!(!new_button_region_at(12, 3, 0, 2, false));
+
+        let child = SessionId::new();
+        let projection = DirectorDrawerProjection {
+            route: DirectorRoute::Organization,
+            conversations: vec![DirectorConversation {
+                label: "Director #1".into(),
+                selected: true,
+            }],
+            organization: vec![
+                DirectorOrganizationRow {
+                    depth: 0,
+                    label: "Director".into(),
+                    status: "active".into(),
+                    session_id: None,
+                },
+                DirectorOrganizationRow {
+                    depth: 1,
+                    label: "worker-a".into(),
+                    status: "running".into(),
+                    session_id: Some(child),
+                },
+            ],
+            organization_cursor: 1,
+            ..DirectorDrawerProjection::default()
+        };
+        let frame = strip_ansi(&render_over(16, 80, &[], &projection).join("\n"));
+        assert!(frame.contains("· Director #1"));
+        assert!(frame.contains("›   └─ worker-a"));
+        assert!(frame.contains("Enter Session"));
+        assert_eq!(frame.matches('›').count(), 1);
     }
 }

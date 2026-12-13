@@ -121,6 +121,16 @@ fn output_search_fences_requeries_closure_and_workspace_identity() {
     assert!(frame.contains("3 limited/omitted"));
     assert!(frame.contains("target disappeared"));
     assert!(frame.contains("exited"));
+    let single_preview = render_overlay(&deck, 15, 120, &vec![String::new(); 15]).join("\n");
+    assert!(single_preview.contains("Enter open match"));
+    let metadata_only = render_overlay(&deck, 14, 120, &vec![String::new(); 14]).join("\n");
+    assert!(metadata_only.contains("retained"));
+    assert!(!metadata_only.contains("> error error"));
+    assert!(metadata_only.contains("Enter open match"));
+    let compact = render_overlay(&deck, 12, 120, &vec![String::new(); 12]).join("\n");
+    assert!(compact.contains("Enter open match"));
+    let tiny = render_overlay(&deck, 9, 120, &vec![String::new(); 9]).join("\n");
+    assert!(tiny.contains("Enter open match"));
     assert_ne!(format!("{deck:?}"), "");
     assert_eq!(deck.clone(), deck);
 }

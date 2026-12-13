@@ -13,6 +13,7 @@ fn sample_memory(name: &str) -> EditableMemory {
         title: "Sample".into(),
         kind: MemoryType::Project,
         body: "body".into(),
+        expected_fingerprint: None,
     }
 }
 
@@ -30,7 +31,7 @@ impl KnowledgeSearchPort for Port {
     fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
         panic!("unavailable");
     }
-    fn load_memory(&mut self, path: &str) -> Result<EditableMemory, String> {
+    fn load_memory(&mut self, path: &str, _: Arc<AtomicBool>) -> Result<EditableMemory, String> {
         assert_ne!(path, "panic");
         Ok(sample_memory("loaded"))
     }
@@ -38,6 +39,7 @@ impl KnowledgeSearchPort for Port {
         &mut self,
         memory: &EditableMemory,
         overwrite: bool,
+        _: Arc<AtomicBool>,
     ) -> Result<EditableMemory, String> {
         assert_ne!(memory.name, "panic");
         Ok(EditableMemory {
@@ -49,7 +51,7 @@ impl KnowledgeSearchPort for Port {
             ..memory.clone()
         })
     }
-    fn delete_memory(&mut self, path: &str) -> Result<bool, String> {
+    fn delete_memory(&mut self, path: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
         assert_ne!(path, "panic");
         Ok(true)
     }
@@ -150,13 +152,20 @@ fn knowledge_search_worker_returns_port_and_contains_read_search_and_crud_panics
         port = completion.port;
     }
     drop(port);
+}
 
+#[test]
+fn unavailable_knowledge_search_port_reports_errors_for_all_operations() {
     let mut fallback = UnavailableKnowledgeSearch;
     assert_eq!(fallback.search("", Arc::default()).errors.len(), 1);
     assert!(fallback.read("missing").is_err());
-    assert!(fallback.load_memory("missing").is_err());
-    assert!(fallback.save_memory(&sample_memory("a"), false).is_err());
-    assert!(fallback.delete_memory("missing").is_err());
+    assert!(fallback.load_memory("missing", Arc::default()).is_err());
+    assert!(
+        fallback
+            .save_memory(&sample_memory("a"), false, Arc::default())
+            .is_err()
+    );
+    assert!(fallback.delete_memory("missing", Arc::default()).is_err());
 }
 
 struct CancellablePort {
@@ -175,13 +184,18 @@ impl KnowledgeSearchPort for CancellablePort {
     fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
         unreachable!("this fixture only searches")
     }
-    fn load_memory(&mut self, _: &str) -> Result<EditableMemory, String> {
+    fn load_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<EditableMemory, String> {
         unreachable!("this fixture only searches")
     }
-    fn save_memory(&mut self, _: &EditableMemory, _: bool) -> Result<EditableMemory, String> {
+    fn save_memory(
+        &mut self,
+        _: &EditableMemory,
+        _: bool,
+        _: Arc<AtomicBool>,
+    ) -> Result<EditableMemory, String> {
         unreachable!("this fixture only searches")
     }
-    fn delete_memory(&mut self, _: &str) -> Result<bool, String> {
+    fn delete_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
         unreachable!("this fixture only searches")
     }
 }

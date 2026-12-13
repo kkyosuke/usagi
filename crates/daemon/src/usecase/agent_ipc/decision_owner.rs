@@ -224,15 +224,60 @@ impl AgentRuntime {
         }
     }
 
+    /// Resolves a retained runtime record's exact binding, or recovers it from
+    /// daemon-stamped `user_decision_owner` + `launch_provenance.agent_id`
+    /// anchors if `RUN_RETENTION` already pruned the finished run's binding.
+    /// Legacy records lacking either anchor remain fail-closed (`Ok(None)`).
+    pub(super) fn source_binding_for_resume(
+        &self,
+        record: &DurableRuntimeRecord,
+    ) -> Result<Option<DispatchBinding>, ProtocolError> {
+        if let Some(binding) = self
+            .dispatch
+            .binding(record.operation.operation_id)
+            .map_err(map_dispatch_storage_error)?
+        {
+            return Ok(Some(binding));
+        }
+        let (Some(owner), Some(agent_id)) = (
+            record.user_decision_owner.as_ref(),
+            record
+                .launch_provenance
+                .as_ref()
+                .and_then(|provenance| provenance.agent_id),
+        ) else {
+            return Ok(None);
+        };
+        if owner.workspace_id != record.runtime.terminal.workspace_id
+            || owner.session_id != record.runtime.session_id
+        {
+            return Ok(None);
+        }
+        let Some(agent) = self
+            .dispatch
+            .agent_in_workspace(owner.workspace_id, agent_id)
+            .map_err(map_dispatch_storage_error)?
+        else {
+            return Ok(None);
+        };
+        if agent.session_id != record.runtime.session_id {
+            return Ok(None);
+        }
+        Ok(Some(DispatchBinding {
+            run_id: record.operation.operation_id,
+            caller: owner.caller.clone(),
+            worker: super::WorkerRef {
+                session_id: record.runtime.session_id,
+                agent_id,
+            },
+        }))
+    }
+
     fn decision_binding(
         &self,
         record: &DurableRuntimeRecord,
     ) -> Result<Option<DispatchBinding>, ProtocolError> {
-        let Some(binding) = self
-            .dispatch
-            .binding(record.operation.operation_id)
-            .map_err(map_dispatch_storage_error)?
-        else {
+        let Some(binding) = self.source_binding_for_resume(record)? else {
             return Ok(None);
         };
         if binding.run_id != record.operation.operation_id

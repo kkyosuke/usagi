@@ -58,13 +58,13 @@ lifecycle は [5. daemon](05-daemon.md) を参照する。全画面を横断し�
 
 ## 画面と入力
 
-Welcome はマスコットと控えめな緑のロゴ、`Open last projects`、`Open / add projects`、
+Welcome はマスコットと Success の太字のロゴ、`Open last projects`、`Open / add projects`、
 `Clone repository` をまとめる。Welcome・Open・New・Config はマスコットの位置を端末の高さで固定するため、絞り込みや通知によって行がずれることはない。Config / Quit はメニューの直下、
 操作ヒントだけを最下行に表示する。高さ 20 行未満ではマスコットと項目間の余白を省き、短い端末では操作項目を優先する。
 前回の作業があれば再開を初期選択にし、project 名を薄く 1 行で添える。件数・active project の補足行、
 Recent のカード、番号ショートカットは置かない。履歴がなければ Open を選ぶ。
-Config / Quit も上下移動で選択できる。各項目は角括弧で囲まず、選択中のラベルだけ accent 色の太字、
-通常ラベルは白、ショートカットは常に dim で表示する。選択が変わってもラベル・ショートカットの位置を保つ。
+Config / Quit も上下移動に加え `←`/`h`・`→`/`l` の横移動で選択できる。各項目は角括弧で囲まず、選択中の項目には先頭に `›` マーカーと accent 色の太字を付け（`NO_COLOR` 環境でも選択位置を判別できる）、
+通常ラベルは白（ライトテーマでは高コントラスト色）、ショートカットは常に dim で表示する。選択が変わってもラベル・ショートカットの位置を保つ。
 
 Open / add projects は `Tab` で Projects / Recent / Directory を切り替える。Projects は最終利用時刻の降順、
 同時刻は名前の大文字・小文字を区別しない順に登録済み workspace を表示する。常時表示する Filter 欄は入力に合わせて
@@ -118,7 +118,7 @@ Welcome の Config は、`Global` 見出しに全体へ適用する Theme・Icon
 `↑↓` で行を、`←→` で値を切り替える。
 Team 行だけは `Enter` で3枚のテンプレートカードを持つ選択modalを開き、
 `←→` で階層型・フラット・パイプライン型のカードを切り替え、`↑↓` でカード行と独立した `Use no template` actionの間を移動する。`Enter` は選択をdraftへ適用し、
-`Esc` は変更せずConfigへ戻る。80列未満では同じ選択肢を縦リストへ縮退する。未保存の値には `●` が付く。
+`Esc` は変更せずConfigへ戻る。80列未満では同じ選択肢を縦リストへ縮退し、`↑`/`k`・`↓`/`j` で縦に並んだ全項目を順に移動できる。未保存の値には `●` が付く。Theme 設定（`system` / `dark` / `light`）はダーク／ライトパレットを切り替え、`system` は `COLORFGBG`、`NO_COLOR` は無彩色装飾へ従う（[09-env.md](09-env.md#tui-表示が参照する環境変数)）。また高さ 24 行未満の短い端末では Config や各 overlay modal がリスト・テキスト領域を縮退させ、`[ Save ]` ボタン・エラー・フッタヒントを画面内に保つ。
 
 ![Team template picker](assets/team-template-picker.svg)
 
@@ -275,10 +275,12 @@ project bar の右端は操作から余白で分け、確認できた対応待�
 
 | 右端の表示 | 意味 |
 |---|---|
-| `! Action needed (N)`（黄色） | 全 project を確認済みで、対応待ちが N 件ある |
-| `! Action needed (N+)`（黄色） | 確認できた対応待ちが N 件あり、未確認の project もある |
+| `! Action needed (N)`（黄色） | 全 project を確認済みで、対応待ちが N 件ある（狭幅時は `!N` へ縮退） |
+| `! Action needed (N+)`（黄色） | 確認できた対応待ちが N 件あり、未確認の project もある（狭幅時は `!N+` へ縮退） |
 | `Checking status…`（dim） | 確認できた対応待ちはなく、未確認の project がある |
-| `No action needed`（dim） | 全 project を確認済みで対応待ちがない |
+| `No action needed`（dim） | 全 project を確認済みで対応待ちがない（狭幅時は省略） |
+
+端末幅が狭いときは `+ Open` を `+` に、対応待ちバッジを `!N`（`!N+`）へ段階的に縮退し、極狭幅でも未対応件数バッジの視認性とクリック対象を維持する。
 
 project tab の黄色い `!N` は確認できた対応待ちの件数、控えめな `?` は project の未取得・失敗・古い観測を示す。
 背景観測は Garden を閉じていても継続し、1 round 最大16 project を順番に巡回する。成功後3秒、全件取得失敗後5秒で再取得する。
@@ -313,30 +315,31 @@ Current session は対象 project / session を絞ってから上限を適用す
 
 ## Memory の検索
 
-`Ctrl-O m` で現在の workspace の Memory ストア（daemon data home の `agent-memory/<workspace-id>/.usagi/memory/`、未作成時は workspace の `.usagi/memory/`）を検索する。
+`Ctrl-O m` で現在の workspace の Memory ストア（daemon data home の `agent-memory/<workspace-id>/.usagi/memory/`、未作成時の読み取りのみ workspace の `.usagi/memory/` へフォールバック）を検索する。
+初回作成・編集・削除または Agent 起動時に `agent-memory/<workspace-id>/.usagi/memory/` が未初期化であれば、旧 `<repo>/.usagi/memory/` の通常 Markdown ファイルを一度だけ atomic に移行する（最後の 1 件を削除して空になっても旧 repo 側の記憶を再復活させない）。複数 workspace を切り替えても各 workspace ごとの daemon memory root を保持する。
 既存の Memory 検索と同じ大文字小文字を区別しない部分一致で、名前・タイトル・本文を対象にする。空の検索語では一覧を表示し、検索語は最大 256 文字。
-選択中 session の worktree や他の project のストアは含めない。検索画面で再度 `Ctrl-O m` を押すと検索語を保って再取得する。
-検索語の変更・画面を閉じる操作・project 切り替えでは、古い検索のストアロック待ちを取り消し、遅れて届いた結果を表示しない。
+選択中 session の worktree や他の project のストアは含めない。検索画面で再度 `Ctrl-O m` を押すと検索語を保って即時再取得する。
+文字入力による検索更新は 80ms デバウンスで連続打鍵をまとめ、検索語の変更・画面を閉じる操作・project 切り替えでは、古い検索・保存・削除のストアロック待ちや走査を取り消し、遅れて届いた結果を表示しない。
 
 | 操作 | 動作 |
 |---|---|
-| 文字入力・貼り付け | 全文検索を更新する |
+| 文字入力・貼り付け | 全文検索を更新する（80ms デバウンス） |
 | `↑` / `↓` / `PgUp` / `PgDn` | 結果の選択、本文ではスクロール |
 | `Enter` | 選択した正確な source file の現在の本文を開く |
 | 一覧の `Ctrl-N`、本文の `n` / `Ctrl-N` | 新規 Memory 作成フォームを開く |
-| 本文の `e` | 選択中 Memory の編集フォームを開く（ファイル名と `name` が一致する正規ファイルのみ対象） |
-| 一覧・本文の `Ctrl-X` | 選択中 Memory の削除確認を開く（`y` / `Enter` で削除、`n` / `Esc` で取消） |
-| 作成・編集フォームの `Tab` / `←→` / `Ctrl-S` / `Esc` | 項目移動（Name / Title / Type / Body / Save）、種別切替、保存、取消 |
+| 本文の `e` | 選択中 Memory の編集フォームを開く（ファイル名と `name` が一致する正規ファイルのみ対象、derived 修復ロックを待たずに読込） |
+| 一覧・本文の `Ctrl-X` | 選択中 Memory の削除確認を開く（既定は `[ no ]`。`←→` / `Tab` で選択、`Enter` で確定、`y` で即削除、`n` / `Esc` で取消） |
+| 作成・編集フォームの `Tab` / `Shift-Tab` / `←→` / `Ctrl-S` / `Esc` | 項目移動（Name / Title / Type / Body / Save）、種別切替、保存、取消（未保存時は `Save / Discard / Keep editing` 確認） |
 | 本文の `←` / `→`、`Home` / `End` | 横に移動、先頭 / 末尾行に移動 |
 | `Esc` | 本文から結果に戻る、結果から閉じる |
 
 結果は更新日時の降順で最大 100 件表示し、省略件数と取得失敗を明示する。
 各結果で Memory の種別を確認できる。本文の閲覧は最大 512 KiB の UTF-8 通常ファイルだけを読み、symlink・範囲外の
-パス・バイナリは拒否する。本文を開いた時点で検索語が残っていれば最初の一致行から表示する。
+パス・バイナリは拒否する（単一の symlink・ディレクトリ・読取不能ファイルがあっても健全な兄弟ファイルは検索・一覧を継続する）。本文を開いた時点で検索語が残っていれば最初の一致行から表示する。
 検索時点からファイルが変更・削除された場合、現在の内容または取得失敗を表示する。
 
 作成時は `name`（最大 128 文字）を slug 化して重複作成と予約名 `memory`（`MEMORY.md` 衝突）を拒否し、編集時は既存の `name` を維持したまま
-`created_at` と `related` を保持して保存する（`title` は最大 256 文字、編集本文の上限は 256 KiB）。削除は対象ファイルを取り除き `MEMORY.md` と索引を更新する。
+`created_at` と `related` を保持して保存する（`title` は最大 256 文字、編集本文の上限は 256 KiB）。編集フォーム読込時の内容指紋（SHA-256）を保存時に検証し、編集中に外部（MCP 等）から更新・削除されていた場合は上書き・無言復活せずエラーを表示して下書きを保持する。削除は対象ファイルを取り除き `MEMORY.md` と索引を更新する。
 検索・本文読み取り・作成・編集・削除は単一の背景 worker で処理し、入力変更や画面を閉じた後の古い応答は破棄する。
 編集フォーム表示中は `Ctrl-O m` 再押下で下書きを保持し、他の `Ctrl-O` オーバーレイや workspace 切替も下書き破棄を防ぐため案内を出して抑止する。
 保存・削除の実行中はモーダル操作およびグローバル `Ctrl-O` 切替・project bar クリックを抑止して完了を待ち、入力・貼り付け・未割り当てキーを背面の terminal へ送らない。
@@ -567,7 +570,7 @@ cwd に native terminal を開くため、controller は両者を別 effect と�
 decision / PR / browser / notification は daemon または platform adapter の結果を controller へ還流する。
 従来 silent no-op だった操作も成功扱いせず、画面に安全な結果を返す。永続データの migration は発生しない。
 
-対話的な `usagi` / `usagi hop` の Welcome 起動時は、110ms 間隔で 14 フレームのスプラッシュを再生する。うさぎは Welcome と同じ位置に表示する。
+対話的な `usagi` / `usagi hop` の Welcome 起動時は、110ms 間隔で 14 フレームのスプラッシュを再生する。うさぎと完了後の `USAGI` ロゴは Welcome と同じ位置・スタイルで表示する。
 ピンクの usagi を先に表示し、`USAGI` を暗い緑から Success の太字へフェードインしてから Welcome を描く。
 非対話環境と `usagi config` はスプラッシュを再生しない。
 
@@ -766,11 +769,11 @@ workspace を切り替えても、回答済みの質問を再び開かない。
 保存済み回答は新しい質問の自動表示、未読件数、回答待ちの通知には含めない。
 
 pending decision がある間、Home header の右上に Icons 設定に応じた bell または `!` indicator と
-`Reply needed (N)`（N は回答待ちの質問数）を warning 色（黄）で表示し、未読がある間は太字にする。新しい pending decision を resync で
+`Reply needed (N)`（N は回答待ちの質問数、狭幅時は `Reply (N)` → `!N` へ段階的に縮退）を warning 色（黄）で表示し、未読がある間は太字にする。新しい pending decision を resync で
 観測すると、その直下の banner に owner（一覧と同じ表記）と decision の title（summary）を warning 色で表示する。
 indicatorをクリックすると existing decision modal を開き、未読表示を既読にする。既読にしても pending の間は badge を残す。modal が前面の場合はベル・banner を含む背景入力を受け取らない。未読は TUI-local の
 stable decision ID 集合であり、同じ snapshot の replay、reconnect、resync は再び未読にしない。decision が
-resolve/cancel/expire で pending snapshot から消えると未読も消える。
+resolve/cancel/expire で pending snapshot から消えると未読も消える。また、`Ctrl-O` を押して 2 打目を待機している間は Home footer 左端に反転色の `Ctrl-O …` バッジを表示する。
 
 OS 通知は [daemon の desktop notifications](05-daemon.md#desktop-notifications) が所有する。
 TUI は質問の banner / badge / modal を表示し、OS 通知を重ねて送らない。
@@ -805,10 +808,9 @@ ANSI span の reset 後にも dim を再適用するため、Git の色 span が
 描き、選択対象の Git 状態を非アクティブ行と区別する。Closeup の補足行は相対時刻を含めて通常輝度で描く。
 
 Home controller の management input では、Switch の `Ctrl-A` は新規 session 作成フォームを開く。session 行を
-選択中の `Ctrl-X` は `force: true, force_delete_branch: true` の `session remove` を送り、未コミット worktree と
+選択中の `Ctrl-X` は force-remove 確認モーダル（既定は安全な `[ no ]`）を開き、確定時に `force: true, force_delete_branch: true` の `session remove` を送って未コミット worktree と
 未マージ branch の両方を破棄する（daemon 側の branch 削除は
-[5. daemon の session teardown worker](05-daemon.md#session-teardown-worker)）。確認は挟まないため、この 1 打鍵は
-取り消せない。safe remove を送らないのは、未追跡のビルド生成物と未マージ branch を持つ実作業後の session では
+[5. daemon の session teardown worker](05-daemon.md#session-teardown-worker)）。safe remove を送らないのは、未追跡のビルド生成物と未マージ branch を持つ実作業後の session では
 Git がほぼ常に拒否し、到達できる結果が `failed/delete` 行とその後の強制再試行だけになるためである。
 plain `x` / `X` は session を削除しない。`+ new session`
 行では削除しない。削除要求後は対象の `deleting` 行に cursor を表示したままにし、削除完了で行が消えた時点で
@@ -902,7 +904,7 @@ attachment は変えず、全高 drawer に完全に覆われても維持する�
 Director の左端に合わせ、Shell と Director を左右に並べる。Shell の terminal viewport と PTY はこの狭い幅へ resize し、
 Director を閉じると単独時の全幅へ戻す。選択 session の Agent pane は drawer 背景として通常の Home geometry を維持する。
 Director が全幅へ縮退する狭幅では Shell をゼロ幅に resize せず、従来の全幅 geometry のまま維持し、
-入力を所有する drawer を前面に描く（Director にフォーカスがあれば Director が Shell を覆い、Shell にフォーカスがあれば Shell を下段前面に重ねる）。
+入力を所有する drawer を前面に描く（Director にフォーカスがあれば Shell の描画をスキップして Director だけを前面に描き、全高 Shell が背面に残っていても Home header の最上行を覆わない。Shell にフォーカスがあれば Shell を前面に重ねる）。
 最後に開いた drawer が入力を所有し、もう一方の見えている panel をクリックすると、drawer を閉じずに入力を移す。
 2 つの drawer の toggle（`Ctrl-O Ctrl-T` / `Ctrl-O t`、`Ctrl-O Ctrl-G` / `Ctrl-O g` と header button）は入力の所有と無関係に独立しており、開いている drawer は
 閉じ、閉じている drawer は開いて入力を所有させる。入力を所有する drawer を閉じた場合は、残った drawer へ入力を戻す。
@@ -937,10 +939,16 @@ mode toggle、pending decision の notice badge、button は 1 つの
 header layout が表示幅と click range を同時に計算する。そのため notice の有無や狭幅での clip があっても、
 描画された button / badge と hit-test は同じ terminal cell を指す。
 
-button の強調は mode toggle と同じ「入力 focus を持つ面がアクセント」の対比に従う。drawer が閉じているときは
-選択されていない mode chip と同じ dim で描き、Switch / Closeup のどちらでも accent を持たない。drawer を開いた
-うち Director が focus を持つ frame だけ accent + reverse になり、入力先が一意に読める。狭幅で mode toggle を落として button だけを
-clip する場合も、この対比は変わらない。
+button の強調は mode toggle と同じ「入力 focus を持つ面がアクセント」の対比を基本としつつ、drawer を閉じている間も
+バックグラウンドの委譲状況を見落とさないよう状態件数を compact に示す。root Director および Director 起点の委譲子孫 session
+（人間が手動作成した session や `Deleting` 中の session は除く）に稼働中・待機中・失敗が無いときは `[ ♛ Director ]` を
+選択されていない mode chip と同じ dim で描き、Switch / Closeup のどちらでも accent を持たない。稼働中（running / starting / creating /
+initializing）があるときは `[ ♛ Director ·N ]` を accent で、応答待ち（waiting）または失敗（failed）があるときは
+`[ ♛ Director !N ]`（`waiting + failed` 件数）を warning + bold で優先表示する。この集計は初回 workspace open と定期 refresh で
+受け取る daemon の `session_list` snapshot（各 session の `agent_phase` と unscoped `root_agent_phase`）も反映し、
+権限プロンプト等で `waiting` になった root Director や子孫 session を即時 `!N`（子孫 session は Organization tree でも `waiting` / `running`）として示す。drawer を開いたうち Director が focus を持つ
+frame では件数付きラベルのまま accent + reverse になり、入力先が一意に読める。狭幅で mode toggle を落として button だけを
+clip する場合も、描画幅と hit-test は同じ header layout を共有する。
 
 button または `Ctrl-O g`（`Ctrl-O Ctrl-G`）は、Switch、managed-session Closeup、live pane のいずれからも同じ
 指示モードの open/closed state を toggle し、close 中も Director route を保持する。drawer の通常幅は端末幅の 60% とし、
@@ -956,7 +964,7 @@ Organization は、root scope（`session_id: None`）の live / pending / interr
 tree は選択 Conversation が作成した session とその子孫だけを含む。
 作成者との対応が不明な session を別の Conversation に割り当てない（[所属情報の正本](10-session-roles.md#safe-projection-と非永続データ)）。
 Conversation 一覧は選択行に追従する viewport を持ち、長い一覧でも選択行と Console を開く操作を表示する。
-Agent / Session tree は `Ctrl-O ↑` / `Ctrl-O ↓` またはマウスホイールでスクロールし、`Ctrl-O End` で末尾へ移る。
+Agent / Session tree は `Ctrl-O ↑` / `Ctrl-O ↓` またはマウスホイールでスクロールし、`Ctrl-O End` で末尾へ移る。現在カーソル行には `› ` と強調色を表示し、子 session 行をクリックすると drawer を閉じて対象 session の Closeup を開く。
 ホイールはフォーカス中の Director の本文内だけで受け付け、背景や Shell 上では tree を動かさない。
 表示位置と総行数、表示範囲外の件数を示し、Conversation の切替時はその tree の先頭へ戻る。
 親 session を削除しても保存済みの所属を使って生存中の子孫を表示する。tree の行を置けない高さでは resize を促す。
@@ -966,7 +974,7 @@ Shell と同時に開いている場合、タブ切替はフォーカス中の d
 Shell にフォーカスを移しても、Director Console は選択中の Conversation とその中断理由を保持する。
 generic Terminal は専用の [workspace terminal drawer](#workspace-terminal-drawer) に投影し、
 Diff と Terminal pending/action は Director の restore projection と pane admission で拒否する。`↑` / `↓` は Conversation を
-stable tab identity で選び、`Enter` は選択 Conversation の root Agent Console を開く。Console だけが terminal view を描き、
+stable tab identity で選び、`Ctrl-O ↑` / `Ctrl-O ↓` / `Ctrl-O End` で Organization tree（Director root および子 session 行）を移動・スクロールする。`Enter` は Director root 行なら root Agent Console、子 session 行なら drawer を閉じて対象 session の Closeup を開く。Console だけが terminal view を描き、
 
 
 drawer の開閉状態にかかわらず `Ctrl-O n`（または `Ctrl-O Ctrl-N`）、または `[ New ]` の mouse-down hit で
@@ -984,7 +992,7 @@ terminal selection / copy と `Ctrl-O` control は既存の live terminal contra
 Organization へ戻る。
 
 Director を開いた状態で最後の live / starting root Agent が exit、close、launch failure、または authoritative restore により
-消えても drawer と route は保持する。Console は safe failure / stopped detail を表示し、`Ctrl-O b` で parent へ戻れる。
+消えても drawer と route は保持する。Console は safe failure / stopped detail を表示し、中断タブでは `Ctrl-O r resume · Ctrl-O b Org · Ctrl-O g close` の操作ヒントを示して `Ctrl-O r` での再開や `Ctrl-O b` での parent 復帰を案内する。
 drawer 全体を閉じるのは `Ctrl-O g`、header button、またはOrganizationの `Esc` である。
 
 picker の viewport は selection に追従し、候補が picker の行数を超える端末でも highlight 中の候補を必ず描く。
@@ -1041,8 +1049,8 @@ root background entry だけを更新し、managed foreground を奪わない。
 drawer open 中は focus 中の Director route が sidebar、managed pane、Home header の別 action、通常の global action の入力を
 所有し、それらへ key / click / pointer を伝播しない。Organization と New Conversation は management
 surface であり、通常文字や `Enter` を背面の PTY へ送らない。Director Console だけが root Agent terminal input と
-`Ctrl-O` tab controls を受理し、追加の入力 bar や command composer は持たない。`[ New ]` の mouse-down は
-drawer が先に消費し、同じ pointer gesture を背景 Closeup の click / focus / attach 選択へ fallthrough させない。picker 中の
+`Ctrl-O` tab controls を受理し、追加の入力 bar や command composer は持たない。`[ New ]`（起動中は `[ Starting… ]` の幅全体）の mouse-down は
+drawer が先に消費し、同じ pointer gesture を背景 Closeup の click / focus / attach 選択へ fallthrough させない。picker 中や起動中の
 button 再クリックは inert とし、launch は明示的な `Enter` だけが発行する。開閉は Home mode、selected cursor、active managed
 session、managed pane の selected tab、terminal scroll / text selection を変更しない。既存 modal が前面にある間は drawer
 shortcut と header button を受理せず、modal と drawer は同時に visible にならない。
@@ -1065,7 +1073,7 @@ Organization から起動した場合も、pending 中の追加 `Enter`・会話
 | 現在の context | 入力 | 次の context / effect |
 |---|---|---|
 | modal | drawer chord / button | modal を維持し、drawer は開かない |
-| Organization | `Enter` / `Esc` | 選択 Conversation の Console / drawer close |
+| Organization | `Enter` / `Esc` | 選択 Conversation の Console（子 session 行なら対象 session の Closeup） / drawer close |
 | Director Console（live） | `Esc` / 通常文字 / `Enter` | selected root Agent PTY |
 | Director Console | DirectorBack | Organization |
 | Director route | Director / header button | drawer を閉じ、route と背面の selection / focus を保持する |
@@ -1328,7 +1336,7 @@ command の subcommand picker を開き、`←` は閉じる。Closeup の候補
 `artifact` は [workspace と全 session の生成物一覧](#artifacts)を開く。
 `garden` は引数を取らず、[session garden](#session-garden) を手動で開く。Garden を描けない
 64 桁未満または 14 行未満の端末では Home を覆わず、必要な最小サイズを notice で示す。
-`roles [workspace|global]` は versioned `roles.toml` の source editor を開く。Ctrl-S は effective catalog として検証して atomic 保存し、validation error は source draft を失わず inline 表示する。Tab は layer を切り替えて保存済み source を読み直す。14 行の表示窓は ↑ / ↓ で 1 行、PageUp / PageDown で 1 ページ移動し、読み込み時と末尾への追記時は source の末尾へ自動追従する。
+`roles [workspace|global]` は versioned `roles.toml` の source editor を開く。Ctrl-S は effective catalog として検証して atomic 保存し、validation error は source draft を失わず inline 表示する。`←→↑↓`・`Home` / `End`・`Backspace` / `Delete` で grapheme 単位のキャレット編集とスクロール追従を行い、`PageUp` / `PageDown` で 1 ページ移動する。未保存変更がある状態で `Esc` や `Tab` / `Shift-Tab`（layer 切替）を押すと `Save / Discard / Keep editing` 確認を表示して下書きの無言破棄を防ぐ。
 `clean` は daemon lifecycle に紐付かない managed worktree / `usagi/*` branch と、dispatch run が既に failed なのに pre-spawn の `reserved` runtime だけが残った Agent reservation を dry-run で数える。daemon restart がその予約を `reconcile_required(identity_unknown)` へ変換した場合も同じ候補として数える。`clean --apply` は merged branch と clean worktree だけを削除し、dirty worktree、unmerged branch、失敗済み Agent reservation は `clean --apply --force` の二重の明示がある場合だけ回収する。Agent reservation は matching `OperationId` の dispatch run が failed、runtime が `reserved` または `reconcile_required(identity_unknown)`、process identity が未設定、という全条件を daemon が再確認し、running runtime や process identity を持つ曖昧な runtime を候補にしない。処理は workspace fence を保持する daemon 内で inventory と lifecycle を再照合して実行し、途中で session が active になった Git resource には作用しない。active daemon は保持中の全 workspace へ同じ non-force cleanup を 5 分ごとに適用するため、merged branch と clean worktree は手動実行なしでも回収される。dirty / unmerged resource と失敗済み Agent reservation は自動回収せず、引き続き明示的な `clean --apply --force` を必要とする。棚卸しする repository の決め方（mirror 構成の nested repository を含む）は [orphan Git resource の棚卸し](05-daemon.md#orphan-git-resource-の棚卸し)が正本である。
 `session cleanup` は session として登録中の worktree を対象にする別の操作である。resident PR lane の snapshot に dismissed でない PR が1件以上あり、そのすべてが Merged、Agent phase が absent または done、daemon lifecycle が remove 可能な session だけを queue に並べる。Space で個別選択、`a` で全件選択、Enter で開始し、Esc は queue を閉じる。各 remove は force を付けず、daemon の削除結果から対象 `SessionId` が消えた snapshot を受け取った場合だけ、選択済みの次の identity を再検証して送る。PR が open / closed へ変わった row、Agent が再開した row、削除不能になった row は dispatch 前に候補から外す。dirty worktree、未マージ branch、稼働中 terminal など daemon が拒否した場合は安全な notice を queue に残して自動継続を止める。
 `restore` は引数を取らず、daemon の [`DaemonRequest::RestorePlan`](04-ipc.md#generic-terminal-request) を読み取り専用で取得して **Restore Plan modal** を開く。modal は workspace root と各 session に残る interrupted / sleeping Agent と interrupted generic terminal を一覧し（利用不能 session に属する項目は `resumable: false` として表示を残し最後の画面を確認できる）、永続化済み screen checkpoint の有無を `[screen]` で示す。開いただけでは一切起動せず、`Space` で個別選択、`a` で resume 可能な項目を全選択・全解除し、`Enter` の明示確定で選択済み項目ごとに独立した `OperationId` を割り当てて個別に resume（Agent は `ResumeAgent`、generic terminal は `ResumeTerminal`）を実行する。一部が失敗しても他項目の結果を保持し、失敗項目は `Enter` で新しい `OperationId` により再試行でき、`r` で最新 plan を再取得する。
@@ -1355,8 +1363,8 @@ modal を開くたびに既存の coalesced restore lane へ新しい coherent i
 launch admission や ownership の判断には使わない。metrics 未取得と Agent concurrency 未報告はそれぞれ
 `waiting for daemon observation` / `unreported` と表示し、Agent inventory の初回取得前も待機表示にして idle と読み替えない。
 
-同じ modal は `Start` / `Restart` / `Stop` の lifecycle action を持つ。`↑` / `↓` / `←` / `→` / `Tab` で選択し、
-Enter で 1 件だけ非同期に実行する。`s` / `r` / `x` はそれぞれ Start / Restart / Stop の直接 shortcut である。
+同じ modal は `Start` / `Restart` / `Stop` の lifecycle action を持つ。`↑` / `↓` / `←` / `→` / `Tab` / `Shift-Tab` で選択し、
+Enter で 1 件だけ非同期に実行する（ただし `Stop` は実行前に `[ yes ] / [ no ]` の確認モーダルを挟み、既定選択は `[ no ]`）。`s` / `r` / `x` はそれぞれ Start / Restart / Stop 確認の直接 shortcut である。
 処理中は二重送信と選択変更を抑止し、workspace identity・action・TUI-local token が一致する completion だけを結果として表示する。
 Stop により接続先が消えても lifecycle 操作は daemon IPC connection そのものに依存しないため、modal に留まって
 Start を実行できる。metrics と inventory の observation lane は daemon を cold start せず、復帰後に再接続する。
@@ -1417,9 +1425,9 @@ Global / Workspace Config は Theme や Modal mode と同じラベル列にあ�
 その Config scope の editor を開く。
 開く直前に対象 scope の最新 binding を読み、`NAME=value` を 1 行 1 binding とする複数行 textarea に表示する。
 textarea は背景色で入力領域を示し、空行には placeholder を表示しない。Enter は textarea 内で改行する。
-Global Config は `Ctrl-S`、Workspace Config は `Tab` で Save action へ移動して Enter を押すと、編集中 scope の
-`env` だけを全置換保存する。Global Config の `Tab` は何もしない。
-行を取り除くと binding を削除できる。Esc は未保存の environment draft を破棄して元の画面に戻る。
+Global / Workspace いずれの editor でも `Ctrl-S`、または `Tab` / `Shift-Tab` で Save action へ移動して Enter を押すと、編集中 scope の
+`env` だけを全置換保存する。
+行を取り除くと binding を削除できる。Esc は未保存の変更がなければ元の画面に戻り、未保存の draft があれば保存 / 破棄 / 編集継続の確認モーダルを開く。
 
 Config、Overview、Closeup textarea の入力は次のとおりである。
 
@@ -1427,17 +1435,16 @@ Config、Overview、Closeup textarea の入力は次のとおりである。
 |---|---|
 | 文字 / `Backspace` / `←→` | textarea を編集する |
 | `↑↓` | 前後の行へ caret を移動する。短い行をまたいでも元の列を保持する |
-| `Delete` / `Home` / `End`（Config） | caret の位置または端を基準に編集する |
+| `Delete` / `Home` / `End` | caret の位置または端を基準に編集・移動する |
 | `Enter`（textarea） | 改行する |
-| `Ctrl-S`（Global Config / Overview / Closeup） | 編集中の `env` を保存する |
-| `Tab`（Workspace Config / Overview workspace / Closeup） | textarea と Save action の focus を切り替える |
-| `Enter`（workspace editor の Save） | workspace `env` を保存する |
-| `Esc` | editor を閉じる |
+| `Ctrl-S` | 編集中の `env` を保存する |
+| `Tab` / `Shift-Tab` | textarea と Save action の focus を切り替える |
+| `Enter`（Save action） | 編集中の `env` を保存する |
+| `Esc` | editor を閉じる（未保存の変更があれば確認モーダルを開く） |
 
 Overview と Closeup は Config と同じ背景色付き textarea と中央の Save action を表示する。
-Overview の scope は開くコマンドで決まり editor 内では切り替えない。Overview workspace と Closeup は `Tab` で Save action へ移り、
-Enter または `Ctrl-S` で workspace binding 全体を保存する。Overview global は Global Config と同様に `Tab` を受け付けず、
-`Ctrl-S` で保存する。
+Overview の scope は開くコマンドで決まり editor 内では切り替えない。Overview workspace / global と Closeup はいずれも `Tab` / `Shift-Tab` で Save action へ移り、
+Enter または `Ctrl-S` で編集中スコープの binding 全体を保存する。
 Overview と Closeup は保存完了の `EnvironmentSaved` を受けると editor を閉じる。入力の検証エラーまたは保存エラー時は editor を開いたまま入力とエラーを保持する。
 
 - Config、Overview、Closeup の workspace editor は workspace binding だけを表示する。global binding を編集可能と誤認させず、
@@ -1448,14 +1455,13 @@ Overview と Closeup は保存完了の `EnvironmentSaved` を受けると edito
   （二重送信の防止）。
 - 入力行が `NAME=value` の形でない、または名前が移植可能な識別子でない場合は、入力を保持したまま
   安全な error を表示する。読み込みや保存の失敗も editor に留まり、入力を失わずに再試行できる。
-- Overview から開いた editor で `Tab` を押すと相手スコープを読み直す。切り替え前の未保存の編集は破棄される。
 
 ### session setup editor
 
 Workspace Config の `Session setup  [ N commands ]` を選んで Enter を押すと、session worktree 作成後に
 実行する command 列を複数行 textarea で編集できる。1 行を `/bin/sh -lc` に渡す 1 command として扱い、
-空行は保存時に取り除く。`Tab` で textarea と Save action の focus を切り替え、Save で Enter を押すと
-`.usagi/config.toml` の `[session].setup_commands` だけを全置換する。Esc は未保存の draft を破棄する。
+空行は保存時に取り除く。`Ctrl-S`、または `Tab` / `Shift-Tab` で Save action に移って Enter を押すと
+`.usagi/config.toml` の `[session].setup_commands` だけを全置換する。Esc は未保存の変更がなければ閉じ、未保存の draft があれば保存 / 破棄 / 編集継続の確認モーダルを開く。
 保存は workspace config の cross-process lock と atomic write を使い、同じファイルのコメント、順序、
 `[agents]` など session setup 以外の設定を保持する。既存 command の 1 要素に改行が含まれ、1 行 1 command の
 UI で損失なく表現できない場合は editor を開かず、`.usagi/config.toml` での直接編集を案内する。
@@ -1467,10 +1473,10 @@ UI で損失なく表現できない場合は editor を開かず、`.usagi/conf
 Workspace Config の `Cache cleanup  [ off | N paths ]` を選んで Enter を押すと、`.usagi/config.toml` の
 `[session.cache_cleanup]`（`paths`、`max_age_hours`、`max_bytes`）を複数行 textarea で編集できる。
 `paths = target, node_modules` のように `key = value` 形式で記述し、空の状態で保存すると自動回収を無効化する。
-`Tab` で textarea と Save action の focus を切り替え、Save で Enter を押すと domain の安全規則（相対パス限定、
+`Ctrl-S`、または `Tab` / `Shift-Tab` で Save action に移って Enter を押すと domain の安全規則（相対パス限定、
 `.git` / `.usagi` 禁止、重複パス禁止、`paths` 非空時は `max_age_hours` または `max_bytes` 必須）を検証してから
 workspace config の cross-process lock と atomic write で `[session.cache_cleanup]` だけを保存し、他の設定やコメントを保持する。
-Esc は未保存の draft を破棄する。回収条件と daemon の動作は [session 成果物の自動回収](05-daemon.md#session-成果物の自動回収) を正本とする。
+Esc は未保存の変更がなければ閉じ、未保存の draft があれば保存 / 破棄 / 編集継続の確認モーダルを開く。回収条件と daemon の動作は [session 成果物の自動回収](05-daemon.md#session-成果物の自動回収) を正本とする。
 
 ## session garden
 
@@ -1806,20 +1812,18 @@ Home 背景との合成範囲を越えない。
 
 Yes/No の確認は `widgets/modal.rs` の `render_confirmation_over` 1 経路で描く。表示内容は
 `ConfirmationView` に集約し、`ConfirmationView::confirmation(title, inner_width, heading, message)` が
-標準の既定（danger の confirm・warning の cancel・`[ yes ] [ no ]` ボタン・`Enter/y: yes   Esc/n: no
-  ←→/Tab: choose` の footer）を組む。呼び出し側は公開フィールドで label・role・footer 文言を差し替え、
+標準の既定（danger の confirm・warning の cancel・`[ yes ] [ no ]` ボタンで既定選択 `[ no ]`・`Enter: select   y: yes   Esc/n: no   ←→/Tab: choose` の footer）を組む。呼び出し側は公開フィールドで label・role・footer 文言を差し替え、
 `.compact(hints)` で単一キー hint の button なし variant（focus トグルを持たない prompt 用）に切り替える。
 footer 行は body-composition kit の `footer` helper を通す。
 
 | 経路 | variant | footer hints |
 |---|---|---|
-| open の Unregister workspace | Yes/No ボタン（既定） | `Enter/y: yes   Esc/n: no   ←→/Tab: choose` |
-| open の registry cleanup | compact（ボタンなし） | `y: remove   n/Esc: cancel` |
-| 欠損 workspace の選択 | `Remove` / `Cancel` ボタン | `Enter/y: remove   Esc/n: cancel   ←→/Tab: choose` |
+| open の Unregister workspace | Yes/No ボタン（既定 `[ no ]`） | `Enter: select   y: yes   Esc/n: no   ←→/Tab: choose` |
+| open の registry cleanup | Yes/No ボタン（既定 `[ no ]`） | `Enter: select   y: yes   Esc/n: no   ←→/Tab: choose` |
+| 欠損 workspace の選択 | `Remove` / `Cancel` ボタン（既定 `[ cancel ]`） | `Enter: select   y: remove   Esc/n: cancel   ←→/Tab: choose` |
 
-ボタン付き variant の Yes/No 選択状態は `ConfirmationModal` が持ち、compact variant は選択状態を
-持たない（state 引数を読まない）。open の cleanup は list 本文に手組みしていた `y/n` prompt を廃し、
-unregister と同じ overlay 経路で合成する。
+ボタン付き variant の Yes/No 選択状態は `ConfirmationModal` が持ち、既定では安全側（`[ no ]` / `[ cancel ]`）を選択する。compact variant は選択状態を
+持たない（state 引数を読まない）。open の cleanup も unregister と同じ interactive な `ConfirmationModal` overlay 経路で合成する。
 
 Open、Recent、Unite は選択 path を開く前に同じ read-only preflight を通す。`NotFound` または
 directory ではない path があれば
@@ -2016,16 +2020,16 @@ ownership・fence の判定には一切参加しない。材料は表示専用�
 [feedback](#feedback-と終了) と mascot の speech bubble が正本であり、health はそれを二重に報告しない。
 health が担うのは「観測できているか」と counter 由来の劣化だけである。
 
-| 判定 | 条件 | 表示 |
-|---|---|---|
-| （静か） | 一度も観測していない（daemon 不在・lane 未起動）、または劣化していない | 行を出さない |
-| daemon 無応答 | 観測済みで、最新 sample が 30s 以上古い | danger |
-| metrics 停滞 | 観測済みで、最新 sample が 6s 以上古い | warning |
-| 端末出力の欠落 | retention window から捨てた量が 1MiB/s 以上を 3 sample 連続 | warning |
-| 端末出力の滞留 | PTY reader が queue 待ちした量が 256KiB/s 以上を 3 sample 連続 | warning |
-| PR 検出の欠落 | PR projection queue の満杯で確定済み出力を scan せず捨てた | warning |
-| 更新の取りこぼし | metrics tick の取りこぼしが毎秒 1 件以上を 3 sample 連続 | warning |
-| background worker 停止 | 長寿命 worker が異常終了し daemon が graceful shutdown を開始した | danger |
+| 判定 | 表示ラベル | 条件 | 表示 |
+|---|---|---|---|
+| （静か） | — | 一度も観測していない（daemon 不在・lane 未起動）、または劣化していない | 行を出さない |
+| daemon 無応答 | `daemon unresponsive` | 観測済みで、最新 sample が 30s 以上古い | danger |
+| metrics 停滞 | `metrics lag` | 観測済みで、最新 sample が 6s 以上古い | warning |
+| 端末出力の欠落 | `output dropped` | retention window から捨てた量が 1MiB/s 以上を 3 sample 連続 | warning |
+| 端末出力の滞留 | `output backed up` | PTY reader が queue 待ちした量が 256KiB/s 以上を 3 sample 連続 | warning |
+| PR 検出の欠落 | `PR scan partial` | PR projection queue の満杯で確定済み出力を scan せず捨てた | warning |
+| 更新の取りこぼし | `updates dropped` | metrics tick の取りこぼしが毎秒 1 件以上を 3 sample 連続 | warning |
+| background worker 停止 | `worker stopped` | 長寿命 worker が異常終了し daemon が graceful shutdown を開始した | danger |
 
 daemon metrics の counter は process の生存期間で単調増加するため、値や「一度でも増えたか」で判定すると
 **一度警告したら消えない indicator** になる。加えて端末出力の欠落は bounded retention window の通常動作で、

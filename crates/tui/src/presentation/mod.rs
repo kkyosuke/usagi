@@ -94,8 +94,9 @@ use restore::{
 
 use director::{
     apply_drawer_header_while_director_open, complete_director_launch, director_drawer_projection,
-    handle_director_picker_input, is_director_new_click, is_director_new_pointer,
-    open_director_from_new_button, select_director_tab_and_activate,
+    director_header_status, handle_director_picker_input, is_director_new_click,
+    is_director_new_pointer, open_director_from_new_button, open_director_organization_session,
+    select_director_tab_and_activate,
 };
 #[cfg(test)]
 use director::{director_organization, select_director_tab};
@@ -1147,6 +1148,7 @@ fn run_workspace_config(
             help = Some(key_help::State::new(config_help_context(&form)));
             continue;
         }
+        form.set_viewport_width(width);
         match step_workspace_config(&mut form, key, settings) {
             WorkspaceConfigStep::Stay => {}
             WorkspaceConfigStep::Back => return Ok(()),
@@ -1216,6 +1218,7 @@ pub fn app_event_from_key(key: Key) -> Option<AppEvent> {
         Key::Backspace => AppKey::Backspace,
         Key::Paste(text) => AppKey::Paste(text),
         Key::Tab => AppKey::Tab,
+        Key::BackTab => AppKey::BackTab,
         Key::Escape => AppKey::Escape,
         // Runtime adapters preserve Ctrl-A as U+0001. `Ctrl-A` (LineStart) and
         // `Home` both mean `+ new session` here, where no text field owns focus:
@@ -1223,6 +1226,12 @@ pub fn app_event_from_key(key: Key) -> Option<AppEvent> {
         // A focused palette / create form intercepts these before the
         // reducer, so caret motion never reaches this navigation branch.
         Key::LineStart | Key::Home | Key::Char('\u{1}') => AppKey::CtrlA,
+        Key::End | Key::LineEnd => AppKey::End,
+        Key::Delete => AppKey::Delete,
+        Key::SelectLeft => AppKey::SelectLeft,
+        Key::SelectRight => AppKey::SelectRight,
+        Key::SelectHome => AppKey::SelectHome,
+        Key::SelectEnd => AppKey::SelectEnd,
         Key::Char('\u{13}') => AppKey::SaveRoles,
         Key::Char(character) => AppKey::Char(character),
         Key::Quit => AppKey::CtrlC,
@@ -1244,21 +1253,9 @@ pub fn app_event_from_key(key: Key) -> Option<AppEvent> {
             };
         }
         // Input the Home reducer never consumes: raw PTY passthrough, terminal
-        // pointer drags and clicks (a shell + `TerminalSession` concern), and the
-        // caret/selection keys that have meaning only inside a focused text field
-        // (End/Ctrl-E, Delete, Shift+arrows). Ctrl-D is terminal EOT and remains
-        // inert on management surfaces.
-        Key::Passthrough(_)
-        | Key::Pointer(_)
-        | Key::Click { .. }
-        | Key::CtrlD
-        | Key::End
-        | Key::LineEnd
-        | Key::Delete
-        | Key::SelectLeft
-        | Key::SelectRight
-        | Key::SelectHome
-        | Key::SelectEnd => {
+        // pointer drags and clicks (a shell + `TerminalSession` concern).
+        // Ctrl-D is terminal EOT and remains inert on management surfaces.
+        Key::Passthrough(_) | Key::Pointer(_) | Key::Click { .. } | Key::CtrlD => {
             return None;
         }
     };
@@ -1289,9 +1286,6 @@ fn render_open(height: usize, width: usize, open: &Open, now: DateTime<Utc>) -> 
             ),
         );
     }
-    // The cleanup prompt has no Yes/No focus toggle (y/Enter removes, n/Esc
-    // cancels), so it flows through the shared confirmation renderer as a
-    // compact, button-less variant. The state argument is unused when compact.
     if open.cleanup_confirming() {
         let title = Style::new()
             .fg(Color::White)
@@ -1305,14 +1299,13 @@ fn render_open(height: usize, width: usize, open: &Open, now: DateTime<Utc>) -> 
             height,
             width,
             &base,
-            modal::ConfirmationModal::new(),
+            open.cleanup_confirmation(),
             ConfirmationView::confirmation(
                 &title,
                 52,
                 heading,
                 "Remove missing projects from registration and history.",
-            )
-            .compact("y: remove   n/Esc: cancel"),
+            ),
         );
     }
     base
@@ -1561,11 +1554,13 @@ fn focus_workspace_drawer_from_pointer(
     };
     let shell_in_front = director_geometry.is_some_and(|geometry| geometry.full_width)
         && runtime.state().workspace_drawer_focus() == Some(WorkspaceDrawerFocus::Terminal);
+    let director_occludes_shell =
+        director_geometry.is_some_and(|geometry| geometry.full_width) && !shell_in_front;
     let focus = if shell_in_front && in_terminal {
         Some(WorkspaceDrawerFocus::Terminal)
     } else if in_director {
         Some(WorkspaceDrawerFocus::Director)
-    } else if in_terminal {
+    } else if in_terminal && !director_occludes_shell {
         Some(WorkspaceDrawerFocus::Terminal)
     } else {
         None
@@ -1641,6 +1636,11 @@ impl HomeFrameMaterial {
         };
         let (scope, sessions) = deck.garden_projection(&active_sessions);
         self.projection = self.projection.with_deck_garden(scope, sessions);
+        self
+    }
+
+    pub(super) fn with_leader_pending(mut self, leader_pending: bool) -> Self {
+        self.projection = self.projection.with_leader_pending(leader_pending);
         self
     }
 }
@@ -1824,7 +1824,7 @@ fn handle_interrupted_removal_confirmation(
         return false;
     };
     match key {
-        Key::Left | Key::Right | Key::Tab => {
+        Key::Left | Key::Right | Key::Tab | Key::BackTab => {
             runtime.toggle_interrupted_removal_choice();
         }
         Key::Char('y' | 'Y') => {
@@ -2917,6 +2917,7 @@ fn open_snapshot_via_controller(
     settings.select_workspace(&snapshot.workspace.path)?;
     remember_project_deck(loader, deck);
     let effective = usagi_core::usecase::settings::read_for_workspace_entry(settings);
+    let _theme_guard = theme::push_appearance(theme::resolve_from_env(effective.theme));
     drive_workspace_controller(
         term,
         snapshot,
@@ -3186,7 +3187,7 @@ enum EntryForm {
     Welcome(Welcome),
     Open(Open),
     New(New),
-    Config(Config),
+    Config(Box<Config>),
 }
 
 fn entry_help_context(
@@ -3230,7 +3231,7 @@ fn render_missing_workspace_prompt(
     let mut view = ConfirmationView::confirmation("Workspace not found", 64, heading, message);
     view.confirm_label = "remove";
     view.cancel_label = "cancel";
-    view.hints = "Enter/y: remove   Esc/n: cancel   ←→/Tab: choose";
+    view.hints = "Enter: select   y: remove   Esc/n: cancel   ←→/Tab: choose";
     modal::render_confirmation_over(height, width, base, prompt.confirmation, view)
 }
 

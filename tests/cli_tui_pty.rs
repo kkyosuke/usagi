@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,6 +36,8 @@ use usagi_tui::usecase::application::terminal_screen::TerminalScreen;
 /// 起動する usagi プロセスはすべてこの fixture 経由にする（cwd の fixture 固定と daemon の reap）。
 #[path = "support/daemon.rs"]
 mod daemon_fixture;
+#[path = "support/git.rs"]
+mod git_fixture;
 
 use daemon_fixture::{Channel, DaemonHome};
 
@@ -213,14 +215,10 @@ impl Drop for TuiChild {
     }
 }
 
+const CLEAN_SYSTEM_PATH: &str = "/usr/bin:/bin";
+
 fn spawn_hop(home: &DaemonHome, workspace: &Path, slave: &File) -> io::Result<TuiChild> {
-    home.command_at(Channel::Local, workspace, &["hop".as_ref()])
-        .env(SANDBOX_PASSTHROUGH, "1")
-        .stdin(Stdio::from(slave.try_clone()?))
-        .stdout(Stdio::from(slave.try_clone()?))
-        .stderr(Stdio::from(slave.try_clone()?))
-        .spawn()
-        .map(TuiChild)
+    spawn_hop_with_path(home, workspace, CLEAN_SYSTEM_PATH, slave)
 }
 
 fn spawn_hop_with_path(
@@ -305,17 +303,7 @@ fn stop_daemon(home: &DaemonHome) {
 }
 
 fn git(workspace: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .status()
-        .expect("fixture git command starts");
-    assert!(status.success(), "git {args:?} failed");
+    git_fixture::run(workspace, args);
 }
 
 /// provider-native な会話 ID。fixture は production の共通 `SessionStart`
@@ -351,6 +339,7 @@ struct AgentFixtures {
     codex_argv: PathBuf,
     claude_count: PathBuf,
     claude_argv: PathBuf,
+    claude_inputs: PathBuf,
 }
 
 impl AgentFixtures {
@@ -361,6 +350,7 @@ impl AgentFixtures {
             codex_argv: root.join("codex-argv"),
             claude_count: root.join("claude-count"),
             claude_argv: root.join("claude-argv"),
+            claude_inputs: root.join("claude-inputs"),
         }
     }
 
@@ -386,9 +376,10 @@ impl AgentFixtures {
         // hook で得た Claude ID が resume でだけ `--resume` に現れることを観測する。
         // argv 値に含まれる改行だけを観測ログ上の空白へ正規化する。
         let claude = format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then exit 0; fi\nprintf '%s' \"$*\" | tr '\\n' ' ' >> \"{argv}\"\nprintf '\\n' >> \"{argv}\"\nlineage='{root_lineage}'\ncase \"$*\" in *'セッション専用の worktree'*) lineage='{session_lineage}' ;; esac\nresuming=false\nprevious=\nfor argument in \"$@\"; do\n  if [ \"$previous\" = --resume ]; then lineage=\"$argument\"; fi\n  if [ \"$argument\" = --resume ]; then resuming=true; fi\n  previous=\"$argument\"\ndone\nprintf '%s' \"{{\\\"session_id\\\":\\\"$lineage\\\",\\\"transcript_path\\\":\\\"/must/not/be/read-claude.jsonl\\\",\\\"cwd\\\":\\\"/must/not/be/shown-claude\\\",\\\"hook_event_name\\\":\\\"SessionStart\\\",\\\"source\\\":\\\"startup\\\",\\\"model\\\":\\\"fixture\\\"}}\" | \"{usagi}\" agent-phase ready || exit 8\nprintf 'spawn\\n' >> \"{count}\"\nif [ \"$resuming\" = true ]; then printf 'claude-resumed-unique:%s\\n' \"$$\"; else printf 'claude-ready-unique:%s\\n' \"$$\"; fi\nwhile IFS= read line; do printf 'claude-input:%s\\n' \"$line\"; done\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then exit 0; fi\nprintf '%s' \"$*\" | tr '\\n' ' ' >> \"{argv}\"\nprintf '\\n' >> \"{argv}\"\nlineage='{root_lineage}'\ncase \"$*\" in *'セッション専用の worktree'*) lineage='{session_lineage}' ;; esac\nresuming=false\nprevious=\nfor argument in \"$@\"; do\n  if [ \"$previous\" = --resume ]; then lineage=\"$argument\"; fi\n  if [ \"$argument\" = --resume ]; then resuming=true; fi\n  previous=\"$argument\"\ndone\nprintf '%s' \"{{\\\"session_id\\\":\\\"$lineage\\\",\\\"transcript_path\\\":\\\"/must/not/be/read-claude.jsonl\\\",\\\"cwd\\\":\\\"/must/not/be/shown-claude\\\",\\\"hook_event_name\\\":\\\"SessionStart\\\",\\\"source\\\":\\\"startup\\\",\\\"model\\\":\\\"fixture\\\"}}\" | \"{usagi}\" agent-phase ready || exit 8\nprintf 'spawn\\n' >> \"{count}\"\nif [ \"$resuming\" = true ]; then printf 'claude-resumed-unique:%s\\n' \"$$\"; else printf 'claude-ready-unique:%s\\n' \"$$\"; fi\nwhile IFS= read line; do printf 'claude-input:%s\\n' \"$line\"; printf '%s\\n' \"$line\" >> \"{inputs}\"; done\n",
             argv = self.claude_argv.display(),
             count = self.claude_count.display(),
+            inputs = self.claude_inputs.display(),
             root_lineage = CLAUDE_ROOT_LINEAGE,
             session_lineage = CLAUDE_SESSION_LINEAGE,
             usagi = shell_double_quote_content(env!("CARGO_BIN_EXE_usagi")),
@@ -609,13 +600,16 @@ fn daemon_client(home: &Path) -> IpcClient<std::os::unix::net::UnixStream> {
         assert!(Instant::now() < deadline, "daemon socket was unavailable");
         thread::sleep(Duration::from_millis(20));
     };
-    IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    IpcClient::connect_with_auth(
         stream,
         "agent-tab-intent-e2e".to_owned(),
         OperationId::new().to_string(),
         ClientPolicy::cli(),
         shipping_build_identity(),
         daemon_fixture::client_workspace(&data_dir),
+        auth.as_deref(),
     )
     .unwrap()
 }
@@ -637,7 +631,9 @@ fn daemon_client_at(
         assert!(Instant::now() < deadline, "daemon socket was unavailable");
         thread::sleep(Duration::from_millis(20));
     };
-    IpcClient::connect(
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    IpcClient::connect_with_auth(
         stream,
         "workspace-switch-e2e".to_owned(),
         OperationId::new().to_string(),
@@ -649,6 +645,7 @@ fn daemon_client_at(
                     .expect("the fixture workspace resolves"),
             ),
         },
+        auth.as_deref(),
     )
     .unwrap()
 }
@@ -1132,6 +1129,17 @@ fn kill_process(pid: u64) {
     assert_eq!(result, 0, "failed to kill the background terminal process");
 }
 
+/// Wait briefly for the TUI to emit fresh PTY bytes after an input event.
+fn wait_for_capture_advance(output: &Arc<Mutex<Vec<u8>>>, previous: usize, max_wait: Duration) {
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if capture_len(output) > previous {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// `Ctrl-O ]` の実キー入力で tab を巡回し、`label` の tab が選択されるまで待つ。
 ///
 /// selection は描画された marker から読むので、durable な復元順に依存しない。
@@ -1144,7 +1152,8 @@ fn select_tab_by_label(
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let screen = screen_since(output, baseline).unwrap_or_default();
-        if selected_tab_label(&screen).as_deref() == Some(label) {
+        let current = selected_tab_label(&screen);
+        if current.as_deref() == Some(label) {
             return;
         }
         assert!(
@@ -1152,7 +1161,14 @@ fn select_tab_by_label(
             "tab {label} was never selected; screen={screen:?}"
         );
         send(master, b"\x0f]");
-        thread::sleep(Duration::from_millis(150));
+        let step_deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < step_deadline {
+            let next = screen_since(output, baseline).unwrap_or_default();
+            if selected_tab_label(&next) != current {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -1177,8 +1193,23 @@ fn select_organization_conversation_by_label(
             Instant::now() < deadline,
             "Organization Conversation {label} was never selected; screen={screen:?}"
         );
+        let current_row = screen
+            .lines()
+            .find(|line| line.contains('›'))
+            .map(str::to_owned);
         send(master, b"\x1b[B");
-        thread::sleep(Duration::from_millis(150));
+        let step_deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < step_deadline {
+            let next = screen_since(output, baseline).unwrap_or_default();
+            let next_row = next
+                .lines()
+                .find(|line| line.contains('›'))
+                .map(str::to_owned);
+            if next.contains(&selected) || next_row != current_row {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -1531,7 +1562,7 @@ fn real_pty_roles_editor_ctrl_s_persists_workspace_catalog() {
     // has processed it — so waiting for the hint's absence would be satisfied
     // with the overlay still open, reinstating the very race this fixes. The
     // second footer is unconditional.
-    wait_for_screen_absent_since(&captured, baseline, "PageUp/PageDown: page");
+    wait_for_screen_absent_since(&captured, baseline, "PgUp/PgDn: page");
     assert!(quit_from_switch(&mut master, &mut child, &captured, baseline).success());
     drop(slave);
     drop(master);
@@ -1624,6 +1655,7 @@ fn real_pty_leaving_a_workspace_returns_to_welcome_and_re_entry_does_not_hang() 
 fn real_pty_project_tabs_add_switch_and_reattach_the_same_agent() {
     let _serial = serial();
     let roots = tempfile::tempdir().unwrap();
+    let fixture = tempfile::tempdir().unwrap();
     let home = short_home();
     let first = roots.path().join("switch-first");
     let second = roots.path().join("switch-second");
@@ -1638,7 +1670,6 @@ fn real_pty_project_tabs_add_switch_and_reattach_the_same_agent() {
     }
 
     write_prompt_settings(home.path());
-    let fixture = tempfile::tempdir().unwrap();
     let fixtures = AgentFixtures::new(fixture.path());
     fixtures.write();
     let fixture_path = fixtures.path_env();
@@ -1783,6 +1814,7 @@ fn real_pty_project_tabs_add_switch_and_reattach_the_same_agent() {
 fn real_pty_generic_terminal_survives_normal_quit_and_tui_sigkill_without_respawn() {
     let _serial = serial();
     let workspace_root = tempfile::tempdir().unwrap();
+    let fixture = tempfile::tempdir().unwrap();
     let home = short_home();
     let workspace = workspace_root.path().join("generic-terminal-workspace");
     fs::create_dir(&workspace).unwrap();
@@ -1798,7 +1830,6 @@ fn real_pty_generic_terminal_survives_normal_quit_and_tui_sigkill_without_respaw
 
     write_prompt_settings(home.path());
 
-    let fixture = tempfile::tempdir().unwrap();
     let shell = fixture.path().join("fixture-shell");
     let spawn_count = fixture.path().join("shell-spawn-count");
     write_terminal_fixture(&shell, &spawn_count);
@@ -1960,6 +1991,7 @@ fn write_bursting_codex(fixtures: &AgentFixtures, trigger: &Path, done: &Path) {
 fn real_pty_root_launch_keeps_the_managed_agent_tab_live() {
     let _serial = serial();
     let workspace_root = tempfile::tempdir().unwrap();
+    let fixture_root = tempfile::tempdir().unwrap();
     let home = short_home();
     let workspace = workspace_root.path().join("director-freeze-workspace");
     fs::create_dir(&workspace).unwrap();
@@ -1974,7 +2006,6 @@ fn real_pty_root_launch_keeps_the_managed_agent_tab_live() {
     git(&workspace, &["commit", "-qm", "fixture"]);
 
     write_prompt_settings(home.path());
-    let fixture_root = tempfile::tempdir().unwrap();
     let fixtures = AgentFixtures::new(fixture_root.path());
     fixtures.write();
     let burst_trigger = fixture_root.path().join("burst-trigger");
@@ -2058,6 +2089,7 @@ fn real_pty_root_launch_keeps_the_managed_agent_tab_live() {
 fn real_pty_closeup_agent_m_codex_launches_codex_in_the_managed_session() {
     let _serial = serial();
     let workspace_root = tempfile::tempdir().unwrap();
+    let fixture_root = tempfile::tempdir().unwrap();
     let home = short_home();
     let workspace = workspace_root.path().join("agent-model-workspace");
     fs::create_dir(&workspace).unwrap();
@@ -2072,7 +2104,6 @@ fn real_pty_closeup_agent_m_codex_launches_codex_in_the_managed_session() {
     git(&workspace, &["commit", "-qm", "fixture"]);
 
     write_prompt_settings(home.path());
-    let fixture_root = tempfile::tempdir().unwrap();
     let fixtures = AgentFixtures::new(fixture_root.path());
     fixtures.write();
     let fixture_path = fixtures.path_env();
@@ -2132,6 +2163,7 @@ fn real_pty_hung_daemon_bounds_redraw_and_quit_with_an_attached_pane() {
 
     let _serial = serial();
     let workspace_root = tempfile::tempdir().unwrap();
+    let fixture = tempfile::tempdir().unwrap();
     let home = short_home();
     let workspace = workspace_root.path().join("hung-daemon-workspace");
     fs::create_dir(&workspace).unwrap();
@@ -2147,7 +2179,6 @@ fn real_pty_hung_daemon_bounds_redraw_and_quit_with_an_attached_pane() {
 
     write_prompt_settings(home.path());
 
-    let fixture = tempfile::tempdir().unwrap();
     let shell = fixture.path().join("fixture-shell");
     let spawn_count = fixture.path().join("shell-spawn-count");
     write_terminal_fixture(&shell, &spawn_count);
@@ -2236,6 +2267,7 @@ fn real_pty_hung_daemon_bounds_redraw_and_quit_with_an_attached_pane() {
 fn real_pty_background_terminal_exit_closes_its_tab_through_scope_inventory() {
     let _serial = serial();
     let workspace_root = tempfile::tempdir().unwrap();
+    let fixture = tempfile::tempdir().unwrap();
     let home = short_home();
     let workspace = workspace_root.path().join("background-exit-workspace");
     fs::create_dir(&workspace).unwrap();
@@ -2251,7 +2283,6 @@ fn real_pty_background_terminal_exit_closes_its_tab_through_scope_inventory() {
 
     write_prompt_settings(home.path());
 
-    let fixture = tempfile::tempdir().unwrap();
     let shell = fixture.path().join("fixture-shell");
     let spawn_count = fixture.path().join("shell-spawn-count");
     write_terminal_fixture(&shell, &spawn_count);
@@ -2338,6 +2369,7 @@ fn real_pty_background_terminal_exit_closes_its_tab_through_scope_inventory() {
 fn real_pty_mixed_agents_keep_every_runtime_visible_across_reopen_without_respawn() {
     let _serial = serial();
     let workspace_root = tempfile::tempdir().unwrap();
+    let fixture_root = tempfile::tempdir().unwrap();
     let home = short_home();
     let workspace = workspace_root.path().join("agent-tabs-workspace");
     fs::create_dir(&workspace).unwrap();
@@ -2353,7 +2385,6 @@ fn real_pty_mixed_agents_keep_every_runtime_visible_across_reopen_without_respaw
 
     write_prompt_settings(home.path());
 
-    let fixture_root = tempfile::tempdir().unwrap();
     let fixtures = AgentFixtures::new(fixture_root.path());
     fixtures.write();
     let codex_count = fixtures.codex_count.clone();
@@ -2891,6 +2922,7 @@ fn real_pty_mixed_agents_keep_every_runtime_visible_across_reopen_without_respaw
 fn real_pty_close_chord_exits_the_focused_live_agent() {
     let _serial = serial();
     let workspace_root = tempfile::tempdir().unwrap();
+    let fixture_root = tempfile::tempdir().unwrap();
     let home = short_home();
     let workspace = workspace_root.path().join("agent-close-workspace");
     fs::create_dir(&workspace).unwrap();
@@ -2905,7 +2937,6 @@ fn real_pty_close_chord_exits_the_focused_live_agent() {
     git(&workspace, &["commit", "-qm", "fixture"]);
 
     write_prompt_settings(home.path());
-    let fixture_root = tempfile::tempdir().unwrap();
     let fixtures = AgentFixtures::new(fixture_root.path());
     fixtures.write();
     let fixture_path = fixtures.path_env();
@@ -3019,6 +3050,7 @@ fn agent_process_for(processes: &[(TerminalRef, u64)], terminal: &TerminalRef) -
 fn real_pty_cold_restart_resumes_or_dismisses_only_the_selected_interrupted_tab_from_real_keys() {
     let _serial = serial();
     let workspace_root = tempfile::tempdir().unwrap();
+    let fixture_root = tempfile::tempdir().unwrap();
     let home = short_home();
     let workspace = workspace_root.path().join("agent-resume-workspace");
     fs::create_dir(&workspace).unwrap();
@@ -3034,7 +3066,6 @@ fn real_pty_cold_restart_resumes_or_dismisses_only_the_selected_interrupted_tab_
 
     write_prompt_settings(home.path());
 
-    let fixture_root = tempfile::tempdir().unwrap();
     let fixtures = AgentFixtures::new(fixture_root.path());
     fixtures.write();
     let fixture_path = fixtures.path_env();
@@ -3485,6 +3516,7 @@ fn durable_records(data_dir: &Path) -> Vec<serde_json::Value> {
 fn real_pty_director_drawer_holds_scrolled_rows_while_the_root_agent_writes() {
     let _serial = serial();
     let workspace_root = tempfile::tempdir().unwrap();
+    let fixture_root = tempfile::tempdir().unwrap();
     let home = short_home();
     let workspace = workspace_root.path().join("drawer-scroll-workspace");
     fs::create_dir(&workspace).unwrap();
@@ -3499,7 +3531,6 @@ fn real_pty_director_drawer_holds_scrolled_rows_while_the_root_agent_writes() {
     git(&workspace, &["commit", "-qm", "fixture"]);
 
     write_prompt_settings(home.path());
-    let fixture_root = tempfile::tempdir().unwrap();
     let fixtures = AgentFixtures::new(fixture_root.path());
     fixtures.write();
     let fixture_path = fixtures.path_env();
@@ -3543,8 +3574,9 @@ fn real_pty_director_drawer_holds_scrolled_rows_while_the_root_agent_writes() {
 
     // Scroll back with the mouse wheel over the drawer, then with the key chord.
     for _ in 0..6 {
+        let before = capture_len(&captured);
         send(&mut master, b"\x1b[<64;70;13M");
-        thread::sleep(Duration::from_millis(60));
+        wait_for_capture_advance(&captured, before, Duration::from_millis(60));
     }
     send(&mut master, b"\x0f\x1b[A");
     send(&mut master, b"\x0f\x1b[A");
@@ -3566,9 +3598,11 @@ fn real_pty_director_drawer_holds_scrolled_rows_while_the_root_agent_writes() {
     // screen must not slide away underneath them.
     for line in 31..=34 {
         send(&mut master, format!("mark-{line:02}\r").as_bytes());
-        thread::sleep(Duration::from_millis(120));
     }
-    thread::sleep(Duration::from_millis(400));
+    wait_for_file_lines(&fixtures.claude_inputs, 34);
+    // Give the daemon->TUI output path a full frame window after the fixture
+    // recorded `mark-34` so we observe whether the viewport erroneously jumps.
+    thread::sleep(Duration::from_millis(150));
     let held = screen_since(&captured, baseline).unwrap_or_default();
     assert!(held.contains(&format!("claude-input:{top_mark}")), "{held}");
     assert!(!held.contains("claude-input:mark-34"), "{held}");
@@ -3771,10 +3805,6 @@ fn real_pty_memory_create_edit_and_delete() {
     git(&workspace, &["add", "README.md"]);
     git(&workspace, &["commit", "-m", "initial"]);
 
-    // Seed the workspace-local `.usagi/memory` directory so we can assert on-disk persistence directly.
-    let memory_dir = workspace.join(".usagi/memory");
-    fs::create_dir_all(&memory_dir).unwrap();
-
     let registered = home
         .command_at(
             Channel::Local,
@@ -3810,7 +3840,12 @@ fn real_pty_memory_create_edit_and_delete() {
     wait_for_screen_since(&captured, baseline, "Saved memory 'deploy-note'");
     wait_for_screen_since(&captured, baseline, "deploy-note · Deploy checklist");
 
-    let note_path = memory_dir.join("deploy-note.md");
+    let memory_root = daemon_fixture::agent_memory_root(&home.data_dir(), &workspace);
+    let note_path = memory_root.join(".usagi/memory/deploy-note.md");
+    assert!(
+        !workspace.join(".usagi/memory/deploy-note.md").exists(),
+        "TUI memory CRUD must persist under daemon agent-memory, not workspace checkout"
+    );
     let created_disk = fs::read_to_string(&note_path).expect("memory file created on disk");
     assert!(created_disk.contains("name: deploy-note"), "{created_disk}");
     assert!(
@@ -3918,7 +3953,7 @@ fn real_pty_prompt_snippets_create_insert_into_terminal_and_delete() {
 
     send(&mut master, b"\x0e");
     wait_for_screen_since(&captured, baseline, "New Snippet");
-    send(&mut master, b"greet-hello\tGreet\tSNIPPET_BODY_77\x13");
+    send(&mut master, b"\tgreet-hello\tGreet\tSNIPPET_BODY_77\x13");
     wait_for_screen_since(&captured, baseline, "Saved snippet 'greet-hello'");
     wait_for_screen_since(&captured, baseline, "greet-hello · Greet [workspace]");
 
@@ -3959,4 +3994,127 @@ fn real_pty_prompt_snippets_create_insert_into_terminal_and_delete() {
     drop(master);
     reader.join().unwrap();
     stop_daemon(&home);
+}
+
+#[test]
+fn real_pty_director_narrow_shell_protection_new_launch_and_tab_switch() {
+    let _serial = serial();
+    let workspace_root = tempfile::tempdir().unwrap();
+    let fixture_root = tempfile::tempdir().unwrap();
+    let home = short_home();
+    let workspace = workspace_root.path().join("director-e2e-workspace");
+    fs::create_dir(&workspace).unwrap();
+    git(&workspace, &["init", "-q"]);
+    git(
+        &workspace,
+        &["config", "user.email", "tui-e2e@example.test"],
+    );
+    git(&workspace, &["config", "user.name", "TUI E2E"]);
+    fs::write(workspace.join("README.md"), "fixture\n").unwrap();
+    git(&workspace, &["add", "README.md"]);
+    git(&workspace, &["commit", "-qm", "fixture"]);
+
+    write_prompt_settings(home.path());
+    let fixtures = AgentFixtures::new(fixture_root.path());
+    fixtures.write();
+    let shell = fixture_root.path().join("fixture-shell");
+    let spawn_count = fixture_root.path().join("shell-spawn-count");
+    write_terminal_fixture(&shell, &spawn_count);
+    let fixture_path = fixtures.path_env();
+
+    let registered = home
+        .command_at(
+            Channel::Local,
+            &workspace,
+            &["open".as_ref(), workspace.as_os_str()],
+        )
+        .env("PATH", &fixture_path)
+        .env("SHELL", &shell)
+        .env(SANDBOX_PASSTHROUGH, "1")
+        .output()
+        .expect("workspace registers");
+    assert!(registered.status.success());
+    let (workspace_id, _session) = create_session(home.path(), "worker-one");
+    let _root = launch_agent(home.path(), workspace_id, None, "claude");
+
+    let (mut master, slave) = open_pty().unwrap();
+    let reader_master = master.try_clone().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let reader_capture = Arc::clone(&captured);
+    let reader = thread::spawn(move || read_pty_shared(reader_master, &reader_capture));
+    let baseline = capture_len(&captured);
+    let mut tui = spawn_hop_with_path(&home, &workspace, &fixture_path, &slave).unwrap();
+    open_registered_workspace(&mut master, &captured, baseline);
+
+    // 1. Open Director drawer, verify Organization renders with cursor marker (`›`),
+    // and open a second conversation via `Ctrl-O n` -> Enter.
+    toggle_director_with_key(&mut master);
+    wait_for_organization_conversations(&captured, baseline, 1);
+    let org_screen = screen_since(&captured, baseline).unwrap_or_default();
+    assert!(
+        org_screen.contains("Director / Organization"),
+        "{org_screen}"
+    );
+    assert!(org_screen.contains("› Agent "), "{org_screen}");
+    assert!(
+        org_screen.contains("  ♛ Director") && !org_screen.contains("› ♛ Director"),
+        "Organization must not render a duplicate › cursor on the Director root row:\n{org_screen}"
+    );
+
+    send(&mut master, b"\x0fn");
+    wait_for_screen_since(&captured, baseline, "New Conversation");
+    send(&mut master, b"\r");
+    wait_for_screen_since(&captured, baseline, "Director / Organization / Console");
+    // Return to Organization and verify 2 conversations now exist.
+    send(&mut master, b"\x0fb");
+    wait_for_organization_conversations(&captured, baseline, 2);
+
+    // 2. Open Shell drawer (`Ctrl-O t`), maximize Shell (`Ctrl-O z`) so it covers
+    // `[switch]` on row 1, then click inside the side-by-side Director drawer so
+    // Director takes focus (`Director · FOCUS`, un-zooming Shell back to side-by-side
+    // drawer height while keeping Shell open behind it). Resizing to narrow width
+    // (75x24) must skip the hidden Shell render (`generic-ready-unique:` disappears)
+    // and preserve `[ ⌂ Shell ]` and `[ ♛ Director ]` on row 1.
+    send(&mut master, b"\x0ft");
+    wait_for_screen_since(&captured, baseline, "generic-ready-unique:");
+    wait_for_screen_since(&captured, baseline, "Director · click to focus");
+    send(&mut master, b"\x0fz");
+    wait_for_screen_absent_since(&captured, baseline, "[switch]");
+
+    click_visible_label(&mut master, &captured, baseline, "Director / Organization");
+    wait_for_screen_since(&captured, baseline, "Director · FOCUS");
+    wait_for_screen_since(&captured, baseline, "generic-ready-unique:");
+
+    resize_pty(&master, 75, 24).unwrap();
+    wait_for_screen_absent_since_at_size(&captured, baseline, 24, 75, "generic-ready-unique:");
+    let narrow = screen_since_at_size(&captured, baseline, 24, 75).unwrap_or_default();
+    let header_row = narrow.lines().nth(1).unwrap_or_default();
+    assert!(
+        header_row.contains("Director") && header_row.contains("Shell"),
+        "narrow focused Director must preserve Home header row over hidden Shell: {header_row}\n{narrow}"
+    );
+    assert!(
+        narrow.contains("Director · FOCUS"),
+        "narrow focused Director should keep focus indicator:\n{narrow}"
+    );
+
+    // Resize back to 100x24 and confirm Shell reappears side-by-side behind Director,
+    // then close Director & Shell cleanly and exit.
+    resize_pty(&master, 100, 24).unwrap();
+    wait_for_screen_since(&captured, baseline, "generic-ready-unique:");
+    send(&mut master, b"\x0fg");
+    wait_for_screen_absent_since(&captured, baseline, "Director / Organization");
+    send(&mut master, b"\x0ft");
+    wait_for_screen_absent_since(&captured, baseline, "generic-ready-unique:");
+    wait_for_screen_since(&captured, baseline, "[switch]");
+    let status = quit_from_switch(&mut master, &mut tui, &captured, baseline);
+    assert!(
+        status.success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&captured.lock().unwrap())
+    );
+    stop_daemon(&home);
+    drop(slave);
+    drop(master);
+    reader.join().unwrap();
 }

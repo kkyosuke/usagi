@@ -175,6 +175,16 @@ impl Welcome {
             .unwrap_or(self.items.len() - 1);
         self.notice = None;
     }
+    /// Move horizontally between the bottom-row utility items (`Config` / `Quit`).
+    pub fn select_utility_horizontal(&mut self, right: bool) {
+        let target = if right { 'q' } else { 'c' };
+        if matches!(self.items[self.selected_index].key, 'c' | 'q')
+            && let Some(index) = self.items.iter().position(|item| item.key == target)
+        {
+            self.selected_index = index;
+            self.notice = None;
+        }
+    }
     #[must_use]
     pub fn selected_action(&self) -> MenuAction {
         activate(self.items[self.selected_index].key)
@@ -228,9 +238,18 @@ fn shortcut(key: char) -> String {
 }
 
 fn menu_row(item: &MenuItem, selected: bool, width: usize) -> String {
+    let marker = if selected {
+        Role::Danger.style().bold().paint("›")
+    } else {
+        " ".to_owned()
+    };
     let label = widgets::pad_to_width(item.label, width.saturating_sub(6));
     widgets::clip_to_width(
-        &format!("  {} {}  ", menu_text(&label, selected), shortcut(item.key)),
+        &format!(
+            "{marker} {} {}  ",
+            menu_text(&label, selected),
+            shortcut(item.key)
+        ),
         width,
     )
 }
@@ -242,14 +261,20 @@ fn utility_row(welcome: &Welcome) -> String {
         .enumerate()
         .filter(|(_, item)| matches!(item.key, 'c' | 'q'))
         .map(|(index, item)| {
+            let selected = index == welcome.selected_index;
+            let marker = if selected {
+                Role::Danger.style().bold().paint("›")
+            } else {
+                " ".to_owned()
+            };
             format!(
-                "{}  {}",
-                menu_text(item.label, index == welcome.selected_index),
+                "{marker} {}  {}",
+                menu_text(item.label, selected),
                 shortcut(item.key),
             )
         })
         .collect::<Vec<_>>()
-        .join("     ")
+        .join("   ")
 }
 
 /// A quiet launcher grouped in the upper third, with only hints at the bottom.
@@ -283,7 +308,7 @@ pub fn render(
         content.push(mascot_screen::centered_line(
             width,
             "USAGI",
-            Role::Success.style().dim(),
+            mascot_screen::title_style(),
         ));
         content.push(String::new());
     }
@@ -537,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn changing_selection_only_changes_style_and_keeps_all_labels_in_place() {
+    fn changing_selection_moves_cursor_marker_and_keeps_labels_aligned() {
         for recent in [Vec::new(), vec![self::recent("alpha")]] {
             for (height, width) in [(24, 80), (16, 40), (10, 32), (40, 120), (4, 3)] {
                 let mut welcome = Welcome::new(recent.clone());
@@ -547,18 +572,59 @@ mod tests {
                         .map(|line| widgets::strip_ansi(line))
                         .collect::<Vec<_>>()
                 };
-                let original = plain(render(height, width, &welcome, Utc::now()));
+                let strip_marker = |lines: Vec<String>| {
+                    lines
+                        .into_iter()
+                        .map(|line| line.replace('›', " "))
+                        .collect::<Vec<_>>()
+                };
+                let original = strip_marker(plain(render(height, width, &welcome, Utc::now())));
                 assert!(original.iter().all(|line| !line.contains(['[', ']'])));
                 for _ in 0..welcome.items().len() {
+                    let frame = plain(render(height, width, &welcome, Utc::now()));
+                    if height >= 10 && width >= 32 {
+                        assert_eq!(frame.join("\n").matches('›').count(), 1);
+                    }
+                    assert_eq!(strip_marker(frame), original);
                     welcome.select_next();
-                    assert_eq!(plain(render(height, width, &welcome, Utc::now())), original);
                 }
             }
         }
-        let welcome = Welcome::empty();
+        let mut welcome = Welcome::empty();
+        // Horizontal nav is inert on primary rows, active on bottom utility row.
+        welcome.select_utility_horizontal(true);
+        assert_eq!(welcome.selected_action(), MenuAction::Open);
+        welcome.select_prev(); // Quit
+        assert_eq!(welcome.selected_action(), MenuAction::Quit);
+        welcome.select_utility_horizontal(false); // Config
+        assert_eq!(welcome.selected_action(), MenuAction::Config);
+        assert!(widgets::strip_ansi(&utility_row(&welcome)).contains("› Config"));
+        welcome.select_utility_horizontal(true); // Quit
+        assert_eq!(welcome.selected_action(), MenuAction::Quit);
+        assert!(widgets::strip_ansi(&utility_row(&welcome)).contains("› Quit"));
+
         let item = &welcome.items()[0];
         assert!(menu_row(item, true, 48).contains("\u{1b}[1;36mOpen"));
+        assert!(widgets::strip_ansi(&menu_row(item, true, 48)).starts_with("› Open"));
         assert!(menu_row(item, false, 48).contains("\u{1b}[37mOpen"));
         assert!(widgets::strip_ansi(&menu_row(item, false, 48)).ends_with("o  "));
+    }
+
+    #[test]
+    fn title_uses_bold_success_style_at_both_spacious_and_compact_heights() {
+        let welcome = Welcome::empty();
+        for height in [8, 16, 20, 24, 40] {
+            let frame = render(height, 80, &welcome, Utc::now());
+            let title = frame
+                .iter()
+                .find(|line| widgets::strip_ansi(line).trim() == "USAGI")
+                .expect("USAGI title line");
+            assert_eq!(
+                title,
+                &mascot_screen::centered_line(80, "USAGI", Role::Success.style().bold())
+            );
+            assert!(title.contains("\u{1b}[1;32mUSAGI\u{1b}[0m"));
+            assert!(!title.contains("2;32m"));
+        }
     }
 }

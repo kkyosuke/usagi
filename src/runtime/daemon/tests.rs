@@ -1681,6 +1681,7 @@ fn bound_workspace_root_canonicalizes_and_fails_on_an_unresolvable_root() {
 /// Refusing here is what forced an operator to open every new repository in
 /// the TUI once before their CLI would work in it.
 #[test]
+#[allow(clippy::too_many_lines)] // Full Bound resolution and host-client auth adoption flow in one fixture.
 fn a_bound_client_adopts_the_repository_it_is_running_inside() {
     use usagi_core::infrastructure::ipc::WorkspaceResolver;
 
@@ -1705,21 +1706,25 @@ fn a_bound_client_adopts_the_repository_it_is_running_inside() {
     tenants.adopt_initial(&held_root).unwrap();
     let resolver = TenantWorkspaces {
         tenants: Arc::clone(&tenants),
-        daemon_dir,
+        daemon_dir: daemon_dir.clone(),
         initial: held_root.clone(),
         gate: AdmissionGate::new(
             usagi_core::domain::id::DaemonGeneration::new(),
             GenerationRole::Active,
         ),
+        expected_client_auth: None,
     };
     let wire = |root: &Path| paths::wire_workspace_root(root);
 
     // Standing in a plain directory opens nothing.
     let outside = tempfile::tempdir_in("/tmp").unwrap();
     let refusal = resolver
-        .resolve(Some(&ClientWorkspace::Bound {
-            root: wire(&paths::canonical_workspace_root(outside.path()).unwrap()),
-        }))
+        .resolve(
+            Some(&ClientWorkspace::Bound {
+                root: wire(&paths::canonical_workspace_root(outside.path()).unwrap()),
+            }),
+            None,
+        )
         .unwrap_err();
     assert!(usagi_core::infrastructure::ipc::is_workspace_mismatch(
         &refusal
@@ -1755,7 +1760,7 @@ fn a_bound_client_adopts_the_repository_it_is_running_inside() {
         project_root.join(".usagi/sessions/worker"),
     ] {
         let refusal = resolver
-            .resolve(Some(&ClientWorkspace::Bound { root: wire(&below) }))
+            .resolve(Some(&ClientWorkspace::Bound { root: wire(&below) }), None)
             .unwrap_err();
         assert!(
             usagi_core::infrastructure::ipc::is_workspace_mismatch(&refusal),
@@ -1764,11 +1769,60 @@ fn a_bound_client_adopts_the_repository_it_is_running_inside() {
     }
     assert_eq!(tenants.adopted().len(), 1);
 
-    assert_eq!(
-        resolver
-            .resolve(Some(&ClientWorkspace::Bound {
+    // When host client auth is configured, unauthenticated Bound adoption is
+    // refused while presenting the expected token adopts the repository.
+    let auth_guard = Arc::new(
+        usagi_daemon::infrastructure::unix_transport::create_client_auth_token(
+            daemon_dir.parent().unwrap(),
+            "bound-auth-test",
+        )
+        .unwrap(),
+    );
+    let gated_resolver = TenantWorkspaces {
+        tenants: Arc::clone(&tenants),
+        daemon_dir,
+        initial: held_root,
+        gate: AdmissionGate::new(
+            usagi_core::domain::id::DaemonGeneration::new(),
+            GenerationRole::Active,
+        ),
+        expected_client_auth: Some(Arc::clone(&auth_guard)),
+    };
+    let unauth_bound = gated_resolver
+        .resolve(
+            Some(&ClientWorkspace::Bound {
                 root: wire(&project_root),
-            }))
+            }),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        unauth_bound.code,
+        usagi_core::infrastructure::ipc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(tenants.adopted().len(), 1);
+    let wrong_bound = gated_resolver
+        .resolve(
+            Some(&ClientWorkspace::Bound {
+                root: wire(&project_root),
+            }),
+            Some("wrong-token"),
+        )
+        .unwrap_err();
+    assert_eq!(
+        wrong_bound.code,
+        usagi_core::infrastructure::ipc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(tenants.adopted().len(), 1);
+
+    assert_eq!(
+        gated_resolver
+            .resolve(
+                Some(&ClientWorkspace::Bound {
+                    root: wire(&project_root),
+                }),
+                Some(auth_guard.token()),
+            )
             .unwrap(),
         wire(&project_root)
     );
@@ -1781,8 +1835,8 @@ fn a_bound_client_adopts_the_repository_it_is_running_inside() {
         project_root.join(".usagi/sessions/worker"),
     ] {
         assert_eq!(
-            resolver
-                .resolve(Some(&ClientWorkspace::Bound { root: wire(&below) }))
+            gated_resolver
+                .resolve(Some(&ClientWorkspace::Bound { root: wire(&below) }), None)
                 .unwrap(),
             wire(&project_root),
             "{below:?} did not resolve to the workspace that owns it"
@@ -2227,6 +2281,7 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
         daemon_dir,
         initial: held_root.clone(),
         gate,
+        expected_client_auth: None,
     };
     let wire = |root: &Path| paths::wire_workspace_root(root);
     let inside = ClientWorkspace::Bound {
@@ -2237,8 +2292,14 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
     };
 
     // What it holds still answers, by either declaration.
-    assert_eq!(resolver.resolve(Some(&selected)).unwrap(), wire(&held_root));
-    assert_eq!(resolver.resolve(Some(&inside)).unwrap(), wire(&held_root));
+    assert_eq!(
+        resolver.resolve(Some(&selected), None).unwrap(),
+        wire(&held_root)
+    );
+    assert_eq!(
+        resolver.resolve(Some(&inside), None).unwrap(),
+        wire(&held_root)
+    );
 
     // A workspace it does not hold is refused rather than fenced, whether the
     // client selected it or is merely standing in it.
@@ -2250,7 +2311,7 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
             root: wire(&fresh_root),
         },
     ] {
-        let refusal = resolver.resolve(Some(&declared)).unwrap_err();
+        let refusal = resolver.resolve(Some(&declared), None).unwrap_err();
         assert!(usagi_core::infrastructure::ipc::is_workspace_mismatch(
             &refusal
         ));
@@ -2267,8 +2328,14 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
     // handle it retained, never by taking the fence again.
     assert!(tenants.retire(&held_root));
     assert!(tenants.adopted().is_empty());
-    assert_eq!(resolver.resolve(Some(&selected)).unwrap(), wire(&held_root));
-    assert_eq!(resolver.resolve(Some(&inside)).unwrap(), wire(&held_root));
+    assert_eq!(
+        resolver.resolve(Some(&selected), None).unwrap(),
+        wire(&held_root)
+    );
+    assert_eq!(
+        resolver.resolve(Some(&inside), None).unwrap(),
+        wire(&held_root)
+    );
     assert!(tenants.adopted().is_empty());
     for declared in [Some(inside), Some(selected)] {
         let bound = connection_workspace(&workspaces, &initial, declared.as_ref())
@@ -2350,6 +2417,7 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
         daemon_dir,
         initial: first_root.clone(),
         gate: AdmissionGate::new(generation, GenerationRole::Active),
+        expected_client_auth: None,
     };
     let wire = |root: &Path| paths::wire_workspace_root(root);
 
@@ -2357,7 +2425,7 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
     // started in: it reads no workspace state either way.
     for declared in [None, Some(ClientWorkspace::Unbound)] {
         assert_eq!(
-            resolver.resolve(declared.as_ref()).unwrap(),
+            resolver.resolve(declared.as_ref(), None).unwrap(),
             wire(&first_root)
         );
     }
@@ -2368,11 +2436,11 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
         root: wire(&second_root),
     };
     assert_eq!(
-        resolver.resolve(Some(&selected)).unwrap(),
+        resolver.resolve(Some(&selected), None).unwrap(),
         wire(&second_root)
     );
     assert_eq!(
-        resolver.resolve(Some(&selected)).unwrap(),
+        resolver.resolve(Some(&selected), None).unwrap(),
         wire(&second_root)
     );
     assert_eq!(tenants.adopted().len(), 2);
@@ -2386,15 +2454,21 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
         let bound = ClientWorkspace::Bound {
             root: wire(&candidate),
         };
-        assert_eq!(resolver.resolve(Some(&bound)).unwrap(), wire(&second_root));
+        assert_eq!(
+            resolver.resolve(Some(&bound), None).unwrap(),
+            wire(&second_root)
+        );
     }
 
     // A selected root that does not resolve on this machine is refused, and
     // nothing is adopted for it.
     let refusal = resolver
-        .resolve(Some(&ClientWorkspace::Selected {
-            root: wire(&temporary.path().join("absent")),
-        }))
+        .resolve(
+            Some(&ClientWorkspace::Selected {
+                root: wire(&temporary.path().join("absent")),
+            }),
+            None,
+        )
         .unwrap_err();
     assert!(usagi_core::infrastructure::ipc::is_workspace_mismatch(
         &refusal
@@ -2410,7 +2484,10 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
     let inside = ClientWorkspace::Bound {
         root: wire(&second_root.join("nested")),
     };
-    assert_eq!(resolver.resolve(Some(&inside)).unwrap(), wire(&second_root));
+    assert_eq!(
+        resolver.resolve(Some(&inside), None).unwrap(),
+        wire(&second_root)
+    );
     assert!(
         tenants.tenant(&second_root).is_some(),
         "resolving a known workspace adopts it again"
@@ -5388,6 +5465,10 @@ fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
         workers::kept_alive_sessions(&workspaces),
         Some(std::collections::BTreeSet::from([alpha]))
     );
+    assert_eq!(
+        SessionScopeResolver::kept_alive_sessions(&SharedScopeResolver(workspaces.clone())),
+        Some(std::collections::BTreeSet::from([alpha]))
+    );
 
     let agent = empty_agent_runtime(DispatchStore::new(&data));
     // `beta` is sleepable (no live Agent -> skipped_sessions == 1), `alpha` is exempt.
@@ -5414,6 +5495,10 @@ fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
     // Corrupting the workspace session lifecycle store fails closed (`None`).
     std::fs::write(tenant.state_dir().join("sessions.json"), "{invalid json").unwrap();
     assert_eq!(workers::kept_alive_sessions(&workspaces), None);
+    assert_eq!(
+        SessionScopeResolver::kept_alive_sessions(&SharedScopeResolver(workspaces.clone())),
+        None
+    );
 }
 
 #[test]
@@ -7898,6 +7983,7 @@ fn agy_workspace_documents_are_scoped_and_shell_safe() {
         DefaultModel::Agy,
         &data_home,
         Some(workspace),
+        None,
     )
     .unwrap();
     assert!(writable.iter().all(|root| {
@@ -7945,6 +8031,7 @@ fn agent_writable_roots_gates_memory_store_on_enabled_workspace() {
         DefaultModel::Agy,
         &data_home,
         None,
+        None,
     )
     .unwrap();
     assert!(!expected_memory_dir.exists());
@@ -7957,6 +8044,7 @@ fn agent_writable_roots_gates_memory_store_on_enabled_workspace() {
         DefaultModel::Agy,
         &data_home,
         Some(workspace),
+        None,
     )
     .unwrap();
     let memory_root = expected_memory_dir.canonicalize().unwrap();
@@ -7967,18 +8055,21 @@ fn agent_writable_roots_gates_memory_store_on_enabled_workspace() {
         "cred-1",
         Path::new("/workspace"),
         Some(&memory_root),
+        true,
     );
     assert_eq!(with_claim["credential"], "cred-1");
     assert_eq!(with_claim["store_root"], "/workspace");
+    assert_eq!(with_claim["is_root"], true);
     assert_eq!(
         with_claim["memory_root"],
         paths::wire_workspace_root(&memory_root)
     );
 
     let without_claim =
-        super::dispatch::mcp_claim_response_body("cred-2", Path::new("/workspace"), None);
+        super::dispatch::mcp_claim_response_body("cred-2", Path::new("/workspace"), None, false);
     assert_eq!(without_claim["credential"], "cred-2");
     assert_eq!(without_claim["store_root"], "/workspace");
+    assert_eq!(without_claim["is_root"], false);
     assert!(without_claim.get("memory_root").is_none());
 }
 
@@ -8408,7 +8499,15 @@ fn agent_memory_root_is_shared_by_workspace_and_outside_the_checkout() {
     let data_home = paths::DataHome::new(fixture.path(), paths::RuntimeMode::Production);
     let workspace = WorkspaceId::new();
 
-    let root = root_memory_store_root(&data_home, workspace).unwrap();
+    let repo = fixture.path().join("repo");
+    std::fs::create_dir_all(repo.join(".usagi/memory")).unwrap();
+    std::fs::write(
+        repo.join(".usagi/memory/legacy.md"),
+        "---\nname: legacy\ntitle: Legacy note\ntype: project\ncreated_at: 2026-06-17T00:00:00Z\nupdated_at: 2026-06-17T00:00:00Z\n---\nMigrated once.\n",
+    )
+    .unwrap();
+
+    let root = root_memory_store_root(&data_home, workspace, Some(&repo)).unwrap();
 
     assert_eq!(
         root,
@@ -8420,6 +8519,7 @@ fn agent_memory_root_is_shared_by_workspace_and_outside_the_checkout() {
             .unwrap()
     );
     assert!(root.join(".usagi/memory").is_dir());
+    assert!(root.join(".usagi/memory/legacy.md").is_file());
     assert_eq!(
         std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
         0o700
@@ -8449,7 +8549,7 @@ fn agent_memory_root_tightens_a_chain_left_by_an_earlier_release() {
     }
     std::fs::set_permissions(&requested, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let root = root_memory_store_root(&data_home, workspace).unwrap();
+    let root = root_memory_store_root(&data_home, workspace, None).unwrap();
 
     assert_eq!(root, requested.canonicalize().unwrap());
     for directory in &chain {
@@ -8840,16 +8940,29 @@ fn root_git_environment_overrides_untrusted_process_launch_configuration() {
         ("GIT_PAGER".to_owned(), "touch PWNED".to_owned()),
         ("GIT_EXTERNAL_DIFF".to_owned(), "touch".to_owned()),
     ]));
-    assert_eq!(environment["GIT_CONFIG_COUNT"], "6");
+    assert_eq!(environment["GIT_CONFIG_COUNT"], "10");
     assert_eq!(environment["GIT_CONFIG_KEY_0"], "core.fsmonitor");
     assert_eq!(environment["GIT_CONFIG_VALUE_0"], "false");
     assert_eq!(environment["GIT_CONFIG_KEY_1"], "core.hooksPath");
     assert_eq!(environment["GIT_CONFIG_VALUE_1"], "/dev/null");
     assert_eq!(environment["GIT_CONFIG_KEY_5"], "extensions.worktreeConfig");
     assert_eq!(environment["GIT_CONFIG_VALUE_5"], "false");
+    assert_eq!(environment["GIT_CONFIG_KEY_6"], "gpg.program");
+    assert_eq!(environment["GIT_CONFIG_VALUE_6"], "/dev/null");
+    assert_eq!(environment["GIT_CONFIG_KEY_7"], "gpg.ssh.program");
+    assert_eq!(environment["GIT_CONFIG_VALUE_7"], "/dev/null");
+    assert_eq!(environment["GIT_CONFIG_KEY_8"], "gpg.x509.program");
+    assert_eq!(environment["GIT_CONFIG_VALUE_8"], "/dev/null");
+    assert_eq!(environment["GIT_CONFIG_KEY_9"], "gpg.openpgp.program");
+    assert_eq!(environment["GIT_CONFIG_VALUE_9"], "/dev/null");
     assert_eq!(environment["GIT_PAGER"], "");
     assert_eq!(environment["GIT_EXTERNAL_DIFF"], "");
     assert_eq!(environment["GIT_OPTIONAL_LOCKS"], "0");
+    assert_eq!(environment["GH_PAGER"], "");
+    assert_eq!(environment["PAGER"], "");
+    assert_eq!(environment["GH_BROWSER"], "");
+    assert_eq!(environment["BROWSER"], "");
+    assert_eq!(environment["GH_PROMPT_DISABLED"], "1");
 }
 
 #[test]
@@ -9435,6 +9548,7 @@ fn a_session_claude_is_confined_to_its_worktree_and_gets_the_guard_hook() {
             tmpdir: Some(Path::new("/tmp/user")),
             home: Some(Path::new("/home/dev")),
             cache_dir: Some(Path::new("/cache")),
+            deny_read_root: None,
         },
         &roots,
         &[],
@@ -12042,6 +12156,7 @@ fn fence_client_hello(capabilities: Vec<String>) -> usagi_core::infrastructure::
         required_capabilities: Vec::new(),
         build: current_build(),
         workspace: Some(ClientWorkspace::Unbound),
+        client_auth: None,
     }
 }
 
@@ -12869,22 +12984,51 @@ fn census_fence_tracks_every_admitted_connection_until_disconnect() {
         cleanup: cleanup.clone(),
         peer_pid: 41,
         peer_ancestors: &[],
+        expected_client_auth: Some("host-token"),
+        human_authenticated: std::sync::atomic::AtomicBool::new(false),
         agent: Some(&agent),
     };
 
-    fence
-        .admitted(connection, &fence_client_hello(Vec::new()))
-        .unwrap();
+    let mut authed_hello = fence_client_hello(Vec::new());
+    authed_hello.client_auth = Some("host-token".to_owned());
+    fence.admitted(connection, &authed_hello).unwrap();
     assert_eq!(
         inbox.live(),
         (BTreeSet::from([connection]), BTreeSet::from([41]))
     );
     assert!(fence.admit(&serde_json::Value::Null).unwrap().is_none());
+
+    // A peer without the host-client auth token is refused on privileged requests
+    // even with empty ancestry (double-fork / setsid escape).
+    let unauthed_fence = CensusConnectionFence {
+        inner: &usagi_daemon::presentation::ipc::UnfencedConnection,
+        cleanup: cleanup.clone(),
+        peer_pid: 43,
+        peer_ancestors: &[],
+        expected_client_auth: Some("host-token"),
+        human_authenticated: std::sync::atomic::AtomicBool::new(false),
+        agent: Some(&agent),
+    };
+    let unauthed_connection = ConnectionId::new();
+    unauthed_fence
+        .admitted(unauthed_connection, &fence_client_hello(Vec::new()))
+        .unwrap();
+    assert_eq!(
+        unauthed_fence
+            .admit(&serde_json::json!({"kind": "terminal"}))
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    unauthed_fence.disconnected(unauthed_connection);
+
     let without_agent = CensusConnectionFence {
         inner: &usagi_daemon::presentation::ipc::UnfencedConnection,
         cleanup: cleanup.clone(),
         peer_pid: 41,
         peer_ancestors: &[],
+        expected_client_auth: None,
+        human_authenticated: std::sync::atomic::AtomicBool::new(false),
         agent: None,
     };
     assert!(
@@ -14403,4 +14547,460 @@ fn restore_plan_dispatch_and_screen_checkpoint_runtime_cover_live_and_error_path
             PtyObservation::Exited(_, _, _) | PtyObservation::Shutdown => break,
         }
     }
+}
+
+#[test]
+fn resolve_effective_role_from_catalog_logs_actionable_diagnostics_on_malformed_or_invalid_roles() {
+    use usagi_core::domain::role::{RoleId, RoleScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let data_home = root.path().join("data");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&data_home).unwrap();
+    std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+
+    // Valid custom catalog resolves explicit session role and root default.
+    std::fs::write(
+        workspace.join(".usagi/roles.toml"),
+        concat!(
+            "version = 1\n",
+            "[defaults]\nroot = \"lead\"\nsession = \"worker\"\n",
+            "[roles.lead]\nsummary = \"Lead\"\nscopes = [\"root\"]\ninstructions = \"lead-inst\"\n",
+            "[roles.worker]\nsummary = \"Worker\"\nscopes = [\"session\"]\ninstructions = \"worker-inst\"\n",
+        ),
+    )
+    .unwrap();
+    let worker_id = RoleId::new("worker").unwrap();
+    let lead_id = RoleId::new("lead").unwrap();
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            Some(&worker_id),
+            RoleScope::Session,
+        ),
+        Ok(Some((worker_id.clone(), "worker-inst".to_owned())))
+    );
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            None,
+            RoleScope::Root,
+        ),
+        Ok(Some((lead_id.clone(), "lead-inst".to_owned())))
+    );
+    // Legacy session with no assigned role stays generic even when a catalog exists.
+    assert_eq!(
+        agent_provisioning::resolve_effective_role_from_catalog(
+            &data_home,
+            &workspace,
+            None,
+            RoleScope::Session,
+        ),
+        Ok(None)
+    );
+
+    // Scope mismatch and unknown role fail resolution and log diagnostics under `data_home/logs`.
+    let missing_id = RoleId::new("missing").unwrap();
+    for bad in [&lead_id, &missing_id] {
+        assert_eq!(
+            agent_provisioning::resolve_effective_role_from_catalog(
+                &data_home,
+                &workspace,
+                Some(bad),
+                RoleScope::Session,
+            ),
+            Err(())
+        );
+    }
+    let log_contents = std::fs::read_dir(data_home.join("logs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect::<String>();
+    assert!(
+        log_contents.contains("agent role resolution failed for scope Session: role \"lead\""),
+        "{log_contents}"
+    );
+    assert!(
+        log_contents
+            .contains("agent role resolution failed for scope Session: unknown role \"missing\""),
+        "{log_contents}"
+    );
+}
+
+#[test]
+fn resolve_effective_role_from_catalog_logs_safe_diagnostics_without_leaking_instructions() {
+    use usagi_core::domain::role::{RoleId, RoleScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let data_home = root.path().join("data");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&data_home).unwrap();
+    std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+    let worker_id = RoleId::new("worker").unwrap();
+    let sentinel = "ROLE_SECRET_DO_NOT_LOG";
+
+    for bad_toml in [
+        format!(
+            "version = 1\n[roles.worker]\nsummary = \"W\"\nscopes = [\"session\"]\ninstructions = \"{sentinel}\\q\"\n"
+        ),
+        format!(
+            "version = 1\n[roles.worker]\nsummary = \"W\"\nscopes = [\"session\"]\ninstructions = \"{sentinel}\"\nextra = \"{sentinel}\"\n"
+        ),
+        "version = 99\n".to_owned(),
+    ] {
+        std::fs::write(workspace.join(".usagi/roles.toml"), bad_toml).unwrap();
+        assert_eq!(
+            agent_provisioning::resolve_effective_role_from_catalog(
+                &data_home,
+                &workspace,
+                Some(&worker_id),
+                RoleScope::Session,
+            ),
+            Err(())
+        );
+    }
+
+    let log_contents = std::fs::read_dir(data_home.join("logs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect::<String>();
+    assert!(
+        log_contents.contains(
+            "agent role catalog unavailable during pre-spawn setup: malformed role catalog"
+        ),
+        "{log_contents}"
+    );
+    assert!(
+        log_contents.contains(
+            "agent role catalog unavailable during pre-spawn setup: unsupported role catalog version 99"
+        ),
+        "{log_contents}"
+    );
+    assert!(!log_contents.contains(sentinel), "{log_contents}");
+}
+
+#[test]
+fn effective_role_instruction_handles_session_scope_unknown_workspace_unknown_session_and_poisoned_lock()
+ {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("workspace");
+    let data = temporary.path().join("data");
+    std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let data_home = paths::DataHome::new(&data, paths::RuntimeMode::Production);
+    let sessions = open_session_runtime(
+        workspace.clone(),
+        &data.join("daemon"),
+        &data,
+        DaemonGeneration::new(),
+    )
+    .unwrap();
+    let workspace_id = WorkspaceId::new();
+    let workspaces = one_workspace(&data.join("daemon"), &workspace, sessions, workspace_id);
+
+    // Unknown workspace returns Err(()).
+    let mut unknown_ws_ctx = provision_context(Some(SessionId::new()));
+    unknown_ws_ctx.scope.workspace_id = WorkspaceId::new();
+    assert_eq!(
+        effective_role_instruction(&workspaces, &data_home, &workspace, &unknown_ws_ctx),
+        Err(())
+    );
+
+    // Known workspace, unknown session returns Err(()).
+    let mut unknown_session_ctx = provision_context(Some(SessionId::new()));
+    unknown_session_ctx.scope.workspace_id = workspace_id;
+    assert_eq!(
+        effective_role_instruction(&workspaces, &data_home, &workspace, &unknown_session_ctx),
+        Err(())
+    );
+
+    // Valid session resolves session-scoped default role from catalog.
+    let mut managed = usagi_core::domain::session_lifecycle::ManagedSession::new_creating_with_role(
+        "worker-1".into(),
+        usagi_core::domain::id::OperationId::new(),
+        chrono::Utc::now(),
+        Some(usagi_core::domain::role::RoleId::new("worker").unwrap()),
+    );
+    managed.lifecycle = usagi_core::domain::session_lifecycle::SessionLifecycle::Available;
+    let known_session = managed.session_id;
+    let lifecycle_store = usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore::new(
+        &data.join("daemon"),
+    );
+    let state = lifecycle_store.load().unwrap().unwrap();
+    let mut updated = state.clone();
+    updated.sessions.push(managed);
+    lifecycle_store
+        .replace_if_revision(state.state_revision, &updated)
+        .unwrap();
+    std::fs::write(
+        workspace.join(".usagi/roles.toml"),
+        "version = 1\n[defaults]\nsession = \"worker\"\n[roles.worker]\nsummary = \"W\"\nscopes = [\"session\"]\ninstructions = \"do work\"\n",
+    )
+    .unwrap();
+    let mut valid_session_ctx = provision_context(Some(known_session));
+    valid_session_ctx.scope.workspace_id = workspace_id;
+    let resolved =
+        effective_role_instruction(&workspaces, &data_home, &workspace, &valid_session_ctx)
+            .unwrap()
+            .unwrap();
+    assert_eq!(resolved.0.as_str(), "worker");
+    assert_eq!(resolved.1, "do work");
+
+    // Poisoned session runtime mutex fails closed with Err(()).
+    let bound = workspaces.workspace(workspace_id).unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = bound.runtime().lock().unwrap();
+        panic!("poison session mutex");
+    }));
+    assert_eq!(
+        effective_role_instruction(&workspaces, &data_home, &workspace, &valid_session_ctx),
+        Err(())
+    );
+}
+
+struct SandboxPolicyFixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    workspace: PathBuf,
+    home: PathBuf,
+    cache: PathBuf,
+    tmpdir: PathBuf,
+    launch_root: PathBuf,
+    ro_root: PathBuf,
+    backend: PathBuf,
+}
+
+impl SandboxPolicyFixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let home = root.join("home");
+        let cache = root.join("cache");
+        let tmpdir = root.join("tmp");
+        let launch_root = root.join("launch");
+        let ro_root = root.join("readonly");
+        let backend = root.join("bwrap");
+        for dir in [&workspace, &home, &cache, &tmpdir, &launch_root, &ro_root] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        std::fs::write(&backend, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&backend, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self {
+            _temp: temp,
+            root,
+            workspace,
+            home,
+            cache,
+            tmpdir,
+            launch_root,
+            ro_root,
+            backend,
+        }
+    }
+
+    fn base(&self) -> SandboxPolicyInputs<'_> {
+        SandboxPolicyInputs {
+            mode: SandboxMode::Session,
+            agent: DefaultModel::Claude,
+            workspace_root: &self.workspace,
+            launch_roots: std::slice::from_ref(&self.launch_root),
+            tmpdir: Some(&self.tmpdir),
+            home: Some(&self.home),
+            cache_dir: Some(&self.cache),
+            backend: Some(&self.backend),
+            passthrough: false,
+            read_only_roots: std::slice::from_ref(&self.ro_root),
+        }
+    }
+}
+
+#[test]
+fn validate_claude_sandbox_policy_for_platform_covers_platform_passthrough_and_macos_keychains() {
+    let fx = SandboxPolicyFixture::new();
+    let base = fx.base();
+
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &base,
+            claude_sandbox::Platform::Unsupported,
+        ),
+        Err(ClaudeSandboxPolicyError::MissingBackend)
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                passthrough: true,
+                backend: None,
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                backend: None,
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::MissingBackend)
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &base,
+            claude_sandbox::Platform::Linux,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &base,
+            claude_sandbox::Platform::MacOs,
+        ),
+        Ok(())
+    );
+
+    let keychain_ws = fx.home.join("Library/Keychains/repo");
+    std::fs::create_dir_all(keychain_ws.join(".git")).unwrap();
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                workspace_root: &keychain_ws,
+                ..base
+            },
+            claude_sandbox::Platform::MacOs,
+        ),
+        Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor)
+    );
+    let library_ws = fx.home.join("Library");
+    std::fs::create_dir_all(library_ws.join(".git")).unwrap();
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                mode: SandboxMode::Root,
+                workspace_root: &library_ws,
+                launch_roots: &[],
+                tmpdir: None,
+                cache_dir: None,
+                read_only_roots: &[],
+                ..base
+            },
+            claude_sandbox::Platform::MacOs,
+        ),
+        Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor)
+    );
+    // Session mode bypasses Root git-common-dir checks and hits the state_directory
+    // overlap guard directly, while allowing a parent workspace equal to `$HOME`
+    // (where `protected_in_family` is true via prefix containment, not starts_with).
+    let claude_state_ws = fx.home.join(".claude/repo");
+    std::fs::create_dir_all(&claude_state_ws).unwrap();
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                workspace_root: &claude_state_ws,
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor)
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                workspace_root: &fx.home,
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn validate_claude_sandbox_policy_for_platform_rejects_missing_non_canonical_and_non_git_roots() {
+    let fx = SandboxPolicyFixture::new();
+    let base = fx.base();
+
+    let missing_ws = fx.root.join("missing-ws");
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                workspace_root: &missing_ws,
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::InvalidWritableRoot)
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                read_only_roots: &[fx.root.join("missing-ro")],
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::InvalidWritableRoot)
+    );
+    let non_canonical_launch = fx.root.join("launch/../launch");
+    assert_eq!(
+        secure_path::validate_owned_path(&non_canonical_launch, true),
+        Ok(())
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                launch_roots: &[non_canonical_launch],
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::InvalidWritableRoot)
+    );
+    let non_canonical_ro = fx.root.join("readonly/../readonly");
+    assert_eq!(
+        secure_path::validate_owned_path(&non_canonical_ro, true),
+        Ok(())
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                read_only_roots: &[non_canonical_ro],
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::InvalidWritableRoot)
+    );
+    let bad_git_ws = fx.root.join("bad-git-ws");
+    std::fs::create_dir_all(&bad_git_ws).unwrap();
+    std::fs::write(bad_git_ws.join(".git"), "not-a-gitdir-header\n").unwrap();
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                mode: SandboxMode::Root,
+                workspace_root: &bad_git_ws,
+                launch_roots: &[],
+                tmpdir: None,
+                home: None,
+                cache_dir: None,
+                read_only_roots: &[],
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor)
+    );
 }

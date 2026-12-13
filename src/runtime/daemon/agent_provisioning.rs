@@ -10,8 +10,8 @@ use super::secure_path::{
 use super::{
     AGENT_PHASE_HOOK_EVENTS, Arc, BTreeMap, BTreeSet, ClaudeProvision, ClaudeProvisionFailure,
     ClaudeProvisioner, CodexProvision, CodexProvisionFailure, CodexProvisioner, DefaultModel,
-    EnvironmentVariableName, ErrorLog, FmtWrite, McpToolFamilies, Output, OutputJournal, Path,
-    PathBuf, PromptScope, ProvisionContext, SandboxLauncher, SandboxMode, SharedUserEnvironment,
+    EnvironmentVariableName, ErrorLog, McpToolFamilies, Output, OutputJournal, Path, PathBuf,
+    PromptScope, ProvisionContext, SandboxLauncher, SandboxMode, SharedUserEnvironment,
     SpawnProvision, Storage, WorkspaceId, WorkspaceSettingsStore, Workspaces,
     claude_product_mcp_arguments, claude_sandbox, codex_product_mcp_arguments,
     launch_system_prompt, paths, scoped_settings_json, user_env,
@@ -20,6 +20,7 @@ use super::{
 use usagi_core::infrastructure::git::{join_repository, workspace_checkouts};
 
 mod agy;
+mod prompt_args;
 mod session_git;
 pub(super) use agy::RootAgyProvisioner;
 #[cfg(test)]
@@ -27,6 +28,11 @@ pub(super) use agy::{
     agentapi_repair_mode, agy_arguments_for_integration, agy_workspace_alias_name,
     agy_workspace_arguments, agy_workspace_documents, materialize_agy_workspace,
     prepare_agy_writable_paths, publish_agy_workspace_alias,
+};
+#[cfg(test)]
+pub(super) use prompt_args::{codex_developer_instructions_arguments, toml_basic_string};
+pub(super) use prompt_args::{
+    codex_system_prompt_arguments, insert_root_git_environment, shell_quote,
 };
 pub(super) use session_git::{SessionGitPolicy, session_git_policy};
 
@@ -59,11 +65,45 @@ fn working_directories(
     Ok((working_directory, workspace_root))
 }
 
-/// Resolves only safe role identity under the session lock, then reads the
-/// current definition from the registered workspace catalog. The instruction
-/// remains in this ephemeral provision path and is never copied into a launch
-/// request, durable snapshot, dispatch record, response, or log.
-#[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_role_prompt_contract_reaches_every_shipping_agent_argv
+/// Loads the effective role catalog and resolves the launch role for `scope`,
+/// logging actionable diagnostics on catalog or resolution errors.
+pub(super) fn resolve_effective_role_from_catalog(
+    data_home: &Path,
+    workspace_root: &Path,
+    assigned: Option<&usagi_core::domain::role::RoleId>,
+    scope: usagi_core::domain::role::RoleScope,
+) -> Result<Option<(usagi_core::domain::role::RoleId, String)>, ()> {
+    use usagi_core::domain::role::RoleScope;
+    let catalog =
+        usagi_core::infrastructure::role_catalog::load_effective(data_home, workspace_root)
+            .map_err(|error| {
+                let summary = error.safe_log_summary();
+                ErrorLog::record_in(
+                    data_home,
+                    &format!("agent role catalog unavailable during pre-spawn setup: {summary}"),
+                );
+            })?;
+    // Legacy managed sessions stay generic; root launches resolve the current root default.
+    let selected = if scope == RoleScope::Session && assigned.is_none() {
+        None
+    } else {
+        catalog.resolve(assigned, scope).map_err(|error| {
+            ErrorLog::record_in(
+                data_home,
+                &format!("agent role resolution failed for scope {scope:?}: {error}"),
+            );
+        })?
+    };
+    Ok(selected.and_then(|id| {
+        catalog
+            .roles
+            .get(&id)
+            .map(|def| (id, def.instructions.clone()))
+    }))
+}
+
+/// Resolves safe role identity under the session lock, then reads instructions
+/// from the workspace catalog without persisting them to snapshots or logs.
 pub(super) fn effective_role_instruction(
     workspaces: &Workspaces,
     data_home: &paths::DataHome,
@@ -71,41 +111,27 @@ pub(super) fn effective_role_instruction(
     context: &ProvisionContext,
 ) -> Result<Option<(usagi_core::domain::role::RoleId, String)>, ()> {
     use usagi_core::domain::role::RoleScope;
-
-    let assigned = match context.scope.session_id {
-        Some(session_id) => workspaces
-            .workspace(context.scope.workspace_id)
-            .ok_or(())?
-            .runtime()
-            .lock()
-            .map_err(|_| ())?
-            .session_role(session_id)
-            .map_err(|_| ())?,
-        None => None,
+    let (assigned, scope) = match context.scope.session_id {
+        Some(session_id) => {
+            let Some(bound) = workspaces.workspace(context.scope.workspace_id) else {
+                return Err(());
+            };
+            let Ok(runtime) = bound.runtime().lock() else {
+                return Err(());
+            };
+            let Ok(role) = runtime.session_role(session_id) else {
+                return Err(());
+            };
+            (role, RoleScope::Session)
+        }
+        None => (None, RoleScope::Root),
     };
-    let catalog = usagi_core::infrastructure::role_catalog::load_effective(
+    resolve_effective_role_from_catalog(
         &data_home.selected(),
         workspace_root,
+        assigned.as_ref(),
+        scope,
     )
-    .map_err(|_| ())?;
-    let scope = if context.scope.session_id.is_some() {
-        RoleScope::Session
-    } else {
-        RoleScope::Root
-    };
-    // A legacy managed session remains generic even if a catalog is introduced
-    // later. Root launches have no durable session assignment and therefore
-    // resolve the current root default at each launch.
-    let selected = if context.scope.session_id.is_some() && assigned.is_none() {
-        None
-    } else {
-        catalog.resolve(assigned.as_ref(), scope).map_err(|_| ())?
-    };
-    let Some(selected) = selected else {
-        return Ok(None);
-    };
-    let definition = catalog.roles.get(&selected).ok_or(())?;
-    Ok(Some((selected, definition.instructions.clone())))
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=repairs_reused_codex_arg0_files_before_launch
@@ -156,6 +182,7 @@ pub(super) struct RootCodexProvisioner {
 }
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_root_codex_launch_stays_in_the_repository_and_uses_the_daemon_mcp
 impl CodexProvisioner for RootCodexProvisioner {
+    #[allow(clippy::too_many_lines)] // One path keeps Codex's sandbox, prompt, and spawn arguments visibly atomic.
     fn provision(
         &mut self,
         context: &ProvisionContext,
@@ -207,6 +234,7 @@ impl CodexProvisioner for RootCodexProvisioner {
             self.agent,
             &self.data_home,
             memory_workspace_for_tools(tools.as_ref(), context.scope.workspace_id),
+            Some(&workspace_root),
         )
         .map_err(|_| CodexProvisionFailure::MaterializationFailed)?;
         let read_only_roots = session_git
@@ -228,6 +256,10 @@ impl CodexProvisioner for RootCodexProvisioner {
         let protected_root = workspace_root
             .canonicalize()
             .map_err(|_| CodexProvisionFailure::MaterializationFailed)?;
+        let deny_read_root = usagi_daemon::infrastructure::unix_transport::ensure_client_auth_dir(
+            &self.data_home.selected(),
+        )
+        .map_err(|_| CodexProvisionFailure::MaterializationFailed)?;
         let launcher = claude_sandbox_launcher(
             &self.mcp_command,
             mode,
@@ -238,6 +270,7 @@ impl CodexProvisioner for RootCodexProvisioner {
                 tmpdir: self.sandbox_tmpdir.as_deref(),
                 home: self.sandbox_home.as_deref(),
                 cache_dir: self.sandbox_cache_dir.as_deref(),
+                deny_read_root: Some(&deny_read_root),
             },
             &sandbox_roots,
             read_only_roots,
@@ -271,6 +304,7 @@ pub(super) fn memory_workspace_for_tools(
         .then_some(workspace)
 }
 
+#[allow(clippy::too_many_arguments)] // Sandbox root computation requires explicit mode, git, home, agent, data_home, workspace, and repo_root inputs.
 pub(super) fn agent_writable_roots(
     mode: SandboxMode,
     working_directory: &Path,
@@ -279,6 +313,7 @@ pub(super) fn agent_writable_roots(
     agent: DefaultModel,
     data_home: &paths::DataHome,
     memory_workspace: Option<WorkspaceId>,
+    repo_root: Option<&Path>,
 ) -> Result<Vec<PathBuf>, ClaudeSandboxPolicyError> {
     let mut roots = if mode == SandboxMode::Root {
         root_agent_writable_roots(sandbox_home, agent)?
@@ -292,7 +327,7 @@ pub(super) fn agent_writable_roots(
         roots
     };
     if let Some(workspace) = memory_workspace {
-        roots.push(root_memory_store_root(data_home, workspace)?);
+        roots.push(root_memory_store_root(data_home, workspace, repo_root)?);
     }
     roots.sort();
     roots.dedup();
@@ -343,6 +378,7 @@ pub(super) fn root_agent_writable_roots(
 pub(super) fn root_memory_store_root(
     data_home: &paths::DataHome,
     workspace: WorkspaceId,
+    repo_root: Option<&Path>,
 ) -> Result<PathBuf, ClaudeSandboxPolicyError> {
     let agent_memory = data_home.selected().join("agent-memory");
     let requested = agent_memory.join(workspace.to_string());
@@ -354,6 +390,12 @@ pub(super) fn root_memory_store_root(
         requested.join(".usagi/memory"),
     ])
     .map_err(|_| ClaudeSandboxPolicyError::InvalidWritableRoot)?;
+    if let Some(repo_root) = repo_root {
+        usagi_core::infrastructure::store::memory::migrate_repo_memory_if_uninitialized(
+            repo_root, &requested,
+        )
+        .map_err(|_| ClaudeSandboxPolicyError::InvalidWritableRoot)?;
+    }
     usagi_daemon::infrastructure::unix_transport::ensure_private_dir_all(
         &requested.join(".usagi/memory"),
     )
@@ -397,6 +439,7 @@ pub(super) fn repair_codex_arg0_permissions_with_limit(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error),
         };
+        // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
         let expected_uid = unsafe { libc::geteuid() };
         if !metadata.file_type().is_dir() || metadata.uid() != expected_uid {
             return Err(std::io::Error::new(
@@ -457,17 +500,6 @@ pub(super) struct RootClaudeProvisioner {
     pub(super) sandbox_passthrough: bool,
 }
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_root_claude_keeps_the_repository_read_only_and_gets_the_guard_hook
-impl RootClaudeProvisioner {
-    fn launcher_paths(&self) -> SandboxLauncherPaths<'_> {
-        SandboxLauncherPaths {
-            backend: self.sandbox_backend.as_deref(),
-            tmpdir: self.sandbox_tmpdir.as_deref(),
-            home: self.sandbox_home.as_deref(),
-            cache_dir: self.sandbox_cache_dir.as_deref(),
-        }
-    }
-}
-#[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=a_root_claude_keeps_the_repository_read_only_and_gets_the_guard_hook
 impl ClaudeProvisioner for RootClaudeProvisioner {
     #[allow(clippy::too_many_lines)] // One path keeps Claude's sandbox, hooks, prompt, and spawn arguments visibly atomic.
     fn provision(
@@ -494,7 +526,7 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
             memory_workspace_for_tools(tools.as_ref(), context.scope.workspace_id)
         {
             launch_roots.push(
-                root_memory_store_root(&self.data_home, workspace)
+                root_memory_store_root(&self.data_home, workspace, Some(&workspace_root))
                     .map_err(|_| ClaudeProvisionFailure::InvalidSandboxPolicy)?,
             );
         }
@@ -507,7 +539,17 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
         let read_only_roots = session_git
             .as_ref()
             .map_or(&[][..], |policy| policy.read_only_roots.as_slice());
-        let paths = self.launcher_paths();
+        let deny_read_root = usagi_daemon::infrastructure::unix_transport::ensure_client_auth_dir(
+            &self.data_home.selected(),
+        )
+        .map_err(|_| ClaudeProvisionFailure::InvalidSandboxPolicy)?;
+        let paths = SandboxLauncherPaths {
+            backend: self.sandbox_backend.as_deref(),
+            tmpdir: self.sandbox_tmpdir.as_deref(),
+            home: self.sandbox_home.as_deref(),
+            cache_dir: self.sandbox_cache_dir.as_deref(),
+            deny_read_root: Some(&deny_read_root),
+        };
         validate_claude_sandbox_policy(&SandboxPolicyInputs {
             mode,
             agent: self.agent,
@@ -642,35 +684,6 @@ pub(super) fn read_git_indirection(
         relative_to.join(path)
     };
     path.canonicalize().map_err(|_| ())
-}
-
-/// Override process-launching repository configuration and optional index refreshes.
-pub(super) fn insert_root_git_environment(spawn: &mut SpawnProvision) {
-    for (name, value) in [
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GIT_CONFIG_GLOBAL", "/dev/null"),
-        ("GIT_CONFIG_COUNT", "6"),
-        ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
-        ("GIT_CONFIG_VALUE_0", "false"),
-        ("GIT_CONFIG_KEY_1", "core.hooksPath"),
-        ("GIT_CONFIG_VALUE_1", "/dev/null"),
-        ("GIT_CONFIG_KEY_2", "submodule.recurse"),
-        ("GIT_CONFIG_VALUE_2", "false"),
-        ("GIT_CONFIG_KEY_3", "status.submoduleSummary"),
-        ("GIT_CONFIG_VALUE_3", "false"),
-        ("GIT_CONFIG_KEY_4", "diff.ignoreSubmodules"),
-        ("GIT_CONFIG_VALUE_4", "all"),
-        ("GIT_CONFIG_KEY_5", "extensions.worktreeConfig"),
-        ("GIT_CONFIG_VALUE_5", "false"),
-        ("GIT_OPTIONAL_LOCKS", "0"),
-        ("GIT_PAGER", ""),
-        ("GIT_EXTERNAL_DIFF", ""),
-    ] {
-        spawn.insert_daemon_environment(
-            EnvironmentVariableName::new(name).expect("literal environment variable name is valid"),
-            value.to_owned(),
-        );
-    }
 }
 
 /// A linked worktree may keep its Git common directory outside the checkout.
@@ -822,10 +835,16 @@ pub(super) struct SandboxPolicyInputs<'a> {
 
 /// launcher へ host path を渡す前に通す policy gate。writable root 集合・`$HOME` 配下の
 /// state root・（root mode では）Git common dir を、保護対象 workspace と突き合わせる。
-#[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=claude_sandbox_e2e
-#[allow(clippy::too_many_lines)] // One gate keeps every host path validation and overlap rule atomic.
 pub(super) fn validate_claude_sandbox_policy(
     policy: &SandboxPolicyInputs<'_>,
+) -> Result<(), ClaudeSandboxPolicyError> {
+    validate_claude_sandbox_policy_for_platform(policy, HOST_SANDBOX_PLATFORM)
+}
+
+#[allow(clippy::too_many_lines)] // One gate keeps every host path validation and overlap rule atomic.
+pub(super) fn validate_claude_sandbox_policy_for_platform(
+    policy: &SandboxPolicyInputs<'_>,
+    platform: claude_sandbox::Platform,
 ) -> Result<(), ClaudeSandboxPolicyError> {
     let SandboxPolicyInputs {
         mode,
@@ -839,7 +858,7 @@ pub(super) fn validate_claude_sandbox_policy(
         passthrough,
         read_only_roots,
     } = *policy;
-    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+    if platform == claude_sandbox::Platform::Unsupported {
         return Err(ClaudeSandboxPolicyError::MissingBackend);
     }
     if passthrough {
@@ -903,7 +922,7 @@ pub(super) fn validate_claude_sandbox_policy(
         }) {
             return Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor);
         }
-        if cfg!(target_os = "macos") {
+        if platform == claude_sandbox::Platform::MacOs {
             let keychains = home.join("Library/Keychains");
             let keychains = keychains.canonicalize().unwrap_or(keychains);
             if protected_workspace.starts_with(&keychains)
@@ -915,12 +934,9 @@ pub(super) fn validate_claude_sandbox_policy(
     }
     for root in roots {
         validate_owned_path(&root, true)?;
-        let canonical = root
-            .canonicalize()
-            .map_err(|_| ClaudeSandboxPolicyError::InvalidWritableRoot)?;
-        if canonical != root {
+        let Some(canonical) = root.canonicalize().ok().filter(|path| path == &root) else {
             return Err(ClaudeSandboxPolicyError::InvalidWritableRoot);
-        }
+        };
         if protected_workspace.starts_with(&canonical)
             || (mode == SandboxMode::Root && canonical.starts_with(&protected_workspace))
         {
@@ -957,6 +973,7 @@ pub(super) fn validate_isolated_sandbox_root(
         backend: None,
         launch_roots: policy.launch_roots.to_vec(),
         read_only_roots: policy.read_only_roots.to_vec(),
+        deny_read_roots: Vec::new(),
         tmpdir: policy.tmpdir.map(Path::to_path_buf),
         home: policy.home.map(Path::to_path_buf),
         linux_home_entries: None,
@@ -1014,6 +1031,8 @@ pub(super) fn resolve_sandbox_cache_dir() -> Option<PathBuf> {
     {
         // confstr は終端 NUL を含む長さを返す。切り詰められた値は使わない（fail-closed）。
         let mut buffer = [0u8; 1024];
+        // SAFETY: `buffer` is a valid writable stack array of `buffer.len()` bytes;
+        // `confstr` writes at most `buffer.len()` bytes and returns the required length.
         let written = unsafe {
             libc::confstr(
                 libc::_CS_DARWIN_USER_CACHE_DIR,
@@ -1059,6 +1078,7 @@ pub(super) struct SandboxLauncherPaths<'a> {
     pub(super) home: Option<&'a Path>,
     /// macOS の per-user cache root。`<cache>/mds` を writable にするために渡す。
     pub(super) cache_dir: Option<&'a Path>,
+    pub(super) deny_read_root: Option<&'a Path>,
 }
 
 /// `usagi claude-sandbox --mode <mode> [--writable-root <path>]… [--read-only-root <path>]… --`,
@@ -1091,6 +1111,7 @@ pub(super) fn claude_sandbox_launcher(
         ("--tmpdir", paths.tmpdir),
         ("--cache-dir", paths.cache_dir),
         ("--home", paths.home),
+        ("--deny-read-root", paths.deny_read_root),
     ] {
         if let Some(path) = path {
             prefix.push(flag.to_owned());
@@ -1278,53 +1299,6 @@ pub(super) fn codex_integration_arguments(command: &Path) -> Result<Vec<String>,
         arguments.extend(["-c".into(), format!("hooks.{event} = {groups}")]);
     }
     Ok(arguments)
-}
-
-/// The scope-specific system prompt rendered as one Codex `-c` assignment.
-/// Both argv elements stay ephemeral and precede the durable product argv.
-pub(super) fn codex_system_prompt_arguments(
-    mode: SandboxMode,
-    mcp: Option<McpToolFamilies>,
-    role: Option<(&usagi_core::domain::role::RoleId, &str)>,
-) -> Vec<String> {
-    codex_developer_instructions_arguments(&launch_system_prompt(prompt_scope(mode), mcp, role))
-}
-
-pub(super) fn codex_developer_instructions_arguments(prompt: &str) -> Vec<String> {
-    vec![
-        "-c".to_owned(),
-        format!("developer_instructions={}", toml_basic_string(prompt)),
-    ]
-}
-
-/// Renders a TOML basic string without involving a shell. The prompt contains
-/// newlines, and callers may supply quotes, backslashes, or control characters,
-/// so every character TOML forbids literally is escaped.
-pub(super) fn toml_basic_string(text: &str) -> String {
-    let mut rendered = String::with_capacity(text.len() + 2);
-    rendered.push('"');
-    for character in text.chars() {
-        match character {
-            '\\' => rendered.push_str(r"\\"),
-            '"' => rendered.push_str(r#"\""#),
-            '\u{0008}' => rendered.push_str(r"\b"),
-            '\t' => rendered.push_str(r"\t"),
-            '\n' => rendered.push_str(r"\n"),
-            '\u{000c}' => rendered.push_str(r"\f"),
-            '\r' => rendered.push_str(r"\r"),
-            character if character.is_control() => {
-                write!(&mut rendered, r"\u{:04X}", u32::from(character))
-                    .expect("writing to a String cannot fail");
-            }
-            character => rendered.push(character),
-        }
-    }
-    rendered.push('"');
-    rendered
-}
-
-pub(super) fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r#"'"'"'"#))
 }
 
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_disabled_family_leaves_both_the_registry_and_the_agent_prompt

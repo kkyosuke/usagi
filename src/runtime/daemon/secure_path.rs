@@ -45,6 +45,7 @@ pub(super) fn tighten_owned_directories(paths: &[PathBuf]) -> std::io::Result<()
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
+        // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
         if metadata.file_type().is_dir()
             && metadata.uid() == unsafe { libc::geteuid() }
             && metadata.mode() & 0o077 != 0
@@ -77,6 +78,7 @@ pub(super) fn validate_owned_path(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
         if metadata.uid() != unsafe { libc::geteuid() } {
             return Err(InvalidOwnedDirectory);
         }

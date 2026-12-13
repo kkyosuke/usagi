@@ -23,6 +23,12 @@ pub fn centered_line(width: usize, text: &str, style: Style) -> String {
     format!("{}{}", " ".repeat(pad), style.paint(&clipped))
 }
 
+/// マスコット付き画面（Splash 完了後・Welcome・Open・New・Config）で共有するタイトル装飾。
+#[must_use]
+pub(crate) fn title_style() -> Style {
+    Role::Success.style().bold()
+}
+
 /// マスコット＋タイトルのヘッダ行。垂直配置は [`render`] が行うので先頭余白は付けない。
 /// マスコットはピンク（[`Role::Feature`]）で塗り、その下に 1 行空けてタイトルを Success 太字で
 /// 中央寄せする。
@@ -32,7 +38,7 @@ fn header_lines(width: usize, title: &str) -> Vec<String> {
         .map(|line| Role::Feature.style().paint(line))
         .collect();
     lines.push(String::new());
-    lines.push(centered_line(width, title, Role::Success.style().bold()));
+    lines.push(centered_line(width, title, title_style()));
     lines
 }
 

@@ -27,7 +27,7 @@ const ENVIRONMENT_MAX_ROWS: usize = 10;
 const ENVIRONMENT_TEXTAREA_WIDTH: usize = ENVIRONMENT_INNER_WIDTH - 4;
 const TEAM_PICKER_INNER_WIDTH: usize = 76;
 const TEAM_PICKER_FOOTER: &str = "←→: card   ↑↓: template/none   Enter: apply   Esc: cancel";
-const TEAM_PICKER_COMPACT_FOOTER: &str = "←→ card  ↑↓ row  Enter apply  Esc cancel";
+const TEAM_PICKER_COMPACT_FOOTER: &str = "↑↓: select  Enter: apply  Esc: cancel";
 const TEAM_CARD_INNER_WIDTH: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,14 +174,19 @@ pub struct Config {
     save_phase: SavePhase,
     save_animation_frame: usize,
     environment_editor: Option<EnvironmentSourceEditor>,
+    environment_initial: String,
     environment_error: Option<String>,
     setup_commands: Vec<String>,
     setup_commands_editor: Option<EnvironmentSourceEditor>,
+    setup_commands_initial: String,
     setup_commands_error: Option<String>,
     cache_cleanup: SessionCachePolicy,
     cache_cleanup_editor: Option<EnvironmentSourceEditor>,
+    cache_cleanup_initial: String,
     cache_cleanup_error: Option<String>,
     team_picker: Option<TeamPicker>,
+    team_picker_compact: bool,
+    close_confirm: Option<crate::usecase::application::controller::NoteCloseChoice>,
 }
 
 impl Config {
@@ -251,14 +256,19 @@ impl Config {
             save_phase: SavePhase::Idle,
             save_animation_frame: 0,
             environment_editor: None,
+            environment_initial: String::new(),
             environment_error: None,
             setup_commands,
             setup_commands_editor: None,
+            setup_commands_initial: String::new(),
             setup_commands_error: None,
             cache_cleanup,
             cache_cleanup_editor: None,
+            cache_cleanup_initial: String::new(),
             cache_cleanup_error: None,
             team_picker: None,
+            team_picker_compact: false,
+            close_confirm: None,
         }
     }
 
@@ -526,6 +536,15 @@ impl Config {
         true
     }
 
+    /// Update whether narrow-viewport layouts (such as the stacked `<80`-col
+    /// Team picker) are active so arrow keys match the rendered axis.
+    pub fn set_viewport_width(&mut self, width: usize) {
+        let (_, normalized_width) = widgets::normalize_size(24, width);
+        self.team_picker_compact =
+            modal::modal_inner_width(normalized_width, TEAM_PICKER_INNER_WIDTH)
+                < TEAM_PICKER_INNER_WIDTH;
+    }
+
     /// Move focus horizontally across the three cards.
     pub fn cycle_team_card(&mut self, forward: bool) {
         let Some(picker) = self.team_picker.as_mut() else {
@@ -536,10 +555,33 @@ impl Config {
         }
     }
 
-    /// Move vertically between the card row and the no-template action.
+    /// Move vertically between the card row and the no-template action, or step
+    /// sequentially across all four stacked rows when the narrow list layout is active.
     pub fn move_team_picker_vertical(&mut self, down: bool) {
-        if let Some(picker) = self.team_picker.as_mut() {
+        let Some(picker) = self.team_picker.as_mut() else {
+            return;
+        };
+        if !self.team_picker_compact {
             picker.none_focused = down;
+            return;
+        }
+        match (picker.none_focused, picker.card, down) {
+            (false, TeamCard::Hierarchical, true) | (false, TeamCard::Pipeline, false) => {
+                picker.card = TeamCard::Flat;
+            }
+            (false, TeamCard::Flat, true) => picker.card = TeamCard::Pipeline,
+            (false, TeamCard::Pipeline, true) | (false, TeamCard::Hierarchical, false) => {
+                picker.none_focused = true;
+            }
+            (true, _, true) => {
+                picker.none_focused = false;
+                picker.card = TeamCard::Hierarchical;
+            }
+            (true, _, false) => {
+                picker.none_focused = false;
+                picker.card = TeamCard::Pipeline;
+            }
+            (false, TeamCard::Flat, false) => picker.card = TeamCard::Hierarchical,
         }
     }
 
@@ -599,10 +641,11 @@ impl Config {
         }
         match port.read(self.scope) {
             Ok(settings) => {
-                self.environment_editor = Some(EnvironmentSourceEditor::new(format_env_bindings(
-                    &settings.env,
-                )));
+                let editor = EnvironmentSourceEditor::new(format_env_bindings(&settings.env));
+                editor.value().clone_into(&mut self.environment_initial);
+                self.environment_editor = Some(editor);
                 self.environment_error = None;
+                self.close_confirm = None;
                 self.notice = None;
             }
             Err(error) => self.notice = Some(safe_error_notice("Load failed", &error)),
@@ -615,12 +658,15 @@ impl Config {
         let Some(editor) = self.environment_editor.as_mut() else {
             return;
         };
-        edit_source(
-            editor,
-            &mut self.environment_error,
-            key,
-            self.scope == SettingsScope::Workspace,
-        );
+        edit_source(editor, &mut self.environment_error, key);
+    }
+
+    /// Whether the open environment editor has unsaved edits.
+    #[must_use]
+    pub fn is_environment_dirty(&self) -> bool {
+        self.environment_editor
+            .as_ref()
+            .is_some_and(|editor| editor.value() != self.environment_initial)
     }
 
     /// Whether Enter should save instead of inserting a newline.
@@ -666,6 +712,8 @@ impl Config {
                 self.settings.saved.env.clone_from(&bindings);
                 self.settings.draft.env = bindings;
                 self.environment_editor = None;
+                self.environment_initial.clear();
+                self.close_confirm = None;
                 self.notice = Some("Environment saved".to_owned());
                 true
             }
@@ -679,13 +727,23 @@ impl Config {
     /// Discard the environment modal's unsaved draft.
     pub fn cancel_environment(&mut self) {
         self.environment_editor = None;
+        self.environment_initial.clear();
         self.environment_error = None;
+        self.close_confirm = None;
     }
 
     /// Whether the session setup command editor currently owns Config input.
     #[must_use]
     pub fn is_editing_setup_commands(&self) -> bool {
         self.setup_commands_editor.is_some()
+    }
+
+    /// Whether the open setup commands editor has unsaved edits.
+    #[must_use]
+    pub fn is_setup_commands_dirty(&self) -> bool {
+        self.setup_commands_editor
+            .as_ref()
+            .is_some_and(|editor| editor.value() != self.setup_commands_initial)
     }
 
     /// Read the latest workspace setup commands and open their multiline editor.
@@ -699,10 +757,12 @@ impl Config {
                     .iter()
                     .all(|command| !command.contains(['\r', '\n'])) =>
             {
-                self.setup_commands_editor =
-                    Some(EnvironmentSourceEditor::new(commands.join("\n")));
+                let editor = EnvironmentSourceEditor::new(commands.join("\n"));
+                editor.value().clone_into(&mut self.setup_commands_initial);
+                self.setup_commands_editor = Some(editor);
                 self.setup_commands = commands;
                 self.setup_commands_error = None;
+                self.close_confirm = None;
                 self.notice = None;
             }
             Ok(_) => {
@@ -723,7 +783,7 @@ impl Config {
             .setup_commands_editor
             .as_mut()
             .expect("the setup editor owns Config input");
-        edit_source(editor, &mut self.setup_commands_error, key, true);
+        edit_source(editor, &mut self.setup_commands_error, key);
     }
 
     /// Whether Enter should save the setup source instead of inserting a newline.
@@ -765,6 +825,8 @@ impl Config {
             Ok(()) => {
                 self.setup_commands = commands;
                 self.setup_commands_editor = None;
+                self.setup_commands_initial.clear();
+                self.close_confirm = None;
                 self.notice = Some("Session setup saved".to_owned());
                 true
             }
@@ -778,13 +840,23 @@ impl Config {
     /// Discard the setup command modal's unsaved draft.
     pub fn cancel_setup_commands(&mut self) {
         self.setup_commands_editor = None;
+        self.setup_commands_initial.clear();
         self.setup_commands_error = None;
+        self.close_confirm = None;
     }
 
     /// Whether the session cache cleanup editor currently owns Config input.
     #[must_use]
     pub fn is_editing_cache_cleanup(&self) -> bool {
         self.cache_cleanup_editor.is_some()
+    }
+
+    /// Whether the open cache cleanup editor has unsaved edits.
+    #[must_use]
+    pub fn is_cache_cleanup_dirty(&self) -> bool {
+        self.cache_cleanup_editor
+            .as_ref()
+            .is_some_and(|editor| editor.value() != self.cache_cleanup_initial)
     }
 
     /// Read the latest workspace cache cleanup policy and open its multiline editor.
@@ -794,11 +866,12 @@ impl Config {
         }
         match port.read_workspace_cache_cleanup() {
             Ok(policy) => {
-                self.cache_cleanup_editor = Some(EnvironmentSourceEditor::new(
-                    format_cache_cleanup_source(&policy),
-                ));
+                let editor = EnvironmentSourceEditor::new(format_cache_cleanup_source(&policy));
+                editor.value().clone_into(&mut self.cache_cleanup_initial);
+                self.cache_cleanup_editor = Some(editor);
                 self.cache_cleanup = policy;
                 self.cache_cleanup_error = None;
+                self.close_confirm = None;
                 self.notice = None;
             }
             Err(error) => self.notice = Some(safe_error_notice("Load failed", &error)),
@@ -812,7 +885,7 @@ impl Config {
             .cache_cleanup_editor
             .as_mut()
             .expect("the cache cleanup editor owns Config input");
-        edit_source(editor, &mut self.cache_cleanup_error, key, true);
+        edit_source(editor, &mut self.cache_cleanup_error, key);
     }
 
     /// Whether Enter should save the cache cleanup policy instead of inserting a newline.
@@ -854,6 +927,8 @@ impl Config {
             Ok(()) => {
                 self.cache_cleanup = policy;
                 self.cache_cleanup_editor = None;
+                self.cache_cleanup_initial.clear();
+                self.close_confirm = None;
                 self.notice = Some("Cache cleanup saved".to_owned());
                 true
             }
@@ -867,7 +942,33 @@ impl Config {
     /// Discard the cache cleanup modal's unsaved draft.
     pub fn cancel_cache_cleanup(&mut self) {
         self.cache_cleanup_editor = None;
+        self.cache_cleanup_initial.clear();
         self.cache_cleanup_error = None;
+        self.close_confirm = None;
+    }
+
+    /// Active unsaved-draft close confirmation choice, if open.
+    #[must_use]
+    pub const fn close_confirm(
+        &self,
+    ) -> Option<crate::usecase::application::controller::NoteCloseChoice> {
+        self.close_confirm
+    }
+
+    /// Open the Save / Discard / Keep editing confirmation prompt.
+    pub fn open_close_confirm(&mut self) {
+        self.close_confirm =
+            Some(crate::usecase::application::controller::NoteCloseChoice::KeepEditing);
+    }
+
+    /// Dismiss the unsaved-draft confirmation prompt without discarding changes.
+    pub fn dismiss_close_confirm(&mut self) {
+        self.close_confirm = None;
+    }
+
+    /// Shift the active unsaved-draft confirmation choice.
+    pub fn shift_close_confirm(&mut self, forward: bool) {
+        self.close_confirm = self.close_confirm.map(|choice| choice.shifted(forward));
     }
 
     /// Returns whether the focused row is the enabled Save action.
@@ -886,8 +987,19 @@ impl Config {
         }
         self.save_phase = SavePhase::Saving;
         self.save_animation_frame = 0;
+        self.close_confirm = None;
         self.notice = None;
         true
+    }
+
+    /// Begin a save from the unsaved-draft close confirmation even when focus
+    /// is not currently on the Save row.
+    pub fn begin_save_dirty(&mut self) -> bool {
+        if self.save_phase != SavePhase::Idle || !self.is_dirty() {
+            return false;
+        }
+        self.field = Field::Save;
+        self.begin_save()
     }
 
     /// Advance the highlight wave drawn across the Save button while its write
@@ -923,6 +1035,7 @@ impl Config {
             Ok(()) => {
                 self.current_mut().saved = draft;
                 self.save_phase = SavePhase::Done;
+                self.close_confirm = None;
                 self.notice = None;
                 true
             }
@@ -939,6 +1052,7 @@ impl Config {
     pub fn reset_save(&mut self) {
         self.save_phase = SavePhase::Idle;
         self.save_animation_frame = 0;
+        self.close_confirm = None;
         self.notice = None;
     }
 
@@ -960,15 +1074,10 @@ impl Config {
 }
 
 /// Both Config source editors share caret, paste, and validation-feedback policy.
-fn edit_source(
-    editor: &mut EnvironmentSourceEditor,
-    error: &mut Option<String>,
-    key: Key,
-    allow_save_focus: bool,
-) {
+fn edit_source(editor: &mut EnvironmentSourceEditor, error: &mut Option<String>, key: Key) {
     match key {
         Key::Enter => editor.newline(),
-        Key::Tab => editor.toggle_save_focus(allow_save_focus),
+        Key::Tab | Key::BackTab => editor.toggle_save_focus(),
         Key::Backspace => editor.backspace(),
         Key::Delete => editor.delete_forward(),
         Key::Left => editor.move_cursor(false),
@@ -1109,7 +1218,7 @@ pub fn render(raw_height: usize, raw_width: usize, config: &Config) -> Vec<Strin
             .map(|line| mascot_screen::centered_line(width, &line, Style::new()))
             .collect()
     });
-    if let Some(editor) = config.environment_editor.as_ref() {
+    let frame = if let Some(editor) = config.environment_editor.as_ref() {
         render_environment_over(raw_height, raw_width, &base, config, editor)
     } else if let Some(editor) = config.setup_commands_editor.as_ref() {
         render_setup_commands_over(raw_height, raw_width, &base, config, editor)
@@ -1119,6 +1228,19 @@ pub fn render(raw_height: usize, raw_width: usize, config: &Config) -> Vec<Strin
         render_team_picker_over(raw_height, raw_width, &base, picker)
     } else {
         base
+    };
+    if let Some(choice) = config.close_confirm {
+        let body = modal::draft_close_prompt_lines(choice, MODAL_INNER_WIDTH);
+        modal::render_over(
+            raw_height,
+            raw_width,
+            &frame,
+            TITLE,
+            MODAL_INNER_WIDTH,
+            &body,
+        )
+    } else {
+        frame
     }
 }
 
@@ -1139,7 +1261,13 @@ pub fn render_over(
         }
     }));
     lines.push(modal::footer(MODAL_FOOTER));
-    let body_height = lines.len().max(MODAL_BODY_HEIGHT);
+    let desired = lines.len().max(MODAL_BODY_HEIGHT);
+    let reserved = modal::reserved_body_height(raw_height, raw_width, desired);
+    let (body_height, lines) = if lines.len() <= reserved {
+        (desired, lines)
+    } else {
+        compact_config_modal_body(config, reserved)
+    };
     let config_base = modal::render_body_over(
         raw_height,
         raw_width,
@@ -1149,7 +1277,7 @@ pub fn render_over(
         body_height,
         lines,
     );
-    if let Some(editor) = config.environment_editor.as_ref() {
+    let frame = if let Some(editor) = config.environment_editor.as_ref() {
         render_environment_over(raw_height, raw_width, &config_base, config, editor)
     } else if let Some(editor) = config.setup_commands_editor.as_ref() {
         render_setup_commands_over(raw_height, raw_width, &config_base, config, editor)
@@ -1159,6 +1287,19 @@ pub fn render_over(
         render_team_picker_over(raw_height, raw_width, &config_base, picker)
     } else {
         config_base
+    };
+    if let Some(choice) = config.close_confirm {
+        let body = modal::draft_close_prompt_lines(choice, MODAL_INNER_WIDTH);
+        modal::render_over(
+            raw_height,
+            raw_width,
+            &frame,
+            TITLE,
+            MODAL_INNER_WIDTH,
+            &body,
+        )
+    } else {
+        frame
     }
 }
 
@@ -1239,14 +1380,14 @@ fn team_card(card: TeamCard, selected: TeamTemplate) -> Vec<String> {
             "♛ Director",
             "├ ◆ Manager",
             "│ └ ● Worker",
-            "└ ● Worker",
+            "└ ◇ Reviewer",
             "large / mixed work",
         ],
         TeamCard::Flat => [
             "♛ Director",
             "├ ● Worker",
             "├ ● Worker",
-            "└ ● Worker",
+            "└ ◇ Reviewer",
             "parallel work",
         ],
         TeamCard::Pipeline => [
@@ -1388,7 +1529,6 @@ fn render_environment_over(
             cursor: editor.cursor(),
             error: config.environment_error.as_deref(),
             save_focused: editor.is_save_focused(),
-            ctrl_s_save: config.scope == SettingsScope::Global,
         },
     )
 }
@@ -1432,34 +1572,95 @@ fn render_cache_cleanup_over(
     )
 }
 
-fn render_workspace_source_over(
+fn compact_config_modal_body(config: &Config, reserved: usize) -> (usize, Vec<String>) {
+    let setting_rows = match config.scope() {
+        SettingsScope::Global => global_rows(config),
+        SettingsScope::Workspace => workspace_rows(config),
+    }
+    .into_iter()
+    .map(|line| {
+        if line.is_empty() {
+            line
+        } else {
+            modal::content_line(&line, MODAL_INNER_WIDTH)
+        }
+    })
+    .collect::<Vec<_>>();
+    let focused = setting_rows
+        .iter()
+        .position(|line| line.contains('›'))
+        .unwrap_or(0);
+    let save_line = modal::content_line(&save_action(config), MODAL_INNER_WIDTH);
+    let notice_line = config
+        .notice()
+        .map(|notice| modal::content_line(&Style::new().dim().paint(notice), MODAL_INNER_WIDTH));
+    let pinned = 2 + usize::from(notice_line.is_some());
+    let mut compact =
+        modal::bounded_list_rows(&setting_rows, focused, reserved.saturating_sub(pinned));
+    compact.push(save_line);
+    if let Some(notice) = notice_line {
+        compact.push(notice);
+    }
+    compact.push(modal::footer(MODAL_FOOTER));
+    (compact.len(), compact)
+}
+
+#[derive(Clone, Copy)]
+struct SourceEditorView<'a> {
+    title: &'a str,
+    captions: (&'a str, &'a str),
+    value: &'a str,
+    cursor: usize,
+    error: Option<&'a str>,
+    save_focused: bool,
+}
+
+fn render_source_editor_over(
     height: usize,
     width: usize,
     base: &[String],
-    title: &str,
-    captions: (&str, &str),
-    error: Option<&str>,
-    editor: &EnvironmentSourceEditor,
+    view: SourceEditorView<'_>,
 ) -> Vec<String> {
-    let mut lines = vec![
-        modal::caption(captions.0),
-        modal::caption(captions.1),
-        String::new(),
-    ];
-    lines.extend(environment_textarea(
-        editor.value(),
-        editor.cursor(),
-        editor.is_save_focused(),
+    let (normalized_height, _) = widgets::normalize_size(height, width);
+    let compact = normalized_height < 16;
+    let max_rows = if compact {
+        normalized_height
+            .saturating_sub(9)
+            .clamp(1, ENVIRONMENT_MAX_ROWS)
+    } else {
+        normalized_height
+            .saturating_sub(14)
+            .clamp(1, ENVIRONMENT_MAX_ROWS)
+    };
+    let mut lines = vec![modal::caption(view.captions.0)];
+    if !compact {
+        lines.push(modal::caption(view.captions.1));
+        lines.push(String::new());
+    }
+    lines.extend(environment_textarea_with_rows(
+        view.value,
+        view.cursor,
+        view.save_focused,
+        max_rows,
     ));
-    // Keep validation feedback from moving the textarea when it appears.
-    lines.push(String::new());
-    lines.push(error.map_or_else(String::new, |error| {
-        Role::Danger
-            .style()
-            .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH))
-    }));
-    lines.push(String::new());
-    let marker = modal::selection_marker(editor.is_save_focused());
+    if !compact {
+        // Reserve the error area even before validation fails so Ctrl-S
+        // does not grow the modal and shift the editor upward.
+        lines.push(String::new());
+        lines.push(view.error.map_or_else(String::new, |error| {
+            Role::Danger
+                .style()
+                .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH))
+        }));
+        lines.push(String::new());
+    } else if let Some(error) = view.error {
+        lines.push(
+            Role::Danger
+                .style()
+                .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH)),
+        );
+    }
+    let marker = modal::selection_marker(view.save_focused);
     let button = Role::Success.style().bold().paint("[ Save ]");
     let padding =
         widgets::centered_padding(ENVIRONMENT_INNER_WIDTH, widgets::display_width(&button));
@@ -1469,11 +1670,44 @@ fn render_workspace_source_over(
         marker,
         button
     ));
-    lines.push(String::new());
+    if !compact {
+        lines.push(String::new());
+    }
     lines.push(modal::footer(
-        "Enter: newline/save   Tab: switch   Esc: cancel",
+        "Ctrl-S: save   Enter: newline/save   Tab: switch   Esc: cancel",
     ));
-    modal::render_over(height, width, base, title, ENVIRONMENT_INNER_WIDTH, &lines)
+    modal::render_over(
+        height,
+        width,
+        base,
+        view.title,
+        ENVIRONMENT_INNER_WIDTH,
+        &lines,
+    )
+}
+
+fn render_workspace_source_over(
+    height: usize,
+    width: usize,
+    base: &[String],
+    title: &str,
+    captions: (&str, &str),
+    error: Option<&str>,
+    editor: &EnvironmentSourceEditor,
+) -> Vec<String> {
+    render_source_editor_over(
+        height,
+        width,
+        base,
+        SourceEditorView {
+            title,
+            captions,
+            value: editor.value(),
+            cursor: editor.cursor(),
+            error,
+            save_focused: editor.is_save_focused(),
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1483,7 +1717,6 @@ pub(super) struct EnvironmentSource<'a> {
     pub(super) cursor: usize,
     pub(super) error: Option<&'a str>,
     pub(super) save_focused: bool,
-    pub(super) ctrl_s_save: bool,
 }
 
 /// Render the shared multiline environment source modal used by Config and Closeup.
@@ -1498,61 +1731,18 @@ pub(super) fn render_environment_source_over(
         SettingsScope::Global => "global env (inherited by every workspace)",
         SettingsScope::Workspace => "workspace env only (global values stay unchanged)",
     };
-    let mut lines = vec![
-        modal::caption(scope_caption),
-        modal::caption("one NAME=value binding per line"),
-        String::new(),
-    ];
-    lines.extend(environment_textarea(
-        source.value,
-        source.cursor,
-        source.save_focused,
-    ));
-    // Reserve the error area even before validation fails. Otherwise Ctrl-S
-    // grows the modal by two rows and shifts the entire editor upward.
-    lines.push(String::new());
-    lines.push(source.error.map_or_else(String::new, |error| {
-        Role::Danger
-            .style()
-            .paint(&modal::content_line(error, ENVIRONMENT_INNER_WIDTH))
-    }));
-    lines.push(String::new());
-    match source.scope {
-        SettingsScope::Global => {
-            let button = Role::Success.style().bold().paint("[ Save ]");
-            let padding =
-                widgets::centered_padding(ENVIRONMENT_INNER_WIDTH, widgets::display_width(&button));
-            lines.push(format!("{}{}", " ".repeat(padding), button));
-            lines.push(String::new());
-            lines.push(modal::footer("Ctrl-S: save   Enter: newline   Esc: cancel"));
-        }
-        SettingsScope::Workspace => {
-            let marker = modal::selection_marker(source.save_focused);
-            let button = Role::Success.style().bold().paint("[ Save ]");
-            let padding =
-                widgets::centered_padding(ENVIRONMENT_INNER_WIDTH, widgets::display_width(&button));
-            lines.push(format!(
-                "{}{}{}",
-                " ".repeat(padding.saturating_sub(widgets::display_width(&marker))),
-                marker,
-                button
-            ));
-            lines.push(String::new());
-            let footer = if source.ctrl_s_save {
-                "Ctrl-S: save   Enter: newline/save   Tab: switch   Esc: cancel"
-            } else {
-                "Enter: newline/save   Tab: switch   Esc: cancel"
-            };
-            lines.push(modal::footer(footer));
-        }
-    }
-    modal::render_over(
+    render_source_editor_over(
         height,
         width,
         base,
-        "Environment",
-        ENVIRONMENT_INNER_WIDTH,
-        &lines,
+        SourceEditorView {
+            title: "Environment",
+            captions: (scope_caption, "one NAME=value binding per line"),
+            value: source.value,
+            cursor: source.cursor,
+            error: source.error,
+            save_focused: source.save_focused,
+        },
     )
 }
 
@@ -1617,7 +1807,18 @@ fn cache_cleanup_row(config: &Config) -> String {
     )
 }
 
+#[cfg(test)]
 fn environment_textarea(value: &str, cursor: usize, save_focused: bool) -> Vec<String> {
+    environment_textarea_with_rows(value, cursor, save_focused, ENVIRONMENT_MAX_ROWS)
+}
+
+fn environment_textarea_with_rows(
+    value: &str,
+    cursor: usize,
+    save_focused: bool,
+    max_rows: usize,
+) -> Vec<String> {
+    let max_rows = max_rows.max(1);
     let source = value.split('\n').collect::<Vec<_>>();
     let cursor_line = value[..cursor]
         .bytes()
@@ -1626,8 +1827,8 @@ fn environment_textarea(value: &str, cursor: usize, save_focused: bool) -> Vec<S
     let cursor_line_start = value[..cursor]
         .rfind('\n')
         .map_or(0, |position| position + 1);
-    let viewport_start = cursor_line.saturating_sub(ENVIRONMENT_MAX_ROWS - 1);
-    let viewport_end = (viewport_start + ENVIRONMENT_MAX_ROWS).min(source.len());
+    let viewport_start = cursor_line.saturating_sub(max_rows - 1);
+    let viewport_end = (viewport_start + max_rows).min(source.len());
     let textarea = editor_surface_style();
     let mut lines = Vec::new();
     for (line_index, raw_line) in source[viewport_start..viewport_end].iter().enumerate() {
@@ -1659,7 +1860,7 @@ fn environment_textarea(value: &str, cursor: usize, save_focused: bool) -> Vec<S
         };
         lines.push(modal::content_line(&content, ENVIRONMENT_INNER_WIDTH));
     }
-    while lines.len() < ENVIRONMENT_MAX_ROWS {
+    while lines.len() < max_rows {
         lines.push(modal::content_line(
             &textarea.paint(&" ".repeat(ENVIRONMENT_TEXTAREA_WIDTH)),
             ENVIRONMENT_INNER_WIDTH,
@@ -1961,6 +2162,8 @@ mod tests {
         assert!(config.open_environment(&mut port));
         assert!(config.is_editing_environment());
         config.edit_environment(Key::Tab);
+        assert!(config.is_environment_save_focused());
+        config.edit_environment(Key::BackTab);
         assert!(!config.is_environment_save_focused());
         let frame = render(24, 80, &config).join("\n");
         assert!(!frame.contains('·'));
@@ -3252,5 +3455,93 @@ mod tests {
         let rendered = render_over(32, 80, &base, &config).join("\n");
         assert!(rendered.contains("Save failed: disk unavailable"));
         assert!(rendered.contains("Esc: back"));
+    }
+
+    #[test]
+    fn compact_team_picker_navigates_stacked_rows_vertically() {
+        let mut port = FakeSettingsPort::default();
+        let mut config = Config::load(&mut port);
+        config.set_viewport_width(60);
+        config.move_team_picker_vertical(true);
+        move_to_field(&mut config, Field::TeamTemplate);
+        assert!(config.open_team_picker());
+        assert_eq!(config.team_picker.unwrap().selected(), TeamTemplate::None);
+
+        // Down steps sequentially through None -> Hierarchical -> Flat -> Pipeline -> None.
+        config.move_team_picker_vertical(true);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Hierarchical
+        );
+        config.move_team_picker_vertical(true);
+        assert_eq!(config.team_picker.unwrap().selected(), TeamTemplate::Flat);
+        config.move_team_picker_vertical(true);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Pipeline
+        );
+        config.move_team_picker_vertical(true);
+        assert!(config.team_picker.unwrap().none_focused);
+        config.move_team_picker_vertical(true);
+        assert!(!config.team_picker.unwrap().none_focused);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Hierarchical
+        );
+
+        // Up steps backward: Hierarchical -> None -> Pipeline -> Flat -> Hierarchical.
+        config.move_team_picker_vertical(false);
+        assert!(config.team_picker.unwrap().none_focused);
+        config.move_team_picker_vertical(false);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Pipeline
+        );
+        config.move_team_picker_vertical(false);
+        assert_eq!(config.team_picker.unwrap().selected(), TeamTemplate::Flat);
+        config.move_team_picker_vertical(false);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Hierarchical
+        );
+
+        let frame = render(20, 60, &config).join("\n");
+        assert!(frame.contains(TEAM_PICKER_COMPACT_FOOTER));
+        assert_ne!(TEAM_PICKER_COMPACT_FOOTER, TEAM_PICKER_FOOTER);
+    }
+
+    #[test]
+    fn short_height_config_and_source_modals_keep_save_and_footer_visible() {
+        let mut port = FakeSettingsPort {
+            fail_save: true,
+            ..FakeSettingsPort::default()
+        };
+        let mut ws =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        let short_ws = render_over(11, 80, &vec![" ".repeat(80); 11], &ws).join("\n");
+        assert!(short_ws.contains("[ Save ]"));
+        assert!(short_ws.contains("Esc: back"));
+
+        let mut global = Config::load(&mut port);
+        global.cycle_theme(true);
+        move_to_field(&mut global, Field::Save);
+        assert!(global.begin_save());
+        assert!(!global.commit_save(&mut port));
+        let short_global = render_over(12, 80, &vec![" ".repeat(80); 12], &global).join("\n");
+        assert!(short_global.contains("[ Save ]"));
+        assert!(short_global.contains("Save failed: disk unavailable"));
+        assert!(short_global.contains("Esc: back"));
+
+        // Short-height environment source modal (12 rows, compact=true) with and without error.
+        let env_editor = EnvironmentSourceEditor::new("A=1\nB=2\nC=3\nD=4\nE=5");
+        ws.environment_editor = Some(env_editor);
+        let short_env_clean = render_over(12, 80, &vec![" ".repeat(80); 12], &ws).join("\n");
+        assert!(short_env_clean.contains("[ Save ]"));
+        assert!(short_env_clean.contains("Ctrl-S: save"));
+        ws.environment_error = Some("invalid syntax".to_owned());
+        let short_env_err = render_over(12, 80, &vec![" ".repeat(80); 12], &ws).join("\n");
+        assert!(short_env_err.contains("invalid syntax"));
+        assert!(short_env_err.contains("[ Save ]"));
+        assert!(short_env_err.contains("Ctrl-S: save"));
     }
 }

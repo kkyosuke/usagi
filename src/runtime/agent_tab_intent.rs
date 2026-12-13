@@ -257,6 +257,7 @@ fn make_private_directory(path: &Path, metadata: &fs::Metadata) -> io::Result<()
 fn validate_private_directory_identity(metadata: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
+    // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
     if !metadata.file_type().is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -333,6 +334,7 @@ fn verify_private_file(file: &File) -> io::Result<()> {
 fn validate_private_file_identity(metadata: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
+    // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
     if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.nlink() != 1
     {
         return Err(io::Error::new(

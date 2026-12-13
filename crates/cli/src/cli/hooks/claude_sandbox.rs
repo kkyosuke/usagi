@@ -37,6 +37,8 @@ pub struct ClaudeSandbox {
     pub writable_roots: Vec<PathBuf>,
     /// writable root 内を再度読み取り専用にする carve-out。
     pub read_only_roots: Vec<PathBuf>,
+    /// sandbox から読み取り・書き込みを隠す directory。
+    pub deny_read_roots: Vec<PathBuf>,
     /// sandbox の中で exec する program と引数。
     pub command: Vec<String>,
 }
@@ -53,6 +55,7 @@ impl Run for ClaudeSandbox {
             cache_dir: self.cache_dir.clone(),
             writable_roots: self.writable_roots.clone(),
             read_only_roots: self.read_only_roots.clone(),
+            deny_read_roots: self.deny_read_roots.clone(),
             command: self.command.clone(),
         })
     }
@@ -91,6 +94,8 @@ mod tests {
             "/repo/.git",
             "--read-only-root",
             "/home/dev/.gemini/config",
+            "--deny-read-root",
+            "/home/dev/.usagi/daemon/client-auth",
             "--agent",
             "claude",
             "--",
@@ -113,6 +118,7 @@ mod tests {
                     PathBuf::from("/repo/.git"),
                 ],
                 read_only_roots: vec![PathBuf::from("/home/dev/.gemini/config")],
+                deny_read_roots: vec![PathBuf::from("/home/dev/.usagi/daemon/client-auth")],
                 command: vec!["claude".to_owned(), "--print".to_owned()],
             }
         );
@@ -146,6 +152,7 @@ mod tests {
                 cache_dir: Some(PathBuf::from("/private/var/folders/ab/cd/C")),
                 writable_roots: vec![],
                 read_only_roots: vec![],
+                deny_read_roots: vec![],
                 command: vec!["claude".to_owned()],
             }
         );

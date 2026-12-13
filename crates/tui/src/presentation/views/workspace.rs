@@ -301,6 +301,7 @@ pub(crate) fn role_identity(role: &str) -> String {
         "director" => format!("{DIRECTOR_ICON} Director"),
         "manager" => "◆ Manager".to_owned(),
         "worker" => "● Worker".to_owned(),
+        "reviewer" => "◇ Reviewer".to_owned(),
         custom => format!("• {}", widgets::clip_to_width(custom, 12)),
     }
 }
@@ -487,8 +488,33 @@ pub struct HomeProjection {
     /// Director Organization projection and optional
     /// Console terminal.
     director_drawer: Option<DirectorDrawerProjection>,
+    /// Background activity and attention counts surfaced on the `[ ♛ Director ]`
+    /// Home header button even while the drawer is closed.
+    director_header_status: DirectorHeaderStatus,
     /// Frontmost bottom-anchored workspace-root generic terminal drawer.
     root_terminal_drawer: Option<RootTerminalDrawerProjection>,
+    /// Whether the input classifier is currently waiting for a key after `Ctrl-O`.
+    leader_pending: bool,
+}
+
+/// Compact background-activity and attention counts rendered on the Home
+/// header's `[ ♛ Director ]` drawer button.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectorHeaderStatus {
+    /// Active root Director and/or delegated child sessions currently running/starting.
+    pub running: usize,
+    /// Root Director or delegated child sessions waiting for input/permission.
+    pub waiting: usize,
+    /// Delegated child sessions in a failed lifecycle or failed agent state.
+    pub failed: usize,
+}
+
+impl DirectorHeaderStatus {
+    /// Total count requiring user attention (`waiting + failed`).
+    #[must_use]
+    pub const fn attention(self) -> usize {
+        self.waiting.saturating_add(self.failed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -934,8 +960,17 @@ impl HomeProjection {
             // through the daemon transport, not `AppState`.
             create_pending: None,
             director_drawer,
+            director_header_status: DirectorHeaderStatus::default(),
             root_terminal_drawer,
+            leader_pending: false,
         }
+    }
+
+    /// Attach whether `Ctrl-O` is currently armed waiting for a follow-up key.
+    #[must_use]
+    pub const fn with_leader_pending(mut self, leader_pending: bool) -> Self {
+        self.leader_pending = leader_pending;
+        self
     }
 
     /// Attach the global icon preference resolved by the composition root.
@@ -1385,6 +1420,20 @@ impl HomeProjection {
         self
     }
 
+    /// The drawn Director drawer projection, when open.
+    #[must_use]
+    pub const fn director_drawer(&self) -> Option<&DirectorDrawerProjection> {
+        self.director_drawer.as_ref()
+    }
+
+    /// Attach background Director/worker activity counts for the Home header
+    /// `[ ♛ Director ]` button without changing drawer open/focus state.
+    #[must_use]
+    pub const fn with_director_header_status(mut self, status: DirectorHeaderStatus) -> Self {
+        self.director_header_status = status;
+        self
+    }
+
     /// Replace the open root-terminal drawer's presentation material without
     /// changing its controller-owned open/closed or focus state.
     #[must_use]
@@ -1603,6 +1652,8 @@ pub struct Workspace {
     session_roles: BTreeMap<SessionId, SessionRoleProjection>,
     /// Daemon-authoritative sessions pinned with keep-alive.
     session_keep_alives: BTreeSet<SessionId>,
+    /// Daemon-observed highest-priority live phase across root runtimes.
+    root_agent_phase: Option<AgentPhase>,
     /// Monotonic generation of daemon-derived row material. It is a cache key,
     /// never an authority; the records and stable IDs above remain the `SSoT`.
     material_revision: u64,
@@ -1633,6 +1684,7 @@ impl Workspace {
             session_lifecycles: BTreeMap::new(),
             session_roles: BTreeMap::new(),
             session_keep_alives: BTreeSet::new(),
+            root_agent_phase: None,
             material_revision: 0,
         }
     }
@@ -1736,6 +1788,19 @@ impl Workspace {
     #[must_use]
     pub fn session_roles(&self) -> &BTreeMap<SessionId, SessionRoleProjection> {
         &self.session_roles
+    }
+
+    /// Replace the daemon-observed highest-priority live root Agent phase.
+    pub fn set_root_agent_phase(&mut self, phase: Option<AgentPhase>) {
+        if self.root_agent_phase != phase {
+            self.root_agent_phase = phase;
+            self.material_revision = self.material_revision.saturating_add(1);
+        }
+    }
+
+    #[must_use]
+    pub const fn root_agent_phase(&self) -> Option<AgentPhase> {
+        self.root_agent_phase
     }
 
     /// Replace the daemon-authoritative set of keep-alive pinned sessions.
@@ -1890,6 +1955,26 @@ fn header_drawer_button(icon: char, label: &str, focused: bool) -> String {
     }
 }
 
+fn director_header_button(status: DirectorHeaderStatus, focused: bool) -> String {
+    let attention = status.attention();
+    let text = if attention > 0 {
+        format!("[ {DIRECTOR_ICON} Director !{attention} ]")
+    } else if status.running > 0 {
+        format!("[ {DIRECTOR_ICON} Director ·{} ]", status.running)
+    } else {
+        format!("[ {DIRECTOR_ICON} Director ]")
+    };
+    if focused {
+        Role::Accent.style().bold().reverse().paint(&text)
+    } else if attention > 0 {
+        Role::Warning.style().bold().paint(&text)
+    } else if status.running > 0 {
+        Role::Accent.style().paint(&text)
+    } else {
+        Style::new().dim().paint(&text)
+    }
+}
+
 fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     let icons = icon_set(home.icon_mode);
     let mode = match home.mode {
@@ -1899,11 +1984,11 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     // The drawer button reads as one more entry in the same right-hand strip as
     // the mode toggle, so it follows the toggle's active/inactive contrast: the
     // accent belongs to whatever is currently in front. A closed or unfocused
-    // drawer is dim like an unselected mode; only the focused drawer takes the
-    // accent plus reverse so input ownership is unambiguous.
-    let director = header_drawer_button(
-        DIRECTOR_ICON,
-        "Director",
+    // drawer is dim like an unselected mode when idle, surfaces subtle accent /
+    // warning counts when Director or delegated children are active or need
+    // attention, and takes accent plus reverse when focused.
+    let director = director_header_button(
+        home.director_header_status,
         home.director_drawer
             .as_ref()
             .is_some_and(|drawer| drawer.focused),
@@ -1911,26 +1996,27 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     // The badge stays while any decision is pending, so a decision that was
     // seen in the list but not answered is still discoverable. Unread
     // decisions are emphasized in bold.
-    let mut notice = if home.decisions.is_empty() {
-        (!home.decision_answers.is_empty()).then(|| {
+    let pending_notice_candidates = if home.decisions.is_empty() {
+        Vec::new()
+    } else {
+        let style = if home.unread_decision_ids.is_empty() {
+            Role::Warning.style()
+        } else {
+            Role::Warning.style().bold()
+        };
+        let count = home.decisions.len();
+        vec![
+            style.paint(&format!("{} Reply needed ({count})", icons.decision)),
+            style.paint(&format!("{} Reply ({count})", icons.decision)),
+            style.paint(&format!("!{count}")),
+        ]
+    };
+    let saved_answers_notice = (home.decisions.is_empty() && !home.decision_answers.is_empty())
+        .then(|| {
             Style::new()
                 .dim()
                 .paint(&format!("Saved answers ({})", home.decision_answers.len()))
-        })
-    } else {
-        Some({
-            let style = if home.unread_decision_ids.is_empty() {
-                Role::Warning.style()
-            } else {
-                Role::Warning.style().bold()
-            };
-            style.paint(&format!(
-                "{} Reply needed ({})",
-                icons.decision,
-                home.decisions.len()
-            ))
-        })
-    };
+        });
     let root_terminal = header_drawer_button(
         ROOT_TERMINAL_ICON,
         "Shell",
@@ -1940,9 +2026,10 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
     );
     let mode = mode_toggle(mode, home.icon_mode);
 
-    // Preserve Director first, then pending `Reply needed (N)` so narrow
-    // terminals never hide actionable prompts behind secondary controls, then
-    // Shell, mode, and finally non-urgent `Saved answers (N)`.
+    // Preserve Director first, then pending `Reply needed (N)` (compacting to
+    // `Reply (N)` or `!N` on very narrow headers) so narrow terminals never
+    // hide actionable prompts behind secondary controls, then Shell, mode, and
+    // finally non-urgent `Saved answers (N)`.
     let mut used = widgets::display_width(&director);
     let mut try_admit = |segment: String| -> Option<String> {
         let segment_width = widgets::display_width(&segment);
@@ -1951,13 +2038,13 @@ fn home_header_layout(width: usize, home: &HomeProjection) -> HomeHeaderLayout {
             segment
         })
     };
-    let mut admitted_notice = (!home.decisions.is_empty())
-        .then(|| notice.take().and_then(&mut try_admit))
-        .flatten();
+    let mut admitted_notice = pending_notice_candidates
+        .into_iter()
+        .find_map(&mut try_admit);
     let admitted_terminal = try_admit(root_terminal);
     let admitted_mode = try_admit(mode);
     if admitted_notice.is_none() {
-        admitted_notice = notice.and_then(&mut try_admit);
+        admitted_notice = saved_answers_notice.and_then(&mut try_admit);
     }
     let mut right_segments = Vec::with_capacity(4);
     if let Some(notice) = admitted_notice {
@@ -2387,13 +2474,13 @@ fn health_badge(health: DaemonHealth, width: usize) -> Option<String> {
 /// 閉じた理由 enum から表示文言へ。free text を通さないため、raw output は載り得ない。
 const fn health_reason_label(reason: HealthReason) -> &'static str {
     match reason {
-        HealthReason::DaemonUnresponsive => "daemon 無応答",
-        HealthReason::MetricsStalled => "metrics 停滞",
-        HealthReason::TerminalOutputDropped => "端末出力の欠落",
-        HealthReason::TerminalBackpressure => "端末出力の滞留",
-        HealthReason::PrScanIncomplete => "PR 検出の欠落",
-        HealthReason::MetricsUpdatesDropped => "更新の取りこぼし",
-        HealthReason::BackgroundWorkerStopped => "worker 停止",
+        HealthReason::DaemonUnresponsive => "daemon unresponsive",
+        HealthReason::MetricsStalled => "metrics lag",
+        HealthReason::TerminalOutputDropped => "output dropped",
+        HealthReason::TerminalBackpressure => "output backed up",
+        HealthReason::PrScanIncomplete => "PR scan partial",
+        HealthReason::MetricsUpdatesDropped => "updates dropped",
+        HealthReason::BackgroundWorkerStopped => "worker stopped",
     }
 }
 
@@ -2769,7 +2856,7 @@ pub fn render_home_at(
     if !director_in_front && let Some(drawer) = &home.director_drawer {
         frame = director_drawer::render_over(height, width, &frame, drawer);
     }
-    if let Some(drawer) = &home.root_terminal_drawer {
+    if !director_in_front && let Some(drawer) = &home.root_terminal_drawer {
         frame = root_terminal_drawer::render_over_for(
             height,
             width,
@@ -2987,11 +3074,25 @@ fn home_left_pane(
             "[closeup] a agent / t terminal / Enter actions / Ctrl-O controls / Ctrl-? help"
         }
     };
-    lines.push(
+    let footer_line = if home.leader_pending {
+        let badge = Role::Warning.style().bold().reverse().paint(" Ctrl-O … ");
+        let remaining = width.saturating_sub(widgets::display_width(&badge) + 1);
+        if remaining > 0 {
+            format!(
+                "{badge} {}",
+                Style::new()
+                    .dim()
+                    .paint(&widgets::clip_to_width(footer, remaining))
+            )
+        } else {
+            widgets::clip_to_width(&badge, width)
+        }
+    } else {
         Style::new()
             .dim()
-            .paint(&widgets::clip_to_width(footer, width)),
-    );
+            .paint(&widgets::clip_to_width(footer, width))
+    };
+    lines.push(footer_line);
     lines
 }
 
@@ -3492,12 +3593,21 @@ fn new_session_input_lines(width: usize, draft: &CreateDraft) -> Vec<String> {
     // keeps the affordance aligned with the static label.
     let input = Style::new().fg(Color::White).bold();
     let affordance = Role::Success.style().bold();
-    let caret = widgets::block_caret(&draft.name, draft.name.chars().count(), &input);
+    let caret = widgets::block_caret(&draft.name, draft.name.len(), &input);
     let caret_line = format!("  {} {caret}", affordance.paint("+ new:"));
     let mut lines = vec![widgets::pad_to_width(
         &widgets::clip_to_width(&caret_line, width),
         width,
     )];
+    if draft.name.is_empty() && draft.error.is_none() {
+        let hint = "  name, pr#<N>, issue#<N>, or URL";
+        lines.push(widgets::pad_to_width(
+            &Style::new()
+                .dim()
+                .paint(&widgets::clip_to_width(hint, width)),
+            width,
+        ));
+    }
     if let Some(error) = &draft.error {
         let danger = Role::Danger.style().bold();
         for segment in widgets::wrap_to_width(error, width) {
@@ -3513,7 +3623,13 @@ fn create_session_input_lines(
     role: Option<&str>,
 ) -> Vec<String> {
     let mut lines = new_session_input_lines(width, draft);
-    if let Some(branch) = &draft.branch {
+    let is_pr_ref = matches!(
+        usagi_core::domain::github_source::GitHubSourceRef::parse_inline(&draft.name),
+        Some(Ok(source))
+            if source.kind == usagi_core::domain::github_source::GitHubSourceKind::PullRequest
+    );
+    let show_branch = draft.branch.is_some() && !is_pr_ref;
+    if show_branch && let Some(branch) = &draft.branch {
         let branch_line = format!("  base: {branch}  (↑/↓)");
         lines.insert(
             1,
@@ -3528,7 +3644,7 @@ fn create_session_input_lines(
     if let Some(role) = role {
         let role_line = format!("  role: {role}  (Tab)");
         lines.insert(
-            1 + usize::from(draft.branch.is_some()),
+            1 + usize::from(show_branch),
             widgets::pad_to_width(
                 &Style::new()
                     .dim()
@@ -3940,15 +4056,24 @@ fn phase_label(phase: TargetPhase) -> &'static str {
 /// bottom-left のうさぎで一目で異常に気づけるようにするための投影である。
 fn abnormal_daemon_speech(feedback: Option<&Feedback>) -> Option<widgets::mascot::MascotSpeech> {
     let lines = match feedback? {
-        Feedback::Disconnected => vec!["⚠ daemon 切断".to_owned(), "再接続を待機中".to_owned()],
+        Feedback::Disconnected => vec![
+            "⚠ daemon offline".to_owned(),
+            "waiting to reconnect".to_owned(),
+        ],
         Feedback::ResyncRequired => {
-            vec!["⚠ 再同期が必要".to_owned(), "状態を同期中".to_owned()]
+            vec!["⚠ resync required".to_owned(), "syncing state".to_owned()]
         }
         Feedback::OperationError(error) => {
-            vec!["⚠ 操作エラー".to_owned(), error.message.as_str().to_owned()]
+            vec![
+                "⚠ operation error".to_owned(),
+                error.message.as_str().to_owned(),
+            ]
         }
         Feedback::TerminalError(error) => {
-            vec!["⚠ 端末エラー".to_owned(), error.message.as_str().to_owned()]
+            vec![
+                "⚠ terminal error".to_owned(),
+                error.message.as_str().to_owned(),
+            ]
         }
         // 正常系: 待機・進行中・再接続完了はうさぎを無言に保つ。
         Feedback::Progress(_) | Feedback::Reconnected => return None,
@@ -4058,6 +4183,7 @@ mod tests {
                         role_summary: None,
                         parent_session_id: Some(parent),
                         agent_status: None,
+                        agent_phase: None,
                     },
                 )
             }),
@@ -4975,6 +5101,8 @@ mod tests {
     #[test]
     fn sidebar_and_garden_show_the_same_company_hierarchy_and_roles() {
         assert_eq!(role_identity("director"), "♛ Director");
+        assert_eq!(role_identity("reviewer"), "◇ Reviewer");
+        assert_eq!(role_identity("qa-custom"), "• qa-custom");
         let workspace = WorkspaceId::new();
         let manager = SessionId::new();
         let worker = SessionId::new();
@@ -5273,6 +5401,7 @@ mod tests {
                     role_summary: None,
                     parent_session_id: None,
                     agent_status: Some(DispatchAgentStatus::Idle),
+                    agent_phase: None,
                 },
             )]))),
         );
@@ -5566,6 +5695,69 @@ mod tests {
         assert!(!clipped.contains("36"));
     }
 
+    #[test]
+    fn home_header_director_button_surfaces_running_and_attention_counts_and_keeps_hit_testing() {
+        let workspace = WorkspaceId::new();
+        let mut state = AppState::home(workspace, Vec::new());
+
+        // Active running count -> Accent styling + `·N` suffix while closed.
+        let running = super::DirectorHeaderStatus {
+            running: 2,
+            waiting: 0,
+            failed: 0,
+        };
+        let running_closed =
+            HomeProjection::from_state(&state, "atlas", &[]).with_director_header_status(running);
+        let running_button = Role::Accent
+            .style()
+            .paint(&format!("[ {DIRECTOR_ICON} Director ·2 ]"));
+        let running_layout = home_header_layout(80, &running_closed);
+        assert!(running_layout.line.ends_with(&running_button));
+
+        // Waiting + failed -> Warning+bold styling + `!N` suffix, taking priority over running.
+        let attention = super::DirectorHeaderStatus {
+            running: 3,
+            waiting: 1,
+            failed: 2,
+        };
+        assert_eq!(attention.attention(), 3);
+        let attention_closed =
+            HomeProjection::from_state(&state, "atlas", &[]).with_director_header_status(attention);
+        let warning_button = Role::Warning
+            .style()
+            .bold()
+            .paint(&format!("[ {DIRECTOR_ICON} Director !3 ]"));
+        let attention_layout = home_header_layout(80, &attention_closed);
+        assert!(attention_layout.line.ends_with(&warning_button));
+
+        // Wider `[ ♛ Director !3 ]` button remains fully hit-testable at row 0.
+        let director_cols: Vec<u16> = (0u16..80)
+            .filter(|col| {
+                home_header_action_at(80, &attention_closed, *col, 0)
+                    == Some(HomeHeaderAction::Director)
+            })
+            .collect();
+        assert_eq!(
+            director_cols.len(),
+            display_width(&format!("[ {DIRECTOR_ICON} Director !3 ]"))
+        );
+
+        // Focused drawer keeps Accent+bold+reverse styling with the compact badge text.
+        let _ = update(&mut state, AppEvent::Key(AppKey::ToggleDirectorDrawer));
+        let attention_open =
+            HomeProjection::from_state(&state, "atlas", &[]).with_director_header_status(attention);
+        let focused_button = Role::Accent
+            .style()
+            .bold()
+            .reverse()
+            .paint(&format!("[ {DIRECTOR_ICON} Director !3 ]"));
+        assert!(
+            home_header_layout(80, &attention_open)
+                .line
+                .ends_with(&focused_button)
+        );
+    }
+
     fn pending_confirm_decision(
         workspace: WorkspaceId,
     ) -> usagi_core::domain::user_decision::UserDecision {
@@ -5623,7 +5815,7 @@ mod tests {
         let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
         assert_eq!(state.overlay(), None);
         let mut home = HomeProjection::from_state(&state, "日本語 workspace", &[]);
-        for width in [1, 18] {
+        for width in [1, 16] {
             let layout = home_header_layout(width, &home);
             assert_eq!(display_width(&layout.line), width);
             assert!(
@@ -5876,6 +6068,7 @@ mod tests {
                 feedback: None,
             }),
             interrupted_detail: None,
+            interrupted_resumable: false,
             feedback: None,
             new: DirectorNewProjection::default(),
         };
@@ -6495,7 +6688,7 @@ mod tests {
         assert!(frame.contains("failed"));
         // Failed rows deliberately keep their lifecycle-specific rendering;
         // badges never turn them into an attachable ordinary row.
-        assert!(!frame.contains("• reviewer"));
+        assert!(!frame.contains("◇ Reviewer"));
 
         let child_id = SessionId::new();
         let mut available = projected_session(session_id, "alpha", "/work/alpha");
@@ -6514,6 +6707,7 @@ mod tests {
                         role_summary: None,
                         parent_session_id: None,
                         agent_status: None,
+                        agent_phase: None,
                     },
                 ),
                 (
@@ -6525,6 +6719,7 @@ mod tests {
                         role_summary: None,
                         parent_session_id: Some(session_id),
                         agent_status: None,
+                        agent_phase: None,
                     },
                 ),
             ]))),
@@ -6534,7 +6729,7 @@ mod tests {
             "work",
             &[available, child],
         ));
-        assert!(frame.contains("alpha  • reviewer"));
+        assert!(frame.contains("alpha  ◇ Reviewer"));
         assert!(!frame.contains("└─ alpha"));
         assert!(frame.contains("└─ beta  ● Worker"));
     }
@@ -8612,8 +8807,8 @@ mod tests {
             .iter()
             .find(|line| line.contains(HEALTH_GLYPH))
             .expect("stalled metrics draw the indicator");
-        assert!(strip(warned).contains("metrics 停滞"));
-        assert!(warned.contains(&Role::Warning.style().bold().paint("⚠ metrics 停滞")));
+        assert!(strip(warned).contains("metrics lag"));
+        assert!(warned.contains(&Role::Warning.style().bold().paint("⚠ metrics lag")));
 
         // 30s 以上無音なら danger。理由も style も入れ替わる。
         let silent = render_home_at(
@@ -8626,8 +8821,8 @@ mod tests {
             .iter()
             .find(|line| line.contains(HEALTH_GLYPH))
             .expect("an unresponsive daemon draws the indicator");
-        assert!(strip(danger).contains("daemon 無応答"));
-        assert!(danger.contains(&Role::Danger.style().bold().paint("⚠ daemon 無応答")));
+        assert!(strip(danger).contains("daemon unresponsive"));
+        assert!(danger.contains(&Role::Danger.style().bold().paint("⚠ daemon unresponsive")));
 
         // sidecar は mascot の予約行を増やさないため、書き換わる行は 1 行だけである
         // （session 行・viewport・footer は動かない）。
@@ -8647,7 +8842,7 @@ mod tests {
     fn the_indicator_degrades_on_a_narrow_sidebar() {
         let health = DaemonHealth::Warning(HealthReason::MetricsStalled);
         let full = health_badge(health, LEFT_WIDTH).expect("the label fits the sidebar");
-        assert!(strip(&full).contains("metrics 停滞"));
+        assert!(strip(&full).contains("metrics lag"));
 
         // 文言が入らない幅では記号だけに縮退する。
         let narrow = health_badge(health, SIDECAR_GUTTER + 3).expect("the glyph still fits");
@@ -8670,7 +8865,7 @@ mod tests {
             SessionStateCounts::default(),
         );
         assert_eq!(alone.len(), 1);
-        assert!(strip(&alone[0]).contains("daemon 無応答"));
+        assert!(strip(&alone[0]).contains("daemon unresponsive"));
 
         // 観測があれば badge の下に Agent concurrency 行と CPU / メモリ行が続く。
         let metrics = health_metrics(1);
@@ -8681,7 +8876,7 @@ mod tests {
             SessionStateCounts::default(),
         );
         assert_eq!(both.len(), 3);
-        assert!(strip(&both[0]).contains("PR 検出の欠落"));
+        assert!(strip(&both[0]).contains("PR scan partial"));
         assert!(strip(&both[1]).contains("2/16"));
         assert!(strip(&both[2]).contains("45MB"));
 
@@ -8699,7 +8894,7 @@ mod tests {
             },
         );
         assert_eq!(full.len(), 3);
-        assert!(strip(&full[0]).contains("端末出力の滞留"));
+        assert!(strip(&full[0]).contains("output backed up"));
         assert!(strip(&full[1]).contains("run 2"));
         assert!(strip(&full[2]).contains("45MB"));
         // 落ちるのは concurrency 行だけで、widget の `take(3)` に最下段を捨てさせない。
@@ -8825,15 +9020,15 @@ mod tests {
         assert!(abnormal_daemon_speech(Some(&Feedback::Reconnected)).is_none());
 
         // 切断・再同期は接続状態の異常として吹き出しに出す。
-        assert!(bubble(&Feedback::Disconnected).contains("daemon 切断"));
-        assert!(bubble(&Feedback::ResyncRequired).contains("再同期が必要"));
+        assert!(bubble(&Feedback::Disconnected).contains("daemon offline"));
+        assert!(bubble(&Feedback::ResyncRequired).contains("resync required"));
 
         // 操作/端末エラーは安全な message を 2 行目に載せ、error ID は載せない。
         let op = bubble(&Feedback::OperationError(SafeError {
             message: SafeMessage::new("Session creation failed"),
             error_id: "err-safe-7".to_owned(),
         }));
-        assert!(op.contains("操作エラー"));
+        assert!(op.contains("operation error"));
         assert!(op.contains("Session creation failed"));
         assert!(!op.contains("err-safe-7"));
 
@@ -8841,7 +9036,7 @@ mod tests {
             message: SafeMessage::new("Could not attach terminal"),
             error_id: "err-safe-9".to_owned(),
         }));
-        assert!(term.contains("端末エラー"));
+        assert!(term.contains("terminal error"));
         assert!(term.contains("Could not attach terminal"));
     }
 
@@ -8857,7 +9052,7 @@ mod tests {
         let text = strip(&render_home(30, 80, &home).join("\n"));
         // 切断はうさぎの上に tail 付きの吹き出しとして現れる。
         assert!(text.contains("╰──┬"), "abnormal state opens a bubble");
-        assert!(text.contains("daemon 切断"));
+        assert!(text.contains("daemon offline"));
 
         // 進行中は正常系なので吹き出しを出さず、無言のうさぎだけが残る。
         let mut healthy = AppState::home(workspace, Vec::new());
@@ -10430,5 +10625,107 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("∞ alpha"), "{rendered}");
+    }
+
+    #[test]
+    fn set_root_agent_phase_bumps_material_revision_only_on_change() {
+        let record = usagi_core::domain::workspace::Workspace::new("repo", "/work");
+        let mut view = Workspace::with_runtime_ids(record, WorkspaceState::default(), Vec::new());
+        assert_eq!(view.root_agent_phase(), None);
+        let initial = view.material_revision();
+
+        view.set_root_agent_phase(None);
+        assert_eq!(view.material_revision(), initial);
+
+        view.set_root_agent_phase(Some(AgentPhase::Waiting));
+        assert_eq!(view.root_agent_phase(), Some(AgentPhase::Waiting));
+        let after_waiting = view.material_revision();
+        assert!(after_waiting > initial);
+
+        view.set_root_agent_phase(Some(AgentPhase::Waiting));
+        assert_eq!(view.material_revision(), after_waiting);
+
+        view.set_root_agent_phase(Some(AgentPhase::Running));
+        assert_eq!(view.root_agent_phase(), Some(AgentPhase::Running));
+        assert!(view.material_revision() > after_waiting);
+    }
+
+    #[test]
+    fn create_session_input_handles_multibyte_caret_hint_and_pr_branch_hiding() {
+        let empty = CreateDraft {
+            name: String::new(),
+            branch: Some("main".into()),
+            error: None,
+        };
+        let empty_lines =
+            strip(&super::create_session_input_lines(40, &empty, Some("worker")).join("\n"));
+        assert!(empty_lines.contains("pr#<N>, issue#<N>"));
+        assert!(empty_lines.contains("base: main"));
+        assert!(empty_lines.contains("role: worker"));
+
+        let japanese = CreateDraft {
+            name: "日本語タスク".into(),
+            branch: Some("main".into()),
+            error: None,
+        };
+        let jp_lines = strip(&super::create_session_input_lines(40, &japanese, None).join("\n"));
+        assert!(jp_lines.contains("日本語タスク"));
+        assert!(jp_lines.contains("base: main"));
+
+        let pr = CreateDraft {
+            name: "PR#42".into(),
+            branch: Some("main".into()),
+            error: None,
+        };
+        let pr_lines =
+            strip(&super::create_session_input_lines(40, &pr, Some("reviewer")).join("\n"));
+        assert!(!pr_lines.contains("base: main"));
+        assert!(pr_lines.contains("role: reviewer"));
+
+        let issue = CreateDraft {
+            name: "issue#12".into(),
+            branch: Some("main".into()),
+            error: None,
+        };
+        let issue_lines = strip(&super::create_session_input_lines(40, &issue, None).join("\n"));
+        assert!(issue_lines.contains("base: main"));
+    }
+
+    #[test]
+    fn home_header_compacts_reply_action_and_footer_shows_leader_pending_badge() {
+        let workspace = WorkspaceId::new();
+        let mut state = AppState::home(workspace, Vec::new());
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::Decisions {
+                workspace,
+                decisions: vec![pending_confirm_decision(workspace)],
+            }),
+        );
+        let mut home =
+            HomeProjection::from_state(&state, "very-long-workspace-name-for-narrow", &[]);
+        home.leader_pending = true;
+
+        // Wide enough for full Reply needed (1) and Ctrl-O … badge.
+        let wide = strip(&render_home_at(24, 100, &home, now()).join("\n"));
+        assert!(wide.contains("Reply needed (1)"), "{wide}");
+        assert!(wide.contains("Ctrl-O …"), "{wide}");
+
+        // Narrow widths trigger compact "Reply (1)" and "!1" header variants without dropping the badge.
+        let medium = strip(&home_header_layout(32, &home).line);
+        assert!(medium.contains("Reply (1)"), "{medium}");
+        let narrow = home_header_layout(18, &home);
+        assert!(
+            strip(&narrow.line).contains("!1"),
+            "{}",
+            strip(&narrow.line)
+        );
+        assert!(
+            (0..18).any(|column| narrow.action_at(column) == Some(HomeHeaderAction::Decisions))
+        );
+
+        // Ultra-narrow width triggers tight leader_pending footer clip.
+        let tiny_footer = strip(&render_home_at(24, 10, &home, now()).last().unwrap().clone());
+        assert!(display_width(&tiny_footer) <= 10);
     }
 }

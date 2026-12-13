@@ -33,6 +33,7 @@ use usagi_core::infrastructure::store::{
 
 #[test]
 fn daemon_provisioned_mcp_attaches_without_taking_the_bootstrap_lock() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mcp = McpHarness::start();
     let bootstrap_path = mcp.data_dir().join("daemon/bootstrap.lock");
     let bootstrap = OpenOptions::new()
@@ -106,6 +107,7 @@ fn daemon_provisioned_mcp_attaches_without_taking_the_bootstrap_lock() {
 
 #[test]
 fn production_artifact_publish_uses_the_authenticated_session_and_returns_an_openable_path() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let request = json!({"source":".work/spec.md","purpose":"Check the interface"});
     assert!(
@@ -136,9 +138,10 @@ fn production_artifact_publish_uses_the_authenticated_session_and_returns_an_ope
 
 #[test]
 fn production_tools_list_fixes_the_tool_schema_contract() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let tools = mcp.tools();
-    assert_eq!(tools.len(), 45);
+    assert_eq!(tools.len(), 46);
     let mut names = std::collections::HashSet::new();
     for tool in &tools {
         assert!(names.insert(tool["name"].as_str().unwrap()));
@@ -151,6 +154,7 @@ fn production_tools_list_fixes_the_tool_schema_contract() {
     assert!(names.contains("terminal_list"));
     assert!(names.contains("terminal_read"));
     assert!(names.contains("user_decision_ack"));
+    assert!(names.contains("session_sleep"));
     for name in [
         "workflow_start",
         "workflow_status",
@@ -178,6 +182,7 @@ fn production_tools_list_fixes_the_tool_schema_contract() {
 
 #[test]
 fn production_settings_do_not_pass_disabled_tool_families_to_mcp() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start_with_tool_availability(false);
     let tools = mcp.tools();
     let names = tools
@@ -185,7 +190,7 @@ fn production_settings_do_not_pass_disabled_tool_families_to_mcp() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect::<Vec<_>>();
 
-    assert_eq!(names.len(), 41);
+    assert_eq!(names.len(), 42);
     assert!(names.iter().all(|name| !name.starts_with("memory_")));
     assert!(names.contains(&"session_list"));
     assert!(names.contains(&"terminal_list"));
@@ -197,6 +202,7 @@ fn production_settings_do_not_pass_disabled_tool_families_to_mcp() {
 
 #[test]
 fn production_initialize_instructions_follow_caller_mode_and_enabled_families() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let manual_instructions = mcp.initialize_result()["instructions"]
         .as_str()
@@ -255,6 +261,7 @@ fn production_initialize_instructions_follow_caller_mode_and_enabled_families() 
 /// prompt and initialize instructions have to lose memory and keep the rest.
 #[test]
 fn production_disabled_family_leaves_both_the_registry_and_the_agent_prompt() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start_with_tool_availability(false);
     let manual_instructions = mcp.initialize_result()["instructions"]
         .as_str()
@@ -309,6 +316,7 @@ fn production_disabled_family_leaves_both_the_registry_and_the_agent_prompt() {
 
 #[test]
 fn production_session_create_reaches_daemon_and_durable_lifecycle() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     fs::write(
         mcp.workspace().join(".usagi/config.toml"),
@@ -350,6 +358,7 @@ fn production_session_create_reaches_daemon_and_durable_lifecycle() {
 
 #[test]
 fn production_session_roles_default_project_and_conflict_without_instruction_leakage() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     fs::write(
         mcp.workspace().join(".usagi/roles.toml"),
@@ -440,6 +449,7 @@ instructions = "ROLE_SECRET_REVIEWER_INSTRUCTION"
 /// the caller past its deadline for a session with a large `target/`.
 #[test]
 fn production_session_remove_is_accepted_before_the_daemon_tears_the_worktree_down() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     assert!(mcp.tool("session_create", &json!({"name":"teardown-target"}))["error"].is_null());
     let session_root = mcp.workspace().join(".usagi/sessions/teardown-target");
@@ -468,6 +478,7 @@ fn production_session_remove_is_accepted_before_the_daemon_tears_the_worktree_do
 
 #[test]
 fn production_session_prompt_is_durable_and_status_observes_the_session() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     assert!(mcp.tool("session_create", &json!({"name":"prompt-target"}))["error"].is_null());
     let removed_auto = mcp.tool(
@@ -520,6 +531,7 @@ fn production_session_prompt_is_durable_and_status_observes_the_session() {
 
 #[test]
 fn production_session_pr_resolves_the_authenticated_caller_when_name_is_omitted() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     assert!(mcp.tool("session_create", &json!({"name":"named-pr-target"}))["error"].is_null());
 
@@ -552,6 +564,7 @@ fn production_session_pr_resolves_the_authenticated_caller_when_name_is_omitted(
 
 #[test]
 fn production_delegate_brief_immediately_dispatches_an_isolated_triage_worker() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let caller_credential = mcp.launch_caller();
     mcp.restart_with_credential(&caller_credential);
@@ -629,6 +642,7 @@ printf '%s\n%s\n%s\n' \
 /// sessions whose worktrees do not contain that policy.
 #[test]
 fn production_dispatch_uses_the_trusted_root_before_and_after_session_creation() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let caller_credential = mcp.launch_caller();
     let lifecycle_path = support::daemon::lifecycle_state_path(&mcp.data_dir());
@@ -721,6 +735,7 @@ fn production_dispatch_uses_the_trusted_root_before_and_after_session_creation()
 /// tool that creates the session it dispatches into (#611).
 #[test]
 fn production_delegate_brief_publishes_and_accepts_only_a_new_agent_selector() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let tools = mcp.tools();
     let branches = |name: &str| {
@@ -765,6 +780,7 @@ fn branches(repo: &std::path::Path) -> Vec<String> {
 
 #[test]
 fn production_delegate_brief_rejects_an_unknown_caller_without_creating_a_session() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let response = mcp.tool(
         "session_delegate_brief",
@@ -784,6 +800,7 @@ fn production_delegate_brief_rejects_an_unknown_caller_without_creating_a_sessio
 
 #[test]
 fn production_store_tools_round_trip_through_stdio_and_durable_files() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start_in_session("store-e2e");
     let saved = tool_text(&mcp.tool(
         "memory_save",
@@ -794,7 +811,8 @@ fn production_store_tools_round_trip_through_stdio_and_durable_files() {
             "body":"remember me"
         }),
     ));
-    let memory_store = MemoryStore::new(mcp.cwd());
+    let memory_root = support::daemon::agent_memory_root(&mcp.data_dir(), mcp.workspace());
+    let memory_store = MemoryStore::new(&memory_root);
     let memory_dirty = memory_store.dir().join(".derived-dirty");
     fs::write(&memory_dirty, "rebuild from markdown\n").unwrap();
     let repaired = memory_store.read("mcp-fact").unwrap().unwrap();
@@ -807,7 +825,9 @@ fn production_store_tools_round_trip_through_stdio_and_durable_files() {
     assert!(!missing.value);
     assert_eq!(missing.derived, DerivedState::Fresh);
     assert_eq!(memory["body"], "remember me");
-    assert!(mcp.cwd().join(".usagi/memory/mcp-fact.md").is_file());
+    assert!(memory_root.join(".usagi/memory/mcp-fact.md").is_file());
+    assert!(!mcp.cwd().join(".usagi/memory/mcp-fact.md").exists());
+    assert!(!mcp.workspace().join(".usagi/memory/mcp-fact.md").exists());
 
     fs::remove_file(memory_store.index_path()).unwrap();
     fs::create_dir(memory_store.index_path()).unwrap();
@@ -819,6 +839,7 @@ fn production_store_tools_round_trip_through_stdio_and_durable_files() {
 
 #[test]
 fn production_delegate_brief_counts_active_children_against_concurrency() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     fs::write(
         mcp.workspace().join(".usagi/roles.toml"),
@@ -1184,6 +1205,8 @@ fn production_role_prompt_contract_reaches_every_shipping_agent_argv() {
     const ROLE_SECRET: &str = "SHIPPING_ROLE_SECRET";
     const UPDATED_SECRET: &str = "SHIPPING_UPDATED_ROLE_SECRET";
 
+    let _guard = support::daemon::heavy_e2e_lock();
+
     let mut mcp = McpHarness::start_with_all_agents();
     let caller_credential = mcp.launch_caller();
     let legacy = mcp
@@ -1271,6 +1294,7 @@ fn production_role_prompt_contract_reaches_every_shipping_agent_argv() {
 
 #[test]
 fn production_hook_capture_works_without_an_inherited_credential() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start_in_production();
     let caller_credential = mcp.launch_caller();
     assert_eq!(caller_credential, "");
@@ -1281,6 +1305,7 @@ fn production_hook_capture_works_without_an_inherited_credential() {
 
 #[test]
 fn production_agent_fixture_is_injected_without_cli_credentials() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     assert!(mcp.fixture_bin().join("codex").exists());
     assert!(mcp.fixture_bin().join("claude").exists());
@@ -1331,6 +1356,7 @@ fn production_agent_fixture_is_injected_without_cli_credentials() {
 
 #[test]
 fn production_user_decision_retry_without_deadline_is_idempotent() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let credential = mcp.launch_caller();
     mcp.restart_with_credential(&credential);
@@ -1367,6 +1393,8 @@ fn production_large_legacy_decisions_are_chunked_and_new_oversized_requests_have
         DEFAULT_MAX_FRAME_BYTES, read_json_frame, write_json_frame,
     };
     use usagi_core::infrastructure::store::user_decision::wire::DecisionChunk;
+
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     mcp.launch_caller();
     let initial: UserDecision = serde_json::from_value(tool_text(&mcp.tool(
@@ -1404,8 +1432,56 @@ fn production_large_legacy_decisions_are_chunked_and_new_oversized_requests_have
         &state,
     )
     .unwrap();
-    // An older TUI does not understand deferred entries. It must receive an
-    // explicit failure, never a successful partial pending inventory.
+    // An unauthenticated peer (e.g., an orphaned double-fork/setsid sandbox child
+    // without the host-client auth token) is refused before any privileged dispatch.
+    let mut unauthed =
+        usagi_daemon::infrastructure::unix_transport::connect_current(&mcp.data_dir()).unwrap();
+    unauthed
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    unauthed
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write_json_frame(
+        &mut unauthed,
+        &json!({
+            "kind":"client_hello", "client_id":"unauthed-peer", "connection_nonce":"unauthed-peer",
+            "expected_daemon_generation":null,
+            "supported_protocols":[{"generation":1,"min_revision":0,"max_revision":4}],
+            "capabilities":[], "required_capabilities":[],
+            "build":{"version":"old","commit":"old","target":"test","artifact":"old"},
+            "workspace":{"scope":"bound","root":mcp.workspace().canonicalize().unwrap()}
+        }),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .unwrap();
+    let unauthed_hello: serde_json::Value = read_json_frame(&mut unauthed, DEFAULT_MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unauthed_hello["kind"], "server_hello");
+    write_json_frame(
+        &mut unauthed,
+        &json!({
+            "protocol":unauthed_hello["protocol"], "daemon_generation":unauthed_hello["daemon_generation"],
+            "kind":"request", "request_id":"unauthed-decision-list", "timeout_ms":10000,
+            "body":{"kind":"user_decision","action":"list_all","payload":{}}
+        }),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .unwrap();
+    let denied: serde_json::Value = read_json_frame(&mut unauthed, DEFAULT_MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(denied["outcome"]["outcome"], "error");
+    assert_eq!(denied["outcome"]["value"]["code"], "permission_denied");
+    drop(unauthed);
+
+    // An older authenticated host TUI does not understand deferred entries. It
+    // must receive an explicit failure, never a successful partial pending inventory.
+    let auth = usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(
+        &mcp.data_dir(),
+    )
+    .expect("host client auth token is readable outside the sandbox");
     let mut old_tui =
         usagi_daemon::infrastructure::unix_transport::connect_current(&mcp.data_dir()).unwrap();
     old_tui
@@ -1420,7 +1496,8 @@ fn production_large_legacy_decisions_are_chunked_and_new_oversized_requests_have
         "supported_protocols":[{"generation":1,"min_revision":0,"max_revision":2}],
         "capabilities":[], "required_capabilities":[],
         "build":{"version":"old","commit":"old","target":"test","artifact":"old"},
-        "workspace":{"scope":"bound","root":mcp.workspace().canonicalize().unwrap()}
+        "workspace":{"scope":"bound","root":mcp.workspace().canonicalize().unwrap()},
+        "client_auth": auth
     }), DEFAULT_MAX_FRAME_BYTES).unwrap();
     let hello: serde_json::Value = read_json_frame(&mut old_tui, DEFAULT_MAX_FRAME_BYTES)
         .unwrap()
@@ -1509,6 +1586,8 @@ fn production_user_decision_list_pages_large_owned_backlogs() {
     use usagi_core::domain::user_decision::UserDecisionAnswer;
     use usagi_core::infrastructure::ipc::{DEFAULT_MAX_FRAME_BYTES, UserDecisionPage};
     use usagi_core::infrastructure::store::user_decision::UserDecisionScope;
+
+    let _guard = support::daemon::heavy_e2e_lock();
 
     let mut mcp = McpHarness::start();
     mcp.launch_caller();
@@ -1662,6 +1741,8 @@ fn production_cross_workspace_user_decision_requires_explicit_owner_ack() {
     use usagi_core::infrastructure::ipc::{ClientWorkspace, SessionAction};
     use usagi_daemon::infrastructure::unix_transport::connect_current;
 
+    let _guard = support::daemon::heavy_e2e_lock();
+
     let mut mcp = McpHarness::start();
     mcp.launch_caller();
     let requested = tool_text(&mcp.tool(
@@ -1683,7 +1764,10 @@ fn production_cross_workspace_user_decision_requires_explicit_owner_ack() {
         .status()
         .unwrap();
     assert!(initialized.success());
-    let mut tui = IpcClient::connect(
+    let auth = usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(
+        &mcp.data_dir(),
+    );
+    let mut tui = IpcClient::connect_with_auth(
         connect_current(&mcp.data_dir()).unwrap(),
         "decision-tui-e2e".into(),
         OperationId::new().to_string(),
@@ -1698,6 +1782,7 @@ fn production_cross_workspace_user_decision_requires_explicit_owner_ack() {
         ClientWorkspace::Selected {
             root: other.canonicalize().unwrap().to_string_lossy().into_owned(),
         },
+        auth.as_deref(),
     )
     .unwrap();
     let DaemonReply::Ok(project) = tui
@@ -2009,21 +2094,25 @@ fn assert_large_decision_inventory_pages(
 
 #[test]
 fn production_user_decision_round_trip_reaches_the_original_caller() {
+    let _guard = support::daemon::heavy_e2e_lock();
     user_decision_round_trip(false);
 }
 
 #[test]
 fn production_rich_multiple_user_decision_round_trip() {
+    let _guard = support::daemon::heavy_e2e_lock();
     user_decision_round_trip(true);
 }
 
 #[test]
 fn production_restart_keeps_decisions_and_reports_on_the_exact_conversation() {
+    let _guard = support::daemon::heavy_e2e_lock();
     decision_restart_round_trip(false);
 }
 
 #[test]
 fn production_restart_keeps_legacy_decisions_and_reports_on_the_exact_conversation() {
+    let _guard = support::daemon::heavy_e2e_lock();
     decision_restart_round_trip(true);
 }
 
@@ -2812,6 +2901,7 @@ fi
 /// and silently hands production the directory *above* the data home (#608).
 #[test]
 fn production_agent_children_reapply_the_runtime_mode_onto_the_daemon_data_home() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start_in_production();
     // production の selected directory は `$USAGI_HOME` そのもの。
     assert_eq!(mcp.data_dir(), mcp.home());
@@ -2875,6 +2965,7 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 #[test]
 #[allow(clippy::too_many_lines)] // One authenticated boundary covers every session-targeting MCP family.
 fn production_agent_session_tools_only_reach_sessions_created_by_the_caller() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     write_session_role_catalog(&mcp, "coder", "Dispatch coder", "DISPATCH_ROLE_SECRET");
     let created = mcp.tool(
@@ -3067,6 +3158,7 @@ exit 0
 
 #[test]
 fn production_peer_review_request_receives_a_correlated_cross_runtime_verdict() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let credential = mcp.launch_caller();
     mcp.restart_with_credential(&credential);
@@ -3125,6 +3217,7 @@ fn production_peer_review_request_receives_a_correlated_cross_runtime_verdict() 
 
 #[test]
 fn production_same_session_handoff_and_messages_preserve_creator_authority() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let credential = mcp.launch_caller();
     mcp.restart_with_credential(&credential);
@@ -3224,6 +3317,7 @@ fn production_same_session_handoff_and_messages_preserve_creator_authority() {
 #[test]
 #[allow(clippy::too_many_lines)] // One process-spanning dispatch keeps completion and argv assertions together.
 fn production_dispatch_worker_complete_reaches_the_caller_inbox() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let caller_credential = mcp.launch_caller();
     mcp.restart_with_credential(&caller_credential);
@@ -3394,4 +3488,575 @@ printf '%s\n%s\n%s\n' \
     }
     let dispatch = fs::read_to_string(mcp.data_dir().join("daemon/dispatch.json")).unwrap();
     assert!(!dispatch.contains("DISPATCH_ROLE_SECRET"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // End-to-end Director lifecycle scenario verifies create, implement, review, handoff, policy, sleep, and redispatch in one real daemon.
+fn production_root_director_end_to_end_session_create_impl_review_and_sleep_redispatch() {
+    use usagi_core::domain::settings::{Settings, TeamTemplate};
+    use usagi_core::infrastructure::store::workspace::Storage;
+
+    let _guard = support::daemon::heavy_e2e_lock();
+
+    let mut mcp = McpHarness::start();
+    Storage::new(mcp.data_dir())
+        .save_settings(&Settings {
+            team_template: TeamTemplate::Hierarchical,
+            ..Settings::default()
+        })
+        .unwrap();
+
+    // Create an operator-owned session before switching to the root Director caller
+    // so we can prove `session_list` and `session_sleep` never leak sibling sessions.
+    let manual = mcp.tool("session_create", &json!({"name": "manual-other"}));
+    assert!(manual.get("error").is_none(), "{manual}");
+
+    let caller_credential = mcp.launch_root_caller();
+    mcp.restart_with_credential(&caller_credential);
+
+    // Root Director initialize instructions & tool list advertise orchestration tools including session_sleep
+    // and the effective hierarchical session roles (`manager`, `reviewer`, `worker`).
+    let instructions = mcp.initialize_result()["instructions"]
+        .as_str()
+        .expect("root Director receives instructions");
+    assert!(instructions.contains("`session_delegate_brief`"));
+    assert!(instructions.contains("`session_sleep`"));
+    assert!(
+        instructions.contains("manager, reviewer, worker"),
+        "instructions must list effective hierarchical roles: {instructions}"
+    );
+    let tools = mcp.tools();
+    let tool_names: std::collections::HashSet<String> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(tool_names.contains("session_sleep"));
+    assert!(tool_names.contains("session_delegate_brief"));
+    for (name, pointer) in [
+        ("session_create", "/inputSchema/properties/role/enum"),
+        (
+            "session_delegate_brief",
+            "/inputSchema/properties/role/enum",
+        ),
+        (
+            "session_dispatch",
+            "/inputSchema/properties/session/properties/role/enum",
+        ),
+    ] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .expect("tool listed");
+        assert_eq!(
+            tool.pointer(pointer),
+            Some(&json!(["manager", "reviewer", "worker"])),
+            "{name} must advertise effective session roles"
+        );
+    }
+
+    // 1. Direct session_create returns structured created_session & session_id alongside accepted operation line.
+    let created = mcp.tool(
+        "session_create",
+        &json!({"name": "impl-direct", "role": "worker"}),
+    );
+    assert!(created.get("error").is_none(), "{created}");
+    let created_text = created["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        created_text.starts_with("accepted operation "),
+        "{created_text}"
+    );
+    let created_json: serde_json::Value =
+        serde_json::from_str(created_text.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(created_json["created_session"], "impl-direct");
+    assert!(created_json["session_id"].is_string());
+
+    let listed = tool_text(&mcp.tool("session_list", &json!({})));
+    let direct = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "impl-direct")
+        .expect("impl-direct listed for owning root Director");
+    assert_eq!(direct["role_id"], "worker");
+    assert_eq!(direct["organization_depth"], 1);
+    assert_eq!(
+        direct["organization_path"],
+        json!(["Director", "impl-direct"])
+    );
+
+    // 2. Delegate implementation worker (`claude`) that completes, tries unauthorized
+    // `session_create` (must be rejected under worker delegation.enabled=false),
+    // and stays alive so we can verify live re-dispatch refusal + completed-run live
+    // `session_prompt` refusal + `session_sleep` + re-dispatch.
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+printf '%s' '{"session_id":"impl-brief-session","hook_event_name":"SessionStart"}' | "$USAGI_E2E_USAGI" agent-phase ready || exit 8
+printf '%s\n%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"impl-worker","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_create","arguments":{"name":"rogue-child"}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"impl ready"}}}' \
+  | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
+while IFS= read -r _line; do :; done
+"#,
+    );
+    let delegated = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "impl-brief",
+            "role": "worker",
+            "brief": "implement feature widget",
+            "agent": {"runtime": "claude", "model": "fixture-claude"}
+        }),
+    ));
+    assert_eq!(delegated["name"], "impl-brief");
+    assert!(delegated["run_id"].is_string());
+    assert!(delegated["agent_id"].is_string());
+
+    wait_until(|| {
+        let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
+        inbox.get("error").is_none()
+            && tool_text(&inbox)["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["run_id"] == delegated["run_id"]
+                            && msg["kind"] == "completed"
+                            && msg["summary"] == "impl ready"
+                    })
+                })
+    });
+    let page = tool_text(&mcp.tool("agent_inbox", &json!({"unread_only": true})));
+    let ack = mcp.tool("agent_inbox_ack", &json!({"cursor": page["next_cursor"]}));
+    assert!(ack.get("error").is_none(), "{ack}");
+
+    // Worker's unauthorized `session_create` must have been denied and no worktree created.
+    let fixture_log = fs::read_to_string(mcp.fixture_log()).unwrap();
+    assert!(
+        fixture_log.contains("caller role is not allowed to delegate"),
+        "worker session_create should be rejected by delegation policy: {fixture_log}"
+    );
+    assert!(!mcp.workspace().join(".usagi/sessions/rogue-child").exists());
+
+    // 3. Re-dispatching or sending an authenticated live `session_prompt` to the already-completed
+    // live worker must guide to `session_sleep` + `session_dispatch`, then `session_sleep` stops it
+    // and `session_dispatch` (omitting role!) re-runs it cleanly.
+    let live_prompt_after_complete = mcp.tool(
+        "session_prompt",
+        &json!({
+            "name": "impl-brief",
+            "mode": "live",
+            "prompt": "start second task without sleeping"
+        }),
+    );
+    let completed_prompt_err = live_prompt_after_complete["error"]["message"]
+        .as_str()
+        .expect("live session_prompt on completed delegated run must fail");
+    assert!(
+        completed_prompt_err.contains("RevisionConflict"),
+        "{completed_prompt_err}"
+    );
+    assert!(
+        completed_prompt_err.contains("session_sleep"),
+        "{completed_prompt_err}"
+    );
+    assert!(
+        completed_prompt_err.contains("session_dispatch"),
+        "{completed_prompt_err}"
+    );
+
+    let live_redispatch = mcp.tool(
+        "session_dispatch",
+        &json!({
+            "session": {"name": "impl-brief"},
+            "agent": {"runtime": "claude", "model": "fixture-claude"},
+            "prompt": "follow up while live"
+        }),
+    );
+    let live_err = live_redispatch["error"]["message"]
+        .as_str()
+        .expect("live cross-session redispatch should fail");
+    assert!(live_err.contains("session_prompt"), "{live_err}");
+    assert!(live_err.contains("session_sleep"), "{live_err}");
+
+    let slept = mcp.tool("session_sleep", &json!({"name": "impl-brief"}));
+    assert!(slept.get("error").is_none(), "{slept}");
+    let slept_body = tool_text(&slept);
+    let slept_names: Vec<&str> = slept_body["sessions"]
+        .as_array()
+        .expect("session_sleep returns caller-scoped sessions")
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        slept_names.contains(&"impl-brief") && slept_names.contains(&"impl-direct"),
+        "caller-owned sessions should appear in session_sleep response: {slept_body}"
+    );
+    assert!(
+        !slept_names.contains(&"manual-other"),
+        "session_sleep must never leak another caller's sessions: {slept_body}"
+    );
+    let sleep_other = mcp.tool("session_sleep", &json!({"name": "manual-other"}));
+    assert!(
+        sleep_other.get("error").is_some(),
+        "authenticated caller must not be allowed to sleep another owner's session: {sleep_other}"
+    );
+
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+printf '%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"impl-worker-2","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"follow-up done"}}}' \
+  | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
+"#,
+    );
+    let redispatched = tool_text(&mcp.tool(
+        "session_dispatch",
+        &json!({
+            "session": {"name": "impl-brief"},
+            "agent": {"runtime": "claude", "model": "fixture-claude"},
+            "prompt": "apply review fixes"
+        }),
+    ));
+    assert_ne!(redispatched["run_id"], delegated["run_id"]);
+    wait_until(|| {
+        let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
+        inbox.get("error").is_none()
+            && tool_text(&inbox)["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["run_id"] == redispatched["run_id"]
+                            && msg["summary"] == "follow-up done"
+                    })
+                })
+    });
+
+    // 4. Built-in `reviewer` role delegation under hierarchical template, PLUS
+    // same-session peer `agent_handoff` inside the `reviewer` session (`delegation.enabled=false`).
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+printf '%s\n%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"reviewer-worker","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_handoff","arguments":{"agent":{"runtime":"codex","model":"fixture-codex"},"prompt":"second opinion check"}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"review complete"}}}' \
+  | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
+"#,
+    );
+    let review = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "review-pass",
+            "role": "reviewer",
+            "brief": "review impl-brief diff",
+            "agent": {"runtime": "claude", "model": "fixture-claude"}
+        }),
+    ));
+    assert_eq!(review["name"], "review-pass");
+    let review_session = tool_text(&mcp.tool("session_get", &json!({"name": "review-pass"})));
+    assert_eq!(review_session["role_id"], "reviewer");
+
+    wait_until(|| {
+        let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
+        inbox.get("error").is_none()
+            && tool_text(&inbox)["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["run_id"] == review["run_id"] && msg["summary"] == "review complete"
+                    })
+                })
+    });
+    // Verify the same-session `agent_handoff` spawned a second peer agent in `review-pass`!
+    let agents = tool_text(&mcp.tool("agent_list", &json!({"session": "review-pass"})));
+    assert!(
+        agents["agents"].as_array().unwrap().len() >= 2,
+        "same-session peer agent_handoff must succeed even for non-delegating reviewer role: {agents}"
+    );
+}
+
+#[test]
+fn production_root_director_grandchild_wrapper_and_session_only_config() {
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = McpHarness::start();
+    // Overwrite `.usagi/config.toml` with a `[session]`-only file (no `[agents]` table).
+    fs::write(
+        mcp.workspace().join(".usagi/config.toml"),
+        "[session]\ncopy_files = [\"README.md\"]\n",
+    )
+    .unwrap();
+    // Replace `codex` with a wrapper that spawns `usagi mcp` as a depth-2 grandchild.
+    mcp.install_grandchild_mcp_wrapper("codex");
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+printf '%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"session-only-worker","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"session-only ok"}}}' \
+  | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
+"#,
+    );
+
+    let caller_credential = mcp.launch_root_caller();
+    mcp.restart_with_credential(&caller_credential);
+
+    // Grandchild MCP child authenticated, `[session]`-only config preserves default allowlist,
+    // and unconfigured role catalog omits `role` enum while advising omission.
+    let tools = mcp.tools();
+    let brief_tool = tools
+        .iter()
+        .find(|t| t["name"] == "session_delegate_brief")
+        .expect("default allowlist must remain active when [agents] is omitted");
+    assert!(
+        brief_tool
+            .pointer("/inputSchema/properties/role/enum")
+            .is_none()
+    );
+    assert!(
+        brief_tool
+            .pointer("/inputSchema/properties/role/description")
+            .and_then(|v| v.as_str())
+            .is_some_and(|desc| desc.contains("No session roles are currently configured"))
+    );
+
+    let delegated = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "session-only-child",
+            "brief": "verify default allowlist",
+            "agent": {"runtime": "claude", "model": "default"}
+        }),
+    ));
+    assert_eq!(delegated["name"], "session-only-child");
+    wait_until(|| {
+        let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
+        inbox.get("error").is_none()
+            && tool_text(&inbox)["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["run_id"] == delegated["run_id"] && msg["summary"] == "session-only ok"
+                    })
+                })
+    });
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // End-to-end Director autonomy scenarios share one live daemon harness to keep heavy E2E fast.
+fn production_director_autonomy_unreported_turn_end_and_duplicate_report_signaling() {
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = McpHarness::start();
+    let caller_credential = mcp.launch_root_caller();
+    mcp.restart_with_credential(&caller_credential);
+
+    // 1. Worker ends its 1st turn (`agent-phase ended`) without reporting, receives daemon's
+    // PTY auto-reminder mentioning `agent_complete`, then calls `agent_complete` twice to verify
+    // `already_reported: false` then `already_reported: true`. Also verifies delegate_brief
+    // prompt wrapper explicitly names `agent_complete` / `agent_fail`.
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+printf 'ARGV:%s\n' "$*" >> "$USAGI_MCP_FIXTURE_LOG"
+printf '%s' '{"hook_event_name":"Stop"}' | "$USAGI_E2E_USAGI" agent-phase ended || exit 8
+while IFS= read -r line; do
+  case "$line" in
+    *agent_complete*)
+      printf '%s\n%s\n%s\n%s\n' \
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"reminded-worker","version":"1"}}}' \
+        '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+        '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"reported after reminder"}}}' \
+        '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"duplicate report"}}}' \
+        | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
+      break
+      ;;
+  esac
+done
+"#,
+    );
+    let reminded = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "reminded-worker",
+            "brief": "verify auto-reminder",
+            "agent": {"runtime": "claude", "model": "fixture-claude"}
+        }),
+    ));
+    wait_until(|| {
+        let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
+        inbox.get("error").is_none()
+            && tool_text(&inbox)["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["run_id"] == reminded["run_id"]
+                            && msg["kind"] == "completed"
+                            && msg["summary"] == "reported after reminder"
+                    })
+                })
+    });
+    wait_until(|| {
+        let log = fs::read_to_string(mcp.fixture_log()).unwrap_or_default();
+        log.contains(r#"\"already_reported\":true"#)
+    });
+    let log = fs::read_to_string(mcp.fixture_log()).unwrap();
+    assert!(
+        log.contains("--permission-mode bypassPermissions"),
+        "sandboxed delegated Claude worker must receive --permission-mode bypassPermissions: {log}"
+    );
+    assert!(
+        log.contains("`agent_complete`") && log.contains("`agent_fail`"),
+        "delegate_brief prompt wrapper must explicitly instruct agent_complete/agent_fail: {log}"
+    );
+    assert!(
+        log.contains(r#"\"already_reported\":false"#)
+            && log.contains(r#"\"already_reported\":true"#),
+        "duplicate agent_complete must signal already_reported=true after already_reported=false: {log}"
+    );
+
+    // 2. Worker ignores the 1st reminder and emits a 2nd unreported `agent-phase ended` while staying alive:
+    // daemon must commit `no_report` into Director's inbox so Director never stalls indefinitely.
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+printf '%s' '{"hook_event_name":"Stop"}' | "$USAGI_E2E_USAGI" agent-phase ended || exit 8
+while IFS= read -r line; do
+  case "$line" in
+    *agent_complete*)
+      printf '%s' '{"hook_event_name":"Stop"}' | "$USAGI_E2E_USAGI" agent-phase ended || exit 9
+      break
+      ;;
+  esac
+done
+while IFS= read -r _line; do :; done
+"#,
+    );
+    let silent = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "silent-worker",
+            "brief": "ignore reporting reminder",
+            "agent": {"runtime": "claude", "model": "fixture-claude"}
+        }),
+    ));
+    wait_until(|| {
+        let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
+        inbox.get("error").is_none()
+            && tool_text(&inbox)["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["run_id"] == silent["run_id"]
+                            && msg["kind"] == "no_report"
+                            && msg["summary"] == "worker ended its turn without a completion report"
+                    })
+                })
+    });
+
+    assert_hierarchical_custom_role_and_multiline_summary_e2e(&mut mcp, &caller_credential);
+}
+
+fn assert_hierarchical_custom_role_and_multiline_summary_e2e(
+    mcp: &mut McpHarness,
+    caller_credential: &str,
+) {
+    // First verify `TeamTemplate::Pipeline` narrows the authenticated root caller's
+    // `tools/list` role enum strictly to `["planner"]` (not `implementer`/`tester`).
+    let data_dir = mcp.data_dir().clone();
+    let save_template = |team_template| {
+        let settings = usagi_core::domain::settings::Settings {
+            team_template,
+            ..Default::default()
+        };
+        usagi_core::infrastructure::store::workspace::Storage::new(&data_dir)
+            .save_settings(&settings)
+            .unwrap();
+    };
+    let advertised_roles = |mcp: &mut McpHarness| -> Vec<String> {
+        let tools = mcp.tools();
+        let brief_tool = tools
+            .iter()
+            .find(|t| t["name"] == "session_delegate_brief")
+            .expect("session_delegate_brief must be listed");
+        brief_tool
+            .pointer("/inputSchema/properties/role/enum")
+            .and_then(|v| v.as_array())
+            .expect("role catalog must populate role enum")
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect()
+    };
+
+    save_template(usagi_core::domain::settings::TeamTemplate::Pipeline);
+    mcp.restart_with_credential(caller_credential);
+    assert_eq!(advertised_roles(mcp), vec!["planner"]);
+
+    // Scoped MCP `session_list` must omit `root_agent_phase` (unscoped TUI/CLI snapshots only).
+    let scoped_list = tool_text(&mcp.tool("session_list", &json!({})));
+    assert!(
+        scoped_list.get("root_agent_phase").is_none(),
+        "scoped MCP session_list must omit root_agent_phase: {scoped_list}"
+    );
+
+    // Built-in `hierarchical` team + custom workspace `.usagi/roles.toml` (`qa-lead`):
+    // root `tools/list` advertises `qa-lead`, `session_delegate_brief` accepts `role = "qa-lead"`,
+    // and a multiline/ANSI/Ctrl-C worker summary is preserved verbatim in `agent_inbox`.
+    save_template(usagi_core::domain::settings::TeamTemplate::Hierarchical);
+    fs::create_dir_all(mcp.workspace().join(".usagi")).unwrap();
+    fs::write(
+        mcp.workspace().join(".usagi/roles.toml"),
+        "version = 1\n[roles.qa-lead]\nsummary = \"QA verification lead\"\nscopes = [\"session\"]\ninstructions = \"Verify quality.\"\n",
+    )
+    .unwrap();
+    mcp.restart_with_credential(caller_credential);
+    assert_eq!(
+        advertised_roles(mcp),
+        vec!["manager", "qa-lead", "reviewer", "worker"]
+    );
+
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+printf '%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"qa-worker","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"line1\r\n\u0003\u001b[31mred\u001b[0m\nline2"}}}' \
+  | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
+"#,
+    );
+    let qa = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "qa-custom-worker",
+            "role": "qa-lead",
+            "brief": "verify custom role and multiline summary",
+            "agent": {"runtime": "claude", "model": "fixture-claude"}
+        }),
+    ));
+    assert_eq!(qa["name"], "qa-custom-worker");
+    wait_until(|| {
+        let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
+        inbox.get("error").is_none()
+            && tool_text(&inbox)["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["run_id"] == qa["run_id"]
+                            && msg["kind"] == "completed"
+                            && msg["summary"] == "line1\r\n\x03\x1b[31mred\x1b[0m\nline2"
+                    })
+                })
+    });
 }

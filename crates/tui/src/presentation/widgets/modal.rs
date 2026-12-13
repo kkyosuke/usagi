@@ -284,6 +284,34 @@ pub fn bounded_list_rows(rows: &[String], selected: usize, capacity: usize) -> V
     bounded_list_rows_with(rows.len(), selected, capacity, |index| rows[index].clone())
 }
 
+/// Compute `(start, end, show_above, show_below)` for a bounded list viewport.
+#[must_use]
+pub fn bounded_list_window(
+    len: usize,
+    selected: usize,
+    capacity: usize,
+) -> (usize, usize, bool, bool) {
+    if capacity == 0 || len == 0 {
+        return (0, 0, false, false);
+    }
+    let mut window = capacity;
+    loop {
+        let (start, end) = list_window(len, selected, window);
+        let show_above = start > 0;
+        let show_below = end < len;
+        let indicators = usize::from(show_above) + usize::from(show_below);
+        if end - start + indicators <= capacity {
+            return (start, end, show_above, show_below);
+        }
+        if window == 1 {
+            break;
+        }
+        window -= 1;
+    }
+    let (start, end) = list_window(len, selected, capacity);
+    (start, end, false, false)
+}
+
 /// Format only the candidate rows that fit the list viewport.
 #[must_use]
 pub fn bounded_list_rows_with(
@@ -292,31 +320,20 @@ pub fn bounded_list_rows_with(
     capacity: usize,
     mut render: impl FnMut(usize) -> String,
 ) -> Vec<String> {
-    if capacity == 0 || len == 0 {
+    let (start, end, show_above, show_below) = bounded_list_window(len, selected, capacity);
+    if start == end {
         return Vec::new();
     }
-    let mut window = capacity;
-    loop {
-        let (start, end) = list_window(len, selected, window);
-        let indicators = usize::from(start > 0) + usize::from(end < len);
-        if end - start + indicators <= capacity {
-            let mut rows = Vec::with_capacity(end - start + indicators);
-            if start > 0 {
-                rows.push(scroll_above(start));
-            }
-            rows.extend((start..end).map(&mut render));
-            if end < len {
-                rows.push(scroll_below(len - end));
-            }
-            return rows;
-        }
-        if window == 1 {
-            break;
-        }
-        window -= 1;
+    let mut rows =
+        Vec::with_capacity((end - start) + usize::from(show_above) + usize::from(show_below));
+    if show_above {
+        rows.push(scroll_above(start));
     }
-    let (start, end) = list_window(len, selected, capacity);
-    (start..end).map(render).collect()
+    rows.extend((start..end).map(&mut render));
+    if show_below {
+        rows.push(scroll_below(len - end));
+    }
+    rows
 }
 
 /// A dim inline subcommand row under a palette action: a plain `›` / space
@@ -452,11 +469,11 @@ pub struct ConfirmationModal {
 }
 
 impl ConfirmationModal {
-    /// Create a modal focused on the affirmative choice.
+    /// Create a modal focused on the safe cancel (`[ no ]`) choice by default.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            confirm_selected: true,
+            confirm_selected: false,
         }
     }
 
@@ -475,9 +492,9 @@ impl ConfirmationModal {
         self.confirm_selected
     }
 
-    /// Select Yes.
-    pub fn select_confirm(&mut self) {
-        self.confirm_selected = true;
+    /// Select No (safe default).
+    pub fn select_cancel(&mut self) {
+        self.confirm_selected = false;
     }
 
     /// Move focus between Yes and No.
@@ -494,7 +511,56 @@ impl Default for ConfirmationModal {
 
 /// The footer key hints shared by interactive Yes/No confirmations. Callers who
 /// want single-key hints instead pass their own string via [`ConfirmationView`].
-const CONFIRMATION_HINTS: &str = "Enter/y: yes   Esc/n: no   ←→/Tab: choose";
+const CONFIRMATION_HINTS: &str = "Enter: select  y: yes  Esc/n: no  ←→/Tab: choose";
+
+/// Shared `[ yes ]  [ no  ]` button line for inline destructive confirmations.
+#[must_use]
+pub fn confirm_yes_no_buttons(confirm: bool) -> String {
+    let yes = if confirm {
+        Role::Danger.style().bold().reverse().paint("[ yes ]")
+    } else {
+        Style::new().dim().paint("[ yes ]")
+    };
+    let no = if confirm {
+        Style::new().dim().paint("[ no  ]")
+    } else {
+        Role::Warning.style().bold().reverse().paint("[ no  ]")
+    };
+    format!("{yes}   {no}")
+}
+
+/// Shared `Save / Discard / Keep editing` confirmation lines for editors with
+/// unsaved changes, matching `scratchpad_modal`'s established contract.
+#[must_use]
+pub fn draft_close_prompt_lines(
+    choice: crate::usecase::application::controller::NoteCloseChoice,
+    inner_width: usize,
+) -> Vec<String> {
+    use crate::usecase::application::controller::NoteCloseChoice;
+
+    let buttons = [
+        (NoteCloseChoice::Save, "Save"),
+        (NoteCloseChoice::Discard, "Discard"),
+        (NoteCloseChoice::KeepEditing, "Keep editing"),
+    ]
+    .into_iter()
+    .map(|(item, label)| {
+        if choice == item {
+            Role::Accent.style().bold().paint(&format!("[{label}]"))
+        } else {
+            label.to_owned()
+        }
+    })
+    .collect::<Vec<_>>()
+    .join("   ");
+    vec![
+        heading("Save changes before closing?"),
+        String::new(),
+        content_line(&buttons, inner_width),
+        String::new(),
+        footer("←→/Tab: select   Enter: confirm   s: save   d: discard   Esc: keep"),
+    ]
+}
 
 /// Display content and emphasis for a shared confirmation modal.
 ///
@@ -898,15 +964,15 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_modal_defaults_to_yes_and_can_select_no() {
+    fn confirmation_modal_defaults_to_no_and_can_toggle_to_yes() {
         let mut modal = ConfirmationModal::new();
-        assert!(modal.is_confirm_selected());
-        modal.toggle();
         assert!(!modal.is_confirm_selected());
-        modal.select_confirm();
+        modal.toggle();
         assert!(modal.is_confirm_selected());
+        modal.select_cancel();
+        assert!(!modal.is_confirm_selected());
 
-        assert!(ConfirmationModal::default().is_confirm_selected());
+        assert!(!ConfirmationModal::default().is_confirm_selected());
 
         // A caller that owns the selection elsewhere can project it in directly.
         assert!(ConfirmationModal::from_confirm_selected(true).is_confirm_selected());
@@ -928,9 +994,31 @@ mod tests {
         // The footer flows through the shared `footer` helper (#372), so its
         // dim, body-indented rendering appears verbatim in the frame.
         assert!(frame.contains(&footer(super::CONFIRMATION_HINTS)));
-        assert!(frame.contains("Enter/y: yes"));
+        assert!(frame.contains("Enter: select"));
+        assert!(frame.contains("y: yes"));
         assert!(frame.contains("Esc/n: no"));
         assert!(frame.contains("←→/Tab: choose"));
+    }
+
+    #[test]
+    fn shared_yes_no_buttons_and_draft_close_prompt_cover_all_states() {
+        use crate::usecase::application::controller::NoteCloseChoice;
+
+        let yes_focused = super::confirm_yes_no_buttons(true);
+        let no_focused = super::confirm_yes_no_buttons(false);
+        assert_ne!(yes_focused, no_focused);
+        assert!(strip_ansi(&yes_focused).contains("[ yes ]"));
+        assert!(strip_ansi(&no_focused).contains("[ no  ]"));
+
+        for (choice, active) in [
+            (NoteCloseChoice::Save, "[Save]"),
+            (NoteCloseChoice::Discard, "[Discard]"),
+            (NoteCloseChoice::KeepEditing, "[Keep editing]"),
+        ] {
+            let rendered = strip_ansi(&super::draft_close_prompt_lines(choice, 60).join("\n"));
+            assert!(rendered.contains("Save changes before closing?"));
+            assert!(rendered.contains(active));
+        }
     }
 
     #[test]

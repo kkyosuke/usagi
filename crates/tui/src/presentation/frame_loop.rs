@@ -27,7 +27,7 @@ use super::{
     adopt_session_command_lane, apply_drawer_header_while_director_open, apply_restore_completion,
     begin_session_command, begin_session_rename, close_exited_panes, closes_workspace_help,
     compose_workspace_shell_frame, controller_terminal_view, deliver_carried_outcome,
-    director_drawer_projection, dismiss_pr_modal_on_project_bar_click,
+    director_drawer_projection, director_header_status, dismiss_pr_modal_on_project_bar_click,
     drain_pane_completions_into_runtime, drain_pane_launches, drain_session_completions,
     drain_session_refresh, enqueue_pane_launch, enter_workspace, enter_workspace_deck,
     entry_help_context, fail_terminal_launch, focus_workspace_drawer_from_pointer,
@@ -35,19 +35,20 @@ use super::{
     handle_interrupted_removal_confirmation, home_header_action_at,
     intercept_live_terminal_control, managed_background_terminal,
     managed_background_terminal_geometry, new_project_notice, open_director_from_new_button,
-    open_failure_notice, open_from_registry, opens_workspace_help, prepare_activation_settings,
-    prepare_batch_settings, prepare_deck_workspace, prepare_workspace_deck, project_bar,
-    project_controller_sessions, relative_time_clock, remember_registry_workspace,
-    remember_workspace_controller_state, remove_registry_paths, render_home, render_home_at,
-    render_missing_workspace_prompt, render_open, restore_workspace_closeup,
-    restore_workspace_controller_state, retarget_drawer_chords, right_pane_tab_at,
-    route_garden_input, route_pr_modal_click, route_workspace_input_before_reducer,
-    run_workspace_config, save_config_responsive, save_config_source_responsive, scroll_key_help,
-    select_right_pane_tab, session_name_for, sidebar_pointer_event, spawn_garden_observation_job,
-    spawn_restore_job, step_config, step_new, step_open, step_welcome,
-    surface_agent_tab_intent_error, sync_overlay_session_roots, sync_runtime_sessions,
-    sync_terminal_selection_motions, visit_garden_agent, workspace_has_unsaved_surface,
-    workspace_help_context, workspace_navigation_target, workspace_terminal_attachments,
+    open_director_organization_session, open_failure_notice, open_from_registry,
+    opens_workspace_help, prepare_activation_settings, prepare_batch_settings,
+    prepare_deck_workspace, prepare_workspace_deck, project_bar, project_controller_sessions,
+    relative_time_clock, remember_registry_workspace, remember_workspace_controller_state,
+    remove_registry_paths, render_home, render_home_at, render_missing_workspace_prompt,
+    render_open, restore_workspace_closeup, restore_workspace_controller_state,
+    retarget_drawer_chords, right_pane_tab_at, route_garden_input, route_pr_modal_click,
+    route_workspace_input_before_reducer, run_workspace_config, save_config_responsive,
+    save_config_source_responsive, scroll_key_help, select_right_pane_tab, session_name_for,
+    sidebar_pointer_event, spawn_garden_observation_job, spawn_restore_job, step_config, step_new,
+    step_open, step_welcome, surface_agent_tab_intent_error, sync_overlay_session_roots,
+    sync_runtime_sessions, sync_terminal_selection_motions, visit_garden_agent,
+    workspace_has_unsaved_surface, workspace_help_context, workspace_navigation_target,
+    workspace_terminal_attachments,
 };
 
 /// Render a single static Home frame from a workspace snapshot, using the same
@@ -121,6 +122,7 @@ pub(super) struct FrameMaterialKey {
     /// The other projects' rabbits are draw material this loop owns, so their
     /// change has to reach the key that admits a rebuild.
     pub(super) garden_observations: u64,
+    pub(super) leader_pending: bool,
     pub(super) now: DateTime<Utc>,
 }
 
@@ -139,6 +141,7 @@ impl FrameMaterialKey {
             && self.animation == other.animation
             && self.create_pending == other.create_pending
             && self.garden_observations == other.garden_observations
+            && self.leader_pending == other.leader_pending
             && self.now == other.now
     }
 }
@@ -226,6 +229,7 @@ pub(super) fn home_frame_material_shared(
         .with_shared_terminal_view(managed_terminal_view)
         .with_interrupted_history(runtime.preview_interrupted_history())
         .with_director_drawer(runtime.director_projection().clone())
+        .with_director_header_status(runtime.director_header_status())
         .with_root_terminal_drawer(root_terminal_projection)
         .with_create_pending(create_pending.map(str::to_owned))
         .with_overlay_modals(
@@ -375,9 +379,9 @@ pub(super) fn render_home_material(material: &HomeFrameMaterial) -> Vec<String> 
             super::widgets::modal::ConfirmationModal::from_confirm_selected(*confirm),
             ConfirmationView::confirmation(
                 &title,
-                52,
+                56,
                 heading,
-                "Previous removal failed. Changes may be discarded.",
+                "Uncommitted changes and unmerged commits will be lost.",
             ),
         );
     }
@@ -821,6 +825,8 @@ pub(super) fn drive_workspace_controller(
     let agent_resumes = snapshot.agent_resumes.clone();
     let session_lifecycles = snapshot.session_lifecycles.clone();
     let session_keep_alives = snapshot.session_keep_alives.clone();
+    let session_roles = snapshot.session_roles.clone();
+    let root_agent_phase = snapshot.root_agent_phase;
     let configured_agent_models = snapshot.configured_agent_models.clone();
     let garden_reduced_motion = backend_factory.garden_reduced_motion();
     let (host, host_rx) = ControllerHost::channel();
@@ -862,6 +868,8 @@ pub(super) fn drive_workspace_controller(
     let mut workspace =
         WorkspaceView::with_runtime_ids(snapshot.workspace, snapshot.state, session_ids.clone());
     workspace.set_session_lifecycles(session_lifecycles);
+    workspace.set_session_roles(session_roles);
+    workspace.set_root_agent_phase(root_agent_phase);
     workspace.set_session_keep_alives(session_keep_alives);
     let mut ui = WorkspaceIoRuntime::new(workspace, composition.session_commands, lane.sender())
         .with_agent_resumes(agent_resumes)
@@ -1459,12 +1467,14 @@ pub(super) fn drive_workspace_controller(
         let next_director_key = (
             runtime.material_key(),
             ui.material_revision,
+            ui.workspace.material_revision(),
             director_terminal_generation,
         );
         if director_material_key != Some(next_director_key) {
             let drawer_projection =
                 director_drawer_projection(&ui, &runtime, director_terminal_view.as_deref());
             runtime.set_director_projection(drawer_projection);
+            runtime.set_director_header_status(director_header_status(&ui, runtime.state()));
             director_material_key = Some(next_director_key);
         }
         if ui.take_terminal_reconnected() {
@@ -1536,6 +1546,7 @@ pub(super) fn drive_workspace_controller(
         } else {
             super::widgets::mascot::canonical_tick(runtime.state().mascot_tick())
         };
+        let leader_pending = term.leader_pending();
         let next_source_key = FrameMaterialKey {
             height,
             width,
@@ -1555,6 +1566,7 @@ pub(super) fn drive_workspace_controller(
                 .as_ref()
                 .map(|create| create.name.clone()),
             garden_observations,
+            leader_pending,
             now,
         };
         if frame_source_key.as_ref() != Some(&next_source_key) {
@@ -1582,7 +1594,8 @@ pub(super) fn drive_workspace_controller(
             )
             .with_agent_inventory(ui.agent_inventory(), runtime.panes())
             .with_workspace_deck(deck)
-            .with_garden_animation(animation, garden_reduced_motion);
+            .with_garden_animation(animation, garden_reduced_motion)
+            .with_leader_pending(leader_pending);
             let mut next_frame_key = next_source_key.clone();
             if garden_open {
                 next_frame_key.animation = material
@@ -1640,7 +1653,8 @@ pub(super) fn drive_workspace_controller(
         }
         if knowledge_job.is_none()
             && knowledge_port.is_some()
-            && let Some((token, request)) = deck.take_knowledge_request()
+            && let Some((token, request)) =
+                deck.take_knowledge_request_due(std::time::Instant::now())
         {
             knowledge_job = Some(super::knowledge_search::spawn(
                 knowledge_port
@@ -2360,7 +2374,20 @@ pub(super) fn drive_workspace_controller(
             .is_none()
             .then(|| open_director_from_new_button(&mut runtime, &key, height, width))
             .flatten();
-        let director_new_clicked = director_new_effects.is_some();
+        let mut director_org_visit_effects = None;
+        if drawer_header_effects.is_none()
+            && director_new_effects.is_none()
+            && let Some(material) = drawn_material.as_ref()
+            && let Some(projection) = material.projection.director_drawer()
+        {
+            director_org_visit_effects = open_director_organization_session(
+                &mut runtime,
+                &key,
+                material.height,
+                material.width,
+                projection,
+            );
+        }
         let input_route = match garden_route {
             Some(GardenInputRoute::Local(effects)) => WorkspaceInputRoute::Garden(effects),
             Some(GardenInputRoute::Agent(effects)) => {
@@ -2371,8 +2398,11 @@ pub(super) fn drive_workspace_controller(
             None if drawer_header_effects.is_some() => {
                 WorkspaceInputRoute::Drawer(drawer_header_effects.expect("matched above"))
             }
-            None if director_new_clicked => WorkspaceInputRoute::Drawer(
+            None if director_new_effects.is_some() => WorkspaceInputRoute::Drawer(
                 director_new_effects.expect("matched Director New button"),
+            ),
+            None if director_org_visit_effects.is_some() => WorkspaceInputRoute::Drawer(
+                director_org_visit_effects.expect("matched Director Organization session"),
             ),
             None => route_workspace_input_before_reducer(
                 &mut ui,
@@ -2407,7 +2437,7 @@ pub(super) fn drive_workspace_controller(
         }
         if pointer_drawer_focus.is_some()
             && matches!(key, Key::Click { .. })
-            && !director_new_clicked
+            && !matches!(input_route, WorkspaceInputRoute::Drawer(_))
         {
             // Drawer chrome owns its whole rectangle. A click outside the PTY
             // viewport must not activate the Home sidebar hidden underneath.
@@ -2598,7 +2628,7 @@ impl EntryFrameMaterial {
             Screen::Welcome => EntryForm::Welcome(welcome.clone()),
             Screen::Open => EntryForm::Open(open.clone()),
             Screen::New => EntryForm::New(new_form.clone()),
-            Screen::Config => EntryForm::Config(config_form.clone()),
+            Screen::Config => EntryForm::Config(Box::new(config_form.clone())),
         };
         Self {
             height,
@@ -2671,6 +2701,8 @@ pub(crate) fn run_screen_graph_with_backend_and_notice(
     let mut open = open_from_registry(registry.clone(), welcome.all_recent(), projects.missing);
     let mut new_form = New::default();
     let mut config_form = Config::load_with_available_models(settings, available_models);
+    let _theme_guard =
+        super::theme::push_appearance(super::theme::resolve_from_env(config_form.settings().theme));
     let mut screen = match start {
         Start::Welcome => Screen::Welcome,
         Start::Config => Screen::Config,
@@ -2772,7 +2804,7 @@ pub(crate) fn run_screen_graph_with_backend_and_notice(
         let explicit_remove = matches!(&key, Key::Char('y' | 'Y'));
         if let Some(prompt) = missing_workspace_prompt.as_mut() {
             match key {
-                Key::Left | Key::Right | Key::Tab => {
+                Key::Left | Key::Right | Key::Tab | Key::BackTab => {
                     prompt.confirmation.toggle();
                 }
                 Key::Char('y' | 'Y') | Key::Enter
@@ -3062,31 +3094,37 @@ pub(crate) fn run_screen_graph_with_backend_and_notice(
                     }
                 }
             },
-            Screen::Config => match step_config(&mut config_form, key, settings) {
-                ConfigStep::Stay => {}
-                ConfigStep::Quit => return Ok(Exit::Quit),
-                ConfigStep::Back => screen = Screen::Welcome,
-                ConfigStep::Save => {
-                    // The save wave and its `done` hold draw straight to the
-                    // terminal, so whatever the gate remembers is no longer on
-                    // screen and the next tick must redraw unconditionally.
-                    drawn_material = None;
-                    if save_config_responsive(term, &mut config_form, settings, None)? {
-                        // Hold the `done` confirmation briefly, then return home
-                        // with no key press. A failed write skips this and leaves
-                        // Config on screen with the error for retry.
-                        let (height, width) = term.size()?;
-                        term.draw(&super::views::config::render(height, width, &config_form))?;
-                        term.wait(super::views::config::DONE_DISPLAY)?;
-                        config_form.reset_save();
-                        screen = Screen::Welcome;
+            Screen::Config => {
+                config_form.set_viewport_width(width);
+                match step_config(&mut config_form, key, settings) {
+                    ConfigStep::Stay => {}
+                    ConfigStep::Quit => return Ok(Exit::Quit),
+                    ConfigStep::Back => screen = Screen::Welcome,
+                    ConfigStep::Save => {
+                        // The save wave and its `done` hold draw straight to the
+                        // terminal, so whatever the gate remembers is no longer on
+                        // screen and the next tick must redraw unconditionally.
+                        drawn_material = None;
+                        if save_config_responsive(term, &mut config_form, settings, None)? {
+                            let _ = super::theme::set_appearance(super::theme::resolve_from_env(
+                                config_form.settings().theme,
+                            ));
+                            // Hold the `done` confirmation briefly, then return home
+                            // with no key press. A failed write skips this and leaves
+                            // Config on screen with the error for retry.
+                            let (height, width) = term.size()?;
+                            term.draw(&super::views::config::render(height, width, &config_form))?;
+                            term.wait(super::views::config::DONE_DISPLAY)?;
+                            config_form.reset_save();
+                            screen = Screen::Welcome;
+                        }
+                    }
+                    ConfigStep::SaveSource => {
+                        drawn_material = None;
+                        let _ = save_config_source_responsive(term, &mut config_form, settings);
                     }
                 }
-                ConfigStep::SaveSource => {
-                    drawn_material = None;
-                    let _ = save_config_source_responsive(term, &mut config_form, settings);
-                }
-            },
+            }
         }
     }
 }

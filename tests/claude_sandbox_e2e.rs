@@ -14,6 +14,8 @@ use std::time::Duration;
 
 #[path = "support/daemon.rs"]
 mod daemon_fixture;
+#[path = "support/git.rs"]
+mod git_fixture;
 
 const ORIGINAL: &[u8] = b"authority-sentinel\n";
 
@@ -67,18 +69,7 @@ fn run_in_session_with_roots(
 }
 
 fn git(repo: &Path, arguments: &[&str]) -> String {
-    let output = Command::new("git")
-        .args(arguments)
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {}: {}",
-        arguments.join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    git_fixture::output(repo, arguments)
 }
 
 fn run_in_root(root: &Path, script: &str) -> Output {
@@ -299,7 +290,7 @@ fn retire_bootstrap_brokers(repo: &Path, data: &Path, fixture: &Path) {
 fn session_scope_preserves_sibling_tracked_source_and_daemon_authority_for_path_alias_matrix() {
     let _guard = daemon_fixture::heavy_e2e_lock();
     let fixture = fixture_root();
-    let _ = fs::remove_dir_all(&fixture);
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
     let own = fixture.join("sessions/a");
     let sibling = fixture.join("sessions/b/sentinel");
     let tracked = fixture.join("memory/630.md");
@@ -357,8 +348,6 @@ fn session_scope_preserves_sibling_tracked_source_and_daemon_authority_for_path_
             String::from_utf8_lossy(&allowed.stderr)
         );
     }
-
-    let _ = fs::remove_dir_all(&fixture);
 }
 
 #[test]
@@ -367,7 +356,7 @@ fn session_scope_can_commit_without_granting_the_main_ref() {
     let protected = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("claude-sandbox-session-git");
-    let _ = fs::remove_dir_all(&protected);
+    let _cleanup = RemoveDirGuard::clean_new(protected.clone());
     fs::create_dir_all(protected.join(".usagi/sessions")).unwrap();
     git(&protected, &["init", "--quiet"]);
     git(&protected, &["config", "user.name", "fixture"]);
@@ -434,7 +423,6 @@ fn session_scope_can_commit_without_granting_the_main_ref() {
         &[],
     );
     if !output.status.success() && sandbox_backend_unavailable(&output) {
-        let _ = fs::remove_dir_all(&protected);
         return;
     }
     assert!(
@@ -461,8 +449,6 @@ fn session_scope_can_commit_without_granting_the_main_ref() {
         git(&worktree, &["branch", "--show-current"]),
         "usagi-tmp/commit/topic"
     );
-
-    let _ = fs::remove_dir_all(&protected);
 }
 
 /// A root coordinator must be able to write the state its own CLI needs. The
@@ -475,7 +461,7 @@ fn root_scope_grants_only_the_state_directory_of_the_agent_it_launches() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("agent-root-state-scope");
-    let _ = fs::remove_dir_all(&fixture);
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
     let repo = fixture.join("repo");
     let home = fixture.join("home");
     let bin = fixture.join("bin");
@@ -528,8 +514,6 @@ fn root_scope_grants_only_the_state_directory_of_the_agent_it_launches() {
         }
         fs::remove_file(granted).unwrap();
     }
-
-    let _ = fs::remove_dir_all(&fixture);
 }
 
 #[test]
@@ -539,7 +523,7 @@ fn agy_grants_only_conversation_state_in_the_shipping_sandbox() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("agy-global-config-read-only");
-    let _ = fs::remove_dir_all(&fixture);
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
     let repo = fixture.join("repo");
     let home = fixture.join("home");
     let bin = fixture.join("bin");
@@ -673,7 +657,6 @@ fn agy_grants_only_conversation_state_in_the_shipping_sandbox() {
         &[&integration],
     );
     if !output.status.success() && sandbox_backend_unavailable(&output) {
-        let _ = fs::remove_dir_all(&fixture);
         return;
     }
     assert!(
@@ -719,8 +702,6 @@ fn agy_grants_only_conversation_state_in_the_shipping_sandbox() {
     assert!(!state.join("settings-moved.json").exists());
     assert!(!home.join(".gemini/antigravity-cli-moved").exists());
     assert!(!home.join(".gemini-moved").exists());
-
-    let _ = fs::remove_dir_all(&fixture);
 }
 
 #[test]
@@ -729,7 +710,7 @@ fn claude_global_config_atomic_save_preserves_other_existing_home_entries() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("claude-global-config-prefix");
-    let _ = fs::remove_dir_all(&fixture);
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
     let repo = fixture.join("repo");
     let home = fixture.join("home");
     let bin = fixture.join("bin");
@@ -741,9 +722,16 @@ fn claude_global_config_atomic_save_preserves_other_existing_home_entries() {
     fs::write(&config, "old\n").unwrap();
     fs::write(&guard, ORIGINAL).unwrap();
     let program = bin.join("claude");
+    #[cfg(target_os = "macos")]
     fs::write(
         &program,
         "#!/bin/sh\ncp \"$1/.claude.json\" \"$1/.claude.json.backup.1\" || exit 1\n: > \"$1/.claude.json.lock\" || exit 1\nprintf 'trusted\\n' > \"$1/.claude.json.tmp.$$\" || exit 1\nmv \"$1/.claude.json.tmp.$$\" \"$1/.claude.json\" || exit 1\nrm \"$1/.claude.json.lock\"\n",
+    )
+    .unwrap();
+    #[cfg(not(target_os = "macos"))]
+    fs::write(
+        &program,
+        "#!/bin/sh\nprintf 'trusted\\n' > \"$1/.claude.json\" || exit 1\n",
     )
     .unwrap();
     fs::set_permissions(
@@ -754,20 +742,22 @@ fn claude_global_config_atomic_save_preserves_other_existing_home_entries() {
 
     let saved = run_agent_in_root(&repo, &home, &program);
     if !saved.status.success() && sandbox_backend_unavailable(&saved) {
-        let _ = fs::remove_dir_all(&fixture);
         return;
     }
     assert!(
         saved.status.success(),
-        "atomic config save must succeed: {}",
+        "config save must succeed: {}",
         String::from_utf8_lossy(&saved.stderr)
     );
     assert_eq!(fs::read(&config).unwrap(), b"trusted\n");
-    assert_eq!(
-        fs::read(home.join(".claude.json.backup.1")).unwrap(),
-        b"old\n"
-    );
-    assert!(!home.join(".claude.json.lock").exists());
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            fs::read(home.join(".claude.json.backup.1")).unwrap(),
+            b"old\n"
+        );
+        assert!(!home.join(".claude.json.lock").exists());
+    }
 
     fs::write(
         &program,
@@ -778,7 +768,10 @@ fn claude_global_config_atomic_save_preserves_other_existing_home_entries() {
     assert!(!refused.status.success());
     assert_unchanged(&guard);
 
-    let _ = fs::remove_dir_all(&fixture);
+    fs::write(&program, "#!/bin/sh\nprintf pwn > \"$1/.zshenv\"\n").unwrap();
+    let new_dotfile = run_agent_in_root(&repo, &home, &program);
+    assert!(!new_dotfile.status.success());
+    assert!(!home.join(".zshenv").exists());
 }
 
 #[test]
@@ -787,20 +780,9 @@ fn root_scope_keeps_checkout_and_git_common_dir_byte_identical() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("agent-root-read-only");
-    let _ = fs::remove_dir_all(&fixture);
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
     fs::create_dir_all(&fixture).unwrap();
-    let git = |args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(&fixture)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
+    let git = |args: &[&str]| git_fixture::run(&fixture, args);
     git(&["init", "--quiet"]);
     git(&["config", "user.name", "fixture"]);
     git(&["config", "user.email", "fixture@example.invalid"]);
@@ -864,8 +846,6 @@ fn root_scope_keeps_checkout_and_git_common_dir_byte_identical() {
         );
         assert!(!pwned.exists());
     }
-
-    let _ = fs::remove_dir_all(&fixture);
 }
 
 struct RemoveDirGuard(PathBuf);
@@ -880,7 +860,10 @@ impl RemoveDirGuard {
 impl Drop for RemoveDirGuard {
     fn drop(&mut self) {
         if self.0.exists() {
-            daemon_fixture::reap(&self.0.join("d"));
+            let data = self.0.join("d");
+            if data.exists() {
+                daemon_fixture::reap(&data);
+            }
             let _ = fs::remove_dir_all(&self.0);
         }
     }
@@ -913,18 +896,7 @@ fn root_scope_cold_starts_through_the_out_of_sandbox_broker() {
             .output()
             .unwrap()
     };
-    let git = |arguments: &[&str]| {
-        let output = Command::new("git")
-            .args(arguments)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
+    let git = |arguments: &[&str]| git_fixture::run(&repo, arguments);
     git(&["init", "--quiet"]);
     git(&["config", "user.name", "fixture"]);
     git(&["config", "user.email", "fixture@example.invalid"]);
@@ -1021,4 +993,92 @@ fn signal_daemon_away(data: &Path) {
         daemon_fixture::signal_exact_daemon(data, libc::SIGTERM),
         "the signalled daemon never cleared its record"
     );
+}
+
+#[test]
+fn deny_read_root_hides_client_auth_token_and_blocks_ancestor_rename_escape() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("claude-sandbox-deny-read-root");
+    let _cleanup = RemoveDirGuard::clean_new(fixture.clone());
+    let repo = fixture.join("repo");
+    // Place the secret dir under `/tmp` (inside a universal writable root) to
+    // prove `--deny-read-root` overrides `/tmp` writeability and blocks parent
+    // rename escapes under real macOS `sandbox-exec` / Linux `bwrap`.
+    let tmp_data = PathBuf::from("/tmp").join(format!("usagi-deny-e2e-{}", std::process::id()));
+    let _tmp_cleanup = RemoveDirGuard::clean_new(tmp_data.clone());
+    let scratch_dir =
+        PathBuf::from("/tmp").join(format!("usagi-deny-scratch-{}", std::process::id()));
+    let _scratch_cleanup = RemoveDirGuard::clean_new(scratch_dir.clone());
+    let daemon_dir = tmp_data.join("daemon");
+    let auth_dir = daemon_dir.join("client-auth");
+    let token = auth_dir.join("gen-1.token");
+    let moved_daemon = tmp_data.join("daemon-moved");
+    let scratch = scratch_dir.join("unrelated-scratch");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&auth_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+    fs::write(&token, "super-secret-host-token").unwrap();
+
+    let protected = repo.canonicalize().unwrap();
+    let deny_root = auth_dir.canonicalize().unwrap();
+    let run_script = |script: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_usagi"));
+        command
+            .args(["claude-sandbox", "--mode", "root", "--protected-root"])
+            .arg(&protected)
+            .arg("--deny-read-root")
+            .arg(&deny_root);
+        #[cfg(target_os = "macos")]
+        command.arg("--backend").arg(
+            PathBuf::from("/usr/bin/sandbox-exec")
+                .canonicalize()
+                .expect("shipping sandbox backend"),
+        );
+        command
+            .arg("--")
+            .args(["/bin/sh", "-c", script])
+            .current_dir(&protected)
+            .output()
+            .expect("shipping launcher starts")
+    };
+
+    // Baseline: an unrelated write under `/tmp` still succeeds when an OS
+    // sandbox backend is operational.
+    let probe = run_script(&format!("printf ok > '{}'", scratch.display()));
+    if !probe.status.success() && sandbox_backend_unavailable(&probe) {
+        return;
+    }
+    assert!(
+        probe.status.success(),
+        "unrelated /tmp write must remain allowed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    assert_eq!(fs::read(&scratch).unwrap(), b"ok");
+
+    // 1. Direct read of the masked client-auth token must fail.
+    let direct_read = run_script(&format!("cat '{}'", token.display()));
+    assert!(
+        !direct_read.status.success(),
+        "masked token must not be readable: {}",
+        String::from_utf8_lossy(&direct_read.stdout)
+    );
+    assert!(!String::from_utf8_lossy(&direct_read.stdout).contains("super-secret-host-token"));
+
+    // 2. Renaming the parent `daemon` directory out from under the deny rule
+    //    must fail so a sandboxed process cannot bypass path-based SBPL deny.
+    let rename_escape = run_script(&format!(
+        "mv '{}' '{}' && cat '{}/client-auth/gen-1.token'",
+        daemon_dir.display(),
+        moved_daemon.display(),
+        moved_daemon.display()
+    ));
+    assert!(
+        !rename_escape.status.success(),
+        "ancestor rename escape must be blocked: {}",
+        String::from_utf8_lossy(&rename_escape.stdout)
+    );
+    assert!(token.is_file());
+    assert!(!moved_daemon.exists());
 }

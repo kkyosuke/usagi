@@ -109,6 +109,13 @@ pub trait SessionScopeResolver {
         workspace: WorkspaceId,
         session: Option<SessionId>,
     ) -> Result<ResolvedAgentScope, ScopeResolveError>;
+
+    /// Sessions marked `keep_alive` across adopted workspaces. `None` indicates
+    /// the keep-alive state could not be inspected and capacity eviction must
+    /// fail closed rather than risking sleeping a protected session.
+    fn kept_alive_sessions(&self) -> Option<BTreeSet<SessionId>> {
+        Some(BTreeSet::new())
+    }
 }
 
 /// The safe admission returned for a launched or replayed Agent operation.
@@ -353,6 +360,44 @@ fn mcp_child_process_group_matches(
     child_process_group == provider_process_group || child_process_group == child_pid
 }
 
+/// Verifies that an MCP child belongs to a live Agent runtime either directly
+/// or through wrapper processes (such as `codex.js`, `bwrap`, or shell shims)
+/// without allowing unrelated process groups to hijack the claim.
+///
+/// `ancestors` is ordered nearest-first (`[(ppid(child), pgid(child)), ...]`).
+/// Every hop from the live Agent down to `child_pid` must either inherit the
+/// Agent's process group, inherit an intermediate ancestor's process group, or
+/// lead its own process group.
+fn mcp_child_matches_process_lineage(
+    provider_pid: u32,
+    provider_process_group: u32,
+    child_pid: u32,
+    ancestors: &[(u32, u32)],
+) -> bool {
+    let Some(anchor) = ancestors
+        .iter()
+        .position(|&(ancestor_pid, _)| ancestor_pid == provider_pid)
+    else {
+        return false;
+    };
+    let mut allowed_groups = vec![provider_process_group];
+    for hop in (0..=anchor).rev() {
+        let hop_pid = if hop == 0 {
+            child_pid
+        } else {
+            ancestors[hop - 1].0
+        };
+        let hop_group = ancestors[hop].1;
+        if hop_group != hop_pid && !allowed_groups.contains(&hop_group) {
+            return false;
+        }
+        if hop_group == hop_pid {
+            allowed_groups.push(hop_pid);
+        }
+    }
+    true
+}
+
 /// The routing decision for a terminal request that addresses a `TerminalRef`.
 pub enum TerminalOutcome<T = TerminalResponse> {
     /// The Agent owner recognizes the terminal and produced this result.
@@ -453,6 +498,14 @@ pub struct AgentRuntime {
     /// runtime the idle pass meets without an entry starts counting at that
     /// pass, so an unknown history is never read as a long idle time.
     last_activity_ms: BTreeMap<AgentRuntimeId, u64>,
+    /// Tracks which unread child report runs have already triggered a live PTY
+    /// wake for a specific caller run, avoiding duplicate wake spam while still
+    /// delivering once after exact resume or after the retry grace period.
+    inbox_wake_notified: BTreeMap<OperationId, (OperationId, std::time::Instant)>,
+    /// Tracks delegated runs that already received one live PTY reminder after
+    /// ending a turn (`AgentPhase::Ended`) without calling `agent_complete` /
+    /// `agent_fail`, so a second unreported turn-end escalates to `NoReport`.
+    unreported_end_reminded: BTreeSet<OperationId>,
 }
 
 /// A daemon-restart stop that failed, including the exact subset already
@@ -505,6 +558,11 @@ impl AgentRuntime {
             .collect::<BTreeSet<_>>();
         self.operations
             .retain(|operation, _| !operation_ids.contains(operation));
+        for caller in self.mcp_callers.values() {
+            if runtime_ids.contains(&caller.runtime.agent_runtime_id) {
+                self.unreported_end_reminded.remove(&caller.operation);
+            }
+        }
         self.mcp_callers
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id));
         self.reported_phases
@@ -768,6 +826,8 @@ impl AgentRuntime {
             mcp_callers: BTreeMap::new(),
             reported_phases: BTreeMap::new(),
             last_activity_ms: BTreeMap::new(),
+            inbox_wake_notified: BTreeMap::new(),
+            unreported_end_reminded: BTreeSet::new(),
         }
     }
 
@@ -858,6 +918,8 @@ impl AgentRuntime {
             mcp_callers: BTreeMap::new(),
             reported_phases: BTreeMap::new(),
             last_activity_ms: BTreeMap::new(),
+            inbox_wake_notified: BTreeMap::new(),
+            unreported_end_reminded: BTreeSet::new(),
         })
     }
 
@@ -1002,6 +1064,17 @@ impl AgentRuntime {
             .map(|_| caller.operation)
     }
 
+    /// Resolves the canonical workspace ID of a live MCP caller's owning Agent runtime.
+    #[must_use]
+    pub fn mcp_caller_workspace(&self, credential: &str) -> Option<WorkspaceId> {
+        let caller = self.mcp_callers.get(credential)?;
+        self.coordinator
+            .record_for(&caller.runtime)
+            .ok()
+            .filter(|record| record.state == super::runtime::RuntimeState::Running)
+            .map(|_| caller.runtime.terminal.workspace_id)
+    }
+
     /// Claims the one MCP child slot whose OS parent is the live Agent process
     /// and whose process group is inherited or self-led. The bearer crosses
     /// only this authenticated IPC response and is thereafter fenced to the
@@ -1015,6 +1088,27 @@ impl AgentRuntime {
         connection: ConnectionId,
         existing_process_is_live: &dyn Fn(u32, &str) -> bool,
     ) -> Result<String, ProtocolError> {
+        self.claim_mcp_child_with_ancestors(
+            child_pid,
+            process_start_identity,
+            &[(parent_pid, process_group)],
+            connection,
+            existing_process_is_live,
+        )
+    }
+
+    /// Claims the one MCP child slot whose verified OS ancestor chain descends
+    /// from the live Agent process (directly or through wrapper launchers such
+    /// as `codex.js` / `bwrap` / shell shims) with an unbroken process-group
+    /// lineage.
+    pub fn claim_mcp_child_with_ancestors(
+        &mut self,
+        child_pid: u32,
+        process_start_identity: &str,
+        peer_ancestors: &[(u32, u32)],
+        connection: ConnectionId,
+        existing_process_is_live: &dyn Fn(u32, &str) -> bool,
+    ) -> Result<String, ProtocolError> {
         let mut matches = self.mcp_callers.iter_mut().filter(|(_, caller)| {
             caller.child.as_ref().is_none_or(|child| {
                 (child.pid == child_pid && child.process_start_identity == process_start_identity)
@@ -1025,12 +1119,12 @@ impl AgentRuntime {
                 .is_ok_and(|record| {
                     record.state == super::runtime::RuntimeState::Running
                         && record.process.as_ref().is_some_and(|process| {
-                            process.pid == parent_pid
-                                && mcp_child_process_group_matches(
-                                    process.process_group,
-                                    child_pid,
-                                    process_group,
-                                )
+                            mcp_child_matches_process_lineage(
+                                process.pid,
+                                process.process_group,
+                                child_pid,
+                                peer_ancestors,
+                            )
                         })
                 })
         });
@@ -1116,11 +1210,14 @@ impl AgentRuntime {
     }
 
     /// Refuses unauthenticated privileged IPC requests originating from a
-    /// currently running managed Agent runtime or its descendant tree.
+    /// currently running managed Agent runtime, its descendant tree, or any
+    /// peer lacking positive host-client authentication (such as a sandboxed
+    /// agent child that double-forked / called `setsid()` to shed ancestry).
     pub fn authorize_peer_request(
         &self,
         peer_pid: u32,
         ancestors: &[(u32, u32)],
+        human_authenticated: bool,
         body: &serde_json::Value,
     ) -> Result<(), ProtocolError> {
         let kind = body.get("kind").and_then(serde_json::Value::as_str);
@@ -1159,6 +1256,12 @@ impl AgentRuntime {
             return Err(ProtocolError::new(
                 ErrorCode::PermissionDenied,
                 "sandboxed agent processes must authenticate with a daemon-issued MCP credential",
+            ));
+        }
+        if !human_authenticated {
+            return Err(ProtocolError::new(
+                ErrorCode::PermissionDenied,
+                "privileged daemon requests require host client authentication or a daemon-issued MCP credential",
             ));
         }
         Ok(())
@@ -1202,34 +1305,46 @@ impl AgentRuntime {
     /// verifies the durable Agent ownership sidecar before returning it.
     #[must_use]
     pub fn mcp_dispatch_context(&self, credential: &str) -> Option<AuthenticatedDispatchCaller> {
-        let mcp = self.mcp_callers.get(credential)?;
-        let record = self
-            .coordinator
-            .record_for(&mcp.runtime)
-            .ok()
-            .filter(|record| record.state == super::runtime::RuntimeState::Running)?;
+        self.try_mcp_dispatch_context(credential).ok().flatten()
+    }
+
+    pub(super) fn try_mcp_dispatch_context(
+        &self,
+        credential: &str,
+    ) -> anyhow::Result<Option<AuthenticatedDispatchCaller>> {
+        let Some((mcp, record)) = self.mcp_callers.get(credential).and_then(|mcp| {
+            self.coordinator
+                .record_for(&mcp.runtime)
+                .ok()
+                .filter(|record| record.state == super::runtime::RuntimeState::Running)
+                .map(|record| (mcp, record))
+        }) else {
+            return Ok(None);
+        };
         let workspace_id = record.runtime.terminal.workspace_id;
         let run_id = mcp.operation;
-        let binding = self.dispatch.binding(run_id).ok()??;
+        let Some(binding) = self.dispatch.binding(run_id)? else {
+            return Ok(None);
+        };
         let caller = CallerRef {
             session_id: binding.worker.session_id,
             agent_id: binding.worker.agent_id,
         };
-        let terminal_scope = TerminalLaunchScope {
+        if self.dispatch.workspace_for_agent(caller.agent_id)? != Some(workspace_id) {
+            return Ok(None);
+        }
+        Ok(Some(AuthenticatedDispatchCaller {
             workspace_id,
-            session_id: record.runtime.session_id,
-            worktree_id: record.runtime.terminal.worktree_id,
-        };
-        (self.dispatch.workspace_for_agent(caller.agent_id).ok()?? == workspace_id).then_some(
-            AuthenticatedDispatchCaller {
+            run_id,
+            continuation: record.continuation,
+            caller,
+            runtime: mcp.runtime.clone(),
+            terminal_scope: TerminalLaunchScope {
                 workspace_id,
-                run_id,
-                continuation: record.continuation,
-                caller,
-                runtime: mcp.runtime.clone(),
-                terminal_scope,
+                session_id: record.runtime.session_id,
+                worktree_id: record.runtime.terminal.worktree_id,
             },
-        )
+        }))
     }
 }
 
@@ -1272,6 +1387,11 @@ impl AgentRuntime {
     }
 
     pub(super) fn clear_runtime_tracking(&mut self, runtime_ids: &BTreeSet<String>) {
+        for caller in self.mcp_callers.values() {
+            if runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()) {
+                self.unreported_end_reminded.remove(&caller.operation);
+            }
+        }
         self.mcp_callers
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()));
         self.reported_phases
@@ -1284,12 +1404,22 @@ impl AgentRuntime {
         &mut self,
         runtime_ids: &BTreeSet<String>,
     ) -> Result<usize, ProtocolError> {
-        let slept = self
+        let result = self
             .coordinator
             .sleep_agents(runtime_ids, &mut *self.store, &mut *self.pty)
-            .map_err(map_runtime_error)?;
-        self.clear_runtime_tracking(runtime_ids);
-        Ok(slept)
+            .map_err(map_runtime_error);
+        let non_running = runtime_ids
+            .iter()
+            .filter(|id| {
+                self.coordinator.records().all(|record| {
+                    record.runtime.agent_runtime_id.as_str() != **id
+                        || record.state != super::runtime::RuntimeState::Running
+                })
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        self.clear_runtime_tracking(&non_running);
+        result
     }
 
     /// Sleeps every quiescent resumable Agent across `sessions`, skipping any
@@ -1326,8 +1456,27 @@ impl AgentRuntime {
         self.sleep_idle_agents_excluding(threshold, &BTreeSet::new())
     }
 
+    /// Resolves the stable `AgentId` for a retained runtime record via its
+    /// launch provenance or durable dispatch binding.
+    pub(super) fn agent_id_for_record(
+        &self,
+        record: &super::runtime::DurableRuntimeRecord,
+    ) -> Option<AgentId> {
+        record
+            .launch_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.agent_id)
+            .or_else(|| {
+                self.dispatch
+                    .binding(record.operation.operation_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.worker.agent_id)
+            })
+    }
+
     /// Sleeps every idle resumable Agent except those belonging to a session in
-    /// `excluded_sessions` (keep-alive).
+    /// `excluded_sessions` (keep-alive) or awaiting active delegated children.
     pub fn sleep_idle_agents_excluding(
         &mut self,
         threshold: Duration,
@@ -1335,6 +1484,10 @@ impl AgentRuntime {
     ) -> Result<usize, ProtocolError> {
         let now = self.coordinator.retention().now_ms();
         let threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX);
+        let active_parents = self
+            .dispatch
+            .active_delegation_parents()
+            .map_err(map_dispatch_storage_error)?;
         let reported = &self.reported_phases;
         self.last_activity_ms
             .retain(|runtime, _| reported.contains_key(runtime));
@@ -1354,6 +1507,9 @@ impl AgentRuntime {
                 .runtime
                 .session_id
                 .is_some_and(|session_id| excluded_sessions.contains(&session_id))
+                || self
+                    .agent_id_for_record(record)
+                    .is_some_and(|agent_id| active_parents.contains(&agent_id))
             {
                 self.last_activity_ms.insert(runtime, now);
                 continue;
@@ -1439,6 +1595,41 @@ impl AgentRuntime {
                 self.session_resume_status_from(&session_records, &records);
         }
         Ok(observations)
+    }
+
+    /// Returns the highest-priority live phase across root runtimes in
+    /// `workspace`, prioritizing `Waiting` > `Running` > `Ready` > `Ended`
+    /// so an active or attention-needing Director conversation is never masked
+    /// by an older ended conversation.
+    #[must_use]
+    pub fn root_phase(&self, workspace: WorkspaceId) -> AgentPhase {
+        self.coordinator
+            .records()
+            .filter(|record| {
+                record.runtime.terminal.workspace_id == workspace
+                    && record.runtime.session_id.is_none()
+                    && record.state == super::runtime::RuntimeState::Running
+            })
+            .map(|record| {
+                let phase = self
+                    .reported_phases
+                    .get(&record.runtime.agent_runtime_id)
+                    .copied()
+                    .unwrap_or(AgentPhase::Ready);
+                let priority = match phase {
+                    AgentPhase::Waiting => 4u8,
+                    AgentPhase::Running => 3,
+                    AgentPhase::Ready => 2,
+                    AgentPhase::Ended => 1,
+                    AgentPhase::Absent
+                    | AgentPhase::Sleeping
+                    | AgentPhase::Exited
+                    | AgentPhase::Interrupted => 0,
+                };
+                (priority, phase)
+            })
+            .max_by_key(|(priority, _)| *priority)
+            .map_or(AgentPhase::Absent, |(_, phase)| phase)
     }
 
     fn record_phase(
@@ -1992,6 +2183,10 @@ impl AgentRuntime {
                 ))
         ) {
             self.pty.release(terminal);
+            self.mcp_callers
+                .retain(|_, caller| caller.runtime.agent_runtime_id != runtime.agent_runtime_id);
+            self.reported_phases.remove(&runtime.agent_runtime_id);
+            self.last_activity_ms.remove(&runtime.agent_runtime_id);
         }
         result.map_err(map_runtime_error)?;
 
@@ -2024,10 +2219,6 @@ impl AgentRuntime {
             Err(error) => Err(error.clone()),
         };
         self.synthesize_no_report(&runtime)?;
-        self.mcp_callers
-            .retain(|_, caller| caller.runtime.agent_runtime_id != runtime.agent_runtime_id);
-        self.reported_phases.remove(&runtime.agent_runtime_id);
-        self.last_activity_ms.remove(&runtime.agent_runtime_id);
         self.prune_operations(Utc::now());
         Ok(())
     }

@@ -98,6 +98,9 @@ fn editor_rows(
     inner_width: usize,
     capacity: usize,
 ) -> Vec<String> {
+    if let Some(choice) = editor.close_confirm() {
+        return modal::draft_close_prompt_lines(choice, inner_width);
+    }
     let viewport = editor_viewport(editor, inner_width, capacity);
     let mut body = modal::scroll_window(&viewport.rows, viewport.start, viewport.end);
     if editor.decision().status == usagi_core::domain::user_decision::UserDecisionStatus::Resolved {
@@ -845,6 +848,8 @@ mod tests {
             );
             assert!(frame(&state).contains("TAIL_FREEFORM"));
             let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+            assert!(frame(&state).contains("Save changes before closing?"));
+            let _ = update(&mut state, AppEvent::Key(AppKey::Char('d')));
             assert!(frame(&state).contains("workspace root: Choose"));
         }
     }
@@ -2232,5 +2237,39 @@ mod tests {
             }));
             assert!(!frame.contains("Select a question"));
         }
+    }
+
+    #[test]
+    fn decision_editor_renders_unsaved_draft_close_confirmation() {
+        use crate::usecase::application::controller::{
+            AppEvent, AppKey, AppState, BackendEvent, update,
+        };
+        use usagi_core::domain::id::WorkspaceId;
+
+        let workspace = WorkspaceId::new();
+        let mut request = decision(workspace, None);
+        request.allow_comment = true;
+        let mut state = AppState::home(workspace, Vec::new());
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::Decisions {
+                workspace,
+                decisions: vec![request],
+            }),
+        );
+        let _ = update(&mut state, AppEvent::Key(AppKey::Tab));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('x')));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        let frame = render_over(
+            24,
+            80,
+            &vec![String::new(); 24],
+            state.decision_overlay().unwrap(),
+            state.decisions(),
+            &OwnerNames::default(),
+        )
+        .join("\n");
+        assert!(frame.contains("Save changes before closing?"));
+        assert!(frame.contains("[Keep editing]"));
     }
 }

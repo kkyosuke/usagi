@@ -198,11 +198,20 @@ pub(super) fn dispatch_session_action(
                 .lock()
                 .map_err(|_| SessionRuntimeError::Storage)?
                 .session_conversations()?;
-            let agent_observations = agent
-                .lock()
-                .map_err(|_| SessionRuntimeError::Storage)?
-                .session_observations(workspace)
-                .map_err(|_| SessionRuntimeError::Storage)?;
+            let (agent_observations, root_agent_phase) = {
+                let Ok(guard) = agent.lock() else {
+                    return Err(SessionRuntimeError::Storage);
+                };
+                let Ok(observations) = guard.session_observations(workspace) else {
+                    return Err(SessionRuntimeError::Storage);
+                };
+                let root_phase = if visible.is_none() {
+                    Some(guard.root_phase(workspace))
+                } else {
+                    None
+                };
+                (observations, root_phase)
+            };
             let runtime_observation = |id, names: &_, parents: &_| {
                 use usagi_core::infrastructure::session_snapshot::SessionRuntimeObservation;
 
@@ -260,6 +269,7 @@ pub(super) fn dispatch_session_action(
                         root_worktree_id: snapshot.root_worktree_id,
                         revision: snapshot.revision,
                         sessions,
+                        root_agent_phase,
                     })
                     .map_err(|_| SessionRuntimeError::Storage)?
                 }
@@ -323,11 +333,22 @@ pub(super) fn dispatch_session_action(
                 _ => return Err(SessionRuntimeError::InvalidRequest),
             };
             let workspace = bound_workspace()?;
+            let delegation = authenticated_caller
+                .as_ref()
+                .filter(|_| target.is_some())
+                .and_then(|authenticated| {
+                    usagi_core::domain::id::OperationId::parse(operation_id)
+                        .ok()
+                        .map(|op| (authenticated.caller.clone(), op))
+                });
             let delivery = agent
                 .lock()
                 .map_err(|_| SessionRuntimeError::Storage)?
-                .prompt(workspace, target, prompt, mode)
-                .map_err(|error| SessionRuntimeError::Delivery(error.message))?;
+                .prompt_with_caller(workspace, target, prompt, mode, delegation)
+                .map_err(|error| SessionRuntimeError::AgentFailure {
+                    code: error.code,
+                    message: error.message,
+                })?;
             reply(
                 serde_json::json!({"name": name, "delivered_to": delivery.delivered_to, "queued": delivery.queued}),
             )
@@ -350,7 +371,8 @@ pub(super) fn dispatch_session_action(
             reply(serde_json::json!({
                 "session_id": scope.session_id,
                 "reported_to": delivery.delivered_to,
-                "delivered_to": "inbox"
+                "delivered_to": "inbox",
+                "already_reported": !delivery.accepted,
             }))
         }
         SessionAction::Pr => {
@@ -433,45 +455,79 @@ pub(super) fn dispatch_session_action(
             let caller_context = super::github_source::CreateCallerContext::from_authenticated(
                 authenticated_caller.as_ref(),
             );
-            let (mut created, effective_name, resolved_source) =
-                match super::github_source::extract_create_source_request(payload)? {
-                    super::github_source::CreateSourceRequest::Named(name) => {
-                        authorize_create_or_reuse(&name)?;
-                        let create_payload = super::github_source::build_create_payload(
-                            payload,
-                            &name,
-                            None,
-                            caller_context,
-                            None,
-                        );
-                        let created = perform_create(
-                            bound.sessions(),
-                            &SystemGit,
-                            operation_id,
-                            &create_payload,
-                        )?;
-                        (created, Some(name), None)
-                    }
+            let source_request = super::github_source::extract_create_source_request(payload)?;
+            if let Some(authenticated) = authenticated_caller.as_ref() {
+                let existing_name = match &source_request {
+                    super::github_source::CreateSourceRequest::Named(name) => Some(name.as_str()),
                     super::github_source::CreateSourceRequest::FromGitHub {
-                        explicit_name,
-                        source,
-                    } => {
-                        let outcome = super::github_source::perform_github_source_create(
-                            bound.sessions(),
-                            &SystemGit,
-                            bound.tenant.root(),
-                            super::github_source::GitHubCreateRequest {
-                                operation_id,
-                                payload,
-                                explicit_name,
-                                source: &source,
-                                caller: caller_context,
-                            },
-                            &authorize_create_or_reuse,
-                        )?;
-                        (outcome.reply, outcome.effective_name, outcome.resolved)
-                    }
+                        explicit_name, ..
+                    } => explicit_name.as_deref(),
                 };
+                let _ = authorize_delegation(
+                    bound,
+                    agent,
+                    &authenticated.caller,
+                    payload.get("role"),
+                    existing_name,
+                    None,
+                )?;
+            }
+            let (mut created, effective_name, resolved_source) = match source_request {
+                super::github_source::CreateSourceRequest::Named(name) => {
+                    authorize_create_or_reuse(&name)?;
+                    let create_payload = super::github_source::build_create_payload(
+                        payload,
+                        &name,
+                        None,
+                        caller_context,
+                        None,
+                    );
+                    let created = perform_create(
+                        bound.sessions(),
+                        &SystemGit,
+                        operation_id,
+                        &create_payload,
+                    )?;
+                    (created, Some(name), None)
+                }
+                super::github_source::CreateSourceRequest::FromGitHub {
+                    explicit_name,
+                    source,
+                } => {
+                    let needs_derived_delegation_check =
+                        authenticated_caller.is_some() && explicit_name.is_none();
+                    let authorize = |candidate: &str| {
+                        authorize_create_or_reuse(candidate)?;
+                        if needs_derived_delegation_check
+                            && let Some(authenticated) = authenticated_caller.as_ref()
+                        {
+                            let _ = authorize_delegation(
+                                bound,
+                                agent,
+                                &authenticated.caller,
+                                payload.get("role"),
+                                Some(candidate),
+                                None,
+                            )?;
+                        }
+                        Ok(())
+                    };
+                    let outcome = super::github_source::perform_github_source_create(
+                        bound.sessions(),
+                        &SystemGit,
+                        bound.tenant.root(),
+                        super::github_source::GitHubCreateRequest {
+                            operation_id,
+                            payload,
+                            explicit_name,
+                            source: &source,
+                            caller: caller_context,
+                        },
+                        &authorize,
+                    )?;
+                    (outcome.reply, outcome.effective_name, outcome.resolved)
+                }
+            };
             let mut target_id = None;
             if let Some(effective_name) = effective_name {
                 let id = record_session_lineage(
@@ -555,11 +611,16 @@ pub(super) fn dispatch_session_action(
             SleepRequest::Named(name) => {
                 let id = target_session(&name)?;
                 let slept = sleep_single_session(agent, id)?;
+                let list_payload = if let Some(credential) = payload.get("_caller_credential") {
+                    serde_json::json!({ "_caller_credential": credential })
+                } else {
+                    serde_json::json!({})
+                };
                 let mut snapshot = dispatch_session_action(
                     context,
                     SessionAction::List,
                     operation_id,
-                    &serde_json::json!({}),
+                    &list_payload,
                 )?;
                 snapshot.body["slept"] = serde_json::json!(slept);
                 snapshot.body["slept_session"] = serde_json::json!(name);
@@ -571,13 +632,29 @@ pub(super) fn dispatch_session_action(
             let (name, keep_alive) =
                 parse_keep_alive_request(payload, authenticated_caller.is_some())?;
             let id = target_session(&name)?;
+            // Acquire Agent then terminal runtime locks before the session lock
+            // (canonical `Agent -> terminal -> session scope` order) so enabling
+            // `keep_alive` cannot race with idle/capacity Agent sleep or idle
+            // Terminal close.
+            let agent_guard = context
+                .agent
+                .owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let terminal_guard = context
+                .terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             set_session_keep_alive(bound.sessions(), id, keep_alive)?;
-            let mut snapshot = dispatch_session_action(
-                context,
-                SessionAction::List,
-                operation_id,
-                &serde_json::json!({}),
-            )?;
+            drop(terminal_guard);
+            drop(agent_guard);
+            let list_payload = if let Some(credential) = payload.get("_caller_credential") {
+                serde_json::json!({ "_caller_credential": credential })
+            } else {
+                serde_json::json!({})
+            };
+            let mut snapshot =
+                dispatch_session_action(context, SessionAction::List, operation_id, &list_payload)?;
             snapshot.body["keep_alive"] = serde_json::json!(keep_alive);
             snapshot.body["keep_alive_session"] = serde_json::json!(name);
             Ok(snapshot)
@@ -698,13 +775,17 @@ impl Drop for DelegationPermit {
     }
 }
 
+/// Checks delegation policy (`enabled`, `child_roles`, `max_depth`) and, when
+/// `operation_id` is `Some`, reserves a worker concurrency slot. `session_create`
+/// passes `None` (no worker spawned yet); dispatch paths pass `Some(operation_id)`.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_delegate_brief_counts_active_children_against_concurrency
 pub(super) fn authorize_delegation(
     bound: &ConnectionWorkspace,
     agent: &SharedAgentRuntime,
     caller: &usagi_core::domain::agent::CallerRef,
     requested_role: Option<&serde_json::Value>,
-    operation_id: &str,
+    existing_session_name: Option<&str>,
+    operation_id: Option<&str>,
 ) -> Result<DelegationPermit, SessionRuntimeError> {
     use usagi_core::domain::role::{RoleId, RoleScope};
     use usagi_core::infrastructure::store::dispatch::DelegationReservationOutcome;
@@ -726,8 +807,17 @@ pub(super) fn authorize_delegation(
             .resolve(None, RoleScope::Root)
             .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))?,
     };
+    let effective_requested = match requested {
+        Some(role) => Some(role),
+        None => match existing_session_name {
+            Some(name) => sessions
+                .existing_session_role_for_caller(name, caller)?
+                .flatten(),
+            None => None,
+        },
+    };
     let child_role = catalog
-        .resolve(requested.as_ref(), RoleScope::Session)
+        .resolve(effective_requested.as_ref(), RoleScope::Session)
         .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))?;
     let Some(policy) = parent_role
         .as_ref()
@@ -762,6 +852,9 @@ pub(super) fn authorize_delegation(
             policy.max_depth
         )));
     }
+    let Some(operation_id) = operation_id else {
+        return Ok(DelegationPermit::inert());
+    };
     let operation_id = usagi_core::domain::id::OperationId::parse(operation_id)
         .map_err(|_| SessionRuntimeError::InvalidRequest)?;
     match store
@@ -797,8 +890,9 @@ pub(in crate::runtime::daemon) fn required_payload_string<'a>(
         .ok_or(SessionRuntimeError::InvalidRequest)
 }
 
-/// Creates a triage session for a brief and dispatches a fresh worker into it,
-/// as one operation that either takes effect completely or leaves nothing.
+/// Creates a session for a brief (named or seeded from a GitHub PR/Issue) and
+/// dispatches a fresh worker into it, as one operation that either takes effect
+/// completely or leaves nothing.
 ///
 /// The order is what makes that true. Every rejection the daemon can decide
 /// without a side effect — the selector, the caller, the runtime/model
@@ -829,16 +923,31 @@ fn delegate_brief(
         .filter(char::is_ascii_alphanumeric)
         .take(8)
         .collect::<String>();
-    let name = payload
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map_or_else(|| format!("triage-{suffix}"), str::to_owned);
+    let has_github_source = payload.get("pr").is_some_and(|value| !value.is_null())
+        || payload.get("issue").is_some_and(|value| !value.is_null());
+    let source_request = if has_github_source {
+        super::github_source::extract_create_source_request(payload)?
+    } else {
+        let name = payload
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| format!("triage-{suffix}"), str::to_owned);
+        super::github_source::CreateSourceRequest::Named(name)
+    };
     let prompt = format!(
-        "このセッションの worktree 内で次の依頼をトリアージし、実装へつなげてください。リポジトリの規約に従ってください。\n\n{brief}"
+        "このセッションの worktree 内で次の依頼を実行してください。リポジトリの規約に従い、作業が完了したら必ず MCP ツール `agent_complete`（失敗・中断時は `agent_fail`）を呼んで呼び出し元へ結果を報告してください。\n\n{brief}"
     );
     let (runtime, model) = new_agent_selector(payload.get("agent"))?;
 
     let credential = required_payload_string(payload, "_caller_credential")?;
+    let pre_authorized_name = match &source_request {
+        super::github_source::CreateSourceRequest::Named(name) => Some(name.as_str()),
+        super::github_source::CreateSourceRequest::FromGitHub { explicit_name, .. } => {
+            explicit_name.as_deref()
+        }
+    };
     let (workspace, caller, repository_root, parent_dispatch_run, creator_continuation) = {
         let agent_runtime = agent.lock().map_err(|_| SessionRuntimeError::Storage)?;
         let authenticated = agent_runtime
@@ -852,7 +961,9 @@ fn delegate_brief(
         if authenticated.workspace_id != workspace {
             return Err(SessionRuntimeError::ScopeUnavailable);
         }
-        sessions.authorize_create_or_reuse(&name, &authenticated.caller)?;
+        if let Some(name) = pre_authorized_name {
+            sessions.authorize_create_or_reuse(name, &authenticated.caller)?;
+        }
         (
             workspace,
             authenticated.caller,
@@ -861,8 +972,14 @@ fn delegate_brief(
             authenticated.continuation,
         )
     };
-    let _delegation_permit =
-        authorize_delegation(bound, agent, &caller, payload.get("role"), operation_id)?;
+    let _delegation_permit = authorize_delegation(
+        bound,
+        agent,
+        &caller,
+        payload.get("role"),
+        pre_authorized_name,
+        Some(operation_id),
+    )?;
     // Machine-local runtime/model policy belongs to the workspace root and is
     // not copied into managed worktrees. Decide every read-only refusal here;
     // `dispatch` still re-reads the same trusted root and stays the authority.
@@ -875,28 +992,97 @@ fn delegate_brief(
             message: error.message,
         })?;
 
-    let mut created = perform_delegated_create(
-        bound.sessions(),
-        &SystemGit,
-        operation_id,
-        &serde_json::json!({
-            "name": name,
-            "role": payload.get("role").cloned(),
-            "parent_session_id": caller.session_id,
-            "creator_agent_id": caller.agent_id,
-            "creator_continuation": creator_continuation,
-        }),
-    )
-    .map_err(|error| {
-        compensate_failed_delegated_initialize(
-            bound.sessions(),
-            teardown,
-            &caller,
-            &name,
-            operation_id,
-            error,
-        )
-    })?;
+    let caller_context = super::github_source::CreateCallerContext {
+        parent_session_id: caller.session_id,
+        creator_agent_id: Some(caller.agent_id),
+        creator_continuation,
+    };
+    let (mut created, name, resolved_source) = match source_request {
+        super::github_source::CreateSourceRequest::Named(name) => {
+            let mut create_payload = serde_json::json!({
+                "name": name,
+                "role": payload.get("role").cloned(),
+                "parent_session_id": caller.session_id,
+                "creator_agent_id": caller.agent_id,
+                "creator_continuation": creator_continuation,
+            });
+            if let Some(base_ref) = payload.get("base_ref").filter(|value| !value.is_null()) {
+                create_payload["base_ref"] = base_ref.clone();
+            }
+            let created = perform_delegated_create(
+                bound.sessions(),
+                &SystemGit,
+                operation_id,
+                &create_payload,
+            )
+            .map_err(|error| {
+                compensate_failed_delegated_initialize(
+                    bound.sessions(),
+                    teardown,
+                    &caller,
+                    &name,
+                    operation_id,
+                    error,
+                )
+            })?;
+            (created, name, None)
+        }
+        super::github_source::CreateSourceRequest::FromGitHub {
+            explicit_name,
+            source,
+        } => {
+            let needs_derived_delegation_check = explicit_name.is_none();
+            let last_name = std::cell::RefCell::new(explicit_name.clone());
+            let authorize = |candidate: &str| {
+                bound
+                    .sessions()
+                    .lock()
+                    .map_err(|_| SessionRuntimeError::Storage)?
+                    .authorize_create_or_reuse(candidate, &caller)?;
+                if needs_derived_delegation_check {
+                    let _ = authorize_delegation(
+                        bound,
+                        agent,
+                        &caller,
+                        payload.get("role"),
+                        Some(candidate),
+                        None,
+                    )?;
+                }
+                *last_name.borrow_mut() = Some(candidate.to_owned());
+                Ok(())
+            };
+            let outcome = super::github_source::perform_github_source_delegated_create(
+                bound.sessions(),
+                &SystemGit,
+                &repository_root,
+                super::github_source::GitHubCreateRequest {
+                    operation_id,
+                    payload,
+                    explicit_name,
+                    source: &source,
+                    caller: caller_context,
+                },
+                &authorize,
+            )
+            .map_err(|error| {
+                if let Some(candidate) = last_name.borrow().as_deref() {
+                    compensate_failed_delegated_initialize(
+                        bound.sessions(),
+                        teardown,
+                        &caller,
+                        candidate,
+                        operation_id,
+                        error,
+                    )
+                } else {
+                    error
+                }
+            })?;
+            let effective_name = outcome.effective_name.ok_or(SessionRuntimeError::Storage)?;
+            (outcome.reply, effective_name, outcome.resolved)
+        }
+    };
     let id = session_id_by_name(&created.body, &name).ok_or(SessionRuntimeError::Storage)?;
     if record_session_lineage(agent, workspace, &created.body, &name).is_err() {
         return Err(compensate_delegation(
@@ -910,6 +1096,10 @@ fn delegate_brief(
                 "session parentage is unavailable",
             ),
         ));
+    }
+    if let Some(resolved) = resolved_source.as_ref() {
+        super::github_source::seed_session_memo(&repository_root, id, &resolved.initial_memo);
+        created.body["source"] = super::github_source::source_summary_json(&resolved.metadata);
     }
     if let Some(sessions) = created
         .body
@@ -955,15 +1145,32 @@ fn delegate_brief(
             ));
         }
     };
+    let agent_id = usagi_core::domain::id::OperationId::parse(&admission.operation_id)
+        .ok()
+        .and_then(|run_id| {
+            agent
+                .lock()
+                .ok()?
+                .dispatch_store()
+                .run(run_id)
+                .ok()
+                .flatten()
+                .map(|run| run.agent_id)
+        });
 
-    Ok(serde_json::json!({
+    let mut body = serde_json::json!({
         "name": name,
         "session_id": id,
+        "agent_id": agent_id,
         "created": created.body,
         "run_id": admission.operation_id,
         "terminal": admission.terminal,
         "completed": admission.completed,
-    }))
+    });
+    if let Some(source) = created.body.get("source").cloned() {
+        body["source"] = source;
+    }
+    Ok(body)
 }
 
 /// Compensates a delegated create only when its exact durable operation failed.
@@ -1156,107 +1363,12 @@ pub(super) enum AgentDispatchRequest {
     RepairResume(String, usagi_core::domain::agent::AgentResumeTarget, u32),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::runtime::daemon) enum SleepRequest {
-    All,
-    Named(String),
-}
+mod sleep;
 
-pub(in crate::runtime::daemon) fn parse_sleep_request(
-    payload: &serde_json::Value,
-    is_mcp_caller: bool,
-) -> Result<SleepRequest, SessionRuntimeError> {
-    let all = match payload.get("all") {
-        None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::Bool(value)) => *value,
-        Some(_) => return Err(SessionRuntimeError::InvalidRequest),
-    };
-    if all {
-        if is_mcp_caller {
-            return Err(SessionRuntimeError::PermissionDenied);
-        }
-        if let Some(value) = payload.get("name")
-            && !value.is_null()
-        {
-            return Err(SessionRuntimeError::InvalidRequest);
-        }
-        return Ok(SleepRequest::All);
-    }
-    let name = payload
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or(SessionRuntimeError::InvalidRequest)?;
-    Ok(SleepRequest::Named(name.to_owned()))
-}
-
-pub(in crate::runtime::daemon) fn parse_keep_alive_request(
-    payload: &serde_json::Value,
-    is_mcp_caller: bool,
-) -> Result<(String, bool), SessionRuntimeError> {
-    if is_mcp_caller {
-        return Err(SessionRuntimeError::PermissionDenied);
-    }
-    let name = payload
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or(SessionRuntimeError::InvalidRequest)?;
-    let keep_alive = payload
-        .get("keep_alive")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or(SessionRuntimeError::InvalidRequest)?;
-    Ok((name.to_owned(), keep_alive))
-}
-
-fn delivery_error(error: usagi_core::infrastructure::ipc::ProtocolError) -> SessionRuntimeError {
-    SessionRuntimeError::Delivery(error.message)
-}
-
-pub(in crate::runtime::daemon) fn sleep_all_sessions(
-    sessions: &std::sync::Mutex<usagi_daemon::usecase::session_runtime::SessionRuntime>,
-    agent: &SharedAgentRuntime,
-) -> Result<(usize, usize, usize), SessionRuntimeError> {
-    // Match canonical lock order (`Agent -> session scope`) and keep the
-    // session lock held across candidate selection and sleep so a concurrent
-    // `keep_alive` toggle cannot race between them.
-    let mut guard = agent
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let session_guard = sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let candidates = session_guard.sleepable_sessions()?;
-    let mut candidate_ids = Vec::with_capacity(candidates.len());
-    for (id, _) in candidates {
-        candidate_ids.push(id);
-    }
-    guard.sleep_sessions(&candidate_ids).map_err(delivery_error)
-}
-
-pub(in crate::runtime::daemon) fn sleep_single_session(
-    agent: &SharedAgentRuntime,
-    id: usagi_core::domain::id::SessionId,
-) -> Result<usize, SessionRuntimeError> {
-    let mut guard = agent
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.sleep_session(id).map_err(delivery_error)
-}
-
-pub(in crate::runtime::daemon) fn set_session_keep_alive(
-    sessions: &std::sync::Mutex<usagi_daemon::usecase::session_runtime::SessionRuntime>,
-    id: usagi_core::domain::id::SessionId,
-    keep_alive: bool,
-) -> Result<(), SessionRuntimeError> {
-    sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .set_keep_alive(id, keep_alive)?;
-    Ok(())
-}
+pub(in crate::runtime::daemon) use sleep::{
+    SleepRequest, parse_keep_alive_request, parse_sleep_request, set_session_keep_alive,
+    sleep_all_sessions, sleep_single_session,
+};
 
 #[cfg(test)]
 mod provenance_tests {
@@ -1334,76 +1446,6 @@ mod provenance_tests {
                 .unwrap()
                 .iter()
                 .all(|row| row["session_name"].is_null())
-        );
-    }
-
-    #[test]
-    fn sleep_and_keep_alive_request_parsers_validate_payloads_and_mcp_boundaries() {
-        assert_eq!(
-            parse_sleep_request(&serde_json::json!({"name": "alpha"}), false),
-            Ok(SleepRequest::Named("alpha".into()))
-        );
-        assert_eq!(
-            parse_sleep_request(&serde_json::json!({"all": false, "name": "alpha"}), false),
-            Ok(SleepRequest::Named("alpha".into()))
-        );
-        assert_eq!(
-            parse_sleep_request(&serde_json::json!({"all": null, "name": "alpha"}), false),
-            Ok(SleepRequest::Named("alpha".into()))
-        );
-        assert_eq!(
-            parse_sleep_request(&serde_json::json!({"all": true}), false),
-            Ok(SleepRequest::All)
-        );
-        assert_eq!(
-            parse_sleep_request(&serde_json::json!({"all": true, "name": null}), false),
-            Ok(SleepRequest::All)
-        );
-        assert_eq!(
-            parse_sleep_request(&serde_json::json!({"all": true}), true),
-            Err(SessionRuntimeError::PermissionDenied)
-        );
-        assert_eq!(
-            parse_sleep_request(&serde_json::json!({"all": true, "name": "alpha"}), false),
-            Err(SessionRuntimeError::InvalidRequest)
-        );
-        assert_eq!(
-            parse_sleep_request(&serde_json::json!({"all": "yes"}), false),
-            Err(SessionRuntimeError::InvalidRequest)
-        );
-        assert_eq!(
-            parse_sleep_request(&serde_json::json!({}), false),
-            Err(SessionRuntimeError::InvalidRequest)
-        );
-
-        assert_eq!(
-            parse_keep_alive_request(
-                &serde_json::json!({"name": "alpha", "keep_alive": true}),
-                false
-            ),
-            Ok(("alpha".into(), true))
-        );
-        assert_eq!(
-            parse_keep_alive_request(
-                &serde_json::json!({"name": "alpha", "keep_alive": false}),
-                false
-            ),
-            Ok(("alpha".into(), false))
-        );
-        assert_eq!(
-            parse_keep_alive_request(
-                &serde_json::json!({"name": "alpha", "keep_alive": true}),
-                true
-            ),
-            Err(SessionRuntimeError::PermissionDenied)
-        );
-        assert_eq!(
-            parse_keep_alive_request(&serde_json::json!({"name": "alpha"}), false),
-            Err(SessionRuntimeError::InvalidRequest)
-        );
-        assert_eq!(
-            parse_keep_alive_request(&serde_json::json!({"keep_alive": true}), false),
-            Err(SessionRuntimeError::InvalidRequest)
         );
     }
 }

@@ -52,11 +52,11 @@ shell を同じ pane model で起動できる。画面、キー操作、設定 U
 | `usagi doctor [--fix]` | 必要ツール、settings、既存 daemon を診断し、daemon / Agent lifecycle 以外の修復可能項目だけを修復する |
 | `usagi daemon restart [--restart-agents] [--force]` | daemon を入れ替える。`--restart-agents` は実行中の Agent も中断して同じ会話から作業を続行する。再開条件は [daemon の Agent 更新](05-daemon.md#daemon-restart-による-agent-integration-更新) を参照する |
 | `usagi clean [--dry-run\|--apply [--force]]` | 孤立 workspace data、worktree、branch、process、capacity claim を照合する。既定は dry-run |
-| `usagi update [-v] [--restart-agents]` | 最新 release、または `-v` で選択した release へ更新する（[利用手順](12-installation.md#更新)） |
+| `usagi update [-v \| --select-version] [--restart-agents]` | 最新 release、または `-v` / `--select-version` で選択した release へ更新する（[利用手順](12-installation.md#更新)） |
 | `usagi completion <shell>` | shell 補完スクリプトを標準出力へ生成する（[設定例](12-installation.md#shell-補完)） |
 | `usagi version` / `usagi --version` | 配布 version を表示する |
 | `usagi daemon [command]` | daemon process lifecycle を操作する |
-| `usagi session <command>` | daemon-owned session lifecycle / resume / prompt を操作する |
+| `usagi session [--json] <command>` | daemon-owned session lifecycle / resume / prompt を操作する（`--json` で raw JSON 出力） |
 
 `usagi mcp` と Agent integration 用 hook command は配布バイナリに含まれるが、人間向け help には表示しない。
 MCP の起動、公開 tool、認証、daemon への反映経路は [7. MCP サーバ](07-mcp.md) が正本である。
@@ -98,17 +98,20 @@ TUI の cleanup と自動回収は [3. TUI](03-tui.md) を参照する。
 
 ### session command
 
+`usagi session` 配下の全 subcommand は `--json` を受け付け、daemon 応答を raw JSON で出力できる。
+
 | コマンド | 動作 |
 |---|---|
-| `usagi session create [name] [--role <id>] [--base <ref>] [--pr <ref> \| --issue <ref>]` | managed session を作る。`--pr` / `--issue` 指定時は `name` 省略可（PR/Issue から命名・初期メモ投入、`--pr` は `origin` から PR head を取得して base にする） |
+| `usagi session list [--json]` | 現在の workspace の managed session 一覧を表示する（既定は人間向け表形式、`--json` で snapshot JSON） |
+| `usagi session create [name] [--role <id>] [--base <ref>] [--pr <ref> \| --issue <ref>] [--json]` | managed session を作り、作成された session 名（および PR/Issue 元情報）を表示する。`--pr` / `--issue` 指定時は `name` 省略可（PR/Issue から命名・初期メモ投入、`--pr` は `origin` から PR head を取得して base にする） |
 | `usagi session remove <name> [--force [--purge-orphan]]` | managed session の削除を daemon に要求する。診断済み integrity orphan の破棄には両 flag が必要 |
 | `usagi session sleep <name> \| --all` | 再開可能で idle な Agent の process / PTY を止め、session と会話履歴を保持する。`--all` は keep-alive 保護中を除く全 available session の対象 Agent をまとめて sleep する |
 | `usagi session keep-alive <name> [--off]` | 対象 session の keep-alive 保護を設定・解除する。保護中の session は自動 sleep / 自動 close と `session sleep --all` の対象外になる |
 | `usagi session agents` | 現在の workspace の Agent runtime を session 名・状態・作成元・起動履歴とともに JSON で列挙する |
 | `usagi session cache [--apply \| --status]` | 成果物の計測・回収を背景処理に渡す。`--status` で進捗・容量・回収候補・完了結果を確認する |
-| `usagi session resume-inventory <workspace-id>` | root / session の再開候補を列挙する |
+| `usagi session resume-inventory [workspace-id]` | root / session の再開候補を列挙する（`workspace-id` 省略時は現在の workspace を自動解決する） |
 | `usagi session resume-exact <target-json>` | inventory が返した secret-free target を完全一致で再開する。AGY は `--headless-prompt <prompt>` で新しい turn を非対話実行する |
-| `usagi session prompt <name> <prompt>` | live Agent へ prompt を配送する。live Agent が無ければ失敗し、暗黙に queue へ退避しない |
+| `usagi session prompt <name> <prompt> [--mode live\|queue]` | live Agent へ prompt を配送する（既定 `live` は live Agent が無ければ失敗し、`--mode queue` は準備完了時の配送キューへ積む） |
 
 `session` と手動起動した `mcp` は daemon が停止中なら自動起動する。未採用 repository は、その
 repository root から実行した場合だけ tenant として adopt する。cwd、workspace fence、session identity の契約は

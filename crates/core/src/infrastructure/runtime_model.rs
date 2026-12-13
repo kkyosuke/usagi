@@ -80,8 +80,7 @@ pub fn observe_available_models(locator: &dyn ExecutableLocator) -> AvailableMod
 
 #[derive(Debug, Default, Deserialize)]
 struct WorkspaceConfig {
-    #[serde(default)]
-    agents: BTreeMap<String, RuntimeConfig>,
+    agents: Option<BTreeMap<String, RuntimeConfig>>,
     #[serde(default)]
     session: SessionConfig,
 }
@@ -137,8 +136,9 @@ impl WorkspaceAgentConfig {
                 .collect(),
         }
     }
-    /// Read configuration. A missing file uses the product default; malformed
-    /// or explicitly empty configuration remains fail-closed.
+    /// Read configuration. A missing file or a config without an `[agents]`
+    /// table uses the product default; malformed files or an explicitly present
+    /// empty `[agents]` table remain fail-closed.
     #[must_use]
     pub fn read(workspace: &Path) -> Self {
         let parsed = match read_workspace_config(workspace) {
@@ -146,8 +146,10 @@ impl WorkspaceAgentConfig {
             Ok(None) => return Self::default(),
             Err(_) => return Self::empty(),
         };
-        let runtimes = parsed
-            .agents
+        let Some(agents) = parsed.agents else {
+            return Self::default();
+        };
+        let runtimes = agents
             .into_iter()
             .filter(|(runtime, _)| supported_agent_runtimes().any(|entry| entry.id == runtime))
             .filter_map(|(runtime, config)| {
@@ -508,8 +510,29 @@ mod tests {
                 .setup_commands(),
             ["npm install"]
         );
+        let session_only_agents = WorkspaceAgentConfig::read(workspace.path());
+        for runtime in supported_agent_runtimes() {
+            assert!(
+                session_only_agents.allows(runtime.id, "default"),
+                "saving [session] without [agents] must keep default allowlist for {}",
+                runtime.id
+            );
+        }
 
         let path = workspace.path().join(".usagi/config.toml");
+        std::fs::write(&path, "[agents]\n").unwrap();
+        for runtime in supported_agent_runtimes() {
+            assert!(
+                !WorkspaceAgentConfig::read(workspace.path()).allows(runtime.id, "default"),
+                "explicit empty [agents] table must remain fail-closed for {}",
+                runtime.id
+            );
+        }
+        std::fs::write(&path, "[agents.unknown]\nmodels = [\"m1\"]\n").unwrap();
+        assert_eq!(
+            WorkspaceAgentConfig::read(workspace.path()),
+            WorkspaceAgentConfig::empty()
+        );
         std::fs::write(
             &path,
             "# keep this comment\n[agents.claude]\nmodels = [\"sonnet\"]\n\n[session]\n# setup note\nsetup_commands = [\"old\"]\n",

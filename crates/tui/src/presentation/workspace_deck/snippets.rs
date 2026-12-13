@@ -20,6 +20,7 @@ enum Mode {
     Edit(Box<Editor>),
     ConfirmDelete {
         snippet: EffectiveSnippet,
+        confirm: bool,
         deleting: bool,
         error: Option<String>,
     },
@@ -42,6 +43,11 @@ pub(super) struct Snippets {
 fn is_ctrl_n(key: &Key) -> bool {
     matches!(key, Key::Char('\u{e}'))
         || matches!(key, Key::Passthrough(bytes) if bytes.as_slice() == [0x0e])
+}
+
+fn is_ctrl_e(key: &Key) -> bool {
+    matches!(key, Key::LineEnd | Key::Char('\u{5}'))
+        || matches!(key, Key::Passthrough(bytes) if bytes.as_slice() == [0x05])
 }
 
 fn is_ctrl_s(key: &Key) -> bool {
@@ -129,6 +135,7 @@ impl Snippets {
         self.feedback = None;
         self.mode = Mode::ConfirmDelete {
             snippet,
+            confirm: false,
             deleting: false,
             error: None,
         };
@@ -141,7 +148,7 @@ impl Snippets {
                 self.open_new_editor();
                 return OverlayIntent::Stay;
             }
-            Key::Char('e') if self.input.value().is_empty() => {
+            key if is_ctrl_e(key) => {
                 self.open_edit_selected();
                 return OverlayIntent::Stay;
             }
@@ -285,6 +292,93 @@ impl WorkspaceDeck {
     }
 }
 
+fn prepare_snippet_save(editor: &mut Editor) -> Option<Request> {
+    editor.close_confirm = None;
+    match editor.validate() {
+        Ok((scope, id, definition)) => {
+            editor.error = None;
+            editor.saving = true;
+            let overwrite = editor.overwrite;
+            Some(Request::Save {
+                scope,
+                id,
+                definition,
+                overwrite,
+            })
+        }
+        Err(message) => {
+            editor.error = Some(message);
+            None
+        }
+    }
+}
+
+enum EditOutcome {
+    Stay(Option<Request>),
+    ReturnToList,
+    CancelOverlay,
+}
+
+fn handle_edit_key(editor: &mut Editor, key: &Key) -> EditOutcome {
+    use crate::usecase::application::controller::NoteCloseChoice;
+
+    if let Some((choice, close_overlay)) = editor.close_confirm {
+        let discard = if close_overlay {
+            EditOutcome::CancelOverlay
+        } else {
+            EditOutcome::ReturnToList
+        };
+        return match key {
+            Key::Left | Key::BackTab => {
+                editor.close_confirm = Some((choice.shifted(false), close_overlay));
+                EditOutcome::Stay(None)
+            }
+            Key::Right | Key::Tab => {
+                editor.close_confirm = Some((choice.shifted(true), close_overlay));
+                EditOutcome::Stay(None)
+            }
+            Key::Escape | Key::Char('k' | 'K') => {
+                editor.close_confirm = None;
+                EditOutcome::Stay(None)
+            }
+            Key::Char('s' | 'S') => EditOutcome::Stay(prepare_snippet_save(editor)),
+            Key::Char('d' | 'D') => discard,
+            Key::Enter => match choice {
+                NoteCloseChoice::Save => EditOutcome::Stay(prepare_snippet_save(editor)),
+                NoteCloseChoice::Discard => discard,
+                NoteCloseChoice::KeepEditing => {
+                    editor.close_confirm = None;
+                    EditOutcome::Stay(None)
+                }
+            },
+            _ => EditOutcome::Stay(None),
+        };
+    }
+    match key {
+        Key::Escape => {
+            if editor.is_dirty() {
+                editor.close_confirm = Some((NoteCloseChoice::KeepEditing, false));
+                EditOutcome::Stay(None)
+            } else {
+                EditOutcome::ReturnToList
+            }
+        }
+        Key::Quit => {
+            if editor.is_dirty() {
+                editor.close_confirm = Some((NoteCloseChoice::KeepEditing, true));
+                EditOutcome::Stay(None)
+            } else {
+                EditOutcome::CancelOverlay
+            }
+        }
+        _ => EditOutcome::Stay(
+            (is_ctrl_s(key) || editor.handle_field_key(key))
+                .then(|| prepare_snippet_save(editor))
+                .flatten(),
+        ),
+    }
+}
+
 pub(super) fn handle(snippets: &mut Snippets, key: &Key) -> OverlayIntent {
     if snippets.is_mutating() {
         return OverlayIntent::Stay;
@@ -294,50 +388,57 @@ pub(super) fn handle(snippets: &mut Snippets, key: &Key) -> OverlayIntent {
         return OverlayIntent::Stay;
     }
     match &mut snippets.mode {
-        Mode::Edit(editor) => match key {
-            Key::Escape => {
+        Mode::Edit(editor) => match handle_edit_key(editor, key) {
+            EditOutcome::Stay(Some(request)) => {
+                snippets.revision = snippets.revision.wrapping_add(1);
+                snippets.pending = Some(request);
+                OverlayIntent::Stay
+            }
+            EditOutcome::Stay(None) => OverlayIntent::Stay,
+            EditOutcome::ReturnToList => {
                 snippets.mode = Mode::List;
                 OverlayIntent::Stay
             }
-            Key::Quit => OverlayIntent::Cancel,
-            _ => {
-                if is_ctrl_s(key) || editor.handle_field_key(key) {
-                    match editor.validate() {
-                        Ok((scope, id, definition)) => {
-                            editor.error = None;
-                            editor.saving = true;
-                            let overwrite = editor.overwrite;
-                            snippets.revision = snippets.revision.wrapping_add(1);
-                            snippets.pending = Some(Request::Save {
-                                scope,
-                                id,
-                                definition,
-                                overwrite,
-                            });
-                        }
-                        Err(message) => editor.error = Some(message),
-                    }
-                }
-                OverlayIntent::Stay
+            EditOutcome::CancelOverlay => {
+                snippets.mode = Mode::List;
+                OverlayIntent::Cancel
             }
         },
         Mode::ConfirmDelete {
             snippet,
+            confirm,
             deleting,
             error,
         } => match key {
+            Key::Left | Key::Right | Key::Tab | Key::BackTab => {
+                *confirm = !*confirm;
+                OverlayIntent::Stay
+            }
             Key::Escape | Key::Char('n' | 'N') => {
                 snippets.mode = Mode::List;
                 OverlayIntent::Stay
             }
             Key::Quit => OverlayIntent::Cancel,
-            Key::Enter | Key::Char('y' | 'Y') => {
+            Key::Char('y' | 'Y') => {
                 *deleting = true;
                 *error = None;
                 let scope = snippet.scope;
                 let id = snippet.id.clone();
                 snippets.revision = snippets.revision.wrapping_add(1);
                 snippets.pending = Some(Request::Delete { scope, id });
+                OverlayIntent::Stay
+            }
+            Key::Enter => {
+                if *confirm {
+                    *deleting = true;
+                    *error = None;
+                    let scope = snippet.scope;
+                    let id = snippet.id.clone();
+                    snippets.revision = snippets.revision.wrapping_add(1);
+                    snippets.pending = Some(Request::Delete { scope, id });
+                } else {
+                    snippets.mode = Mode::List;
+                }
                 OverlayIntent::Stay
             }
             _ => OverlayIntent::Stay,
@@ -364,13 +465,15 @@ pub(super) fn render(
             inner,
         ));
     }
+    let reserved = modal::reserved_body_height(height, width, height);
     let title = match &snippets.mode {
         Mode::List => {
-            render_list(snippets, &mut lines, height);
+            render_list(snippets, &mut lines, reserved);
             "Prompt Snippets"
         }
         Mode::Edit(editor) => {
-            let body_rows = height.saturating_sub(17).clamp(3, 12);
+            let overhead = lines.len() + 9;
+            let body_rows = reserved.saturating_sub(overhead).clamp(1, 12);
             editor.render_lines(&mut lines, inner, body_rows);
             if editor.overwrite {
                 "Edit Snippet"
@@ -380,6 +483,7 @@ pub(super) fn render(
         }
         Mode::ConfirmDelete {
             snippet,
+            confirm,
             deleting,
             error,
         } => {
@@ -398,18 +502,25 @@ pub(super) fn render(
             if snippet.shadows_global {
                 lines.push("The global snippet with the same ID will become active again.".into());
             }
-            lines.push(if *deleting {
-                "Deleting snippet…".into()
+            if *deleting {
+                lines.push("Deleting snippet…".into());
             } else {
-                "Enter / y confirm · n / Esc cancel".into()
-            });
+                lines.push(String::new());
+                lines.push(modal::content_line(
+                    &modal::confirm_yes_no_buttons(*confirm),
+                    inner,
+                ));
+                lines.push(modal::footer(
+                    "Enter: select · y: yes · Esc/n: no · ←→/Tab: choose",
+                ));
+            }
             "Delete Snippet"
         }
     };
     modal::render_over(height, width, base, title, inner, &lines)
 }
 
-fn render_list(snippets: &Snippets, lines: &mut Vec<String>, height: usize) {
+fn render_list(snippets: &Snippets, lines: &mut Vec<String>, reserved: usize) {
     lines.push(modal::filter_line(
         snippets.input.value(),
         snippets.input.cursor(),
@@ -420,10 +531,18 @@ fn render_list(snippets: &Snippets, lines: &mut Vec<String>, height: usize) {
         lines.push(sanitize_presentation_line(feedback));
     }
     let rows = snippets.filtered();
-    let max_rows = height.saturating_sub(16).clamp(3, 10);
+    let available = reserved.saturating_sub(lines.len() + 1);
     if rows.is_empty() && snippets.loaded {
         lines.push("No matching snippets".into());
     } else {
+        let preview_budget = if available >= 8 {
+            5
+        } else if available >= 3 {
+            2
+        } else {
+            0
+        };
+        let max_rows = available.saturating_sub(preview_budget).clamp(1, 10);
         let (start, end) = modal::list_window(rows.len(), snippets.cursor, max_rows);
         for (index, snippet) in rows.iter().enumerate().take(end).skip(start) {
             let badge = if snippet.shadows_global {
@@ -439,19 +558,27 @@ fn render_list(snippets: &Snippets, lines: &mut Vec<String>, height: usize) {
                 badge
             ));
         }
-        if let Some(selected) = rows.get(snippets.cursor) {
+        if preview_budget > 0
+            && let Some(selected) = rows.get(snippets.cursor)
+        {
+            let max_preview_lines = preview_budget.saturating_sub(1);
             lines.push("Preview:".into());
             let total_lines = selected.body.lines().count();
-            for preview_line in selected.body.lines().take(3) {
+            let show = if total_lines > max_preview_lines && max_preview_lines > 1 {
+                max_preview_lines - 1
+            } else {
+                max_preview_lines
+            };
+            for preview_line in selected.body.lines().take(show) {
                 lines.push(format!("  {}", sanitize_presentation_line(preview_line)));
             }
-            if total_lines > 3 {
-                lines.push(format!("  … +{} more line(s)", total_lines - 3));
+            if total_lines > show {
+                lines.push(format!("  … +{} more line(s)", total_lines - show));
             }
         }
     }
     lines.push(modal::footer(
-        "Enter insert · Ctrl-N new · e edit · Ctrl-X delete · Esc close",
+        "Enter insert · Ctrl-N new · Ctrl-E edit · Ctrl-X delete · Esc close",
     ));
 }
 
