@@ -68,7 +68,7 @@ jobs:
         cache-on-failure: true
 
     - name: Install cargo-llvm-cov
-      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
       with:
         tool: cargo-llvm-cov
 
@@ -113,7 +113,7 @@ jobs:
         hashFiles('lcov.info') != '' &&
         github.event.pull_request.head.repo.full_name == github.repository
       continue-on-error: true
-      uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
+      uses: marocchino/sticky-pull-request-comment@ce9fea08e4be7d9049893dc16adce10d344b6b2c # v4.0.0
       with:
         header: coverage
         recreate: true
