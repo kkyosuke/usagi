@@ -229,8 +229,9 @@ impl McpHarness {
             .expect("fixture daemon starts from its repository root");
             assert!(status.success(), "fixture root daemon did not start");
             let deadline = Instant::now() + Duration::from_secs(10);
+            let data_dir = channel.data_dir(home.path());
             let stream = loop {
-                if let Ok(stream) = connect_current(&channel.data_dir(home.path())) {
+                if let Ok(stream) = connect_current(&data_dir) {
                     break stream;
                 }
                 assert!(
@@ -239,7 +240,10 @@ impl McpHarness {
                 );
                 thread::sleep(Duration::from_millis(20));
             };
-            let _opening = IpcClient::connect(
+            let auth = usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(
+                &data_dir,
+            );
+            let _opening = IpcClient::connect_with_auth(
                 stream,
                 "mcp-fixture-workspace-opener".into(),
                 OperationId::new().to_string(),
@@ -250,6 +254,7 @@ impl McpHarness {
                         workspace.path().canonicalize().unwrap(),
                     ),
                 },
+                auth.as_deref(),
             )
             .expect("fixture explicitly opens its repository root");
         }
@@ -675,13 +680,18 @@ impl McpHarness {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Ok(stream) = connect_current(&self.data_dir()) {
-                return IpcClient::connect(
+                let auth =
+                    usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(
+                        &self.data_dir(),
+                    );
+                return IpcClient::connect_with_auth(
                     stream,
                     "mcp-production-e2e".into(),
                     OperationId::new().to_string(),
                     ClientPolicy::cli(),
                     shipping_build_identity(),
                     super::daemon::client_workspace(&self.data_dir()),
+                    auth.as_deref(),
                 )
                 .unwrap();
             }

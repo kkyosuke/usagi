@@ -32,6 +32,8 @@ pub(super) struct CensusConnectionFence<'a> {
     pub(super) cleanup: ConnectionCleanup,
     pub(super) peer_pid: u32,
     pub(super) peer_ancestors: &'a [(u32, u32)],
+    pub(super) expected_client_auth: Option<&'a str>,
+    pub(super) human_authenticated: std::sync::atomic::AtomicBool,
     pub(super) agent: Option<&'a SharedAgentRuntime>,
 }
 
@@ -42,6 +44,14 @@ impl usagi_daemon::presentation::ipc::ConnectionFence for CensusConnectionFence<
         hello: &usagi_core::infrastructure::ipc::ClientHello,
     ) -> Result<(), usagi_core::infrastructure::ipc::ProtocolError> {
         self.inner.admitted(connection, hello)?;
+        let authenticated = self
+            .expected_client_auth
+            .zip(hello.client_auth.as_deref())
+            .is_some_and(|(expected, provided)| {
+                usagi_daemon::infrastructure::unix_transport::constant_time_eq(expected, provided)
+            });
+        self.human_authenticated
+            .store(authenticated, std::sync::atomic::Ordering::Release);
         self.cleanup.connected(connection, self.peer_pid);
         Ok(())
     }
@@ -51,10 +61,18 @@ impl usagi_daemon::presentation::ipc::ConnectionFence for CensusConnectionFence<
         body: &serde_json::Value,
     ) -> Result<Option<AdmissionLease>, usagi_core::infrastructure::ipc::ProtocolError> {
         if let Some(agent) = self.agent {
+            let human_authenticated = self
+                .human_authenticated
+                .load(std::sync::atomic::Ordering::Acquire);
             agent
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .authorize_peer_request(self.peer_pid, self.peer_ancestors, body)?;
+                .authorize_peer_request(
+                    self.peer_pid,
+                    self.peer_ancestors,
+                    human_authenticated,
+                    body,
+                )?;
         }
         self.inner.admit(body)
     }

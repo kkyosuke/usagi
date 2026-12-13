@@ -794,6 +794,11 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     );
     assert!(runtime.authenticate_mcp_child_connection(&credential, 9003, "start-c", reconnect));
     assert_eq!(runtime.mcp_caller("forged"), None);
+    assert_eq!(runtime.mcp_caller_workspace("forged"), None);
+    assert_eq!(
+        runtime.mcp_caller_workspace(&credential),
+        Some(admission.terminal.workspace_id)
+    );
     let run_id = OperationId::parse(&operation).unwrap();
     assert_eq!(
         runtime
@@ -818,6 +823,7 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     );
     runtime.exit(&admission.terminal, 0).unwrap();
     assert_eq!(runtime.mcp_caller(&credential), None);
+    assert_eq!(runtime.mcp_caller_workspace(&credential), None);
     assert!(!runtime.authenticate_mcp_child_connection(&credential, 9003, "start-c", reconnect));
     let inbox = runtime.dispatch_store().inbox(&caller).unwrap();
     assert_eq!(inbox.len(), 1);

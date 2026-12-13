@@ -267,6 +267,7 @@ impl Client {
             required_capabilities: Vec::new(),
             build: artifact("next"),
             workspace: Some(ClientWorkspace::Unbound),
+            client_auth: None,
         };
         write_json_frame(
             &mut stream,

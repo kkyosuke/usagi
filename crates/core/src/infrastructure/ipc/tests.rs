@@ -67,6 +67,7 @@ fn hello() -> ClientHello {
         workspace: Some(ClientWorkspace::Bound {
             root: TRUSTED_ROOT.into(),
         }),
+        client_auth: None,
     }
 }
 fn server() -> ServerProtocol {

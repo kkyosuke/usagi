@@ -157,6 +157,8 @@ pub enum RunOutcome {
         writable_roots: Vec<PathBuf>,
         /// writable root 内を再度読み取り専用にする carve-out（複数指定可）。
         read_only_roots: Vec<PathBuf>,
+        /// sandbox から読み取り・書き込みを隠す directory（複数指定可）。
+        deny_read_roots: Vec<PathBuf>,
         /// sandbox の中で exec する program と引数。
         command: Vec<String>,
     },
@@ -315,6 +317,9 @@ pub enum Command {
         /// writable root 内を再度読み取り専用にする carve-out（複数指定可）
         #[arg(long = "read-only-root")]
         read_only_root: Vec<PathBuf>,
+        /// sandbox から読み取り・書き込みを隠す directory（複数指定可）
+        #[arg(long = "deny-read-root")]
+        deny_read_root: Vec<PathBuf>,
         /// sandbox の中で exec する program と引数（`-- <program> …`）
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -530,6 +535,7 @@ impl Command {
                 cache_dir,
                 writable_root,
                 read_only_root,
+                deny_read_root,
                 command,
             } => Box::new(hooks::ClaudeSandbox {
                 mode: mode.into(),
@@ -541,6 +547,7 @@ impl Command {
                 cache_dir,
                 writable_roots: writable_root,
                 read_only_roots: read_only_root,
+                deny_read_roots: deny_read_root,
                 command,
             }),
         }

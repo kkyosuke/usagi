@@ -1405,8 +1405,56 @@ fn production_large_legacy_decisions_are_chunked_and_new_oversized_requests_have
         &state,
     )
     .unwrap();
-    // An older TUI does not understand deferred entries. It must receive an
-    // explicit failure, never a successful partial pending inventory.
+    // An unauthenticated peer (e.g., an orphaned double-fork/setsid sandbox child
+    // without the host-client auth token) is refused before any privileged dispatch.
+    let mut unauthed =
+        usagi_daemon::infrastructure::unix_transport::connect_current(&mcp.data_dir()).unwrap();
+    unauthed
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    unauthed
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write_json_frame(
+        &mut unauthed,
+        &json!({
+            "kind":"client_hello", "client_id":"unauthed-peer", "connection_nonce":"unauthed-peer",
+            "expected_daemon_generation":null,
+            "supported_protocols":[{"generation":1,"min_revision":0,"max_revision":4}],
+            "capabilities":[], "required_capabilities":[],
+            "build":{"version":"old","commit":"old","target":"test","artifact":"old"},
+            "workspace":{"scope":"bound","root":mcp.workspace().canonicalize().unwrap()}
+        }),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .unwrap();
+    let unauthed_hello: serde_json::Value = read_json_frame(&mut unauthed, DEFAULT_MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unauthed_hello["kind"], "server_hello");
+    write_json_frame(
+        &mut unauthed,
+        &json!({
+            "protocol":unauthed_hello["protocol"], "daemon_generation":unauthed_hello["daemon_generation"],
+            "kind":"request", "request_id":"unauthed-decision-list", "timeout_ms":10000,
+            "body":{"kind":"user_decision","action":"list_all","payload":{}}
+        }),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .unwrap();
+    let denied: serde_json::Value = read_json_frame(&mut unauthed, DEFAULT_MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(denied["outcome"]["outcome"], "error");
+    assert_eq!(denied["outcome"]["value"]["code"], "permission_denied");
+    drop(unauthed);
+
+    // An older authenticated host TUI does not understand deferred entries. It
+    // must receive an explicit failure, never a successful partial pending inventory.
+    let auth = usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(
+        &mcp.data_dir(),
+    )
+    .expect("host client auth token is readable outside the sandbox");
     let mut old_tui =
         usagi_daemon::infrastructure::unix_transport::connect_current(&mcp.data_dir()).unwrap();
     old_tui
@@ -1421,7 +1469,8 @@ fn production_large_legacy_decisions_are_chunked_and_new_oversized_requests_have
         "supported_protocols":[{"generation":1,"min_revision":0,"max_revision":2}],
         "capabilities":[], "required_capabilities":[],
         "build":{"version":"old","commit":"old","target":"test","artifact":"old"},
-        "workspace":{"scope":"bound","root":mcp.workspace().canonicalize().unwrap()}
+        "workspace":{"scope":"bound","root":mcp.workspace().canonicalize().unwrap()},
+        "client_auth": auth
     }), DEFAULT_MAX_FRAME_BYTES).unwrap();
     let hello: serde_json::Value = read_json_frame(&mut old_tui, DEFAULT_MAX_FRAME_BYTES)
         .unwrap()
@@ -1684,7 +1733,10 @@ fn production_cross_workspace_user_decision_requires_explicit_owner_ack() {
         .status()
         .unwrap();
     assert!(initialized.success());
-    let mut tui = IpcClient::connect(
+    let auth = usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(
+        &mcp.data_dir(),
+    );
+    let mut tui = IpcClient::connect_with_auth(
         connect_current(&mcp.data_dir()).unwrap(),
         "decision-tui-e2e".into(),
         OperationId::new().to_string(),
@@ -1699,6 +1751,7 @@ fn production_cross_workspace_user_decision_requires_explicit_owner_ack() {
         ClientWorkspace::Selected {
             root: other.canonicalize().unwrap().to_string_lossy().into_owned(),
         },
+        auth.as_deref(),
     )
     .unwrap();
     let DaemonReply::Ok(project) = tui
