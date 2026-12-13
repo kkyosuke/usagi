@@ -326,6 +326,18 @@ pub(super) fn indicator(slots: &[WorkspaceSlot]) -> (String, Style) {
     )
 }
 
+/// Compact indicator (`!N`) for narrow project bars so pending actions stay visible
+/// when the full `! Action needed (N)` pill does not fit.
+pub(super) fn compact_indicator(slots: &[WorkspaceSlot]) -> Option<(String, Style)> {
+    let summary = Summary::from_slots(slots);
+    (summary.actions > 0).then(|| {
+        (
+            format!("!{}", summary.action_total()),
+            Role::Warning.style().bold(),
+        )
+    })
+}
+
 impl WorkspaceDeck {
     pub fn schedule_attention_visit(
         &mut self,
@@ -879,15 +891,16 @@ mod tests {
             else {
                 continue;
             };
-            let add = bar
+            assert_eq!(notice.columns.end, width);
+            if let Some(add) = bar
                 .hits
                 .iter()
                 .find(|hit| hit.target == ProjectBarTarget::Add)
-                .unwrap();
-            assert_eq!(notice.columns.end, width);
-            assert!(notice.columns.start >= add.columns.end + 2);
-            for column in add.columns.end..notice.columns.start {
-                assert_eq!(bar.target_at(column), None);
+            {
+                assert!(notice.columns.start >= add.columns.end + 2);
+                for column in add.columns.end..notice.columns.start {
+                    assert_eq!(bar.target_at(column), None);
+                }
             }
         }
         let bar = project_bar(&deck, 120);

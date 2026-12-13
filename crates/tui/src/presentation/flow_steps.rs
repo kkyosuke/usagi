@@ -322,14 +322,20 @@ pub(super) fn step_welcome(welcome: &mut Welcome, key: Key) -> WelcomeStep {
             welcome.select_next();
             WelcomeStep::Stay
         }
+        Key::Left | Key::Char('h') => {
+            welcome.select_utility_horizontal(false);
+            WelcomeStep::Stay
+        }
+        Key::Right | Key::Char('l') => {
+            welcome.select_utility_horizontal(true);
+            WelcomeStep::Stay
+        }
         Key::Escape | Key::Quit | Key::CtrlQ => WelcomeStep::Quit,
         Key::Enter => welcome_action(welcome.selected_action()),
         Key::Char(ch) => welcome
             .action_for(ch)
             .map_or(WelcomeStep::Stay, welcome_action),
-        Key::Left
-        | Key::Right
-        | Key::PageUp
+        Key::PageUp
         | Key::PageDown
         | Key::Home
         | Key::End

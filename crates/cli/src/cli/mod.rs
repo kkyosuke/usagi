@@ -164,9 +164,26 @@ pub enum RunOutcome {
     },
     /// A managed session mutation to be sent by the composition root through
     /// the daemon client. It deliberately is not executed against local state.
-    DaemonRequest(DaemonRequest),
+    DaemonRequest {
+        request: DaemonRequest,
+        format: DaemonOutputFormat,
+    },
+    /// List root and managed-session Agent resume targets for the current
+    /// workspace without requiring a raw workspace UUID argument.
+    CurrentWorkspaceResumeInventory { format: DaemonOutputFormat },
     /// 配布 binary に束縛された installer で release binary を更新する。
     SelfUpdate(InstallerRequest),
+}
+
+/// Output formatting mode for CLI daemon replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonOutputFormat {
+    /// Human-readable summary (default).
+    Human,
+    /// Human-readable managed session table (`usagi session list`).
+    SessionList,
+    /// Machine-readable raw JSON (`--json`).
+    Json,
 }
 
 /// 実行可能な CLI サブコマンドの共通インターフェース。
@@ -191,7 +208,7 @@ pub trait Run {
 #[derive(Debug, Parser)]
 #[command(
     name = "usagi",
-    about = "AI エージェントのワークフローを管理する TUI/CLI",
+    about = "TUI and CLI for managing AI Agent workflows",
     // 構造説明の doc コメントを `--help` の long_about に流用しない（開発者向けのまま残す）。
     long_about = None
 )]
@@ -199,7 +216,7 @@ pub trait Run {
 // （document/02-architecture.md）ため、`--version` の値は合成ルートから run() に注入し、
 // clap コマンドに `.version()` で載せる（cli クレートの 0.0.0 を出さない）。
 pub struct Cli {
-    /// 実行するサブコマンド。
+    /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -211,61 +228,64 @@ pub struct Cli {
 /// 配線する内部入口で、`--help` には出さない（`hide = true`）。
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Welcome TUI を開く（引数なし起動の互換 alias）
+    /// Open the Welcome TUI (compatibility alias for running with no arguments)
     #[command(hide = true)]
     Hop,
-    /// ディレクトリをプロジェクトとして登録して TUI で開く
+    /// Register a directory as a project and open it in the TUI
     Open {
-        /// 開くディレクトリ（省略時はカレントディレクトリ）
+        /// Directory to open (defaults to the current directory)
         path: Option<PathBuf>,
     },
-    /// 設定を編集する（TUI の Config を開く）
+    /// Open the interactive TUI Config screen
     Config,
-    /// 必要ツールと daemon / Agent integration を診断する
+    /// Diagnose required tools, daemon health, and Agent integrations
     Doctor {
-        /// 修復可能な問題を修復してから再診断する
+        /// Repair fixable issues and re-run diagnostics
         #[arg(long)]
         fix: bool,
     },
-    /// 紐付いていない workspace・daemon data・worktree・branch を整理する
+    /// Clean up orphaned workspace data, daemon state, worktrees, and branches
     Clean {
-        /// 削除せず候補だけを表示する（既定動作）
+        /// List candidates without deleting anything (default)
         #[arg(long, conflicts_with = "apply")]
         dry_run: bool,
-        /// 検出した安全な候補を実際に削除する（省略時は dry-run）
+        /// Delete safe orphan candidates (default is dry-run)
         #[arg(long)]
         apply: bool,
-        /// dirty worktree・未マージ branch・保管できない成果物も破棄する（--apply が必要）
+        /// Also discard dirty worktrees, unmerged branches, and unarchivable artifacts (requires --apply)
         #[arg(long, requires = "apply")]
         force: bool,
     },
-    /// usagi バイナリを GitHub Releases から更新する
+    /// Update the usagi binary from GitHub Releases
     Update {
-        /// 更新先の release を一覧から選択する
-        #[arg(short = 'v')]
+        /// Choose a release version interactively
+        #[arg(short = 'v', long = "select-version")]
         select_version: bool,
-        /// Agent を中断し、daemon 切替後に同じ会話で作業を続行する
+        /// Interrupt live Agents and resume them in the same conversation after daemon rollover
         #[arg(long)]
         restart_agents: bool,
     },
-    /// 指定シェルの補完スクリプトを標準出力に印字する（Tab 補完を有効化する）
+    /// Print a shell completion script to stdout
     Completion {
-        /// 補完スクリプトを生成する対象シェル
+        /// Target shell for completion generation
         shell: Shell,
     },
-    /// バージョンを表示する
+    /// Print the installed usagi version
     Version,
-    /// daemon process lifecycle を操作する（command 省略時は start）
+    /// Manage the usagi daemon lifecycle (defaults to start)
     Daemon {
-        /// 実行する lifecycle verb。省略時は冪等な detached start。
+        /// Lifecycle subcommand (defaults to idempotent detached start)
         #[command(subcommand)]
         command: Option<DaemonCommand>,
     },
-    /// （ヘルプ非表示・内部）stdio MCP server を起動する
+    /// (Hidden internal) Start the stdio MCP server
     #[command(hide = true)]
     Mcp,
-    /// Managed session lifecycle operation (always daemon-owned).
+    /// Manage daemon-owned sessions in the current workspace
     Session {
+        /// Print raw JSON daemon replies
+        #[arg(long, global = true)]
+        json: bool,
         #[command(subcommand)]
         command: SessionCommand,
     },
@@ -346,52 +366,68 @@ impl From<SandboxModeArg> for SandboxMode {
     }
 }
 
+/// Delivery mode for `usagi session prompt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PromptModeArg {
+    /// Deliver immediately to a live Agent, or fail if none is active.
+    Live,
+    /// Queue the prompt for delivery when the session Agent is ready.
+    Queue,
+}
+
+impl PromptModeArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Queue => "queue",
+        }
+    }
+}
+
 /// daemon control plane が受理する閉じた lifecycle verb。
 ///
 /// 引数なしの `usagi daemon` は冪等な [`DaemonCommand::Start`] と同じである。各 variant は
 /// 追加の positional を持たないため、clap が余分な argv を runtime 起動前に拒否する。
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum DaemonCommand {
-    /// 前景で daemon を serve する（内部用）
+    /// Serve the daemon in the foreground (internal)
     #[command(hide = true)]
     Serve {
-        /// active の隣で standby generation として常駐する（内部用）。
-        ///
-        /// standby は locator を publish せず、runtime を所有しない。planned
-        /// replacement が authority を渡す先を作るためだけに存在する。
+        /// Run alongside the active daemon as a standby generation (internal).
         #[arg(long)]
         standby: bool,
     },
-    /// sandbox 外で daemon の cold start だけを仲介する（内部用）
+    /// Broker cold daemon startup outside the OS sandbox (internal)
     #[command(hide = true)]
     BootstrapBroker,
-    /// detached daemon を起動する
+    /// Start the detached daemon
     Start,
-    /// daemon の状態を表示する
+    /// Show daemon health, version, and bound workspaces
     Status,
-    /// 稼働中 daemon が保持する 1 workspace を解放する
+    /// Release a workspace bound by the running daemon
     Retire {
+        /// Workspace directory path to release
         path: PathBuf,
-        /// live な Agent / generic terminal を終了して解放することを明示する
+        /// Terminate live Agents and generic terminals before retiring
         #[arg(long)]
         force: bool,
     },
-    /// daemon を停止する
+    /// Stop the running daemon
     Stop {
-        /// live な Agent / generic terminal を巻き添えに停止することを明示する
+        /// Terminate live Agents and generic terminals when stopping
         #[arg(long)]
         force: bool,
     },
-    /// daemon を再起動する
+    /// Restart the running daemon
     Restart {
-        /// 実行中の Agent も中断し、daemon 切替後に同じ会話で作業を続行する
+        /// Interrupt live Agents and resume them in the same conversation after rollover
         #[arg(long)]
         restart_agents: bool,
-        /// 未完了の再開処理を放棄する。`--restart-agents` なしでは live runtime の破棄も許可する
+        /// Abandon unfinished resumes (or discard live runtimes without --restart-agents)
         #[arg(long)]
         force: bool,
     },
-    /// installer が update lock 内で daemon を同期する内部 capability
+    /// Synchronize the daemon under the installer update lock (internal)
     #[command(hide = true)]
     SyncAfterUpdate {
         #[arg(long)]
@@ -400,23 +436,26 @@ pub enum DaemonCommand {
     /// Retry a queued managed update independently of the invoking TUI.
     #[command(hide = true)]
     ContinueUpdate,
-    /// 現在 daemon の artifact を明示的に入れ替える trigger を要求する
+    /// Trigger an explicit daemon binary rollover
     Replace {
-        /// live な Agent / generic terminal を巻き添えに入れ替えることを明示する
+        /// Terminate live Agents and generic terminals when replacing
         #[arg(long)]
         force: bool,
     },
-    /// macOS `LaunchAgent` / Linux systemd user service を install する
+    /// Install the macOS `LaunchAgent` / Linux systemd user service
     InstallService,
-    /// macOS `LaunchAgent` / Linux systemd user service を uninstall する
+    /// Uninstall the macOS `LaunchAgent` / Linux systemd user service
     UninstallService,
 }
 
 /// The session operations exposed by the human CLI.
 #[derive(Debug, Subcommand)]
 pub enum SessionCommand {
+    /// List managed sessions in the current workspace.
+    List,
     /// Inspect Agent creation and launch origins in the current workspace.
     Agents,
+    /// Create a managed session worktree.
     Create {
         /// Session name. Optional when `--pr` or `--issue` is provided.
         name: Option<String>,
@@ -433,7 +472,9 @@ pub enum SessionCommand {
         #[arg(long, conflicts_with = "pr")]
         issue: Option<String>,
     },
+    /// Remove a managed session and its worktree.
     Remove {
+        /// Target session name.
         name: String,
         /// Force removal of a dirty worktree, discarding artifacts if archiving fails.
         #[arg(long)]
@@ -454,6 +495,7 @@ pub enum SessionCommand {
     },
     /// Exempt a session from automatic idle Agent sleep and idle Terminal close.
     KeepAlive {
+        /// Target session name.
         name: String,
         /// Turn keep-alive off so automatic idle sleep/close apply again.
         #[arg(long)]
@@ -461,26 +503,36 @@ pub enum SessionCommand {
     },
     /// Queue a cache scan or cleanup; --status observes its progress and result.
     Cache {
+        /// Delete eligible cached paths instead of running a dry scan.
         #[arg(long)]
         apply: bool,
+        /// Inspect cache cleanup job progress and latest results.
         #[arg(long, conflicts_with = "apply")]
         status: bool,
     },
     /// Resume one exact target returned by `resume-inventory`. The target is a
     /// secret-free JSON object; provider-native IDs are never accepted.
     ResumeExact {
+        /// Secret-free exact-target JSON object from `resume-inventory`.
         target: String,
         /// Execute one new AGY turn non-interactively in the exact conversation.
         #[arg(long)]
         headless_prompt: Option<String>,
     },
-    /// List root and managed-session Agent resume targets for one workspace ID.
+    /// List root and managed-session Agent resume targets.
     ResumeInventory {
-        workspace_id: String,
+        /// Workspace ID (defaults to the current workspace when omitted).
+        workspace_id: Option<String>,
     },
+    /// Deliver a prompt to a managed session Agent.
     Prompt {
+        /// Target session name.
         name: String,
+        /// Prompt text to deliver.
         prompt: String,
+        /// Delivery mode (`live` sends immediately; `queue` enqueues for later delivery).
+        #[arg(long, value_enum, default_value_t = PromptModeArg::Live)]
+        mode: PromptModeArg,
     },
 }
 
@@ -517,7 +569,7 @@ impl Command {
                 command: command.unwrap_or(DaemonCommand::Start),
             }),
             Command::Mcp => Box::new(McpEntry),
-            Command::Session { command } => Box::new(Session { command }),
+            Command::Session { json, command } => Box::new(Session { json, command }),
             // エージェント統合フックは commands/ ではなく hooks/ に置く。
             Command::AgentPhase { phase, hook_event } => {
                 Box::new(hooks::AgentPhase { phase, hook_event })
@@ -565,16 +617,20 @@ mod agent_inventory_tests {
         assert!(matches!(
             command,
             Command::Session {
+                json: false,
                 command: SessionCommand::Agents
             }
         ));
         let (outcome, _) = execute(command);
         assert!(matches!(
             outcome,
-            RunOutcome::DaemonRequest(DaemonRequest::Session {
-                action: SessionAction::Agents,
-                ..
-            })
+            RunOutcome::DaemonRequest {
+                request: DaemonRequest::Session {
+                    action: SessionAction::Agents,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            }
         ));
     }
 }
@@ -618,6 +674,7 @@ impl Run for McpEntry {
 }
 
 struct Session {
+    json: bool,
     command: SessionCommand,
 }
 
@@ -669,10 +726,86 @@ fn build_session_sleep_payload(name: Option<&str>, all: bool) -> io::Result<serd
     Ok(serde_json::json!({"name": name}))
 }
 
+fn build_resume_exact_outcome(
+    target: &str,
+    headless_prompt: Option<&str>,
+    format: DaemonOutputFormat,
+) -> io::Result<RunOutcome> {
+    let target = serde_json::from_str(target).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "resume target must be a valid exact-target JSON object",
+        )
+    })?;
+    if let Some(prompt) = headless_prompt {
+        if prompt.trim().is_empty() || prompt.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "headless resume prompt must not be empty or contain NUL",
+            ));
+        }
+        return Ok(RunOutcome::DaemonRequest {
+            request: DaemonRequest::ResumeAgentHeadless {
+                operation_id: usagi_core::domain::id::OperationId::new().as_str(),
+                target,
+                prompt: prompt.to_owned(),
+                caller_context: None,
+            },
+            format,
+        });
+    }
+    Ok(RunOutcome::DaemonRequest {
+        request: DaemonRequest::ResumeAgent {
+            operation_id: usagi_core::domain::id::OperationId::new().as_str(),
+            target,
+            caller_context: None,
+        },
+        format,
+    })
+}
+
+fn build_resume_inventory_outcome(
+    workspace_id: Option<&str>,
+    format: DaemonOutputFormat,
+) -> io::Result<RunOutcome> {
+    let Some(workspace_id) = workspace_id else {
+        return Ok(RunOutcome::CurrentWorkspaceResumeInventory { format });
+    };
+    let workspace = usagi_core::domain::id::WorkspaceId::parse(workspace_id).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace_id must be a canonical resource ID",
+        )
+    })?;
+    Ok(RunOutcome::DaemonRequest {
+        request: DaemonRequest::AgentInventory {
+            workspace,
+            caller_context: None,
+        },
+        format,
+    })
+}
+
 impl Run for Session {
     fn run(&self, _out: &mut dyn Write) -> io::Result<RunOutcome> {
-        let (action, payload) = match &self.command {
-            SessionCommand::Agents => (SessionAction::Agents, serde_json::json!({})),
+        let default_format = if self.json {
+            DaemonOutputFormat::Json
+        } else {
+            DaemonOutputFormat::Human
+        };
+        let (action, payload, format) = match &self.command {
+            SessionCommand::List => (
+                SessionAction::List,
+                serde_json::json!({}),
+                if self.json {
+                    DaemonOutputFormat::Json
+                } else {
+                    DaemonOutputFormat::SessionList
+                },
+            ),
+            SessionCommand::Agents => {
+                (SessionAction::Agents, serde_json::json!({}), default_format)
+            }
             SessionCommand::Create {
                 name,
                 role,
@@ -688,6 +821,7 @@ impl Run for Session {
                     pr.as_deref(),
                     issue.as_deref(),
                 )?,
+                default_format,
             ),
             SessionCommand::Remove {
                 name,
@@ -700,74 +834,50 @@ impl Run for Session {
                     "force": force,
                     "purge_orphan": purge_orphan,
                 }),
+                default_format,
             ),
             SessionCommand::Sleep { name, all } => (
                 SessionAction::Sleep,
                 build_session_sleep_payload(name.as_deref(), *all)?,
+                default_format,
             ),
             SessionCommand::KeepAlive { name, off } => (
                 SessionAction::KeepAlive,
                 serde_json::json!({"name": name, "keep_alive": !off}),
+                default_format,
             ),
             SessionCommand::Cache { apply, status } => (
                 SessionAction::Cache,
-                serde_json::json!({"apply": apply,"status":status}),
+                serde_json::json!({"apply": apply, "status": status}),
+                default_format,
             ),
             SessionCommand::ResumeExact {
                 target,
                 headless_prompt,
             } => {
-                let target = serde_json::from_str(target).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "resume target must be a valid exact-target JSON object",
-                    )
-                })?;
-                if let Some(prompt) = headless_prompt {
-                    if prompt.trim().is_empty() || prompt.contains('\0') {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "headless resume prompt must not be empty or contain NUL",
-                        ));
-                    }
-                    return Ok(RunOutcome::DaemonRequest(
-                        DaemonRequest::ResumeAgentHeadless {
-                            operation_id: usagi_core::domain::id::OperationId::new().as_str(),
-                            target,
-                            prompt: prompt.clone(),
-                            caller_context: None,
-                        },
-                    ));
-                }
-                return Ok(RunOutcome::DaemonRequest(DaemonRequest::ResumeAgent {
-                    operation_id: usagi_core::domain::id::OperationId::new().as_str(),
+                return build_resume_exact_outcome(
                     target,
-                    caller_context: None,
-                }));
+                    headless_prompt.as_deref(),
+                    default_format,
+                );
             }
             SessionCommand::ResumeInventory { workspace_id } => {
-                let workspace =
-                    usagi_core::domain::id::WorkspaceId::parse(workspace_id).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "workspace_id must be a canonical resource ID",
-                        )
-                    })?;
-                return Ok(RunOutcome::DaemonRequest(DaemonRequest::AgentInventory {
-                    workspace,
-                    caller_context: None,
-                }));
+                return build_resume_inventory_outcome(workspace_id.as_deref(), default_format);
             }
-            SessionCommand::Prompt { name, prompt } => (
+            SessionCommand::Prompt { name, prompt, mode } => (
                 SessionAction::Prompt,
-                serde_json::json!({"name": name, "prompt": prompt}),
+                serde_json::json!({"name": name, "prompt": prompt, "mode": mode.as_str()}),
+                default_format,
             ),
         };
-        Ok(RunOutcome::DaemonRequest(DaemonRequest::Session {
-            action,
-            operation_id: usagi_core::domain::id::OperationId::new().as_str(),
-            payload,
-        }))
+        Ok(RunOutcome::DaemonRequest {
+            request: DaemonRequest::Session {
+                action,
+                operation_id: usagi_core::domain::id::OperationId::new().as_str(),
+                payload,
+            },
+            format,
+        })
     }
 }
 
@@ -832,8 +942,8 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Command, DaemonCommand, Run, RunOutcome, Session, SessionCommand, Shell, TuiRequest,
-        run,
+        Cli, Command, DaemonCommand, DaemonOutputFormat, PromptModeArg, Run, RunOutcome, Session,
+        SessionCommand, Shell, TuiRequest, run,
     };
     use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
@@ -1176,11 +1286,12 @@ mod tests {
             .unwrap()
             .command,
             Some(Command::Session {
+                json: false,
                 command: SessionCommand::Remove {
                     name,
                     force: true,
                     purge_orphan: true,
-                }
+                },
             }) if name == "orphan"
         ));
     }
@@ -1240,6 +1351,10 @@ mod tests {
                 usagi_core::infrastructure::ipc::SessionAction::Cache,
             ),
             (
+                ["usagi", "session", "list"].as_slice(),
+                usagi_core::infrastructure::ipc::SessionAction::List,
+            ),
+            (
                 ["usagi", "session", "cache", "--status"].as_slice(),
                 usagi_core::infrastructure::ipc::SessionAction::Cache,
             ),
@@ -1247,12 +1362,23 @@ mod tests {
                 ["usagi", "session", "prompt", "a", "hi"].as_slice(),
                 usagi_core::infrastructure::ipc::SessionAction::Prompt,
             ),
+            (
+                ["usagi", "session", "prompt", "a", "hi", "--mode", "queue"].as_slice(),
+                usagi_core::infrastructure::ipc::SessionAction::Prompt,
+            ),
         ] {
             let parsed = Cli::try_parse_from(argv).unwrap().command.unwrap();
             let (request, _) = super::execute(parsed);
-            assert!(
-                matches!(request, RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::Session { action: actual, .. }) if actual == action)
-            );
+            assert!(matches!(
+                request,
+                RunOutcome::DaemonRequest {
+                    request: usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                        action: actual,
+                        ..
+                    },
+                    ..
+                } if actual == action
+            ));
         }
         assert!(matches!(
             SessionCommand::Create {
@@ -1275,6 +1401,7 @@ mod tests {
             adapter_revision: 1,
         };
         let (exact, _) = super::execute(Command::Session {
+            json: false,
             command: SessionCommand::ResumeExact {
                 target: serde_json::to_string(&target).unwrap(),
                 headless_prompt: None,
@@ -1282,8 +1409,13 @@ mod tests {
         });
         assert!(matches!(
             exact,
-            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::ResumeAgent { target: actual, .. })
-                if actual == target
+            RunOutcome::DaemonRequest {
+                request: usagi_core::infrastructure::ipc::DaemonRequest::ResumeAgent {
+                    target: actual,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if actual == target
         ));
         let target_json = serde_json::to_string(&target).unwrap();
         let parsed = Cli::try_parse_from([
@@ -1298,19 +1430,44 @@ mod tests {
         .command
         .unwrap();
         let (headless, _) = super::execute(parsed);
-        assert!(
-            matches!(headless, RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::ResumeAgentHeadless {prompt,..}) if prompt=="next AGY turn")
-        );
+        assert!(matches!(
+            headless,
+            RunOutcome::DaemonRequest {
+                request: usagi_core::infrastructure::ipc::DaemonRequest::ResumeAgentHeadless {
+                    prompt,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if prompt == "next AGY turn"
+        ));
         let (inventory, _) = super::execute(Command::Session {
+            json: false,
             command: SessionCommand::ResumeInventory {
-                workspace_id: target.workspace_id.to_string(),
+                workspace_id: Some(target.workspace_id.to_string()),
             },
         });
         assert!(matches!(
             inventory,
-            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::AgentInventory { workspace, .. })
-                if workspace == target.workspace_id
+            RunOutcome::DaemonRequest {
+                request: usagi_core::infrastructure::ipc::DaemonRequest::AgentInventory {
+                    workspace,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if workspace == target.workspace_id
         ));
+        let (current_inventory, _) = super::execute(
+            Cli::try_parse_from(["usagi", "session", "resume-inventory", "--json"])
+                .unwrap()
+                .command
+                .unwrap(),
+        );
+        assert_eq!(
+            current_inventory,
+            RunOutcome::CurrentWorkspaceResumeInventory {
+                format: DaemonOutputFormat::Json,
+            }
+        );
 
         for command in [
             SessionCommand::ResumeExact {
@@ -1326,11 +1483,17 @@ mod tests {
                 headless_prompt: Some("bad\0prompt".into()),
             },
             SessionCommand::ResumeInventory {
-                workspace_id: "not-a-resource-id".into(),
+                workspace_id: Some("not-a-resource-id".into()),
             },
         ] {
             assert_eq!(
-                Session { command }.run(&mut Vec::new()).unwrap_err().kind(),
+                Session {
+                    json: false,
+                    command,
+                }
+                .run(&mut Vec::new())
+                .unwrap_err()
+                .kind(),
                 std::io::ErrorKind::InvalidInput
             );
         }
@@ -1352,11 +1515,14 @@ mod tests {
         let (outcome, _) = super::execute(parsed);
         assert!(matches!(
             outcome,
-            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::Session {
-                action: usagi_core::infrastructure::ipc::SessionAction::Create,
-                payload,
-                ..
-            }) if payload == serde_json::json!({"name":"review-auth", "role":"reviewer"})
+            RunOutcome::DaemonRequest {
+                request: usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                    action: usagi_core::infrastructure::ipc::SessionAction::Create,
+                    payload,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if payload == serde_json::json!({"name":"review-auth", "role":"reviewer"})
         ));
 
         let parsed = Cli::try_parse_from([
@@ -1366,6 +1532,7 @@ mod tests {
             "remote-fix",
             "--base",
             "refs/remotes/origin/main",
+            "--json",
         ])
         .unwrap()
         .command
@@ -1373,11 +1540,14 @@ mod tests {
         let (outcome, _) = super::execute(parsed);
         assert!(matches!(
             outcome,
-            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::Session {
-                action: usagi_core::infrastructure::ipc::SessionAction::Create,
-                payload,
-                ..
-            }) if payload == serde_json::json!({
+            RunOutcome::DaemonRequest {
+                request: usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                    action: usagi_core::infrastructure::ipc::SessionAction::Create,
+                    payload,
+                    ..
+                },
+                format: DaemonOutputFormat::Json,
+            } if payload == serde_json::json!({
                 "name":"remote-fix",
                 "role":null,
                 "base_ref":"refs/remotes/origin/main"
@@ -1394,11 +1564,14 @@ mod tests {
         let (outcome, _) = super::execute(parsed_pr);
         assert!(matches!(
             outcome,
-            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::Session {
-                action: usagi_core::infrastructure::ipc::SessionAction::Create,
-                payload,
-                ..
-            }) if payload == serde_json::json!({"role": null, "pr": "42"})
+            RunOutcome::DaemonRequest {
+                request: usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                    action: usagi_core::infrastructure::ipc::SessionAction::Create,
+                    payload,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if payload == serde_json::json!({"role": null, "pr": "42"})
         ));
 
         let parsed_issue = Cli::try_parse_from([
@@ -1415,11 +1588,14 @@ mod tests {
         let (outcome, _) = super::execute(parsed_issue);
         assert!(matches!(
             outcome,
-            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::Session {
-                action: usagi_core::infrastructure::ipc::SessionAction::Create,
-                payload,
-                ..
-            }) if payload == serde_json::json!({
+            RunOutcome::DaemonRequest {
+                request: usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                    action: usagi_core::infrastructure::ipc::SessionAction::Create,
+                    payload,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if payload == serde_json::json!({
                 "name": "custom-bug",
                 "role": null,
                 "issue": "https://github.com/kkyosuke/usagi/issues/77"
@@ -1433,16 +1609,22 @@ mod tests {
         let (outcome, _) = super::execute(parsed);
         assert!(matches!(
             outcome,
-            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::Session {
-                action: usagi_core::infrastructure::ipc::SessionAction::Create,
-                payload,
-                ..
-            }) if payload == serde_json::json!({
+            RunOutcome::DaemonRequest {
+                request: usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                    action: usagi_core::infrastructure::ipc::SessionAction::Create,
+                    payload,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if payload == serde_json::json!({
                 "role": null,
                 "issue": "77"
             })
         ));
+    }
 
+    #[test]
+    fn session_create_pr_and_issue_rejects_invalid_combinations() {
         // Conflicting flag combinations are rejected by clap.
         assert!(
             Cli::try_parse_from(["usagi", "session", "create", "--pr", "1", "--issue", "2"])
@@ -1486,7 +1668,13 @@ mod tests {
             },
         ] {
             assert_eq!(
-                Session { command }.run(&mut Vec::new()).unwrap_err().kind(),
+                Session {
+                    json: false,
+                    command,
+                }
+                .run(&mut Vec::new())
+                .unwrap_err()
+                .kind(),
                 std::io::ErrorKind::InvalidInput
             );
         }
@@ -1509,11 +1697,14 @@ mod tests {
 
         assert!(matches!(
             outcome,
-            RunOutcome::DaemonRequest(usagi_core::infrastructure::ipc::DaemonRequest::Session {
-                action: usagi_core::infrastructure::ipc::SessionAction::Remove,
-                payload,
-                ..
-            }) if payload == serde_json::json!({
+            RunOutcome::DaemonRequest {
+                request: usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                    action: usagi_core::infrastructure::ipc::SessionAction::Remove,
+                    payload,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if payload == serde_json::json!({
                 "name":"stale",
                 "force":true,
                 "purge_orphan":true
@@ -1587,10 +1778,8 @@ mod tests {
 
         assert_eq!(outcome, RunOutcome::Exit(0));
         assert_eq!(err, [] as [u8; 0]);
-        assert!(help.contains("macOS `LaunchAgent` / Linux systemd user service を install する"));
-        assert!(
-            help.contains("macOS `LaunchAgent` / Linux systemd user service を uninstall する")
-        );
+        assert!(help.contains("Install the macOS `LaunchAgent` / Linux systemd user service"));
+        assert!(help.contains("Uninstall the macOS `LaunchAgent` / Linux systemd user service"));
     }
 
     /// `--version` フラグと `version` サブコマンドはどちらも注入された配布 version を出す。
@@ -1608,18 +1797,20 @@ mod tests {
 
     #[test]
     fn run_dispatches_update_and_preserves_its_output() {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let outcome = run(
-            argv(&["usagi", "update", "-v"]),
-            "9.9.9",
-            &mut out,
-            &mut err,
-        )
-        .unwrap();
-        assert!(matches!(outcome, RunOutcome::SelfUpdate { .. }));
-        assert!(String::from_utf8(out).unwrap().contains("リリースを選んで"));
-        assert_eq!(err, [] as [u8; 0]);
+        for flag in ["-v", "--select-version"] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let outcome = run(
+                argv(&["usagi", "update", flag]),
+                "9.9.9",
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+            assert!(matches!(outcome, RunOutcome::SelfUpdate { .. }));
+            assert!(String::from_utf8(out).unwrap().contains("リリースを選んで"));
+            assert_eq!(err, [] as [u8; 0]);
+        }
     }
 
     /// 不正なコマンドは `err` に出て非 0 終了。
@@ -1684,6 +1875,13 @@ mod tests {
         // ValueEnum の派生メタデータ。
         assert_eq!(Shell::value_variants().len(), 5);
         assert!(Shell::Bash.to_possible_value().is_some());
+        assert_eq!(PromptModeArg::value_variants().len(), 2);
+        assert!(PromptModeArg::Live.to_possible_value().is_some());
+        assert!(PromptModeArg::Queue.to_possible_value().is_some());
+        assert_eq!(PromptModeArg::Live, PromptModeArg::Live);
+        assert!(format!("{:?}", PromptModeArg::Queue).contains("Queue"));
+        assert_eq!(DaemonOutputFormat::Human, DaemonOutputFormat::Human);
+        assert!(format!("{:?}", DaemonOutputFormat::SessionList).contains("SessionList"));
 
         // CLI/TUI 境界型の derive された Clone / Debug / PartialEq を実行する。
         let request = TuiRequest::Workspace {
@@ -1708,11 +1906,14 @@ mod tests {
         let outcome = on.into_handler("9.9.9").run(&mut out).unwrap();
         assert!(matches!(
             outcome,
-            RunOutcome::DaemonRequest(DaemonRequest::Session {
-                action: SessionAction::KeepAlive,
-                payload,
-                ..
-            }) if payload == serde_json::json!({"name": "worker", "keep_alive": true})
+            RunOutcome::DaemonRequest {
+                request: DaemonRequest::Session {
+                    action: SessionAction::KeepAlive,
+                    payload,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if payload == serde_json::json!({"name": "worker", "keep_alive": true})
         ));
 
         let off = Cli::try_parse_from(["usagi", "session", "keep-alive", "worker", "--off"])
@@ -1722,11 +1923,14 @@ mod tests {
         let outcome = off.into_handler("9.9.9").run(&mut out).unwrap();
         assert!(matches!(
             outcome,
-            RunOutcome::DaemonRequest(DaemonRequest::Session {
-                action: SessionAction::KeepAlive,
-                payload,
-                ..
-            }) if payload == serde_json::json!({"name": "worker", "keep_alive": false})
+            RunOutcome::DaemonRequest {
+                request: DaemonRequest::Session {
+                    action: SessionAction::KeepAlive,
+                    payload,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if payload == serde_json::json!({"name": "worker", "keep_alive": false})
         ));
 
         let sleep_all = Cli::try_parse_from(["usagi", "session", "sleep", "--all"])
@@ -1736,11 +1940,46 @@ mod tests {
         let outcome = sleep_all.into_handler("9.9.9").run(&mut out).unwrap();
         assert!(matches!(
             outcome,
-            RunOutcome::DaemonRequest(DaemonRequest::Session {
-                action: SessionAction::Sleep,
-                payload,
-                ..
-            }) if payload == serde_json::json!({"all": true})
+            RunOutcome::DaemonRequest {
+                request: DaemonRequest::Session {
+                    action: SessionAction::Sleep,
+                    payload,
+                    ..
+                },
+                format: DaemonOutputFormat::Human,
+            } if payload == serde_json::json!({"all": true})
+        ));
+
+        let list_json = Cli::try_parse_from(["usagi", "session", "list", "--json"])
+            .unwrap()
+            .command
+            .unwrap();
+        let outcome = list_json.into_handler("9.9.9").run(&mut out).unwrap();
+        assert!(matches!(
+            outcome,
+            RunOutcome::DaemonRequest {
+                request: DaemonRequest::Session {
+                    action: SessionAction::List,
+                    ..
+                },
+                format: DaemonOutputFormat::Json,
+            }
+        ));
+
+        let list_human = Cli::try_parse_from(["usagi", "session", "list"])
+            .unwrap()
+            .command
+            .unwrap();
+        let outcome = list_human.into_handler("9.9.9").run(&mut out).unwrap();
+        assert!(matches!(
+            outcome,
+            RunOutcome::DaemonRequest {
+                request: DaemonRequest::Session {
+                    action: SessionAction::List,
+                    ..
+                },
+                format: DaemonOutputFormat::SessionList,
+            }
         ));
 
         // Bare `session sleep` without name or --all fails with InvalidInput.

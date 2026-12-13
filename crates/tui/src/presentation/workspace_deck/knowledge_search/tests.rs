@@ -956,4 +956,13 @@ fn knowledge_editor_protects_unsaved_drafts_on_escape_and_quit() {
     deck.handle_overlay_key(&Key::CtrlX);
     deck.handle_overlay_key(&Key::Enter);
     assert!(matches!(search(&deck).mode, Mode::Read { .. }));
+
+    // Short height (<24 rows) keeps footer visible in Read and List modes.
+    let short_read =
+        strip_ansi(&render_overlay(&deck, 12, 80, &vec![String::new(); 12]).join("\n"));
+    assert!(short_read.contains("Esc"));
+    deck.handle_overlay_key(&Key::Escape);
+    let short_list =
+        strip_ansi(&render_overlay(&deck, 12, 80, &vec![String::new(); 12]).join("\n"));
+    assert!(short_list.contains("Esc"));
 }

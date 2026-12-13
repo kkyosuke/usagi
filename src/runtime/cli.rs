@@ -59,8 +59,8 @@ mod action_io {
         McpDaemonRoute, PathBuf, RunOutcome, TuiRequest, Write, claude_sandbox, clean,
         cli_request_policy, daemon, doctor_exit_code, execute_self_update, exit_code,
         guard_workspace, managed_update_sync_exit_code, mcp_daemon_route,
-        resolve_manual_mcp_memory_root, resolve_mcp_child_claim, tui, write_client_error,
-        write_daemon_outcome,
+        resolve_manual_mcp_memory_root, resolve_mcp_child_claim, tui, workspace_id_from_list_reply,
+        write_client_error, write_daemon_outcome,
     };
 
     #[allow(clippy::too_many_lines)] // 1 つの決定表を分けると読み手が追う状態が増えるため、この関数はまとめて置く。
@@ -360,10 +360,51 @@ mod action_io {
                 command,
                 err,
             ),
-            RunOutcome::DaemonRequest(request) => {
+            RunOutcome::DaemonRequest { request, format } => {
                 let policy = cli_request_policy(&request);
                 match daemon::policy_client(policy) {
-                    Ok(mut client) => write_daemon_outcome(client.request(request), out, err),
+                    Ok(mut client) => {
+                        write_daemon_outcome(client.request(request), format, out, err)
+                    }
+                    Err(error) => {
+                        write_client_error(err, "daemon unavailable", &error)?;
+                        Ok(ExitCode::FAILURE)
+                    }
+                }
+            }
+            RunOutcome::CurrentWorkspaceResumeInventory { format } => {
+                match daemon::policy_client(ClientPolicy::cli()) {
+                    Ok(mut client) => {
+                        let list_request =
+                            usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                                action: usagi_core::infrastructure::ipc::SessionAction::List,
+                                operation_id: usagi_core::domain::id::OperationId::new().as_str(),
+                                payload: serde_json::json!({}),
+                            };
+                        match client.request(list_request) {
+                            Ok(reply) => match workspace_id_from_list_reply(&reply) {
+                                Ok(workspace) => write_daemon_outcome(
+                                    client.request(
+                                        usagi_core::infrastructure::ipc::DaemonRequest::AgentInventory {
+                                            workspace,
+                                            caller_context: None,
+                                        },
+                                    ),
+                                    format,
+                                    out,
+                                    err,
+                                ),
+                                Err(message) => {
+                                    writeln!(err, "daemon request failed: {message}")?;
+                                    Ok(ExitCode::FAILURE)
+                                }
+                            },
+                            Err(error) => {
+                                write_client_error(err, "daemon request failed", &error)?;
+                                Ok(ExitCode::FAILURE)
+                            }
+                        }
+                    }
                     Err(error) => {
                         write_client_error(err, "daemon unavailable", &error)?;
                         Ok(ExitCode::FAILURE)
@@ -746,7 +787,154 @@ fn resolve_mcp_child_claim(
         {
             Ok(None)
         }
-        Err(error) => Err(format!("mcp claim failed: {error:?}")),
+        Err(error) => Err(format_client_error("mcp claim failed", &error)),
+    }
+}
+
+fn workspace_id_from_list_reply(
+    reply: &DaemonReply,
+) -> Result<usagi_core::domain::id::WorkspaceId, String> {
+    let DaemonReply::Ok(body) = reply else {
+        return Err("daemon did not return a session list snapshot".to_owned());
+    };
+    let Some(raw) = non_empty_string_field(body, "workspace_id") else {
+        return Err("daemon session list reply did not include workspace_id".to_owned());
+    };
+    usagi_core::domain::id::WorkspaceId::parse(&raw)
+        .map_err(|_| "daemon returned an invalid workspace_id".to_owned())
+}
+
+fn format_session_list_human(body: &serde_json::Value) -> String {
+    let Some(sessions) = body.get("sessions").and_then(serde_json::Value::as_array) else {
+        return "(no sessions)".to_owned();
+    };
+    if sessions.is_empty() {
+        return "(no sessions)".to_owned();
+    }
+    sessions
+        .iter()
+        .map(|item| {
+            let name = item
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("<unnamed>");
+            let lifecycle = item
+                .get("lifecycle")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let agent = item
+                .get("agent_status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("none");
+            let keep_alive = item
+                .get("keep_alive")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let mut row = format!("{name}\t{lifecycle}\t{agent}");
+            if let Some(role) = item
+                .get("role_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                row.push('\t');
+                row.push_str(role);
+            }
+            if keep_alive {
+                row.push_str("\tkeep-alive");
+            }
+            row
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_created_session_human(
+    name: &str,
+    operation_id: &str,
+    revision: u64,
+    body: &serde_json::Value,
+) -> String {
+    let mut line =
+        format!("created session {name} (operation {operation_id}, revision {revision})");
+    if let Some(source) = body.get("source")
+        && let (Some(kind), Some(number)) = (
+            source.get("kind").and_then(serde_json::Value::as_str),
+            source.get("number").and_then(serde_json::Value::as_u64),
+        )
+    {
+        use std::fmt::Write as _;
+        let _ = write!(line, " [{kind}#{number}]");
+        if let Some(url) = non_empty_string_field(source, "url") {
+            line.push(' ');
+            line.push_str(&url);
+        }
+    }
+    line
+}
+
+fn format_daemon_reply(reply: &DaemonReply, format: usagi_cli::cli::DaemonOutputFormat) -> String {
+    use usagi_cli::cli::DaemonOutputFormat;
+    match reply {
+        DaemonReply::Accepted {
+            operation_id,
+            revision,
+            body,
+        } => match format {
+            DaemonOutputFormat::Json => {
+                if body.as_object().is_some_and(|map| !map.is_empty()) {
+                    body.to_string()
+                } else {
+                    serde_json::json!({
+                        "operation_id": operation_id,
+                        "revision": revision,
+                    })
+                    .to_string()
+                }
+            }
+            DaemonOutputFormat::Human | DaemonOutputFormat::SessionList => {
+                if let Some(name) = non_empty_string_field(body, "created_session") {
+                    format_created_session_human(&name, operation_id, *revision, body)
+                } else {
+                    format!("accepted operation {operation_id} (revision {revision})")
+                }
+            }
+        },
+        DaemonReply::Ok(value) => match format {
+            DaemonOutputFormat::SessionList => format_session_list_human(value),
+            DaemonOutputFormat::Human | DaemonOutputFormat::Json => value.to_string(),
+        },
+    }
+}
+
+fn format_client_error(context: &str, error: &ClientError) -> String {
+    match error {
+        ClientError::Protocol(error) => {
+            let code = serde_json::to_value(error.code)
+                .expect("error code serializes")
+                .as_str()
+                .expect("error code serializes as a string")
+                .to_owned();
+            format!(
+                "{context} [{code}; error_id={}]: {}",
+                error.error_id, error.message
+            )
+        }
+        ClientError::Unavailable(_) => {
+            format!("{context} [unavailable]: daemon transport is unavailable")
+        }
+        ClientError::RolloverRequired(trigger) => format!(
+            "{context} [busy; operation_id={}]: daemon build rollover is required; the current daemon remains running",
+            trigger.operation_id.0
+        ),
+        ClientError::BuildIdentityUnavailable => format!(
+            "{context} [unavailable]: exact daemon build identity is unavailable; the current daemon remains running"
+        ),
+        ClientError::Lifecycle(message) => {
+            format!("{context} [unavailable]: {message}")
+        }
+        ClientError::BootstrapContended => format!(
+            "{context} [busy]: another usagi process is establishing the daemon connection; try again"
+        ),
     }
 }
 
@@ -842,21 +1030,13 @@ fn exec_sandbox(
 #[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=cli_daemon_reply_contract_maps_stdout_stderr_and_exit_code
 fn write_daemon_outcome(
     outcome: Result<DaemonReply, ClientError>,
+    format: usagi_cli::cli::DaemonOutputFormat,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> std::io::Result<ExitCode> {
     match outcome {
-        Ok(DaemonReply::Accepted {
-            operation_id,
-            revision,
-            ..
-        }) => {
-            let message = format!("accepted operation {operation_id} (revision {revision})");
-            writeln!(out, "{message}")?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Ok(DaemonReply::Ok(value)) => {
-            writeln!(out, "{value}")?;
+        Ok(reply) => {
+            writeln!(out, "{}", format_daemon_reply(&reply, format))?;
             Ok(ExitCode::SUCCESS)
         }
         Err(error) => {
@@ -872,40 +1052,7 @@ fn write_client_error(
     context: &str,
     error: &ClientError,
 ) -> std::io::Result<()> {
-    match error {
-        ClientError::Protocol(error) => {
-            let code = serde_json::to_value(error.code)
-                .expect("error code serializes")
-                .as_str()
-                .expect("error code serializes as a string")
-                .to_owned();
-            writeln!(
-                err,
-                "{context} [{code}; error_id={}]: {}",
-                error.error_id, error.message
-            )
-        }
-        ClientError::Unavailable(_) => writeln!(
-            err,
-            "{context} [unavailable]: daemon transport is unavailable"
-        ),
-        ClientError::RolloverRequired(trigger) => writeln!(
-            err,
-            "{context} [busy; operation_id={}]: daemon build rollover is required; the current daemon remains running",
-            trigger.operation_id.0
-        ),
-        ClientError::BuildIdentityUnavailable => writeln!(
-            err,
-            "{context} [unavailable]: exact daemon build identity is unavailable; the current daemon remains running"
-        ),
-        ClientError::Lifecycle(message) => {
-            writeln!(err, "{context} [unavailable]: {message}")
-        }
-        ClientError::BootstrapContended => writeln!(
-            err,
-            "{context} [busy]: another usagi process is establishing the daemon connection; try again"
-        ),
-    }
+    writeln!(err, "{}", format_client_error(context, error))
 }
 
 fn managed_update_sync_exit_code(
@@ -1469,6 +1616,7 @@ mod tests {
                 revision: 1,
                 body: serde_json::json!(null),
             }),
+            usagi_cli::cli::DaemonOutputFormat::Human,
             &mut BrokenWriter,
             &mut Vec::new(),
         );
@@ -1482,6 +1630,7 @@ mod tests {
         let mut err = Vec::new();
         let status = write_daemon_outcome(
             Ok(DaemonReply::Ok(serde_json::json!({"result": "done"}))),
+            usagi_cli::cli::DaemonOutputFormat::Human,
             &mut out,
             &mut err,
         )
@@ -1494,6 +1643,7 @@ mod tests {
         let mut err = Vec::new();
         let status = write_daemon_outcome(
             Err(ClientError::Unavailable("offline".into())),
+            usagi_cli::cli::DaemonOutputFormat::Human,
             &mut out,
             &mut err,
         )
@@ -1688,8 +1838,183 @@ mod tests {
         assert_eq!(unowned, None);
 
         let transport_err =
-            resolve_mcp_child_claim(Err(ClientError::Unavailable("offline".to_owned())));
-        assert!(transport_err.is_err());
+            resolve_mcp_child_claim(Err(ClientError::Unavailable("offline".to_owned())))
+                .unwrap_err();
+        assert_eq!(
+            transport_err,
+            "mcp claim failed [unavailable]: daemon transport is unavailable"
+        );
+        assert!(!transport_err.contains("Unavailable("));
+    }
+
+    #[test]
+    fn format_client_error_covers_every_variant_without_debug_leaks() {
+        use super::format_client_error;
+        use usagi_core::infrastructure::ipc::{ErrorCode, ProtocolError};
+
+        // format_client_error covers every ClientError variant without Debug leaks.
+        assert!(
+            format_client_error(
+                "op",
+                &ClientError::Protocol(ProtocolError::new(ErrorCode::InvalidArgument, "bad input"))
+            )
+            .contains("[invalid_argument;")
+        );
+        assert!(
+            format_client_error("op", &ClientError::Unavailable("raw".into()))
+                .contains("[unavailable]: daemon transport is unavailable")
+        );
+        let running = build_identity("1", "a", "test", "debug", &"a".repeat(64));
+        let expected = build_identity("1", "b", "test", "debug", &"b".repeat(64));
+        let trigger = build_rollover_trigger(&running, &expected, "local", false).unwrap();
+        assert!(
+            format_client_error("op", &ClientError::RolloverRequired(trigger))
+                .contains("[busy; operation_id=")
+        );
+        assert!(
+            format_client_error("op", &ClientError::BuildIdentityUnavailable)
+                .contains("exact daemon build identity is unavailable")
+        );
+        assert_eq!(
+            format_client_error("op", &ClientError::Lifecycle("stopped".into())),
+            "op [unavailable]: stopped"
+        );
+        assert!(format_client_error("op", &ClientError::BootstrapContended).contains("[busy]:"));
+    }
+
+    #[test]
+    fn format_daemon_reply_covers_human_list_and_json_modes() {
+        use super::format_daemon_reply;
+        use usagi_cli::cli::DaemonOutputFormat;
+
+        // Human created_session formatting with and without source metadata.
+        let created_with_source = DaemonReply::Accepted {
+            operation_id: "op-1".into(),
+            revision: 4,
+            body: serde_json::json!({
+                "created_session": "pr-42-fix",
+                "source": {
+                    "kind": "pr",
+                    "number": 42,
+                    "title": "Fix bug",
+                    "url": "https://github.com/kkyosuke/usagi/pull/42"
+                }
+            }),
+        };
+        assert_eq!(
+            format_daemon_reply(&created_with_source, DaemonOutputFormat::Human),
+            "created session pr-42-fix (operation op-1, revision 4) [pr#42] https://github.com/kkyosuke/usagi/pull/42"
+        );
+        let created_plain = DaemonReply::Accepted {
+            operation_id: "op-2".into(),
+            revision: 5,
+            body: serde_json::json!({
+                "created_session": "alpha",
+                "source": {"kind": "issue", "number": 7, "url": ""}
+            }),
+        };
+        assert_eq!(
+            format_daemon_reply(&created_plain, DaemonOutputFormat::Human),
+            "created session alpha (operation op-2, revision 5) [issue#7]"
+        );
+        let created_no_source = DaemonReply::Accepted {
+            operation_id: "op-2b".into(),
+            revision: 6,
+            body: serde_json::json!({"created_session": "plain"}),
+        };
+        assert_eq!(
+            format_daemon_reply(&created_no_source, DaemonOutputFormat::Human),
+            "created session plain (operation op-2b, revision 6)"
+        );
+
+        // Generic accepted reply keeps legacy human text; --json returns body or op/revision JSON.
+        let accepted_empty = DaemonReply::Accepted {
+            operation_id: "op-3".into(),
+            revision: 9,
+            body: serde_json::json!({}),
+        };
+        assert_eq!(
+            format_daemon_reply(&accepted_empty, DaemonOutputFormat::Human),
+            "accepted operation op-3 (revision 9)"
+        );
+        assert!(
+            format_daemon_reply(&accepted_empty, DaemonOutputFormat::Json)
+                .contains("\"operation_id\":\"op-3\"")
+        );
+        assert!(
+            format_daemon_reply(&created_with_source, DaemonOutputFormat::Json)
+                .contains("\"created_session\":\"pr-42-fix\"")
+        );
+
+        // Session list human formatting uses `DaemonReply::Ok` (matching `SessionAction::List`).
+        assert_eq!(
+            format_daemon_reply(
+                &DaemonReply::Ok(serde_json::json!({})),
+                DaemonOutputFormat::SessionList
+            ),
+            "(no sessions)"
+        );
+        let empty_list = DaemonReply::Ok(serde_json::json!({"sessions": []}));
+        assert_eq!(
+            format_daemon_reply(&empty_list, DaemonOutputFormat::SessionList),
+            "(no sessions)"
+        );
+        let populated_list = DaemonReply::Ok(serde_json::json!({
+            "sessions": [
+                {
+                    "name": "worker",
+                    "lifecycle": "available",
+                    "agent_status": "running",
+                    "role_id": "implementer",
+                    "keep_alive": true
+                },
+                {}
+            ]
+        }));
+        let table = format_daemon_reply(&populated_list, DaemonOutputFormat::SessionList);
+        assert_eq!(
+            table,
+            "worker\tavailable\trunning\timplementer\tkeep-alive\n<unnamed>\tunknown\tnone"
+        );
+        assert!(
+            format_daemon_reply(&populated_list, DaemonOutputFormat::Json)
+                .contains("\"implementer\"")
+        );
+        assert_eq!(
+            format_daemon_reply(
+                &DaemonReply::Ok(serde_json::json!({"ok": true})),
+                DaemonOutputFormat::Human
+            ),
+            "{\"ok\":true}"
+        );
+    }
+
+    #[test]
+    fn workspace_id_from_list_reply_validates_snapshot() {
+        use super::workspace_id_from_list_reply;
+        use usagi_core::domain::id::WorkspaceId;
+
+        let accepted_empty = DaemonReply::Accepted {
+            operation_id: "op-3".into(),
+            revision: 9,
+            body: serde_json::json!({}),
+        };
+        let ws = WorkspaceId::new();
+        assert_eq!(
+            workspace_id_from_list_reply(&DaemonReply::Ok(
+                serde_json::json!({"workspace_id": ws.to_string()})
+            ))
+            .unwrap(),
+            ws
+        );
+        assert!(workspace_id_from_list_reply(&accepted_empty).is_err());
+        assert!(workspace_id_from_list_reply(&DaemonReply::Ok(serde_json::json!({}))).is_err());
+        assert!(
+            workspace_id_from_list_reply(&DaemonReply::Ok(
+                serde_json::json!({"workspace_id": "not-a-uuid"})
+            ))
+            .is_err()
+        );
     }
 
     #[test]

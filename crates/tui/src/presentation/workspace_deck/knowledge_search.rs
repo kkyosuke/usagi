@@ -566,13 +566,16 @@ impl WorkspaceDeck {
     }
 }
 
-fn render_list(search: &Search, inner: usize, visible: usize, body: &mut Vec<String>) {
+fn render_list(search: &Search, inner: usize, reserved: usize, body: &mut Vec<String>) {
     body.push(modal::filter_line(
         search.input.value(),
         search.input.cursor(),
         search.input.selection(),
     ));
-    body.push("Memory · Ctrl-O m refresh".to_owned());
+    let show_subtitle = reserved >= body.len() + 4;
+    if show_subtitle {
+        body.push("Memory · Ctrl-O m refresh".to_owned());
+    }
     body.extend(
         search
             .results
@@ -581,6 +584,10 @@ fn render_list(search: &Search, inner: usize, visible: usize, body: &mut Vec<Str
             .map(|error| modal::error_line(&sanitize_presentation_line(error), inner)),
     );
     let rows = search.rows();
+    let show_path = rows.get(search.cursor).is_some() && reserved >= body.len() + 3;
+    let visible = reserved
+        .saturating_sub(body.len() + 1 + usize::from(show_path))
+        .clamp(1, 25);
     let (start, end) = modal::list_window(rows.len(), search.cursor, visible);
     if rows.is_empty() && search.has_results && search.pending.is_none() {
         body.push("No matching memories".into());
@@ -593,7 +600,7 @@ fn render_list(search: &Search, inner: usize, visible: usize, body: &mut Vec<Str
             sanitize_presentation_line(&document.detail)
         ));
     }
-    if let Some(document) = rows.get(search.cursor) {
+    if show_path && let Some(document) = rows.get(search.cursor) {
         body.push(sanitize_presentation_line(&document.path));
     }
     body.push(modal::footer(
@@ -619,7 +626,7 @@ pub(super) fn render(
             inner,
         ));
     }
-    let visible = height.saturating_sub(14).clamp(1, 25);
+    let reserved = modal::reserved_body_height(height, width, height);
     let title = match &search.mode {
         Mode::Read {
             document,
@@ -629,6 +636,7 @@ pub(super) fn render(
         } => {
             body.push(sanitize_presentation_line(&document.title));
             body.push(sanitize_presentation_line(&document.path));
+            let visible = reserved.saturating_sub(body.len() + 1).clamp(1, 25);
             body.extend(lines.iter().enumerate().skip(*scroll).take(visible).map(
                 |(index, line)| {
                     format!(
@@ -649,7 +657,8 @@ pub(super) fn render(
             "Search Memory"
         }
         Mode::Edit(editor) => {
-            let body_rows = height.saturating_sub(17).clamp(1, 14);
+            let overhead = body.len() + 9;
+            let body_rows = reserved.saturating_sub(overhead).clamp(1, 14);
             editor.render_lines(&mut body, inner, body_rows);
             if editor.overwrite {
                 "Edit Memory"
@@ -688,7 +697,7 @@ pub(super) fn render(
             "Delete Memory"
         }
         Mode::List => {
-            render_list(search, inner, visible, &mut body);
+            render_list(search, inner, reserved, &mut body);
             "Search Memory"
         }
     };
