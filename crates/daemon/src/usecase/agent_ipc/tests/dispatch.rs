@@ -2056,16 +2056,16 @@ fn root_director_wakes_only_exact_owner_without_crosstalk_or_shared_queue_and_no
     assert_eq!(runtime.inbox_wake_notified, notified_after_delivery);
     runtime.dispatch = saved_dispatch;
 
-    // Within 300s grace window, reminder is deduplicated.
+    // Within 300s grace window (including exact 299s boundary), reminder is deduplicated.
     pty_mut(&mut runtime).writes.clear();
-    runtime.notify_unread_inbox_reports(t0 + std::time::Duration::from_secs(60));
+    runtime.notify_unread_inbox_reports(t0 + std::time::Duration::from_secs(299));
     assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
 
-    // After >= 300s without ACK, reminder retries once for the same run (including done-w3).
-    runtime.notify_unread_inbox_reports(t0 + std::time::Duration::from_secs(301));
+    // At exact 300s boundary (`>= RETRY_AFTER`) without ACK, reminder retries once for the same run.
+    runtime.notify_unread_inbox_reports(t0 + std::time::Duration::from_secs(300));
     assert!(
         String::from_utf8_lossy(&pty(&runtime).writes).contains("done-w3"),
-        "retry after 300s must re-notify done-w3 even when notified_run == current run_id"
+        "retry at exact 300s must re-notify done-w3 even when notified_run == current run_id"
     );
 
     // Once all messages are acknowledged, reminders stop and state is pruned.
@@ -2385,6 +2385,19 @@ fn exact_resume_recovers_pruned_binding_from_daemon_anchors_and_fails_closed_oth
     assert!(
         runtime
             .source_binding_for_resume(&wrong_ws)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut wrong_owner_session = pruned.clone();
+    wrong_owner_session
+        .user_decision_owner
+        .as_mut()
+        .unwrap()
+        .session_id = Some(SessionId::new());
+    assert!(
+        runtime
+            .source_binding_for_resume(&wrong_owner_session)
             .unwrap()
             .is_none()
     );
@@ -3488,4 +3501,233 @@ fn root_phase_prioritizes_live_root_attention_and_ignores_exited_or_foreign_root
     assert_eq!(rt.root_phase(ws), AgentPhase::Running);
     rt.exit(&root1_term, 0).unwrap();
     assert_eq!(rt.root_phase(ws), AgentPhase::Absent);
+}
+
+#[test]
+fn mcp_child_matches_process_lineage_verifies_every_intermediate_wrapper_pgid() {
+    use super::super::mcp_child_matches_process_lineage;
+
+    // Missing provider anchor is always rejected.
+    assert!(!mcp_child_matches_process_lineage(
+        100,
+        100,
+        300,
+        &[(200, 100), (1, 1)]
+    ));
+
+    // Direct child: inherits provider pgid OR leads its own pgid -> allowed; foreign pgid -> rejected.
+    assert!(mcp_child_matches_process_lineage(
+        100,
+        100,
+        300,
+        &[(100, 100)]
+    ));
+    assert!(mcp_child_matches_process_lineage(
+        100,
+        100,
+        300,
+        &[(100, 300)]
+    ));
+    assert!(!mcp_child_matches_process_lineage(
+        100,
+        100,
+        300,
+        &[(100, 999)]
+    ));
+
+    // 2-hop wrapper (`provider=100(pgid=100) -> wrapper=200(pgid=200) -> child=300(pgid=200)`):
+    // wrapper leads its own pgid and child inherits wrapper's pgid -> MUST pass
+    // (kills `for hop in 0..=0` and removing `allowed_groups.push(hop_pid)`).
+    assert!(mcp_child_matches_process_lineage(
+        100,
+        100,
+        300,
+        &[(200, 200), (100, 200)]
+    ));
+
+    // 2-hop hijacked wrapper (`provider=100(pgid=100) -> wrapper=200(pgid=999) -> child=300(pgid=300)`):
+    // child leads its own pgid, but intermediate wrapper sits in unrelated pgid 999 -> MUST fail
+    // (kills `for hop in 0..=0`!).
+    assert!(!mcp_child_matches_process_lineage(
+        100,
+        100,
+        300,
+        &[(200, 300), (100, 999)]
+    ));
+
+    // 3-hop chain (`100(100) -> w1=200(200) -> w2=250(200) -> child=300(200)`): allowed;
+    // hijacking w2 to unrelated pgid 777 fails even when w1 and child have valid pgids.
+    assert!(mcp_child_matches_process_lineage(
+        100,
+        100,
+        300,
+        &[(250, 200), (200, 200), (100, 200)]
+    ));
+    assert!(!mcp_child_matches_process_lineage(
+        100,
+        100,
+        300,
+        &[(250, 300), (200, 777), (100, 200)]
+    ));
+}
+
+#[test]
+fn peer_is_stopped_except_classifies_every_runtime_state_variant() {
+    use crate::usecase::generation::TerminalState;
+    use crate::usecase::runtime::{ReconcileState, RuntimeState};
+
+    let mut rt = runtime();
+    let ws = WorkspaceId::new();
+    let session = SessionId::new();
+    let admission = rt
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace: ws,
+                session: Some(session),
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(scope())),
+        )
+        .unwrap();
+    let rt_ref = rt
+        .coordinator
+        .runtime_for_terminal(&admission.terminal)
+        .unwrap();
+    let record = rt.coordinator.record_for(&rt_ref).unwrap().clone();
+    let agent_id = record.launch_provenance.unwrap().agent_id.unwrap();
+    let run_id = record.operation.operation_id;
+
+    for (state, ownership_state, expected_stopped) in [
+        (RuntimeState::Running, TerminalState::Available, false),
+        (
+            RuntimeState::Reserved,
+            TerminalState::IdentityUnknown,
+            false,
+        ),
+        (
+            RuntimeState::ReconcileRequired(ReconcileState::OrphanRunning),
+            TerminalState::OrphanRunning,
+            false,
+        ),
+        (RuntimeState::Exited, TerminalState::Terminated, true),
+        (RuntimeState::Sleeping, TerminalState::Terminated, true),
+        (
+            RuntimeState::Interrupted,
+            TerminalState::IdentityUnknown,
+            true,
+        ),
+        (RuntimeState::Reclaimed, TerminalState::Lost, true),
+        (RuntimeState::SpawnFailed, TerminalState::Lost, true),
+    ] {
+        let mut snapshot = rt.coordinator.snapshot();
+        snapshot.records[0].state = state;
+        snapshot.generation.terminals[0].state = ownership_state;
+        rt.coordinator = RuntimeCoordinator::hydrate(snapshot, 8, 64 * 1024, 64).unwrap();
+        assert_eq!(
+            rt.peer_is_stopped_except(agent_id, None).unwrap(),
+            expected_stopped,
+            "state={state:?}"
+        );
+        // Excluding `Some(run_id)` ignores the agent's own source run regardless of state.
+        assert!(rt.peer_is_stopped_except(agent_id, Some(run_id)).unwrap());
+    }
+}
+
+#[test]
+fn fresh_root_director_mints_new_agent_id_when_prior_run_or_coordinator_record_exists() {
+    let mut rt = runtime();
+    let ws = WorkspaceId::new();
+    let first = rt
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace: ws,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(scope())),
+        )
+        .unwrap();
+    let first_ref = rt
+        .coordinator
+        .runtime_for_terminal(&first.terminal)
+        .unwrap();
+    let first_agent = rt
+        .coordinator
+        .record_for(&first_ref)
+        .unwrap()
+        .launch_provenance
+        .as_ref()
+        .unwrap()
+        .agent_id
+        .unwrap();
+    rt.exit(&first.terminal, 0).unwrap();
+
+    // Case 1: prior root Director exited (both dispatch run AND coordinator record exist).
+    let second = rt
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace: ws,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(scope())),
+        )
+        .unwrap();
+    let second_ref = rt
+        .coordinator
+        .runtime_for_terminal(&second.terminal)
+        .unwrap();
+    let second_agent = rt
+        .coordinator
+        .record_for(&second_ref)
+        .unwrap()
+        .launch_provenance
+        .as_ref()
+        .unwrap()
+        .agent_id
+        .unwrap();
+    assert_ne!(second_agent, first_agent);
+    rt.exit(&second.terminal, 0).unwrap();
+
+    // Case 2: dispatch runs pruned (fresh dispatch store with only the Agent record),
+    // leaving ONLY `coordinator.records()` with `launch_provenance.agent_id == Some(first_agent)`.
+    let pruned_dir = tempfile::tempdir().unwrap();
+    let pruned_dispatch = DispatchStore::new(pruned_dir.path());
+    let orig_agent = rt.dispatch.agent(first_agent).unwrap().unwrap();
+    pruned_dispatch.upsert_agent(ws, orig_agent).unwrap();
+    rt.dispatch = pruned_dispatch;
+
+    let third = rt
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace: ws,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(scope())),
+        )
+        .unwrap();
+    let third_ref = rt
+        .coordinator
+        .runtime_for_terminal(&third.terminal)
+        .unwrap();
+    let third_agent = rt
+        .coordinator
+        .record_for(&third_ref)
+        .unwrap()
+        .launch_provenance
+        .as_ref()
+        .unwrap()
+        .agent_id
+        .unwrap();
+    assert_ne!(third_agent, first_agent);
+    assert_ne!(third_agent, second_agent);
 }

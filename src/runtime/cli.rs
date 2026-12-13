@@ -720,6 +720,7 @@ fn validate_launcher_path(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
         if metadata.uid() != unsafe { libc::geteuid() } {
             return Err(error);
         }

@@ -669,7 +669,6 @@ fn helper_process_gone(pid: u32, start_identity: &str) -> bool {
         .is_ok_and(|observed| observed == start_identity)
 }
 
-#[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=daemon_data_cleanup_revalidates_binding_and_containment
 fn ensure_data_unlinked(daemon_dir: &Path, root: &Path, dir: &Path) -> io::Result<()> {
     if !root.is_absolute() || path_node_may_exist(root) {
         return Err(io::Error::other(
@@ -833,9 +832,11 @@ fn verify_fence_node(path: &Path, file: &File) -> io::Result<()> {
     {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let mode = held.permissions().mode() & 0o777;
+        // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
+        let euid = unsafe { libc::geteuid() };
         if held.dev() != named.dev()
             || held.ino() != named.ino()
-            || held.uid() != unsafe { libc::geteuid() }
+            || held.uid() != euid
             || held.nlink() != 1
             || !(mode & !0o600 == 0 || mode == 0o644)
         {
@@ -851,7 +852,7 @@ fn verify_fence_node(path: &Path, file: &File) -> io::Result<()> {
         named = std::fs::symlink_metadata(path)?;
         if held.dev() != named.dev()
             || held.ino() != named.ino()
-            || held.uid() != unsafe { libc::geteuid() }
+            || held.uid() != euid
             || held.nlink() != 1
             || held.permissions().mode() & 0o777 != 0o600
         {
@@ -2353,6 +2354,19 @@ not a process line
             ensure_data_unlinked(daemon.path(), &missing_root, &daemon.path().join("other"))
                 .is_err()
         );
+        // Unreadable daemon workspace-state container fails closed (`adopted` error).
+        let file_as_daemon = daemon.path().join("not-a-dir");
+        std::fs::write(&file_as_daemon, "x").unwrap();
+        assert!(ensure_data_unlinked(&file_as_daemon, &missing_root, state.dir()).is_err());
+        // Corrupt lifecycle JSON fails closed (`load` error).
+        let lifecycle_path = state.dir().join("sessions.json");
+        let saved_lifecycle = std::fs::read(&lifecycle_path).unwrap();
+        std::fs::write(&lifecycle_path, "{corrupt").unwrap();
+        assert!(ensure_data_unlinked(daemon.path(), &missing_root, state.dir()).is_err());
+        // Missing lifecycle document fails closed (`Ok(None)` -> `ok_or_else`).
+        std::fs::remove_file(&lifecycle_path).unwrap();
+        assert!(ensure_data_unlinked(daemon.path(), &missing_root, state.dir()).is_err());
+        std::fs::write(&lifecycle_path, saved_lifecycle).unwrap();
         std::fs::create_dir(&missing_root).unwrap();
         assert!(ensure_data_unlinked(daemon.path(), &missing_root, state.dir()).is_err());
 

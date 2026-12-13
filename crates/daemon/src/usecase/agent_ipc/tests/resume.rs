@@ -377,6 +377,180 @@ fn saturated_capacity_selection_compares_every_completed_resume_candidate() {
 }
 
 #[test]
+fn sleep_one_for_capacity_prefers_workers_over_older_roots_in_both_orders() {
+    for root_first in [true, false] {
+        let workspace = WorkspaceId::new();
+        let worker_session = SessionId::new();
+        let generation = DaemonGeneration::new();
+        let mut agent = AgentRuntime::new(
+            generation,
+            claude_registry(),
+            Store::default(),
+            Journal::default(),
+            Pty {
+                terminate_success: true,
+                ..Pty::default()
+            },
+            AgentProfileId::new("claude").unwrap(),
+            Geometry { cols: 80, rows: 24 },
+        );
+        let mut two_slots = RuntimeCoordinator::new(2, 64 * 1024, 64);
+        two_slots.activate_generation(generation).unwrap();
+        agent.coordinator = two_slots;
+
+        let launch_order: [Option<SessionId>; 2] = if root_first {
+            [None, Some(worker_session)]
+        } else {
+            [Some(worker_session), None]
+        };
+        for session in launch_order {
+            let admission = agent
+                .launch(
+                    &OperationId::new().to_string(),
+                    &AgentLaunchIntent {
+                        workspace,
+                        session,
+                        profile: None,
+                        model: None,
+                    },
+                    &FakeScope(Ok(scope())),
+                )
+                .unwrap();
+            let runtime = agent
+                .coordinator
+                .runtime_for_terminal(&admission.terminal)
+                .unwrap();
+            agent
+                .reported_phases
+                .insert(runtime.agent_runtime_id, AgentPhase::Ended);
+        }
+
+        // Make the root Director strictly OLDER than the session worker so ONLY
+        // the `session_id.is_none()` priority rule prefers sleeping the worker.
+        let mut ops = [OperationId::new(), OperationId::new()];
+        ops.sort();
+        let mut snapshot = agent.coordinator.snapshot();
+        for record in &mut snapshot.records {
+            let op = if record.runtime.session_id.is_none() {
+                ops[0]
+            } else {
+                ops[1]
+            };
+            record.operation.operation_id = op;
+            record.user_decision_owner.as_mut().unwrap().run_id = op;
+        }
+        agent.coordinator = RuntimeCoordinator::hydrate(snapshot, 2, 64 * 1024, 64).unwrap();
+
+        assert_eq!(
+            agent.sleep_one_for_capacity(&FakeScope(Ok(scope()))),
+            Ok(true)
+        );
+        let records = agent.coordinator.snapshot().records;
+        let root_record = records
+            .iter()
+            .find(|r| r.runtime.session_id.is_none())
+            .unwrap();
+        let worker_record = records
+            .iter()
+            .find(|r| r.runtime.session_id == Some(worker_session))
+            .unwrap();
+        assert_eq!(
+            root_record.state,
+            crate::usecase::runtime::RuntimeState::Running,
+            "root_first={root_first}: root must stay running when a worker can sleep"
+        );
+        assert_eq!(
+            worker_record.state,
+            crate::usecase::runtime::RuntimeState::Sleeping,
+            "root_first={root_first}: worker must be slept ahead of older root Director"
+        );
+    }
+}
+
+#[test]
+fn sleep_one_for_capacity_protects_active_delegation_parents() {
+    let workspace = WorkspaceId::new();
+    let generation = DaemonGeneration::new();
+    let mut agent = AgentRuntime::new(
+        generation,
+        claude_registry(),
+        Store::default(),
+        Journal::default(),
+        Pty {
+            terminate_success: true,
+            ..Pty::default()
+        },
+        AgentProfileId::new("claude").unwrap(),
+        Geometry { cols: 80, rows: 24 },
+    );
+    let mut one_slot = RuntimeCoordinator::new(1, 64 * 1024, 64);
+    one_slot.activate_generation(generation).unwrap();
+    agent.coordinator = one_slot;
+
+    let admission = agent
+        .launch(
+            &OperationId::new().to_string(),
+            &AgentLaunchIntent {
+                workspace,
+                session: None,
+                profile: None,
+                model: None,
+            },
+            &FakeScope(Ok(scope())),
+        )
+        .unwrap();
+    let root_rt = agent
+        .coordinator
+        .runtime_for_terminal(&admission.terminal)
+        .unwrap();
+    let root_record = agent.coordinator.record_for(&root_rt).unwrap().clone();
+    let root_agent_id = root_record.launch_provenance.unwrap().agent_id.unwrap();
+    agent
+        .reported_phases
+        .insert(root_rt.agent_runtime_id, AgentPhase::Ended);
+
+    let child_run = OperationId::new();
+    let child_agent_id = AgentId::new();
+    agent
+        .dispatch
+        .upsert_run(DispatchRun {
+            run_id: child_run,
+            agent_id: child_agent_id,
+            prompt: "child".into(),
+            started_at: chrono::Utc::now(),
+            ended_at: None,
+            status: RunStatus::Running,
+        })
+        .unwrap();
+    agent
+        .dispatch
+        .upsert_binding(DispatchBinding {
+            run_id: child_run,
+            caller: CallerRef {
+                session_id: None,
+                agent_id: root_agent_id,
+            },
+            worker: WorkerRef {
+                session_id: Some(SessionId::new()),
+                agent_id: child_agent_id,
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        agent.sleep_one_for_capacity(&FakeScope(Ok(scope()))),
+        Ok(false)
+    );
+    agent
+        .dispatch
+        .transition_run(child_run, RunStatus::Completed, None)
+        .unwrap();
+    assert_eq!(
+        agent.sleep_one_for_capacity(&FakeScope(Ok(scope()))),
+        Ok(true)
+    );
+}
+
+#[test]
 fn saturated_launch_refuses_when_no_completed_resume_source_is_safe() {
     let workspace = WorkspaceId::new();
     let session = SessionId::new();

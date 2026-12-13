@@ -5081,7 +5081,6 @@ impl WorkspaceLoader for FsWorkspaceLoader {
     }
 }
 
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=welcome_start_loads_or_projects_storage_errors
 fn load_screen_graph_data(storage: &Storage, start: Start) -> std::io::Result<EntryProjects> {
     match start {
         Start::Welcome => load_welcome_screen_data(storage),
@@ -5334,6 +5333,7 @@ fn check_doctor_settings_health(data_dir: Option<&Path>) -> Result<String, Strin
             #[cfg(unix)]
             let valid_dir = {
                 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
                 meta.file_type().is_dir()
                     && meta.uid() == unsafe { libc::geteuid() }
                     && meta.permissions().mode() & 0o777 == 0o700
@@ -5353,6 +5353,7 @@ fn check_doctor_settings_health(data_dir: Option<&Path>) -> Result<String, Strin
         #[cfg(unix)]
         let valid_file = {
             use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
             meta.file_type().is_file()
                 && meta.uid() == unsafe { libc::geteuid() }
                 && meta.nlink() == 1
@@ -11301,5 +11302,23 @@ mod tests {
         drop(worker);
         releaser.join().unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn load_screen_graph_data_handles_welcome_and_config_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path());
+        let welcome = load_screen_graph_data(&storage, Start::Welcome).unwrap();
+        assert_eq!(welcome.available.len(), 0);
+        assert_eq!(welcome.missing.len(), 0);
+
+        let config = load_screen_graph_data(&storage, Start::Config).unwrap();
+        assert_eq!(config.available.len(), 0);
+
+        // Corrupt workspaces file makes Welcome fail while Config falls back to defaults.
+        std::fs::write(dir.path().join("workspaces.json"), "not-json").unwrap();
+        assert!(load_screen_graph_data(&storage, Start::Welcome).is_err());
+        let config_fallback = load_screen_graph_data(&storage, Start::Config).unwrap();
+        assert_eq!(config_fallback.available.len(), 0);
     }
 }

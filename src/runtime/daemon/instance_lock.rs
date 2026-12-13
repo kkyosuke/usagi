@@ -259,6 +259,7 @@ pub(super) fn verify_private_lock_metadata(
         Some(PrivateLockModePolicy::CrashResidue) => mode & !0o600 == 0,
         Some(PrivateLockModePolicy::OwnerLegacy0644) => mode & !0o600 == 0 || mode == 0o644,
     };
+    // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.nlink() != 1
@@ -365,6 +366,7 @@ pub(super) fn verify_private_lock_path(
             "pathname does not name the locked inode",
         ));
     }
+    // SAFETY: `file` is a live open `File`, and `F_GETFD` takes no pointer arguments and only queries descriptor flags.
     let descriptor_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
     if descriptor_flags == -1 {
         return Err(std::io::Error::last_os_error());

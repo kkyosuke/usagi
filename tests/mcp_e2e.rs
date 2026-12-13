@@ -33,6 +33,7 @@ use usagi_core::infrastructure::store::{
 
 #[test]
 fn daemon_provisioned_mcp_attaches_without_taking_the_bootstrap_lock() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mcp = McpHarness::start();
     let bootstrap_path = mcp.data_dir().join("daemon/bootstrap.lock");
     let bootstrap = OpenOptions::new()
@@ -106,6 +107,7 @@ fn daemon_provisioned_mcp_attaches_without_taking_the_bootstrap_lock() {
 
 #[test]
 fn production_artifact_publish_uses_the_authenticated_session_and_returns_an_openable_path() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let request = json!({"source":".work/spec.md","purpose":"Check the interface"});
     assert!(
@@ -136,6 +138,7 @@ fn production_artifact_publish_uses_the_authenticated_session_and_returns_an_ope
 
 #[test]
 fn production_tools_list_fixes_the_tool_schema_contract() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let tools = mcp.tools();
     assert_eq!(tools.len(), 46);
@@ -179,6 +182,7 @@ fn production_tools_list_fixes_the_tool_schema_contract() {
 
 #[test]
 fn production_settings_do_not_pass_disabled_tool_families_to_mcp() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start_with_tool_availability(false);
     let tools = mcp.tools();
     let names = tools
@@ -198,6 +202,7 @@ fn production_settings_do_not_pass_disabled_tool_families_to_mcp() {
 
 #[test]
 fn production_initialize_instructions_follow_caller_mode_and_enabled_families() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let manual_instructions = mcp.initialize_result()["instructions"]
         .as_str()
@@ -256,6 +261,7 @@ fn production_initialize_instructions_follow_caller_mode_and_enabled_families() 
 /// prompt and initialize instructions have to lose memory and keep the rest.
 #[test]
 fn production_disabled_family_leaves_both_the_registry_and_the_agent_prompt() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start_with_tool_availability(false);
     let manual_instructions = mcp.initialize_result()["instructions"]
         .as_str()
@@ -310,6 +316,7 @@ fn production_disabled_family_leaves_both_the_registry_and_the_agent_prompt() {
 
 #[test]
 fn production_session_create_reaches_daemon_and_durable_lifecycle() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     fs::write(
         mcp.workspace().join(".usagi/config.toml"),
@@ -351,6 +358,7 @@ fn production_session_create_reaches_daemon_and_durable_lifecycle() {
 
 #[test]
 fn production_session_roles_default_project_and_conflict_without_instruction_leakage() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     fs::write(
         mcp.workspace().join(".usagi/roles.toml"),
@@ -441,6 +449,7 @@ instructions = "ROLE_SECRET_REVIEWER_INSTRUCTION"
 /// the caller past its deadline for a session with a large `target/`.
 #[test]
 fn production_session_remove_is_accepted_before_the_daemon_tears_the_worktree_down() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     assert!(mcp.tool("session_create", &json!({"name":"teardown-target"}))["error"].is_null());
     let session_root = mcp.workspace().join(".usagi/sessions/teardown-target");
@@ -469,6 +478,7 @@ fn production_session_remove_is_accepted_before_the_daemon_tears_the_worktree_do
 
 #[test]
 fn production_session_prompt_is_durable_and_status_observes_the_session() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     assert!(mcp.tool("session_create", &json!({"name":"prompt-target"}))["error"].is_null());
     let removed_auto = mcp.tool(
@@ -521,6 +531,7 @@ fn production_session_prompt_is_durable_and_status_observes_the_session() {
 
 #[test]
 fn production_session_pr_resolves_the_authenticated_caller_when_name_is_omitted() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     assert!(mcp.tool("session_create", &json!({"name":"named-pr-target"}))["error"].is_null());
 
@@ -553,6 +564,7 @@ fn production_session_pr_resolves_the_authenticated_caller_when_name_is_omitted(
 
 #[test]
 fn production_delegate_brief_immediately_dispatches_an_isolated_triage_worker() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let caller_credential = mcp.launch_caller();
     mcp.restart_with_credential(&caller_credential);
@@ -630,6 +642,7 @@ printf '%s\n%s\n%s\n' \
 /// sessions whose worktrees do not contain that policy.
 #[test]
 fn production_dispatch_uses_the_trusted_root_before_and_after_session_creation() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let caller_credential = mcp.launch_caller();
     let lifecycle_path = support::daemon::lifecycle_state_path(&mcp.data_dir());
@@ -722,6 +735,7 @@ fn production_dispatch_uses_the_trusted_root_before_and_after_session_creation()
 /// tool that creates the session it dispatches into (#611).
 #[test]
 fn production_delegate_brief_publishes_and_accepts_only_a_new_agent_selector() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let tools = mcp.tools();
     let branches = |name: &str| {
@@ -766,6 +780,7 @@ fn branches(repo: &std::path::Path) -> Vec<String> {
 
 #[test]
 fn production_delegate_brief_rejects_an_unknown_caller_without_creating_a_session() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let response = mcp.tool(
         "session_delegate_brief",
@@ -785,6 +800,7 @@ fn production_delegate_brief_rejects_an_unknown_caller_without_creating_a_sessio
 
 #[test]
 fn production_store_tools_round_trip_through_stdio_and_durable_files() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start_in_session("store-e2e");
     let saved = tool_text(&mcp.tool(
         "memory_save",
@@ -823,6 +839,7 @@ fn production_store_tools_round_trip_through_stdio_and_durable_files() {
 
 #[test]
 fn production_delegate_brief_counts_active_children_against_concurrency() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     fs::write(
         mcp.workspace().join(".usagi/roles.toml"),
@@ -1188,6 +1205,8 @@ fn production_role_prompt_contract_reaches_every_shipping_agent_argv() {
     const ROLE_SECRET: &str = "SHIPPING_ROLE_SECRET";
     const UPDATED_SECRET: &str = "SHIPPING_UPDATED_ROLE_SECRET";
 
+    let _guard = support::daemon::heavy_e2e_lock();
+
     let mut mcp = McpHarness::start_with_all_agents();
     let caller_credential = mcp.launch_caller();
     let legacy = mcp
@@ -1275,6 +1294,7 @@ fn production_role_prompt_contract_reaches_every_shipping_agent_argv() {
 
 #[test]
 fn production_hook_capture_works_without_an_inherited_credential() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start_in_production();
     let caller_credential = mcp.launch_caller();
     assert_eq!(caller_credential, "");
@@ -1285,6 +1305,7 @@ fn production_hook_capture_works_without_an_inherited_credential() {
 
 #[test]
 fn production_agent_fixture_is_injected_without_cli_credentials() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     assert!(mcp.fixture_bin().join("codex").exists());
     assert!(mcp.fixture_bin().join("claude").exists());
@@ -1335,6 +1356,7 @@ fn production_agent_fixture_is_injected_without_cli_credentials() {
 
 #[test]
 fn production_user_decision_retry_without_deadline_is_idempotent() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let credential = mcp.launch_caller();
     mcp.restart_with_credential(&credential);
@@ -1371,6 +1393,8 @@ fn production_large_legacy_decisions_are_chunked_and_new_oversized_requests_have
         DEFAULT_MAX_FRAME_BYTES, read_json_frame, write_json_frame,
     };
     use usagi_core::infrastructure::store::user_decision::wire::DecisionChunk;
+
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     mcp.launch_caller();
     let initial: UserDecision = serde_json::from_value(tool_text(&mcp.tool(
@@ -1563,6 +1587,8 @@ fn production_user_decision_list_pages_large_owned_backlogs() {
     use usagi_core::infrastructure::ipc::{DEFAULT_MAX_FRAME_BYTES, UserDecisionPage};
     use usagi_core::infrastructure::store::user_decision::UserDecisionScope;
 
+    let _guard = support::daemon::heavy_e2e_lock();
+
     let mut mcp = McpHarness::start();
     mcp.launch_caller();
     let first: UserDecision = serde_json::from_value(tool_text(&mcp.tool(
@@ -1714,6 +1740,8 @@ fn production_cross_workspace_user_decision_requires_explicit_owner_ack() {
     use usagi_core::infrastructure::client::{ClientPolicy, IpcClient};
     use usagi_core::infrastructure::ipc::{ClientWorkspace, SessionAction};
     use usagi_daemon::infrastructure::unix_transport::connect_current;
+
+    let _guard = support::daemon::heavy_e2e_lock();
 
     let mut mcp = McpHarness::start();
     mcp.launch_caller();
@@ -2066,21 +2094,25 @@ fn assert_large_decision_inventory_pages(
 
 #[test]
 fn production_user_decision_round_trip_reaches_the_original_caller() {
+    let _guard = support::daemon::heavy_e2e_lock();
     user_decision_round_trip(false);
 }
 
 #[test]
 fn production_rich_multiple_user_decision_round_trip() {
+    let _guard = support::daemon::heavy_e2e_lock();
     user_decision_round_trip(true);
 }
 
 #[test]
 fn production_restart_keeps_decisions_and_reports_on_the_exact_conversation() {
+    let _guard = support::daemon::heavy_e2e_lock();
     decision_restart_round_trip(false);
 }
 
 #[test]
 fn production_restart_keeps_legacy_decisions_and_reports_on_the_exact_conversation() {
+    let _guard = support::daemon::heavy_e2e_lock();
     decision_restart_round_trip(true);
 }
 
@@ -2869,6 +2901,7 @@ fi
 /// and silently hands production the directory *above* the data home (#608).
 #[test]
 fn production_agent_children_reapply_the_runtime_mode_onto_the_daemon_data_home() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start_in_production();
     // production の selected directory は `$USAGI_HOME` そのもの。
     assert_eq!(mcp.data_dir(), mcp.home());
@@ -2932,6 +2965,7 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 #[test]
 #[allow(clippy::too_many_lines)] // One authenticated boundary covers every session-targeting MCP family.
 fn production_agent_session_tools_only_reach_sessions_created_by_the_caller() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     write_session_role_catalog(&mcp, "coder", "Dispatch coder", "DISPATCH_ROLE_SECRET");
     let created = mcp.tool(
@@ -3124,6 +3158,7 @@ exit 0
 
 #[test]
 fn production_peer_review_request_receives_a_correlated_cross_runtime_verdict() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let credential = mcp.launch_caller();
     mcp.restart_with_credential(&credential);
@@ -3182,6 +3217,7 @@ fn production_peer_review_request_receives_a_correlated_cross_runtime_verdict() 
 
 #[test]
 fn production_same_session_handoff_and_messages_preserve_creator_authority() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let credential = mcp.launch_caller();
     mcp.restart_with_credential(&credential);
@@ -3281,6 +3317,7 @@ fn production_same_session_handoff_and_messages_preserve_creator_authority() {
 #[test]
 #[allow(clippy::too_many_lines)] // One process-spanning dispatch keeps completion and argv assertions together.
 fn production_dispatch_worker_complete_reaches_the_caller_inbox() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let caller_credential = mcp.launch_caller();
     mcp.restart_with_credential(&caller_credential);
@@ -3458,6 +3495,8 @@ printf '%s\n%s\n%s\n' \
 fn production_root_director_end_to_end_session_create_impl_review_and_sleep_redispatch() {
     use usagi_core::domain::settings::{Settings, TeamTemplate};
     use usagi_core::infrastructure::store::workspace::Storage;
+
+    let _guard = support::daemon::heavy_e2e_lock();
 
     let mut mcp = McpHarness::start();
     Storage::new(mcp.data_dir())
@@ -3746,6 +3785,7 @@ printf '%s\n%s\n%s\n%s\n' \
 
 #[test]
 fn production_root_director_grandchild_wrapper_and_session_only_config() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     // Overwrite `.usagi/config.toml` with a `[session]`-only file (no `[agents]` table).
     fs::write(
@@ -3814,6 +3854,7 @@ printf '%s\n%s\n%s\n' \
 #[test]
 #[allow(clippy::too_many_lines)] // End-to-end Director autonomy scenarios share one live daemon harness to keep heavy E2E fast.
 fn production_director_autonomy_unreported_turn_end_and_duplicate_report_signaling() {
+    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     let caller_credential = mcp.launch_root_caller();
     mcp.restart_with_credential(&caller_credential);

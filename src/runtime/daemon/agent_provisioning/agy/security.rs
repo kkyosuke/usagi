@@ -152,6 +152,7 @@ fn open_owned_state_file(path: &Path, mode: u32) -> Result<File, AgyProvisionFai
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
         if metadata.uid() != unsafe { libc::geteuid() } {
             return Err(AgyProvisionFailure::MaterializationFailed);
         }

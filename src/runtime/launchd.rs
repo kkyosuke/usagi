@@ -120,6 +120,7 @@ mod real_io {
     }
 
     fn launchctl(verb: &str, plist: &Path) -> std::io::Result<()> {
+        // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
         let domain = format!("gui/{}", unsafe { libc::geteuid() });
         let status = Command::new("/bin/launchctl")
             .arg(verb)

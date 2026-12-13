@@ -26,7 +26,7 @@ use usagi_core::infrastructure::ipc::{
 use usagi_core::infrastructure::store::workspace::Storage;
 use usagi_daemon::infrastructure::unix_transport::{connect_current, ensure_private_dir_all};
 
-use super::daemon::{Channel, HeavyE2eLock, heavy_e2e_lock, reap, usagi_command};
+use super::daemon::{Channel, reap, usagi_command};
 
 /// Claude は必ず OS sandbox launcher の中で起動するため、`bwrap` を持たない Linux CI では
 /// fail-closed で起動が拒否される。この debug ビルド専用 seam は launcher と `--settings` フックの
@@ -59,7 +59,6 @@ pub struct McpHarness {
     fixture_mcp_output: PathBuf,
     process: McpProcess,
     last_initialize: Value,
-    _heavy_e2e: HeavyE2eLock,
 }
 
 #[derive(Clone)]
@@ -114,7 +113,6 @@ impl McpHarness {
         tool_availability: Option<bool>,
         all_agents: bool,
     ) -> Self {
-        let heavy_e2e = heavy_e2e_lock();
         let workspace = short_dir("usagi-mcp-workspace-");
         git(workspace.path(), &["init", "-q"]);
         git(
@@ -286,7 +284,6 @@ impl McpHarness {
                 next_id: 1,
             },
             last_initialize: Value::Null,
-            _heavy_e2e: heavy_e2e,
         };
         let initialized = harness.request(
             "initialize",
@@ -739,17 +736,7 @@ fn short_dir(prefix: &str) -> tempfile::TempDir {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .status()
-        .unwrap();
-    assert!(status.success(), "git {args:?} failed");
+    super::git::run(repo, args);
 }
 
 /// Escapes one value already surrounded by POSIX shell double quotes.

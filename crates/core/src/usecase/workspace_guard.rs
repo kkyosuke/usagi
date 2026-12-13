@@ -1217,6 +1217,36 @@ mod tests {
     }
 
     #[test]
+    fn gh_disallowed_flags_distinguish_grouped_short_flags_argument_values_and_positionals() {
+        for denied in [
+            "gh pr view 42 -cw",
+            "gh pr view 42 -cR other/repo",
+            "gh pr view 42 -w",
+            "gh pr view 42 --web",
+            "gh pr view 42 --web=true",
+            "gh pr checks 42 --watch",
+            "gh pr checks 42 --watch=1",
+            "gh pr view 42 -q . -w",
+            "gh pr view 42 --json title -w",
+            "gh pr view -- https://github.com/other/repo/pull/42",
+            "gh issue view 42 -- github.com/other/repo/issues/42",
+        ] {
+            assert!(!root_command_is_read_only(denied), "allowed {denied}");
+        }
+        for allowed in [
+            "gh pr view 42 -qw",
+            "gh pr view 42 -qR",
+            "gh pr view 42 -q -w",
+            "gh pr view 42 --json -w",
+            "gh pr view 42 --jq --web",
+            "gh pr view -- -w",
+            "gh pr view -- --repo=other/repo",
+        ] {
+            assert!(root_command_is_read_only(allowed), "denied {allowed}");
+        }
+    }
+
+    #[test]
     fn dangling_and_post_collapse_symlinks_cannot_escape_worktree_root() {
         let temp = tempfile::tempdir().unwrap();
         let worktree = temp.path().join("repo/.usagi/sessions/work");

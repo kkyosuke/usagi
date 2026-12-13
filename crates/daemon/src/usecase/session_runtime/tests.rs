@@ -6870,6 +6870,30 @@ fn delegated_prepare_create_and_existing_session_role_lookup_preserve_caller_own
             .unwrap(),
         None
     );
+    // Same creator_agent_id with a different parent_session_id must NOT match
+    // (kills deleting `session.parent_session_id == caller.session_id`).
+    let wrong_parent = CallerRef {
+        session_id: Some(SessionId::new()),
+        agent_id: caller.agent_id,
+    };
+    assert_eq!(
+        guard
+            .existing_session_role_for_caller("delegated-77", &wrong_parent)
+            .unwrap(),
+        None
+    );
+    // Same parent_session_id with a different creator_agent_id must NOT match
+    // (kills deleting `session.creator_agent_id == Some(caller.agent_id)`).
+    let wrong_agent = CallerRef {
+        session_id: caller.session_id,
+        agent_id: AgentId::new(),
+    };
+    assert_eq!(
+        guard
+            .existing_session_role_for_caller("delegated-77", &wrong_agent)
+            .unwrap(),
+        None
+    );
     assert_eq!(
         guard
             .existing_session_role_for_caller("missing-session", &caller)

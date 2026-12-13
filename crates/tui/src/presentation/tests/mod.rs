@@ -387,7 +387,6 @@ struct StreamCalls {
 
 struct RecordingStreamPort(Arc<Mutex<StreamCalls>>);
 
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=a_blocked_pane_launch_keeps_every_live_pane_streaming
 impl AgentCommandPort for RecordingStreamPort {
     fn launch(
         &mut self,
@@ -492,7 +491,6 @@ impl GatedLaunchPort {
     }
 }
 
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=a_blocked_pane_launch_keeps_every_live_pane_streaming
 impl PaneLaunchCommandPort for GatedLaunchPort {
     fn launch(
         &self,
@@ -548,7 +546,6 @@ struct PanickingLaunchPort {
     calls: Arc<AtomicUsize>,
 }
 
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=a_panicking_launch_worker_fails_only_its_pane
 impl PaneLaunchCommandPort for PanickingLaunchPort {
     fn launch(
         &self,
@@ -783,7 +780,6 @@ fn launch_port(port: Box<dyn AgentCommandPort>) -> Box<dyn PaneLaunchCommandPort
 
 struct SuccessfulAgentPort(TerminalRef);
 
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=production_screen_graph_fake_port_contract
 impl AgentCommandPort for SuccessfulAgentPort {
     fn launch(
         &mut self,
@@ -806,7 +802,6 @@ impl AgentCommandPort for SuccessfulAgentPort {
 #[derive(Clone)]
 struct SnapshotSessionPort(Arc<Mutex<Vec<SessionCommandCall>>>);
 
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=production_screen_graph_fake_port_contract
 impl SessionCommandPort for SnapshotSessionPort {
     fn execute(
         &self,
@@ -1585,7 +1580,6 @@ struct ScriptedAgentPort {
     detaches: Arc<Mutex<Vec<u64>>>,
 }
 
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=terminal_reconnect_fake_port_contract
 impl AgentCommandPort for ScriptedAgentPort {
     fn launch(
         &mut self,
@@ -2170,7 +2164,6 @@ struct RestoreInventoryPort {
     fail: bool,
     inputs: RecordedTerminalInputs,
 }
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=terminal_restore_fake_port_contract
 impl AgentCommandPort for RestoreInventoryPort {
     fn launch(
         &mut self,
@@ -2472,7 +2465,6 @@ impl FakeTerminal {
     }
 }
 
-#[coverage(off)] // coverage: reason=generic_monomorphization owner=tui expires=2027-01-31 tests=production_screen_graph_terminal_harness
 impl Terminal for FakeTerminal {
     fn size(&mut self) -> io::Result<(usize, usize)> {
         if self.fail_size {

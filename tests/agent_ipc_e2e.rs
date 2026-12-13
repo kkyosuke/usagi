@@ -43,6 +43,8 @@ use usagi_daemon::infrastructure::unix_transport::{
 /// daemon の起動はすべて共有 fixture 経由にする（cwd の fixture 固定と exact reap）。
 #[path = "support/daemon.rs"]
 mod daemon_fixture;
+#[path = "support/git.rs"]
+mod git_fixture;
 
 use daemon_fixture::{Channel, usagi_command};
 
@@ -88,20 +90,7 @@ fn channel_data_dir(home: &Path) -> PathBuf {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .env("PATH", FIXTURE_SYSTEM_PATH)
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        // Hooks export these for their own worktree. Fixture repositories
-        // must not inherit them, or parallel coverage runs mutate the parent.
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .status()
-        .expect("git must start for the temporary fixture repository");
-    assert!(status.success(), "git {args:?} failed");
+    git_fixture::run_with_path(repo, FIXTURE_SYSTEM_PATH, args);
 }
 
 fn fixture_repo() -> tempfile::TempDir {

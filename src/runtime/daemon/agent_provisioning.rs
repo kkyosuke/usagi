@@ -104,7 +104,6 @@ pub(super) fn resolve_effective_role_from_catalog(
 
 /// Resolves safe role identity under the session lock, then reads instructions
 /// from the workspace catalog without persisting them to snapshots or logs.
-#[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_role_prompt_contract_reaches_every_shipping_agent_argv
 pub(super) fn effective_role_instruction(
     workspaces: &Workspaces,
     data_home: &paths::DataHome,
@@ -440,6 +439,7 @@ pub(super) fn repair_codex_arg0_permissions_with_limit(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error),
         };
+        // SAFETY: `geteuid` takes no pointers and merely reads the process's effective UID.
         let expected_uid = unsafe { libc::geteuid() };
         if !metadata.file_type().is_dir() || metadata.uid() != expected_uid {
             return Err(std::io::Error::new(
@@ -835,10 +835,16 @@ pub(super) struct SandboxPolicyInputs<'a> {
 
 /// launcher へ host path を渡す前に通す policy gate。writable root 集合・`$HOME` 配下の
 /// state root・（root mode では）Git common dir を、保護対象 workspace と突き合わせる。
-#[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=claude_sandbox_e2e
-#[allow(clippy::too_many_lines)] // One gate keeps every host path validation and overlap rule atomic.
 pub(super) fn validate_claude_sandbox_policy(
     policy: &SandboxPolicyInputs<'_>,
+) -> Result<(), ClaudeSandboxPolicyError> {
+    validate_claude_sandbox_policy_for_platform(policy, HOST_SANDBOX_PLATFORM)
+}
+
+#[allow(clippy::too_many_lines)] // One gate keeps every host path validation and overlap rule atomic.
+pub(super) fn validate_claude_sandbox_policy_for_platform(
+    policy: &SandboxPolicyInputs<'_>,
+    platform: claude_sandbox::Platform,
 ) -> Result<(), ClaudeSandboxPolicyError> {
     let SandboxPolicyInputs {
         mode,
@@ -852,7 +858,7 @@ pub(super) fn validate_claude_sandbox_policy(
         passthrough,
         read_only_roots,
     } = *policy;
-    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+    if platform == claude_sandbox::Platform::Unsupported {
         return Err(ClaudeSandboxPolicyError::MissingBackend);
     }
     if passthrough {
@@ -916,7 +922,7 @@ pub(super) fn validate_claude_sandbox_policy(
         }) {
             return Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor);
         }
-        if cfg!(target_os = "macos") {
+        if platform == claude_sandbox::Platform::MacOs {
             let keychains = home.join("Library/Keychains");
             let keychains = keychains.canonicalize().unwrap_or(keychains);
             if protected_workspace.starts_with(&keychains)
@@ -928,12 +934,9 @@ pub(super) fn validate_claude_sandbox_policy(
     }
     for root in roots {
         validate_owned_path(&root, true)?;
-        let canonical = root
-            .canonicalize()
-            .map_err(|_| ClaudeSandboxPolicyError::InvalidWritableRoot)?;
-        if canonical != root {
+        let Some(canonical) = root.canonicalize().ok().filter(|path| path == &root) else {
             return Err(ClaudeSandboxPolicyError::InvalidWritableRoot);
-        }
+        };
         if protected_workspace.starts_with(&canonical)
             || (mode == SandboxMode::Root && canonical.starts_with(&protected_workspace))
         {
@@ -1028,6 +1031,8 @@ pub(super) fn resolve_sandbox_cache_dir() -> Option<PathBuf> {
     {
         // confstr は終端 NUL を含む長さを返す。切り詰められた値は使わない（fail-closed）。
         let mut buffer = [0u8; 1024];
+        // SAFETY: `buffer` is a valid writable stack array of `buffer.len()` bytes;
+        // `confstr` writes at most `buffer.len()` bytes and returns the required length.
         let written = unsafe {
             libc::confstr(
                 libc::_CS_DARWIN_USER_CACHE_DIR,

@@ -158,11 +158,53 @@ untracked_root_example() {
   printf '%s\n' '#[coverage(off)]' 'fn uncovered() {}' > "$dir/examples/new.rs"
 }
 
+non_generic_monomorphization() {
+  local dir=$1
+  printf '%s\n' '#[coverage(off)] // coverage: reason=generic_monomorphization owner=core expires=2027-01-31 tests=unit' 'fn plain(x: u32) {}' > "$dir/src/lib.rs"
+  printf '%s\n' '{"version":1,"entries":[]}' > "$dir/allowlist.json"
+}
+
+lifetime_only_monomorphization() {
+  local dir=$1
+  printf '%s\n' "#[coverage(off)] // coverage: reason=generic_monomorphization owner=core expires=2027-01-31 tests=unit" "fn borrow<'a>(s: &'a str) {}" > "$dir/src/lib.rs"
+  printf '%s\n' '{"version":1,"entries":[]}' > "$dir/allowlist.json"
+}
+
+generic_fn_monomorphization() {
+  local dir=$1
+  printf '%s\n' '#[coverage(off)] // coverage: reason=generic_monomorphization owner=core expires=2027-01-31 tests=unit' 'fn helper<T>(x: T) {}' > "$dir/src/lib.rs"
+  printf '%s\n' '{"version":1,"entries":[]}' > "$dir/allowlist.json"
+}
+
+impl_trait_monomorphization() {
+  local dir=$1
+  printf '%s\n' '#[coverage(off)] // coverage: reason=generic_monomorphization owner=core expires=2027-01-31 tests=unit' 'fn helper(f: impl FnOnce()) {}' > "$dir/src/lib.rs"
+  printf '%s\n' '{"version":1,"entries":[]}' > "$dir/allowlist.json"
+}
+
+generic_impl_method_monomorphization() {
+  local dir=$1
+  printf '%s\n' 'struct Wrap<T>(T);' 'impl<T> Wrap<T> {' '    #[coverage(off)] // coverage: reason=generic_monomorphization owner=core expires=2027-01-31 tests=unit' '    fn inner(&self) {}' '}' > "$dir/src/lib.rs"
+  printf '%s\n' '{"version":1,"entries":[]}' > "$dir/allowlist.json"
+}
+
+concrete_impl_trait_monomorphization() {
+  local dir=$1
+  printf '%s\n' 'struct Foo(u32);' 'impl From<u32> for Foo {' '    #[coverage(off)] // coverage: reason=generic_monomorphization owner=core expires=2027-01-31 tests=unit' '    fn from(v: u32) -> Self { Self(v) }' '}' > "$dir/src/lib.rs"
+  printf '%s\n' '{"version":1,"entries":[]}' > "$dir/allowlist.json"
+}
+
 run_case ignored-artifacts 0 'ok (1 exclusions)' ignored_artifacts
 run_case untracked-workspace-source 1 'unregistered coverage(off) for fn:uncovered' untracked_workspace_source
 run_case untracked-root-example 1 'unregistered coverage(off) for fn:uncovered' untracked_root_example
 run_case allowed-io 0 'ok (1 exclusions)' allowed_io
 run_case allowed-test-instance 0 'ok (1 exclusions)' allowed_test_instance
+run_case non-generic-monomorphization 1 'generic_monomorphization requires a generic item or method in a generic impl' non_generic_monomorphization
+run_case lifetime-only-monomorphization 1 'generic_monomorphization requires a generic item or method in a generic impl' lifetime_only_monomorphization
+run_case concrete-impl-trait-monomorphization 1 'generic_monomorphization requires a generic item or method in a generic impl' concrete_impl_trait_monomorphization
+run_case generic-fn-monomorphization 0 'ok (1 exclusions)' generic_fn_monomorphization
+run_case impl-trait-monomorphization 0 'ok (1 exclusions)' impl_trait_monomorphization
+run_case generic-impl-method-monomorphization 0 'ok (1 exclusions)' generic_impl_method_monomorphization
 run_case forbidden-reducer 1 'forbidden reason "reducer"' forbidden_reducer
 run_case missing-reason 1 'missing reason' missing_reason
 run_case stale-symbol 1 'stale symbol src/lib.rs:fn:old:1' stale_symbol

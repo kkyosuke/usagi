@@ -14682,3 +14682,325 @@ fn resolve_effective_role_from_catalog_logs_safe_diagnostics_without_leaking_ins
     );
     assert!(!log_contents.contains(sentinel), "{log_contents}");
 }
+
+#[test]
+fn effective_role_instruction_handles_session_scope_unknown_workspace_unknown_session_and_poisoned_lock()
+ {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("workspace");
+    let data = temporary.path().join("data");
+    std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let data_home = paths::DataHome::new(&data, paths::RuntimeMode::Production);
+    let sessions = open_session_runtime(
+        workspace.clone(),
+        &data.join("daemon"),
+        &data,
+        DaemonGeneration::new(),
+    )
+    .unwrap();
+    let workspace_id = WorkspaceId::new();
+    let workspaces = one_workspace(&data.join("daemon"), &workspace, sessions, workspace_id);
+
+    // Unknown workspace returns Err(()).
+    let mut unknown_ws_ctx = provision_context(Some(SessionId::new()));
+    unknown_ws_ctx.scope.workspace_id = WorkspaceId::new();
+    assert_eq!(
+        effective_role_instruction(&workspaces, &data_home, &workspace, &unknown_ws_ctx),
+        Err(())
+    );
+
+    // Known workspace, unknown session returns Err(()).
+    let mut unknown_session_ctx = provision_context(Some(SessionId::new()));
+    unknown_session_ctx.scope.workspace_id = workspace_id;
+    assert_eq!(
+        effective_role_instruction(&workspaces, &data_home, &workspace, &unknown_session_ctx),
+        Err(())
+    );
+
+    // Valid session resolves session-scoped default role from catalog.
+    let mut managed = usagi_core::domain::session_lifecycle::ManagedSession::new_creating_with_role(
+        "worker-1".into(),
+        usagi_core::domain::id::OperationId::new(),
+        chrono::Utc::now(),
+        Some(usagi_core::domain::role::RoleId::new("worker").unwrap()),
+    );
+    managed.lifecycle = usagi_core::domain::session_lifecycle::SessionLifecycle::Available;
+    let known_session = managed.session_id;
+    let lifecycle_store = usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore::new(
+        &data.join("daemon"),
+    );
+    let state = lifecycle_store.load().unwrap().unwrap();
+    let mut updated = state.clone();
+    updated.sessions.push(managed);
+    lifecycle_store
+        .replace_if_revision(state.state_revision, &updated)
+        .unwrap();
+    std::fs::write(
+        workspace.join(".usagi/roles.toml"),
+        "version = 1\n[defaults]\nsession = \"worker\"\n[roles.worker]\nsummary = \"W\"\nscopes = [\"session\"]\ninstructions = \"do work\"\n",
+    )
+    .unwrap();
+    let mut valid_session_ctx = provision_context(Some(known_session));
+    valid_session_ctx.scope.workspace_id = workspace_id;
+    let resolved =
+        effective_role_instruction(&workspaces, &data_home, &workspace, &valid_session_ctx)
+            .unwrap()
+            .unwrap();
+    assert_eq!(resolved.0.as_str(), "worker");
+    assert_eq!(resolved.1, "do work");
+
+    // Poisoned session runtime mutex fails closed with Err(()).
+    let bound = workspaces.workspace(workspace_id).unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = bound.runtime().lock().unwrap();
+        panic!("poison session mutex");
+    }));
+    assert_eq!(
+        effective_role_instruction(&workspaces, &data_home, &workspace, &valid_session_ctx),
+        Err(())
+    );
+}
+
+struct SandboxPolicyFixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    workspace: PathBuf,
+    home: PathBuf,
+    cache: PathBuf,
+    tmpdir: PathBuf,
+    launch_root: PathBuf,
+    ro_root: PathBuf,
+    backend: PathBuf,
+}
+
+impl SandboxPolicyFixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let home = root.join("home");
+        let cache = root.join("cache");
+        let tmpdir = root.join("tmp");
+        let launch_root = root.join("launch");
+        let ro_root = root.join("readonly");
+        let backend = root.join("bwrap");
+        for dir in [&workspace, &home, &cache, &tmpdir, &launch_root, &ro_root] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        std::fs::write(&backend, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&backend, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self {
+            _temp: temp,
+            root,
+            workspace,
+            home,
+            cache,
+            tmpdir,
+            launch_root,
+            ro_root,
+            backend,
+        }
+    }
+
+    fn base(&self) -> SandboxPolicyInputs<'_> {
+        SandboxPolicyInputs {
+            mode: SandboxMode::Session,
+            agent: DefaultModel::Claude,
+            workspace_root: &self.workspace,
+            launch_roots: std::slice::from_ref(&self.launch_root),
+            tmpdir: Some(&self.tmpdir),
+            home: Some(&self.home),
+            cache_dir: Some(&self.cache),
+            backend: Some(&self.backend),
+            passthrough: false,
+            read_only_roots: std::slice::from_ref(&self.ro_root),
+        }
+    }
+}
+
+#[test]
+fn validate_claude_sandbox_policy_for_platform_covers_platform_passthrough_and_macos_keychains() {
+    let fx = SandboxPolicyFixture::new();
+    let base = fx.base();
+
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &base,
+            claude_sandbox::Platform::Unsupported,
+        ),
+        Err(ClaudeSandboxPolicyError::MissingBackend)
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                passthrough: true,
+                backend: None,
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                backend: None,
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::MissingBackend)
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &base,
+            claude_sandbox::Platform::Linux,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &base,
+            claude_sandbox::Platform::MacOs,
+        ),
+        Ok(())
+    );
+
+    let keychain_ws = fx.home.join("Library/Keychains/repo");
+    std::fs::create_dir_all(keychain_ws.join(".git")).unwrap();
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                workspace_root: &keychain_ws,
+                ..base
+            },
+            claude_sandbox::Platform::MacOs,
+        ),
+        Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor)
+    );
+    let library_ws = fx.home.join("Library");
+    std::fs::create_dir_all(library_ws.join(".git")).unwrap();
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                mode: SandboxMode::Root,
+                workspace_root: &library_ws,
+                launch_roots: &[],
+                tmpdir: None,
+                cache_dir: None,
+                read_only_roots: &[],
+                ..base
+            },
+            claude_sandbox::Platform::MacOs,
+        ),
+        Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor)
+    );
+    // Session mode bypasses Root git-common-dir checks and hits the state_directory
+    // overlap guard directly, while allowing a parent workspace equal to `$HOME`
+    // (where `protected_in_family` is true via prefix containment, not starts_with).
+    let claude_state_ws = fx.home.join(".claude/repo");
+    std::fs::create_dir_all(&claude_state_ws).unwrap();
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                workspace_root: &claude_state_ws,
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor)
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                workspace_root: &fx.home,
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn validate_claude_sandbox_policy_for_platform_rejects_missing_non_canonical_and_non_git_roots() {
+    let fx = SandboxPolicyFixture::new();
+    let base = fx.base();
+
+    let missing_ws = fx.root.join("missing-ws");
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                workspace_root: &missing_ws,
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::InvalidWritableRoot)
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                read_only_roots: &[fx.root.join("missing-ro")],
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::InvalidWritableRoot)
+    );
+    let non_canonical_launch = fx.root.join("launch/../launch");
+    assert_eq!(
+        secure_path::validate_owned_path(&non_canonical_launch, true),
+        Ok(())
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                launch_roots: &[non_canonical_launch],
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::InvalidWritableRoot)
+    );
+    let non_canonical_ro = fx.root.join("readonly/../readonly");
+    assert_eq!(
+        secure_path::validate_owned_path(&non_canonical_ro, true),
+        Ok(())
+    );
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                read_only_roots: &[non_canonical_ro],
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::InvalidWritableRoot)
+    );
+    let bad_git_ws = fx.root.join("bad-git-ws");
+    std::fs::create_dir_all(&bad_git_ws).unwrap();
+    std::fs::write(bad_git_ws.join(".git"), "not-a-gitdir-header\n").unwrap();
+    assert_eq!(
+        agent_provisioning::validate_claude_sandbox_policy_for_platform(
+            &SandboxPolicyInputs {
+                mode: SandboxMode::Root,
+                workspace_root: &bad_git_ws,
+                launch_roots: &[],
+                tmpdir: None,
+                home: None,
+                cache_dir: None,
+                read_only_roots: &[],
+                ..base
+            },
+            claude_sandbox::Platform::Linux,
+        ),
+        Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor)
+    );
+}

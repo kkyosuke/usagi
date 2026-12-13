@@ -2,6 +2,10 @@
 # First match wins. Keep exceptions above generic rules. `--validate-map` checks every witness.
 scripts/ci/docs-ssot-lint.rb	policy	documentation SSoT checker changed	bash scripts/tests/docs-ssot-lint.sh|ruby scripts/ci/docs-ssot-lint.rb	scripts/ci/docs-ssot-lint.rb
 scripts/tests/docs-ssot-lint.sh	policy	documentation SSoT fixtures changed	bash scripts/tests/docs-ssot-lint.sh	scripts/tests/docs-ssot-lint.sh
+scripts/coverage-off-lint.rb	policy	coverage exclusion lint changed	bash scripts/tests/coverage-off-lint.sh|ruby scripts/coverage-off-lint.rb	scripts/coverage-off-lint.rb
+scripts/tests/coverage-off-lint.sh	policy	coverage exclusion lint fixtures changed	bash scripts/tests/coverage-off-lint.sh	scripts/tests/coverage-off-lint.sh
+Cargo.toml	architecture	root workspace manifest changed	cargo test -p usagi --test architecture	Cargo.toml
+crates/*/Cargo.toml	architecture	face crate manifest changed	cargo test -p usagi --test architecture	crates/cli/Cargo.toml
 crates/core/tests/*.rs	core	usagi-core integration test target changed	cargo test -p usagi-core --test {test}	crates/core/tests/agent_contract.rs
 crates/core/src/test_support.rs	shared-test	shared usagi-core test support affects consumers	cargo test -p usagi-core|cargo test --workspace --quiet	crates/core/src/test_support.rs
 crates/core/src/infrastructure/ipc/*	shared-protocol	shared IPC protocol affects multiple workspace packages	cargo test -p usagi-core|cargo test --workspace --quiet	crates/core/src/infrastructure/ipc/mod.rs
@@ -13,11 +17,13 @@ crates/tui/tests/*.rs	tui	usagi-tui integration test target changed	cargo test -
 crates/tui/src/*	tui	usagi-tui source changed	cargo test -p usagi-tui	crates/tui/src/lib.rs
 crates/cli/src/*.md	cli	embedded CLI Markdown guide changed	cargo test -p usagi-cli|lychee --config lychee.toml --no-progress '*.md' 'document/**/*.md' '.agents/**/*.md' '.github/**/*.md' 'crates/**/*.md'	crates/cli/src/mcp/guides/orchestration.md
 crates/cli/src/*	cli	usagi-cli source changed	cargo test -p usagi-cli	crates/cli/src/lib.rs
-src/runtime/cli.rs	root-runtime	root CLI runtime changed	cargo test -p usagi --bin usagi	src/runtime/cli.rs
-src/runtime/daemon.rs	root-runtime	root daemon runtime changed	cargo test -p usagi --bin usagi	src/runtime/daemon.rs
-src/runtime/tui.rs	root-runtime	root TUI runtime changed	cargo test -p usagi --bin usagi	src/runtime/tui.rs
+src/runtime/cli.rs	root-runtime	root CLI runtime changed	cargo test -p usagi --bin usagi|cargo test -p usagi --test cli_tui	src/runtime/cli.rs
+src/runtime/daemon.rs	root-runtime	root daemon runtime changed	cargo test -p usagi --bin usagi|cargo test -p usagi --test architecture	src/runtime/daemon.rs
+src/runtime/daemon/*	root-runtime	daemon runtime module changed	cargo test -p usagi --bin usagi|cargo test -p usagi --test architecture|cargo test -p usagi --test mcp_e2e	src/runtime/daemon/dispatch.rs
+src/runtime/tui.rs	root-runtime	root TUI runtime changed	cargo test -p usagi --bin usagi|cargo test -p usagi --test cli_tui_pty	src/runtime/tui.rs
 src/runtime/*	root-runtime	root composition runtime changed	cargo test -p usagi --bin usagi	src/runtime/bootstrap.rs
-src/tui_input.rs	root-runtime	root terminal input adapter changed	cargo test -p usagi --bin usagi	src/tui_input.rs
+src/tui_input.rs	root-runtime	root terminal input adapter changed	cargo test -p usagi --bin usagi|cargo test -p usagi --test cli_tui_pty	src/tui_input.rs
+src/tui_input/*	root-runtime	root terminal input decoder submodule changed	cargo test -p usagi --bin usagi|cargo test -p usagi --test cli_tui_pty	src/tui_input/sgr_mouse.rs
 tests/support/*	shared-test	shared root integration harness affects consumer tests	cargo test --workspace --quiet	tests/support/mod.rs
 tests/*.rs	root-integration	root integration test target changed	cargo test -p usagi --test {test}	tests/agent_ipc_e2e.rs
 *.md	docs	documentation changed; Rust gate can be skipped for docs-only changes	lychee --config lychee.toml --no-progress '*.md' 'document/**/*.md' '.agents/**/*.md' '.github/**/*.md' 'crates/**/*.md'	README.md

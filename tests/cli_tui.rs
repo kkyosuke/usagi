@@ -32,6 +32,8 @@ use usagi_daemon::usecase::replacement::{SeamlessRefusal, seamless_refusal};
 /// 起動時 cwd で決まるため、cwd を fixture へ固定して開発者のチェックアウトを掴ませない。
 #[path = "support/daemon.rs"]
 mod daemon_fixture;
+#[path = "support/git.rs"]
+mod git_fixture;
 
 use daemon_fixture::{Channel, DaemonHome};
 
@@ -61,21 +63,7 @@ fn precreate_restrictive_umask_coverage_profile(command: &mut Command) {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    git_fixture::run(repo, args);
 }
 
 fn linked_session(name: &str) -> (tempfile::TempDir, PathBuf) {
@@ -3008,6 +2996,78 @@ fn cli_session_create_from_pr_and_issue_fetches_branch_and_seeds_memo() {
     );
 }
 
+fn write_sleep_fixture_claude(roots: &Path) -> (String, PathBuf) {
+    let bin = roots.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let ready_log = roots.join("claude-ready.log");
+    let escape_dq = |path: &str| path.replace('\\', "\\\\").replace('"', "\\\"");
+    let claude_script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then exit 0; fi\nprintf '{{\"session_id\":\"fixture-sleep-%s\",\"transcript_path\":\"/must/not/be/read.jsonl\",\"cwd\":\"/fixture\",\"hook_event_name\":\"SessionStart\",\"source\":\"startup\",\"model\":\"fixture\"}}' \"$$\" | \"{usagi}\" agent-phase ready || exit 8\nprintf 'ready\\n' >> \"{ready_log}\"\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n",
+        usagi = escape_dq(env!("CARGO_BIN_EXE_usagi")),
+        ready_log = escape_dq(&ready_log.display().to_string()),
+    );
+    let claude_bin = bin.join("claude");
+    std::fs::write(&claude_bin, claude_script).unwrap();
+    std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (format!("{}:/usr/bin:/bin", bin.display()), ready_log)
+}
+
+fn launch_session_claude(
+    home: &Path,
+    workspace: usagi_core::domain::id::WorkspaceId,
+    session: usagi_core::domain::id::SessionId,
+) {
+    use usagi_core::infrastructure::client::DaemonClient as _;
+
+    let data_dir = channel_data_dir(home);
+    let auth =
+        usagi_daemon::infrastructure::unix_transport::read_current_client_auth_token(&data_dir);
+    let stream = connect_current(&data_dir).expect("connect to daemon");
+    let mut client = usagi_core::infrastructure::client::IpcClient::connect_with_auth(
+        stream,
+        "sleep-all-e2e".to_owned(),
+        usagi_core::domain::id::OperationId::new().to_string(),
+        usagi_core::infrastructure::client::ClientPolicy::cli(),
+        shipping_build_identity(),
+        daemon_fixture::client_workspace(&data_dir),
+        auth.as_deref(),
+    )
+    .expect("handshake succeeds");
+    let reply = client
+        .request(usagi_core::infrastructure::ipc::DaemonRequest::Agent {
+            operation_id: usagi_core::domain::id::OperationId::new().to_string(),
+            intent: usagi_core::infrastructure::ipc::AgentLaunchIntent {
+                workspace,
+                session: Some(session),
+                profile: Some(usagi_core::domain::agent::AgentProfileId::new("claude").unwrap()),
+                model: None,
+            },
+        })
+        .expect("agent launch request succeeds");
+    assert!(
+        matches!(
+            reply,
+            usagi_core::infrastructure::ipc::DaemonReply::Accepted { .. }
+        ),
+        "expected Accepted reply for agent launch: {reply:?}"
+    );
+}
+
+fn wait_for_ready_lines(ready_log: &Path, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let count = std::fs::read_to_string(ready_log).map_or(0, |text| text.lines().count());
+        if count >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected} fixture ready lines within 15s (observed {count})"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn cli_session_keep_alive_sleep_all_and_cache_status_round_trip() {
     let _guard = daemon_fixture::heavy_e2e_lock();
@@ -3021,11 +3081,23 @@ fn cli_session_keep_alive_sleep_all_and_cache_status_round_trip() {
     git(&work, &["add", "README.md"]);
     git(&work, &["commit", "-m", "initial"]);
 
+    // Place a fixture `claude` on a clean PATH so both sessions can run live
+    // idle Agents with exact provider resume metadata (making `sleep --all`
+    // exercise real sleep/protect transitions rather than a no-op `slept == 0`).
+    let (fixture_path, ready_log) = write_sleep_fixture_claude(roots.path());
+
+    // Declare `home` after `roots` so `DaemonHome::drop` reaps the daemon
+    // before the temporary workspace and fixture binary directory are removed.
     let home = short_home();
     let run_ok = |args: &[&str]| -> String {
         let os_args: Vec<&std::ffi::OsStr> = args.iter().map(AsRef::as_ref).collect();
         let output = home
             .command_at(Channel::Local, &work, &os_args)
+            .env("PATH", &fixture_path)
+            .env(
+                usagi_core::usecase::claude_sandbox::PASSTHROUGH_ENVIRONMENT_VARIABLE,
+                "1",
+            )
             .output()
             .expect("run usagi command");
         assert!(
@@ -3048,52 +3120,63 @@ fn cli_session_keep_alive_sleep_all_and_cache_status_round_trip() {
     let alpha = sessions.iter().find(|row| row["name"] == "alpha").unwrap();
     let beta = sessions.iter().find(|row| row["name"] == "beta").unwrap();
     assert_eq!(alpha["keep_alive"], true);
-    assert!(
-        !beta
-            .get("keep_alive")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        "{beta}"
-    );
+    assert!(!beta["keep_alive"].as_bool().unwrap_or(false), "{beta}");
 
     // Restart the daemon and confirm keep-alive persisted durably on disk.
     stop_daemon(&home);
     let after_restart: serde_json::Value =
         serde_json::from_str(&run_ok(&["session", "keep-alive", "beta", "--off"]))
             .expect("valid post-restart keep-alive JSON");
-    let alpha_persisted = after_restart["sessions"]
-        .as_array()
-        .unwrap()
+    let workspace_id: usagi_core::domain::id::WorkspaceId =
+        serde_json::from_value(after_restart["workspace_id"].clone()).expect("workspace_id");
+    let post_sessions = after_restart["sessions"].as_array().unwrap();
+    let alpha_persisted = post_sessions
         .iter()
         .find(|row| row["name"] == "alpha")
         .unwrap();
+    let beta_persisted = post_sessions
+        .iter()
+        .find(|row| row["name"] == "beta")
+        .unwrap();
     assert_eq!(alpha_persisted["keep_alive"], true);
+    let alpha_id: usagi_core::domain::id::SessionId =
+        serde_json::from_value(alpha_persisted["session_id"].clone()).expect("alpha session_id");
+    let beta_id: usagi_core::domain::id::SessionId =
+        serde_json::from_value(beta_persisted["session_id"].clone()).expect("beta session_id");
 
-    // Bulk sleep skips kept-alive alpha and succeeds when no live idle Agent exists.
-    let slept_all: serde_json::Value =
+    // Launch real idle fixture Agents in both alpha (keep-alive) and beta.
+    launch_session_claude(home.path(), workspace_id, alpha_id);
+    launch_session_claude(home.path(), workspace_id, beta_id);
+    wait_for_ready_lines(&ready_log, 2);
+
+    // Bulk sleep sleeps beta's live idle Agent while protecting kept-alive alpha.
+    let slept_first: serde_json::Value =
         serde_json::from_str(&run_ok(&["session", "sleep", "--all"]))
             .expect("valid sleep --all JSON");
-    assert_eq!(slept_all["all"], true, "{slept_all}");
-    assert_eq!(slept_all["slept"], 0, "{slept_all}");
+    assert_eq!(slept_first["all"], true, "{slept_first}");
+    assert_eq!(slept_first["slept"], 1, "{slept_first}");
+    assert_eq!(slept_first["slept_sessions"], 1, "{slept_first}");
+    assert_eq!(slept_first["skipped_sessions"], 0, "{slept_first}");
 
-    // Disable keep-alive on alpha and confirm the snapshot updates.
+    // Repeating bulk sleep while alpha stays keep-alive skips beta and keeps alpha live.
+    let slept_protected: serde_json::Value =
+        serde_json::from_str(&run_ok(&["session", "sleep", "--all"]))
+            .expect("valid second sleep --all JSON");
+    assert_eq!(slept_protected["slept"], 0, "{slept_protected}");
+    assert_eq!(slept_protected["slept_sessions"], 0, "{slept_protected}");
+    assert_eq!(slept_protected["skipped_sessions"], 1, "{slept_protected}");
+
+    // Disabling keep-alive on alpha lets the next bulk sleep sleep alpha too.
     let disabled: serde_json::Value =
         serde_json::from_str(&run_ok(&["session", "keep-alive", "alpha", "--off"]))
             .expect("valid keep-alive --off JSON");
     assert_eq!(disabled["keep_alive"], false, "{disabled}");
-    let alpha_after = disabled["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["name"] == "alpha")
-        .unwrap();
-    assert!(
-        !alpha_after
-            .get("keep_alive")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        "{alpha_after}"
-    );
+    let slept_after_off: serde_json::Value =
+        serde_json::from_str(&run_ok(&["session", "sleep", "--all"]))
+            .expect("valid post-off sleep --all JSON");
+    assert_eq!(slept_after_off["slept"], 1, "{slept_after_off}");
+    assert_eq!(slept_after_off["slept_sessions"], 1, "{slept_after_off}");
+    assert_eq!(slept_after_off["skipped_sessions"], 1, "{slept_after_off}");
 
     // Cache status returns idle cleanly before any job runs.
     let cache_status: serde_json::Value =
