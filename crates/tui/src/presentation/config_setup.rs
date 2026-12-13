@@ -64,13 +64,29 @@ pub(super) fn step_setup_commands_editor(
     settings: &mut dyn SettingsPort,
 ) -> ConfigStep {
     match key {
+        Key::Management {
+            action: crate::usecase::application::controller::AppKey::SaveRoles,
+            ..
+        }
+        | Key::Char('\u{13}') => {
+            if settings.background_operations() {
+                return ConfigStep::SaveSource;
+            }
+            config.save_setup_commands(settings);
+        }
         Key::Enter if config.is_setup_commands_save_focused() => {
             if settings.background_operations() {
                 return ConfigStep::SaveSource;
             }
             config.save_setup_commands(settings);
         }
-        Key::Escape => config.cancel_setup_commands(),
+        Key::Escape => {
+            if config.is_setup_commands_dirty() {
+                config.open_close_confirm();
+            } else {
+                config.cancel_setup_commands();
+            }
+        }
         _ => config.edit_setup_commands(key),
     }
     ConfigStep::Stay
@@ -82,13 +98,29 @@ pub(super) fn step_cache_cleanup_editor(
     settings: &mut dyn SettingsPort,
 ) -> ConfigStep {
     match key {
+        Key::Management {
+            action: crate::usecase::application::controller::AppKey::SaveRoles,
+            ..
+        }
+        | Key::Char('\u{13}') => {
+            if settings.background_operations() {
+                return ConfigStep::SaveSource;
+            }
+            config.save_cache_cleanup(settings);
+        }
         Key::Enter if config.is_cache_cleanup_save_focused() => {
             if settings.background_operations() {
                 return ConfigStep::SaveSource;
             }
             config.save_cache_cleanup(settings);
         }
-        Key::Escape => config.cancel_cache_cleanup(),
+        Key::Escape => {
+            if config.is_cache_cleanup_dirty() {
+                config.open_close_confirm();
+            } else {
+                config.cancel_cache_cleanup();
+            }
+        }
         _ => config.edit_cache_cleanup(key),
     }
     ConfigStep::Stay

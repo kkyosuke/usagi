@@ -23,7 +23,8 @@ pub enum NoteCloseChoice {
 }
 
 impl NoteCloseChoice {
-    fn shifted(self, forward: bool) -> Self {
+    #[must_use]
+    pub const fn shifted(self, forward: bool) -> Self {
         match (self, forward) {
             (Self::Save, true) | (Self::KeepEditing, false) => Self::Discard,
             (Self::Discard, true) | (Self::Save, false) => Self::KeepEditing,
@@ -306,9 +307,11 @@ pub(super) fn key(state: &mut AppState, key: &AppKey) -> Vec<Effect> {
     }
     if editor.confirmation {
         match key {
-            AppKey::Escape | AppKey::Char('c') => editor.confirmation = false,
-            AppKey::Left | AppKey::Right | AppKey::Tab => {
-                editor.choice = editor.choice.shifted(!matches!(key, AppKey::Left));
+            AppKey::Escape | AppKey::Char('c' | 'k' | 'K') => editor.confirmation = false,
+            AppKey::Left | AppKey::Right | AppKey::Tab | AppKey::BackTab => {
+                editor.choice = editor
+                    .choice
+                    .shifted(!matches!(key, AppKey::Left | AppKey::BackTab));
             }
             AppKey::Char('s') => return save(state),
             AppKey::Char('d') => close(state),
@@ -379,9 +382,14 @@ fn apply_edit(editor: &mut NoteEditor, key: &AppKey) -> bool {
             editor.source.backspace();
             editor.committed = false;
         }
+        AppKey::Delete => {
+            editor.source.delete_forward();
+            editor.committed = false;
+        }
         AppKey::Left | AppKey::Right => editor.source.move_cursor(matches!(key, AppKey::Right)),
         AppKey::Up | AppKey::Down => editor.source.move_vertical(matches!(key, AppKey::Down)),
         AppKey::CtrlA | AppKey::Home => editor.source.move_edge(false),
+        AppKey::End => editor.source.move_edge(true),
         AppKey::ToggleTodo(index) => {
             if let Some(todo) = editor.scratchpad.todos.get_mut(*index) {
                 todo.done = !todo.done;

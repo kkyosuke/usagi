@@ -176,6 +176,45 @@ pub fn block_caret(value: &str, cursor: usize, base: &Style) -> String {
     )
 }
 
+/// Render `value` with a block cursor at byte offset `cursor`, scrolling
+/// horizontally when the cursor moves past `width` display columns so the
+/// caret remains visible in bounded editors.
+#[must_use]
+pub fn windowed_block_caret(value: &str, cursor: usize, width: usize, base: &Style) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let cursor = floor_boundary(value, cursor.min(value.len()));
+    let caret_col = display_width(&value[..cursor]);
+    let caret_grapheme = value[cursor..].graphemes(true).next();
+    let caret_len = caret_grapheme.map_or(0, str::len);
+    let caret_width = caret_grapheme.map_or(1, display_width).max(1);
+    let end_col = caret_col.saturating_add(caret_width);
+    let has_trailing = cursor + caret_len < value.len();
+    let caret_limit = if has_trailing && width > caret_width {
+        width - 1
+    } else {
+        width
+    };
+    if end_col <= caret_limit {
+        return clip_to_width(&block_caret(value, cursor, base), width);
+    }
+    let min_start = end_col.saturating_sub(caret_limit);
+    let mut start_byte = 0;
+    let mut skipped_cols = 0;
+    for (byte_index, grapheme) in value.grapheme_indices(true) {
+        if skipped_cols >= min_start || byte_index >= cursor {
+            start_byte = byte_index;
+            break;
+        }
+        skipped_cols += display_width(grapheme);
+        start_byte = byte_index + grapheme.len();
+    }
+    let slice = &value[start_byte..];
+    let relative_cursor = cursor.saturating_sub(start_byte);
+    clip_to_width(&block_caret(slice, relative_cursor, base), width)
+}
+
 /// `text` の表示桁数（端末に描かれる列数）を返す。全角（CJK など）は 2 桁、
 /// ANSI エスケープシーケンス（SGR カラー）は 0 桁として数えるので、色付き行でも
 /// 見た目どおりの幅になる。
@@ -948,5 +987,41 @@ mod tests {
         assert_ne!(first, advanced);
         assert!(first.contains("\u{1b}["), "configured style is applied");
         assert_ne!(shimmer_text("waiting", 0), first);
+    }
+
+    #[test]
+    fn windowed_block_caret_scrolls_horizontally_for_ascii_and_wide_graphemes() {
+        let style = Style::new();
+        assert_eq!(super::windowed_block_caret("hello", 2, 0, &style), "");
+
+        let short = strip_ansi(&super::windowed_block_caret("hello", 2, 10, &style));
+        assert!(short.contains("hello"));
+
+        let scrolled = strip_ansi(&super::windowed_block_caret("abcdefghij", 10, 5, &style));
+        assert!(display_width(&scrolled) <= 5);
+        assert!(scrolled.contains("ghij"));
+
+        // Mid-line editing on a line wider than `width` must keep the reverse-video caret cell
+        // visible instead of letting `clip_to_width`'s trailing `…` overwrite it.
+        let mid_boundary = super::windowed_block_caret("abcdefghij", 4, 5, &style);
+        assert!(mid_boundary.contains("\u{1b}[7me\u{1b}[0m"));
+        assert_eq!(strip_ansi(&mid_boundary), "bcde…");
+
+        let mid_scrolled = super::windowed_block_caret("abcdefghij", 5, 5, &style);
+        assert!(mid_scrolled.contains("\u{1b}[7mf\u{1b}[0m"));
+        assert_eq!(strip_ansi(&mid_scrolled), "cdef…");
+
+        let cjk = "日本語テスト";
+        let scrolled_cjk = strip_ansi(&super::windowed_block_caret(cjk, cjk.len(), 6, &style));
+        assert!(display_width(&scrolled_cjk) <= 6);
+        assert!(scrolled_cjk.contains("スト"));
+
+        let mid_cjk = super::windowed_block_caret(cjk, "日本".len(), 6, &style);
+        assert!(mid_cjk.contains("\u{1b}[7m語\u{1b}[0m"));
+        assert_eq!(strip_ansi(&mid_cjk), "本語…");
+
+        // When width cannot hold caret + ellipsis, keep rendering without panic.
+        let tiny_cjk = strip_ansi(&super::windowed_block_caret("日本語", 0, 2, &style));
+        assert!(display_width(&tiny_cjk) <= 2);
     }
 }

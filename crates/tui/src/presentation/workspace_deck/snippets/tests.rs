@@ -191,7 +191,8 @@ fn snippets_create_validates_switches_scope_and_saves() {
             .contains("kebab-case")
     );
 
-    // Tab through Id -> Title -> Body -> Save -> Scope and toggle Scope to global.
+    // Tab through Scope -> Id -> Title -> Body -> Save and toggle Scope to global.
+    deck.handle_overlay_key(&Key::Tab); // Scope -> Id
     deck.handle_overlay_key(&Key::Paste("ship-pr".into()));
     deck.handle_overlay_key(&save_key);
     assert!(
@@ -279,8 +280,8 @@ fn snippets_edit_and_delete_cover_readonly_fields_and_confirmation_paths() {
     assert!(
         deck.apply_snippets_response(t, Response::Loaded(Ok(EffectiveSnippetCatalog::default())))
     );
-    // No selection: e / Ctrl-X are safe no-ops.
-    deck.handle_overlay_key(&Key::Char('e'));
+    // No selection: Ctrl-E / Ctrl-X are safe no-ops; plain 'e' edits the filter.
+    deck.handle_overlay_key(&Key::LineEnd);
     deck.handle_overlay_key(&Key::CtrlX);
     assert!(matches!(snippets(&deck).mode, Mode::List));
 
@@ -288,7 +289,7 @@ fn snippets_edit_and_delete_cover_readonly_fields_and_confirmation_paths() {
     let (t, _) = deck.take_snippets_request().unwrap();
     assert!(deck.apply_snippets_response(t, Response::Loaded(Ok(catalog()))));
 
-    deck.handle_overlay_key(&Key::Char('e'));
+    deck.handle_overlay_key(&Key::LineEnd);
     let edit_frame = render_overlay(&deck, 32, 110, &[]).join("\n");
     assert!(edit_frame.contains("Edit Snippet"), "{edit_frame}");
     assert!(
@@ -311,7 +312,7 @@ fn snippets_edit_and_delete_cover_readonly_fields_and_confirmation_paths() {
     deck.handle_overlay_key(&Key::Escape);
     assert!(matches!(snippets(&deck).mode, Mode::List));
 
-    // Ctrl-N then Quit cancels overlay.
+    // Ctrl-N then Quit cancels overlay when clean.
     deck.handle_overlay_key(&Key::Char('\u{e}'));
     assert_eq!(deck.handle_overlay_key(&Key::Quit), OverlayIntent::Cancel);
     deck.close_overlay();
@@ -364,6 +365,8 @@ fn snippets_delete_covers_confirmation_paths_and_shadowing() {
             .join("\n")
             .contains("locked")
     );
+    // Enter defaults to [no]; toggling to [yes] before Enter submits delete.
+    deck.handle_overlay_key(&Key::Left);
     deck.handle_overlay_key(&Key::Enter);
     let (dt2, _) = deck.take_snippets_request().unwrap();
     assert!(deck.apply_snippets_response(dt2, Response::Deleted(Ok(true))));
@@ -559,12 +562,13 @@ fn snippets_modes_derives_and_deck_guard_predicates() {
     assert!(deck.apply_snippets_response(dt, Response::Deleted(Ok(true))));
     assert!(!deck.overlay_mutation_in_flight());
 
-    // Edit mode
+    // Edit mode (new snippet starts on Scope)
     deck.handle_overlay_key(&Key::Char('\u{e}'));
     assert!(deck.has_unsaved_overlay_draft());
     assert!(!deck.overlay_mutation_in_flight());
     assert_eq!(snippets(&deck).mode.clone(), snippets(&deck).mode);
     assert!(format!("{:?}", snippets(&deck).mode).contains("Edit"));
+    deck.handle_overlay_key(&Key::Tab);
     deck.handle_overlay_key(&Key::Paste("draft-id".into()));
     deck.handle_overlay_key(&Key::Tab);
     deck.handle_overlay_key(&Key::Paste("Draft Title".into()));
@@ -643,4 +647,141 @@ fn snippets_filter_fields_edit_key_guard_and_cursor_clamp() {
     };
     assert!(deck.apply_snippets_response(t2, Response::Loaded(Ok(single))));
     assert_eq!(snippets(&deck).cursor, 0);
+}
+
+#[test]
+fn snippets_filter_keeps_e_for_typing_supports_ctrl_e_and_defaults_delete_to_no() {
+    use crate::presentation::widgets::strip_ansi;
+
+    let mut deck = deck();
+    deck.open_snippets();
+    let (token, _) = deck.take_snippets_request().unwrap();
+    assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(catalog()))));
+
+    // Typing 'e' filters the list instead of hijacking into the edit form.
+    deck.handle_overlay_key(&Key::Char('e'));
+    assert!(matches!(snippets(&deck).mode, Mode::List));
+    assert_eq!(snippets(&deck).input.value(), "e");
+    deck.handle_overlay_key(&Key::Backspace);
+
+    // ConfirmDelete defaults to [ no ], so Enter cancels; BackTab selects [ yes ].
+    deck.handle_overlay_key(&Key::CtrlX);
+    let no_frame = strip_ansi(&render_overlay(&deck, 24, 80, &vec![String::new(); 24]).join("\n"));
+    assert!(no_frame.contains("[ no  ]"));
+    deck.handle_overlay_key(&Key::Enter);
+    assert!(matches!(snippets(&deck).mode, Mode::List));
+
+    deck.handle_overlay_key(&Key::CtrlX);
+    deck.handle_overlay_key(&Key::BackTab);
+    let yes_frame = strip_ansi(&render_overlay(&deck, 24, 80, &vec![String::new(); 24]).join("\n"));
+    assert!(yes_frame.contains("[ yes ]"));
+    deck.handle_overlay_key(&Key::Enter);
+    assert!(matches!(
+        deck.take_snippets_request(),
+        Some((_, Request::Delete { .. }))
+    ));
+
+    // Ctrl-E variants (LineEnd, Char('\u{5}'), Passthrough([0x05])) open edit mode.
+    let mut deck = super::tests::deck();
+    deck.open_snippets();
+    let (token, _) = deck.take_snippets_request().unwrap();
+    assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(catalog()))));
+    for key in [
+        Key::LineEnd,
+        Key::Char('\u{5}'),
+        Key::Passthrough(vec![0x05]),
+    ] {
+        deck.handle_overlay_key(&key);
+        assert!(matches!(snippets(&deck).mode, Mode::Edit(_)));
+        for _ in 0..3 {
+            deck.handle_overlay_key(&Key::BackTab);
+        }
+        deck.handle_overlay_key(&Key::Escape);
+        assert!(matches!(snippets(&deck).mode, Mode::List));
+    }
+
+    // New snippet starts on Scope; clean Quit cancels overlay.
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    assert_eq!(deck.handle_overlay_key(&Key::Quit), OverlayIntent::Cancel);
+    deck.close_overlay();
+}
+
+#[test]
+fn snippets_editor_protects_unsaved_drafts_on_escape_and_quit() {
+    use crate::presentation::widgets::strip_ansi;
+
+    let mut deck = deck();
+    deck.open_snippets();
+    let (token, _) = deck.take_snippets_request().unwrap();
+    assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(catalog()))));
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    for _ in 0..5 {
+        deck.handle_overlay_key(&Key::BackTab);
+    }
+    deck.handle_overlay_key(&Key::Right);
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Paste("new-snip".into()));
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Paste("New Snip".into()));
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Paste("x".repeat(90)));
+    let edit_frame =
+        strip_ansi(&render_overlay(&deck, 24, 70, &vec![String::new(); 24]).join("\n"));
+    assert!(edit_frame.contains("Tab/Shift-Tab"));
+
+    // Dirty Escape opens close_confirm; exercise all arms.
+    deck.handle_overlay_key(&Key::Escape);
+    let confirm_frame =
+        strip_ansi(&render_overlay(&deck, 24, 80, &vec![String::new(); 24]).join("\n"));
+    assert!(confirm_frame.contains("Save changes before closing?"));
+    for key in [Key::Left, Key::BackTab, Key::Right, Key::Tab, Key::PageUp] {
+        deck.handle_overlay_key(&key);
+    }
+    deck.handle_overlay_key(&Key::Char('k'));
+    assert!(matches!(snippets(&deck).mode, Mode::Edit(_)));
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Enter);
+    assert!(matches!(snippets(&deck).mode, Mode::Edit(_)));
+
+    // 's' and Enter on Save submit the draft.
+    for save_keys in [vec![Key::Char('s')], vec![Key::Tab, Key::Enter]] {
+        deck.handle_overlay_key(&Key::Escape);
+        for key in save_keys {
+            deck.handle_overlay_key(&key);
+        }
+        let (save_tok, req) = deck.take_snippets_request().unwrap();
+        assert!(matches!(req, Request::Save { .. }));
+        assert!(deck.apply_snippets_response(save_tok, Response::Saved(Err("nope".into()))));
+    }
+
+    // Dirty Escape -> Enter on Discard and 'd' return to list.
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Left);
+    assert_eq!(deck.handle_overlay_key(&Key::Enter), OverlayIntent::Stay);
+    assert!(matches!(snippets(&deck).mode, Mode::List));
+
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    deck.handle_overlay_key(&Key::Right);
+    deck.handle_overlay_key(&Key::Escape);
+    assert_eq!(
+        deck.handle_overlay_key(&Key::Char('d')),
+        OverlayIntent::Stay
+    );
+    assert!(matches!(snippets(&deck).mode, Mode::List));
+
+    // Dirty Quit -> 'd' and Enter on Discard close overlay.
+    for discard_keys in [vec![Key::Char('d')], vec![Key::Left, Key::Enter]] {
+        let mut deck = super::tests::deck();
+        deck.open_snippets();
+        let (token, _) = deck.take_snippets_request().unwrap();
+        assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(catalog()))));
+        deck.handle_overlay_key(&Key::Char('\u{e}'));
+        deck.handle_overlay_key(&Key::Right);
+        assert_eq!(deck.handle_overlay_key(&Key::Quit), OverlayIntent::Stay);
+        let mut last = OverlayIntent::Stay;
+        for key in discard_keys {
+            last = deck.handle_overlay_key(&key);
+        }
+        assert_eq!(last, OverlayIntent::Cancel);
+    }
 }

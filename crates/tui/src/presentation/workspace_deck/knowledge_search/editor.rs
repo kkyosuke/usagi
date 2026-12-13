@@ -216,6 +216,22 @@ impl EditorField {
             }
         }
     }
+
+    const fn prev(self, overwrite: bool) -> Self {
+        match self {
+            Self::Name => Self::Save,
+            Self::Title => {
+                if overwrite {
+                    Self::Save
+                } else {
+                    Self::Name
+                }
+            }
+            Self::Kind => Self::Title,
+            Self::Body => Self::Kind,
+            Self::Save => Self::Body,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +244,11 @@ pub(super) struct Editor {
     pub(super) title: TextInput,
     pub(super) kind: MemoryType,
     pub(super) body: BodyInput,
+    initial: (String, String, MemoryType, String),
+    pub(super) close_confirm: Option<(
+        crate::usecase::application::controller::NoteCloseChoice,
+        bool,
+    )>,
     pub(super) saving: bool,
     pub(super) error: Option<String>,
 }
@@ -243,12 +264,26 @@ impl Editor {
             title: TextInput::new(),
             kind: MemoryType::Project,
             body: BodyInput::default(),
+            initial: (
+                String::new(),
+                String::new(),
+                MemoryType::Project,
+                String::new(),
+            ),
+            close_confirm: None,
             saving: false,
             error: None,
         }
     }
 
     pub(super) fn existing(memory: EditableMemory, origin: Document) -> Self {
+        let body = BodyInput::new(&memory.body);
+        let initial = (
+            memory.name.clone(),
+            memory.title.clone(),
+            memory.kind,
+            body.value().to_owned(),
+        );
         Self {
             overwrite: true,
             origin: Some(origin),
@@ -257,10 +292,19 @@ impl Editor {
             name: TextInput::with_value(memory.name),
             title: TextInput::with_value(memory.title),
             kind: memory.kind,
-            body: BodyInput::new(&memory.body),
+            body,
+            initial,
+            close_confirm: None,
             saving: false,
             error: None,
         }
+    }
+
+    pub(super) fn is_dirty(&self) -> bool {
+        self.name.value() != self.initial.0
+            || self.title.value() != self.initial.1
+            || self.kind != self.initial.2
+            || self.body.value() != self.initial.3
     }
 
     pub(super) fn validate(&self) -> Result<EditableMemory, String> {
@@ -288,6 +332,10 @@ impl Editor {
     pub(super) fn handle_field_key(&mut self, key: &Key) -> bool {
         if matches!(key, Key::Tab) {
             self.field = self.field.next(self.overwrite);
+            return false;
+        }
+        if matches!(key, Key::BackTab) {
+            self.field = self.field.prev(self.overwrite);
             return false;
         }
         match self.field {
@@ -325,6 +373,10 @@ impl Editor {
     }
 
     pub(super) fn render_lines(&self, out: &mut Vec<String>, inner: usize, body_rows: usize) {
+        if let Some((choice, _)) = self.close_confirm {
+            out.extend(modal::draft_close_prompt_lines(choice, inner));
+            return;
+        }
         if let Some(error) = &self.error {
             out.push(modal::error_line(&sanitize_presentation_line(error), inner));
         }
@@ -381,15 +433,18 @@ impl Editor {
         let lines = self.body.value().split('\n').collect::<Vec<_>>();
         let (caret_line, caret_offset) = self.body.caret_line_and_offset();
         let (start, end) = modal::list_window(lines.len(), caret_line, body_rows);
+        let body_width = inner.saturating_sub(4).max(1);
         for (index, line) in lines.iter().enumerate().take(end).skip(start) {
             if self.field == EditorField::Body && index == caret_line {
                 let sanitized = sanitize_presentation_line(line);
+                let safe_offset =
+                    sanitize_presentation_line(&line[..caret_offset.min(line.len())]).len();
                 out.push(format!(
                     "    {}",
-                    block_caret_with_selection(
+                    crate::presentation::widgets::windowed_block_caret(
                         &sanitized,
-                        caret_offset,
-                        None,
+                        safe_offset,
+                        body_width,
                         &Role::Accent.style()
                     )
                 ));
@@ -408,7 +463,7 @@ impl Editor {
             modal::selection_marker(self.field == EditorField::Save)
         ));
         out.push(modal::footer(
-            "Tab next field · ←→ type · Ctrl-S save · Esc cancel",
+            "Tab/Shift-Tab field · ←→ type · Ctrl-S save · Esc cancel",
         ));
     }
 }

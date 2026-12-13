@@ -39,17 +39,35 @@ pub(super) fn answer_comment(editor: &DecisionEditor) -> Option<String> {
         .then(|| editor.comment.trim().to_owned())
 }
 
-pub(super) fn cycle_input(editor: &mut DecisionEditor) {
-    if editor.input_comment {
-        editor.input_comment = false;
-        editor.input_freeform = editor.decision.allow_freeform;
-    } else if editor.input_freeform {
-        editor.input_freeform = false;
-    } else if editor.decision.allow_comment {
-        editor.input_comment = true;
-    } else {
-        editor.input_freeform = editor.decision.allow_freeform;
+pub(super) fn cycle_input(editor: &mut DecisionEditor, forward: bool) {
+    let mut slots = [0u8; 3];
+    let mut len = 1usize;
+    if editor.decision.allow_comment {
+        slots[len] = 1;
+        len += 1;
     }
+    if editor.decision.allow_freeform {
+        slots[len] = 2;
+        len += 1;
+    }
+    let current = if editor.input_comment {
+        1
+    } else if editor.input_freeform {
+        2
+    } else {
+        0
+    };
+    let index = slots[..len]
+        .iter()
+        .position(|&slot| slot == current)
+        .unwrap_or(0);
+    let next = slots[if forward {
+        (index + 1) % len
+    } else {
+        (index + len - 1) % len
+    }];
+    editor.input_comment = next == 1;
+    editor.input_freeform = next == 2;
     editor.scroll_offset = None;
     editor.follow_freeform = editor.input_freeform;
     editor.error = None;
