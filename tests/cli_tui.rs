@@ -2231,7 +2231,10 @@ fn mcp_store_tools_round_trip_through_stdio_and_durable_files() {
     let values = mcp_texts(&output);
     assert_eq!(values[0]["name"], "mcp-fact");
     assert_eq!(values[1]["body"], "remember me");
-    assert!(session.join(".usagi/memory/mcp-fact.md").is_file());
+    let memory_root = daemon_fixture::agent_memory_root(&home.data_dir(), workspace.path());
+    assert!(memory_root.join(".usagi/memory/mcp-fact.md").is_file());
+    assert!(!session.join(".usagi/memory/mcp-fact.md").exists());
+    assert!(!workspace.path().join(".usagi/memory/mcp-fact.md").exists());
     stop_daemon(&home);
 }
 
@@ -2271,14 +2274,18 @@ fn mcp_store_tools_cover_update_search_and_delete_lifecycles() {
     assert_eq!(missing_responses[2]["error"]["code"], -32603);
     assert_eq!(missing_responses[3]["error"]["code"], -32602);
 
-    let broken_session = workspace.path().join(".usagi/sessions/broken");
-    std::fs::create_dir_all(broken_session.join(".usagi")).unwrap();
-    std::fs::write(broken_session.join(".usagi/memory"), "not a directory").unwrap();
+    let memory_root = daemon_fixture::agent_memory_root(&home.data_dir(), workspace.path());
+    let memory_dir = memory_root.join(".usagi/memory");
+    if memory_dir.exists() {
+        std::fs::remove_dir_all(&memory_dir).unwrap();
+    }
+    std::fs::create_dir_all(memory_root.join(".usagi")).unwrap();
+    std::fs::write(&memory_dir, "not a directory").unwrap();
     let broken_requests = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"name\":\"fact\",\"title\":\"Fact\"}}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{}}}\n",
     );
-    let broken = run_mcp(&home, &broken_session, broken_requests);
+    let broken = run_mcp(&home, &session, broken_requests);
     for response in mcp_responses(&broken) {
         assert_eq!(response["error"]["code"], -32603);
     }

@@ -18,6 +18,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::frontmatter::str_enum;
 
+/// Maximum memory name length in Unicode scalar values for newly created memories.
+pub const MAX_MEMORY_NAME_CHARS: usize = 128;
+/// Maximum memory title length in Unicode scalar values.
+pub const MAX_MEMORY_TITLE_CHARS: usize = 256;
+/// Maximum memory body length in UTF-8 bytes (below the 512 KiB preview cap).
+pub const MAX_MEMORY_BODY_BYTES: usize = 256 * 1024;
+/// Maximum on-disk regular-file size (256 KiB body + 64 KiB frontmatter headroom).
+pub const MAX_MEMORY_FILE_BYTES: u64 = 327_680;
+
 /// What kind of knowledge a memory holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

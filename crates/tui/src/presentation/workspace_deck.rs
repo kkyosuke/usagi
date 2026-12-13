@@ -191,7 +191,7 @@ enum DeckOverlay {
     Switcher(ProjectSwitcher),
     Attention(attention::AttentionList),
     Palette(palette::Palette),
-    Knowledge(knowledge_search::Search),
+    Knowledge(Box<knowledge_search::Search>),
     Snippets(Box<snippets::Snippets>),
     Unified(Box<unified_search::Search>),
     OutputSearch(output_search::Search),

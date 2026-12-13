@@ -3777,10 +3777,6 @@ fn real_pty_memory_create_edit_and_delete() {
     git(&workspace, &["add", "README.md"]);
     git(&workspace, &["commit", "-m", "initial"]);
 
-    // Seed the workspace-local `.usagi/memory` directory so we can assert on-disk persistence directly.
-    let memory_dir = workspace.join(".usagi/memory");
-    fs::create_dir_all(&memory_dir).unwrap();
-
     let registered = home
         .command_at(
             Channel::Local,
@@ -3816,7 +3812,12 @@ fn real_pty_memory_create_edit_and_delete() {
     wait_for_screen_since(&captured, baseline, "Saved memory 'deploy-note'");
     wait_for_screen_since(&captured, baseline, "deploy-note · Deploy checklist");
 
-    let note_path = memory_dir.join("deploy-note.md");
+    let memory_root = daemon_fixture::agent_memory_root(&home.data_dir(), &workspace);
+    let note_path = memory_root.join(".usagi/memory/deploy-note.md");
+    assert!(
+        !workspace.join(".usagi/memory/deploy-note.md").exists(),
+        "TUI memory CRUD must persist under daemon agent-memory, not workspace checkout"
+    );
     let created_disk = fs::read_to_string(&note_path).expect("memory file created on disk");
     assert!(created_disk.contains("name: deploy-note"), "{created_disk}");
     assert!(

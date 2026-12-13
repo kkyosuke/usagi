@@ -795,7 +795,8 @@ fn production_store_tools_round_trip_through_stdio_and_durable_files() {
             "body":"remember me"
         }),
     ));
-    let memory_store = MemoryStore::new(mcp.cwd());
+    let memory_root = support::daemon::agent_memory_root(&mcp.data_dir(), mcp.workspace());
+    let memory_store = MemoryStore::new(&memory_root);
     let memory_dirty = memory_store.dir().join(".derived-dirty");
     fs::write(&memory_dirty, "rebuild from markdown\n").unwrap();
     let repaired = memory_store.read("mcp-fact").unwrap().unwrap();
@@ -808,7 +809,9 @@ fn production_store_tools_round_trip_through_stdio_and_durable_files() {
     assert!(!missing.value);
     assert_eq!(missing.derived, DerivedState::Fresh);
     assert_eq!(memory["body"], "remember me");
-    assert!(mcp.cwd().join(".usagi/memory/mcp-fact.md").is_file());
+    assert!(memory_root.join(".usagi/memory/mcp-fact.md").is_file());
+    assert!(!mcp.cwd().join(".usagi/memory/mcp-fact.md").exists());
+    assert!(!mcp.workspace().join(".usagi/memory/mcp-fact.md").exists());
 
     fs::remove_file(memory_store.index_path()).unwrap();
     fs::create_dir(memory_store.index_path()).unwrap();

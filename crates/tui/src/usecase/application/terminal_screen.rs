@@ -125,6 +125,11 @@ impl TerminalScreen {
         self.screen.clear_primary_for_user()
     }
 
+    /// Drops retained off-screen scrollback while preserving the visible grid.
+    pub fn trim_scrollback(&mut self) {
+        self.screen.trim_to_cells(0);
+    }
+
     /// Changes the visible geometry without replaying historical control bytes.
     pub fn resize(&mut self, rows: usize, cols: usize) {
         self.screen.resize(rows, cols);

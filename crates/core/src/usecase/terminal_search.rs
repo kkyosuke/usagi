@@ -1,6 +1,6 @@
 //! Bounded search of semantic terminal cells, shared by the daemon and TUI.
 
-use super::vt_screen::{ActiveBuffer, Geometry, ScreenCheckpoint, VtScreen};
+use super::vt_screen::{ActiveBuffer, Geometry, ScreenCheckpoint};
 use crate::domain::id::{SessionId, TerminalRef, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
@@ -102,22 +102,21 @@ impl TerminalSearchResult {
         query: &str,
         budget: &mut SearchBudget,
     ) {
-        let Ok(screen) = VtScreen::from_checkpoint(checkpoint) else {
-            return;
-        };
-        if !valid_query(query) {
+        if checkpoint.validate().is_err() || !valid_query(query) {
             return;
         }
+        let cols = checkpoint.geometry.cols as usize;
+        let active_buffer = checkpoint.alternate.as_ref().unwrap_or(&checkpoint.primary);
         self.unavailable = false;
         self.geometry = checkpoint.geometry;
-        self.buffer = screen.active_buffer();
-        self.origin = screen.scrollback_origin();
-        self.retained_rows = screen.scrollback_len() + screen.grid().len();
+        self.buffer = checkpoint.active;
+        self.origin = active_buffer.scrollback_origin;
+        self.retained_rows = active_buffer.scrollback.len() + active_buffer.grid.len();
         self.limited = self.origin > 0;
-        // A terminal's semantic screen is bounded by the VT checkpoint contract.
-        // Walk cells without materializing its entire retained transcript.
+        // Validate once without materializing a full `VtScreen`; decode only
+        // each scanned row (unstyled) up to the shared budget.
         for row in 0..self.retained_rows {
-            let cells = cells(&screen, row);
+            let cells = decoded_row_cells(active_buffer, row, cols);
             let bytes = cells.iter().map(|cell| cell.ch().len_utf8()).sum::<usize>();
             if budget.exhausted() || budget.bytes.saturating_add(bytes) > BYTES_MAX {
                 self.limited = true;
@@ -126,24 +125,28 @@ impl TerminalSearchResult {
             budget.rows += 1;
             budget.bytes += bytes;
             self.scanned_rows += 1;
-            let text = row_text(&screen, row);
+            let text = cells_text(&cells);
             for (byte, found) in text.match_indices(query) {
                 if budget.matches >= MATCHES_MAX {
                     self.limited = true;
                     break;
                 }
-                let column = cell_column(cells, byte);
-                let end_column = cell_column(cells, byte + found.len()).saturating_sub(1);
+                let column = cell_column(&cells, byte);
+                let end_column = cell_column(&cells, byte + found.len()).saturating_sub(1);
                 self.matches.push(OutputMatch {
                     row,
                     column,
                     end_column,
-                    before: row
-                        .checked_sub(1)
-                        .map_or_else(String::new, |row| context(&row_text(&screen, row))),
+                    before: row.checked_sub(1).map_or_else(String::new, |prev| {
+                        context(&cells_text(&decoded_row_cells(active_buffer, prev, cols)))
+                    }),
                     text: match_context(&text, byte, found.len()),
                     after: if row + 1 < self.retained_rows {
-                        context(&row_text(&screen, row + 1))
+                        context(&cells_text(&decoded_row_cells(
+                            active_buffer,
+                            row + 1,
+                            cols,
+                        )))
                     } else {
                         String::new()
                     },
@@ -169,14 +172,20 @@ fn cell_column(cells: &[super::vt_screen::Cell], mut byte: usize) -> usize {
     cells.len()
 }
 
-fn cells(screen: &VtScreen, row: usize) -> &[super::vt_screen::Cell] {
-    screen
-        .scrollback_row(row)
-        .unwrap_or_else(|| &screen.grid()[row - screen.scrollback_len()])
+fn decoded_row_cells(
+    buffer: &super::vt_screen::BufferCheckpoint,
+    row: usize,
+    cols: usize,
+) -> Vec<super::vt_screen::Cell> {
+    let checkpoint_row = buffer
+        .scrollback
+        .get(row)
+        .unwrap_or_else(|| &buffer.grid[row - buffer.scrollback.len()]);
+    super::vt_screen::decode_validated_row_unstyled(checkpoint_row, cols)
 }
 
-fn row_text(screen: &VtScreen, row: usize) -> String {
-    cells(screen, row)
+fn cells_text(cells: &[super::vt_screen::Cell]) -> String {
+    cells
         .iter()
         .filter(|cell| !cell.continuation())
         .map(super::vt_screen::Cell::ch)
