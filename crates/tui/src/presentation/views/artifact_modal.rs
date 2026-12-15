@@ -385,27 +385,29 @@ mod tests {
         assert!(text(&state).contains("Ctrl-C copy path"));
         let _ = update(&mut state, AppEvent::Key(AppKey::Char('c')));
         let effects = update(&mut state, AppEvent::Key(AppKey::CtrlC));
-        let [
-            Effect::Artifact {
+        let overlay = state.preview_overlay().unwrap();
+        let target = overlay.target();
+        let request_id = overlay.artifact_open().unwrap().request_id();
+        let path = "artifacts/cat.md".to_owned();
+        let filter = PreviewFileFilter::AllArtifacts;
+        assert_eq!(
+            effects,
+            [Effect::Artifact {
                 action: ArtifactAction::CopyPath,
                 target,
                 request_id,
-                path,
+                path: path.clone(),
                 filter,
-            },
-        ] = effects.as_slice()
-        else {
-            panic!("expected copy path")
-        };
-        assert_eq!(path, "artifacts/cat.md");
+            }]
+        );
         assert!(text(&state).contains("Copying path"));
         let _ = update(
             &mut state,
             AppEvent::Backend(BackendEvent::ArtifactOpenFinished {
-                target: *target,
-                request_id: *request_id,
-                path: path.clone(),
-                filter: *filter,
+                target,
+                request_id,
+                path,
+                filter,
                 result: Ok(ArtifactOpenOutcome::PathCopied),
             }),
         );
