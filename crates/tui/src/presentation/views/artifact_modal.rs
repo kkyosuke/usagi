@@ -158,13 +158,14 @@ fn body(state: &PreviewOverlay, height: usize, inner: usize) -> Vec<String> {
         lines.push(modal::content_line(&format!("Review: {purpose}"), inner));
     }
     if footer {
-        let hints =
-            "↑↓ select / Enter open / Tab preview / Ctrl-C copy path / type filter / Esc close";
-        lines.push(modal::footer(if inner < widgets::display_width(hints) {
-            "Enter open  Tab preview  Ctrl-C copy path"
+        let hints = modal::footer(
+            "↑↓ move  Enter open  Tab preview  Ctrl-C copy path  type filter  Esc close",
+        );
+        lines.push(if inner < widgets::display_width(&hints) {
+            modal::footer("Enter open  Tab preview  Ctrl-C copy path")
         } else {
             hints
-        }));
+        });
     }
     lines
 }
@@ -320,10 +321,15 @@ mod tests {
         assert!(rendered.contains("report-29.md"));
         assert!(rendered.contains("↑"));
         assert!(rendered.contains("Enter open"));
+        let standard = frame(&state, 12, 80).join("\n");
+        for hint in ["↑↓ move", "Ctrl-C copy path", "type filter", "Esc close"] {
+            assert!(standard.contains(hint), "{standard}");
+        }
         let narrow = frame(&state, 12, 50);
         assert_eq!(narrow.len(), 12);
         assert!(narrow.iter().all(|line| display_width(line) == 50));
         assert!(narrow.join("\n").contains("Enter open"));
+        assert!(narrow.join("\n").contains("Ctrl-C copy path"));
         for height in [0, 4, 8, 9, 24] {
             let _ = frame(&state, height, 100);
         }
