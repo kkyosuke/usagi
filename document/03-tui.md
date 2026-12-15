@@ -60,7 +60,7 @@ lifecycle は [5. daemon](05-daemon.md) を参照する。全画面を横断し�
 
 Welcome はマスコットと Success の太字のロゴ、`Open last projects`、`Open / add projects`、
 `Clone repository` をまとめる。Welcome・Open・New・Config はマスコットの位置を端末の高さで固定するため、絞り込みや通知によって行がずれることはない。Config / Quit はメニューの直下、
-操作ヒントだけを最下行に表示する。高さ 20 行未満ではマスコットと項目間の余白を省き、短い端末では操作項目を優先する。
+操作ヒントだけを最下行に表示する。高さ 20 行未満では項目間の余白を省く。Welcome では 13 行以上なら起動時のマスコットを同じ位置に保ち、13 行未満では操作項目と通知を優先してマスコットを省く。
 前回の作業があれば再開を初期選択にし、project 名を薄く 1 行で添える。件数・active project の補足行、
 Recent のカード、番号ショートカットは置かない。履歴がなければ Open を選ぶ。
 Config / Quit も上下移動に加え `←`/`h`・`→`/`l` の横移動で選択できる。各項目は角括弧で囲まず、選択中の項目には先頭に `›` マーカーと accent 色の太字を付け（`NO_COLOR` 環境でも選択位置を判別できる）、
@@ -773,7 +773,7 @@ pending decision がある間、Home header の右上に Icons 設定に応じ�
 観測すると、その直下の banner に owner（一覧と同じ表記）と decision の title（summary）を warning 色で表示する。
 indicatorをクリックすると existing decision modal を開き、未読表示を既読にする。既読にしても pending の間は badge を残す。modal が前面の場合はベル・banner を含む背景入力を受け取らない。未読は TUI-local の
 stable decision ID 集合であり、同じ snapshot の replay、reconnect、resync は再び未読にしない。decision が
-resolve/cancel/expire で pending snapshot から消えると未読も消える。また、`Ctrl-O` を押して 2 打目を待機している間は Home footer 左端に反転色の `Ctrl-O …` バッジを表示する。
+resolve/cancel/expire で pending snapshot から消えると未読も消える。また、`Ctrl-O` を押して 2 打目を待機している間は Home footer 左端のモード名を同じ幅の反転色の `Ctrl-O …` バッジに切り替える。後続の操作案内の位置は変わらない。
 
 OS 通知は [daemon の desktop notifications](05-daemon.md#desktop-notifications) が所有する。
 TUI は質問の banner / badge / modal を表示し、OS 通知を重ねて送らない。
@@ -1941,7 +1941,9 @@ sidebar のクリック対象は表示済み frame の配置から解決する�
 workspace 直下の成果物は session 欄に `workspace` と表示する。
 選択中の相対 path も表示するため、同名のファイルや異なる保管 snapshot を区別できる。
 文字入力で session 名や path を絞り、↑↓ で選ぶ。Enter は選択ファイルを OS の関連付けアプリで開く。
-対象は txt / md / csv / json / html / htm / pdf /
+一覧と本文の `Ctrl-C` は選択中の成果物の絶対パスをクリップボードにコピーする。コピー元は一覧に掲載された元ファイルで、保管済みなら保管先のパスになる。
+選択と絞り込みを保ったまま結果をモーダル内に表示する。選択がない場合や本文の検索入力中はコピーしない。`c` は一覧の絞り込みや本文検索に入力できる。
+外部表示の対象は txt / md / csv / json / html / htm / pdf /
 png / jpg / jpeg / gif / webp / svg で、実行ファイルや application bundle は渡さない。
 外部表示に未対応の形式には、その旨と Tab によるテキスト表示の案内を出す。directory や
 特殊ファイルの拒否とは区別する。

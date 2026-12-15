@@ -3754,7 +3754,7 @@ fn create_session_backtab_live_validation_artifact_preview_and_notes_keys_work()
             path: "README.md".into(),
         },
     );
-    assert!(matches!(effects.as_slice(), [Effect::OpenArtifact { .. }]));
+    assert!(matches!(effects.as_slice(), [Effect::Artifact { .. }]));
     assert_eq!(state.overlay(), Some(Overlay::Preview));
     let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
 
@@ -3765,7 +3765,7 @@ fn create_session_backtab_live_validation_artifact_preview_and_notes_keys_work()
             path: "notes.md".into(),
         },
     );
-    assert!(matches!(effects.as_slice(), [Effect::OpenArtifact { .. }]));
+    assert!(matches!(effects.as_slice(), [Effect::Artifact { .. }]));
     let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
 
     // Notes editor End, Delete, BackTab, and 'k' in confirmation.

@@ -327,12 +327,19 @@ fn files_unavailable<T>(_: T) -> FilePreviewError {
     FilePreviewError::FilesUnavailable
 }
 
-fn artifact_open_view_with(
+struct ArtifactSource {
+    root: PathBuf,
+    source_directory: File,
+    file: File,
+    artifact_root: PathBuf,
+    selected: PathBuf,
+}
+
+fn artifact_source(
     root: &Path,
     path: &str,
     filter: PreviewFileFilter,
-    create: &mut dyn FnMut() -> io::Result<tempfile::TempDir>,
-) -> Result<ArtifactView, FilePreviewError> {
+) -> Result<ArtifactSource, FilePreviewError> {
     if !filter.is_artifacts()
         || !usagi_core::infrastructure::artifacts::contains(
             path,
@@ -350,6 +357,67 @@ fn artifact_open_view_with(
     if !file.metadata().map_err(file_unavailable)?.is_file() {
         return Err(FilePreviewError::NotRegular);
     }
+    let prefix_len = if Path::new(path).starts_with("artifacts") {
+        1
+    } else {
+        4
+    };
+    let artifact_root = Path::new(path)
+        .components()
+        .take(prefix_len)
+        .collect::<PathBuf>();
+    let selected = Path::new(path)
+        .components()
+        .skip(prefix_len)
+        .collect::<PathBuf>();
+    Ok(ArtifactSource {
+        root,
+        source_directory,
+        file,
+        artifact_root,
+        selected,
+    })
+}
+
+/// Return the published file's own path, never a temporary viewer snapshot.
+pub(crate) fn artifact_copy_path(
+    root: &Path,
+    path: &str,
+    filter: PreviewFileFilter,
+) -> Result<String, FilePreviewError> {
+    let source = artifact_source(root, path, filter)?;
+    if !usagi_core::infrastructure::artifacts::published_selection(
+        &source.source_directory,
+        &source.artifact_root,
+        &source.selected,
+    )
+    .map_err(files_unavailable)?
+    {
+        return Err(FilePreviewError::FileUnavailable);
+    }
+    source
+        .root
+        .join(path)
+        .into_os_string()
+        .into_string()
+        .ok()
+        .filter(|value| usagi_core::domain::presentation_text::presentation_text_is_safe(value))
+        .ok_or(FilePreviewError::FileUnavailable)
+}
+
+fn artifact_open_view_with(
+    root: &Path,
+    path: &str,
+    filter: PreviewFileFilter,
+    create: &mut dyn FnMut() -> io::Result<tempfile::TempDir>,
+) -> Result<ArtifactView, FilePreviewError> {
+    let ArtifactSource {
+        source_directory,
+        file,
+        artifact_root,
+        selected,
+        ..
+    } = artifact_source(root, path, filter)?;
     let extension = Path::new(path)
         .extension()
         .and_then(|s| s.to_str())
@@ -373,19 +441,6 @@ fn artifact_open_view_with(
     ) {
         return Err(FilePreviewError::UnsupportedFormat);
     }
-    let prefix_len = if Path::new(path).starts_with("artifacts") {
-        1
-    } else {
-        4
-    };
-    let artifact_root = Path::new(path)
-        .components()
-        .take(prefix_len)
-        .collect::<PathBuf>();
-    let selected = Path::new(path)
-        .components()
-        .skip(prefix_len)
-        .collect::<PathBuf>();
     let entries = if matches!(extension.as_str(), "html" | "htm" | "md" | "svg") {
         usagi_core::infrastructure::artifacts::published_document_files(
             &source_directory,

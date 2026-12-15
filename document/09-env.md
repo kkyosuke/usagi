@@ -48,6 +48,8 @@ editor は 1 行 1 binding の `NAME=value` を受け取り、保存時に次の
 
 次の名前は workspace binding から拒否する。前後の空白を除いた名前で判定し、launch admission で secret 解決より前に拒否する。
 global binding は利用者が管理する trusted baseline として扱い、この拒否対象には含めない。
+起動時に `Workspace Config > Env: remove reserved variables` と表示されたら、Workspace Config の Env から該当行を削除して保存し、再度起動する。
+たとえば `GH_TOKEN` は global と同じ値でも workspace にあると拒否される。global に設定済みなら、その設定を継承できる。
 
 | 変数 | 拒否する理由 |
 |---|---|

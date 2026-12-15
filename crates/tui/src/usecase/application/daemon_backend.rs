@@ -27,7 +27,7 @@ use usagi_core::domain::user_decision::UserDecisionAnswer;
 use usagi_core::usecase::env::EnvScope;
 
 use super::controller::{
-    AppEvent, BackendEvent, DaemonAction, Effect, EnvironmentEntry, PendingToken,
+    AppEvent, ArtifactAction, BackendEvent, DaemonAction, Effect, EnvironmentEntry, PendingToken,
     PreviewFileFilter, RoleEditorScope, SessionCreateIntent, TabDirection, Target,
 };
 use crate::usecase::overview;
@@ -467,9 +467,10 @@ pub trait OverlayPort {
     }
     /// Fence out pending and in-flight diff results when the overlay closes.
     fn cancel_diff(&mut self) {}
-    /// Open a generated artifact after validating its scope.
-    fn open_artifact(
+    /// Open an artifact or copy its path after validating its scope.
+    fn artifact_action(
         &mut self,
+        _action: ArtifactAction,
         target: Target,
         request_id: RequestId,
         path: String,
@@ -850,14 +851,20 @@ impl DaemonBackend {
                     .load_diff(target, request_id, mode, self.completions());
             }
             Effect::CancelDiff => self.overlay.cancel_diff(),
-            Effect::OpenArtifact {
+            Effect::Artifact {
+                action,
                 target,
                 request_id,
                 path,
                 filter,
-            } => self
-                .overlay
-                .open_artifact(target, request_id, path, filter, self.completions()),
+            } => self.overlay.artifact_action(
+                action,
+                target,
+                request_id,
+                path,
+                filter,
+                self.completions(),
+            ),
             Effect::OpenPullRequest { url } => {
                 self.overlay.open_pull_request(url, self.completions());
             }
@@ -1830,7 +1837,8 @@ mod tests {
     fn artifacts_external_open_reports_an_unavailable_adapter() {
         let mut backend = backend();
         assert_eq!(
-            backend.dispatch(Effect::OpenArtifact {
+            backend.dispatch(Effect::Artifact {
+                action: super::ArtifactAction::Open,
                 target: Target::Session(SessionId::new()),
                 request_id: RequestId::new(),
                 path: "artifacts/report.pdf".to_owned(),

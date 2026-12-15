@@ -3066,33 +3066,34 @@ fn home_left_pane(
         lines.extend(mascot.rows().iter().cloned());
         lines.push(String::new());
     }
-    let footer = match home.mode {
-        HomeMode::Switch => {
-            "[switch] ←→ project / ↑↓ select / Enter closeup / n memo / Ctrl-X force remove / Ctrl-? help"
-        }
-        HomeMode::Closeup => {
-            "[closeup] a agent / t terminal / Enter actions / Ctrl-O controls / Ctrl-? help"
-        }
+    let (mode, hints) = match home.mode {
+        HomeMode::Switch => (
+            "[switch]",
+            "←→ project / ↑↓ select / Enter closeup / n memo / Ctrl-X force remove / Ctrl-? help",
+        ),
+        HomeMode::Closeup => (
+            "[closeup]",
+            "a agent / t terminal / Enter actions / Ctrl-O controls / Ctrl-? help",
+        ),
     };
-    let footer_line = if home.leader_pending {
-        let badge = Role::Warning.style().bold().reverse().paint(" Ctrl-O … ");
-        let remaining = width.saturating_sub(widgets::display_width(&badge) + 1);
-        if remaining > 0 {
-            format!(
-                "{badge} {}",
-                Style::new()
-                    .dim()
-                    .paint(&widgets::clip_to_width(footer, remaining))
-            )
-        } else {
-            widgets::clip_to_width(&badge, width)
-        }
+    // Replace only the mode label so arming the leader never moves the hints.
+    let dim = Style::new().dim();
+    let label = if home.leader_pending {
+        Role::Warning
+            .style()
+            .bold()
+            .reverse()
+            .paint(&widgets::pad_to_width(
+                "Ctrl-O …",
+                widgets::display_width(mode),
+            ))
     } else {
-        Style::new()
-            .dim()
-            .paint(&widgets::clip_to_width(footer, width))
+        dim.paint(mode)
     };
-    lines.push(footer_line);
+    lines.push(widgets::clip_to_width(
+        &format!("{label} {}", dim.paint(hints)),
+        width,
+    ));
     lines
 }
 
@@ -10689,6 +10690,39 @@ mod tests {
         };
         let issue_lines = strip(&super::create_session_input_lines(40, &issue, None).join("\n"));
         assert!(issue_lines.contains("base: main"));
+    }
+
+    #[test]
+    fn leader_badge_only_repaints_the_mode_label() {
+        use crate::presentation::frame::{Frame, FrameRenderer};
+
+        let state = AppState::home(WorkspaceId::new(), Vec::new());
+        let mut home = HomeProjection::from_state(&state, "work", &[]);
+        for (mode, label) in [
+            (HomeMode::Switch, "[switch]"),
+            (HomeMode::Closeup, "[closeup]"),
+        ] {
+            home.mode = mode;
+            let mut renderer = FrameRenderer::new();
+            for (index, pending) in [false, true, false].into_iter().enumerate() {
+                home.leader_pending = pending;
+                let rows = render_home_at(24, 100, &home, now());
+                let footer = strip(rows.last().unwrap());
+                assert!(footer.starts_with(if pending { "Ctrl-O …" } else { label }));
+                let diff = renderer.render(Frame::from_lines(100, 24, &rows));
+                if index > 0 {
+                    assert!(!diff.clear_surface);
+                    assert_eq!(diff.spans.len(), 1);
+                    for span in diff.spans {
+                        assert_eq!(span.row, 23);
+                        assert!(
+                            span.column + display_width(&span.text) <= display_width(label),
+                            "{label} {span:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -215,18 +215,28 @@ struct PreviewDisplay {
     wrap_lines: bool,
 }
 
-/// Result of asking the platform helper to open an artifact.
+/// Platform action requested for one selected artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactAction {
+    Open,
+    CopyPath,
+}
+
+/// Result of a platform action on an artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactOpenOutcome {
     /// The platform helper exited successfully; GUI display is not observed.
     Sent,
     /// The helper was admitted but did not provide a conclusive result in time.
     Unconfirmed,
+    /// The selected artifact's absolute path is on the clipboard.
+    PathCopied,
 }
 
 /// Native viewer work belonging to one selected artifact and request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactOpenState {
+    action: ArtifactAction,
     request_id: RequestId,
     path: String,
     result: Option<Result<ArtifactOpenOutcome, SafeError>>,
@@ -241,6 +251,11 @@ impl ArtifactOpenState {
     #[must_use]
     pub fn is_opening(&self) -> bool {
         self.result.is_none()
+    }
+
+    #[must_use]
+    pub fn is_copy(&self) -> bool {
+        self.action == ArtifactAction::CopyPath
     }
 
     #[must_use]
@@ -709,7 +724,8 @@ pub(super) fn update_preview_overlay(state: &mut AppState, key: &AppKey) -> Vec<
     let overlay = state.preview_overlay.as_ref().unwrap();
     if overlay.file_filter.is_artifacts()
         && !overlay.is_search_editing()
-        && ((matches!(key, AppKey::Enter) && !document_open)
+        && (matches!(key, AppKey::CtrlC)
+            || (matches!(key, AppKey::Enter) && !document_open)
             || (matches!(key, AppKey::Tab) && document_open))
     {
         let Some(path) = overlay
@@ -722,12 +738,19 @@ pub(super) fn update_preview_overlay(state: &mut AppState, key: &AppKey) -> Vec<
         };
         let overlay = state.preview_overlay.as_mut().unwrap();
         let request_id = RequestId::new();
+        let action = if matches!(key, AppKey::CtrlC) {
+            ArtifactAction::CopyPath
+        } else {
+            ArtifactAction::Open
+        };
         overlay.artifact_open = Some(ArtifactOpenState {
+            action,
             request_id,
             path: path.clone(),
             result: None,
         });
-        return vec![Effect::OpenArtifact {
+        return vec![Effect::Artifact {
+            action,
             target: overlay.target,
             request_id,
             path,
@@ -1035,7 +1058,8 @@ mod tests {
         let filter = overlay.file_filter();
         assert_eq!(
             effects,
-            [Effect::OpenArtifact {
+            [Effect::Artifact {
+                action: ArtifactAction::Open,
                 target,
                 request_id,
                 path: path.clone(),
@@ -1255,11 +1279,21 @@ mod tests {
         );
         assert!(state.preview_overlay().unwrap().is_search_editing());
         assert_eq!(state.preview_overlay().unwrap().search(), "needle");
+        assert_eq!(
+            update(&mut state, AppEvent::Key(AppKey::CtrlC)),
+            [] as [Effect; 0]
+        );
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('c')));
+        assert_eq!(state.preview_overlay().unwrap().search(), "needlec");
         assert!(state.preview_overlay().unwrap().artifact_open().is_none());
         let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
         assert!(matches!(
+            update(&mut state, AppEvent::Key(AppKey::CtrlC)).as_slice(),
+            [Effect::Artifact { action: ArtifactAction::CopyPath, path, .. }] if path == "artifacts/one.log"
+        ));
+        assert!(matches!(
             update(&mut state, AppEvent::Key(AppKey::Tab)).as_slice(),
-            [Effect::OpenArtifact { .. }]
+            [Effect::Artifact { .. }]
         ));
     }
 
