@@ -546,12 +546,9 @@ fn observed_agents(
     sessions: &[GardenSession],
 ) -> impl Iterator<Item = (&GardenSession, super::GardenAgent)> {
     sessions.iter().flat_map(|session| {
-        let agents = if session.agents_observed {
-            agent_status::ordered(&session.agents)
-        } else {
-            Vec::new()
-        };
-        agents.into_iter().map(move |agent| (session, agent))
+        super::plot_agents(session)
+            .into_iter()
+            .map(move |agent| (session, agent))
     })
 }
 

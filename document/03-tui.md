@@ -1517,7 +1517,8 @@ inactive project の pending decision も共通の decision snapshot を workspa
 
 ### responsive layout
 
-幅 99 桁以上では、右の一覧が幅の約 30%（34〜48 桁）を使う。右一覧がある場合は、残る 64 桁 × 13 行以上の領域に
+幅 99 桁以上では、仕切りと庭の左右の余白を除く幅の 30%（端数切り捨て、34〜48 桁）を右の一覧に使う。
+幅を広げても庭の列数は減らない。右一覧がある場合は、残る 64 桁 × 13 行以上の領域に
 共通の庭を表示する。この共通の庭では session 名と状態を右の一覧だけに置き、
 庭の下側には重複する巣穴や立札を描かず、
 その領域もうさぎの移動に使う。
@@ -1525,12 +1526,19 @@ inactive project の pending decision も共通の decision snapshot を workspa
 周期の半分以上は立ち止まり、周囲を見る間に耳を小さく動かす。歩行の姿勢も数 frame 保持してゆったり切り替える。
 右の Agent 行には毛色に対応する四角を添える。session 内の羽数による上限は設けない。
 
-右一覧があり、Garden 本体が 21 行以上で、庭の描画領域の下半分に 1 羽あたり 12 桁 × 9 行を確保できる場合は、
-[湖畔のドット絵](assets/session-garden-night.png)を描く。端末の 1 セルを背景色と下半分の `▄` で 2 ドットに分ける。
+右一覧があり、Garden 本体が 21 行以上なら、庭の描画領域の下半分に全羽が収まる最大のドット絵を選ぶ。
+1 羽の区画は[通常](assets/session-garden-night.png)が 12 桁 × 9 行、[小型](assets/session-garden-small.png)が 9 桁 × 7 行。
+Garden 本体が 120 桁 × 24 行なら、6 羽までが通常、7〜9 羽が小型となる。
+端末の 1 セルを背景色と下半分の `▄` で 2 ドットに分ける。太陽と月は描画先で縦横に同じ半径を使い、
+小屋は岸辺に合わせて 2 種類の絵から選ぶ。
 `COLORTERM=truecolor` または `24bit` では RGB、その他は 256 色を使う。
 空と湖の配色は端末のローカル時刻に合わせて分単位で変わる。6 時から 18 時まで太陽が、残りの時間は月が山の間を移動する。
-位置情報は使わない。星や水面のきらめきとうさぎの動きは Garden clock の約 2 tick ごとに更新する。
-`USAGI_REDUCE_MOTION=1` でも時刻と時間帯の景色は更新する。
+位置情報は使わない。朝（5 時台〜7 時台）は小鳥が横切り花が揺れる。昼（8 時台〜15 時台）は雲がゆっくり動く。
+夕方は窓が暖色へ移り、17 時半から 19 時半にかけて明るい星から順に見える。夜にはときどき流れ星が横切る。
+うさぎは周囲を見る間にまばたき、耳の動き、前足で顔を洗う仕草を見せる。入力待ちの「?」は仕草の間も残す。
+動きは Garden clock の約 2 tick ごとに更新し、`USAGI_REDUCE_MOTION=1` では時刻と時間帯の景色だけを更新する。
+時刻を固定したサンプルは `cargo run -q -p usagi-tui --example garden_sample -- --at=06:30` で表示できる。
+`--animation` を加えると同じ時刻の 1 周分の連続フレームを出力する。
 
 `NO_COLOR` が空でない場合や、上の条件を満たさない共通の庭では文字絵を使う。端末寸法と総 Agent 数から歩ける範囲を
 均等に割り当て、全羽が収まる最大の姿（4 行のうさぎ、2 行の小さなうさぎ、2 桁の `兎`）を選ぶ。
@@ -1559,6 +1567,8 @@ Agent は注目順に 1 runtime 1 行で表示し、状態の文言と短い run
 `cached · failed` と表示する。Home 側の選択状態は Garden の一覧に表示しない。
 
 庭のうさぎへマウスを重ねると、右一覧の同じ session 名と該当 Agent 行に状態色を保った下線を付ける。
+該当 Agent 行がページ外にあるときは、一覧の見出しを上下の矢印、session 名、短い runtime ID に切り替える。
+長い名前は省略し、ID は残す。自動スクロールはせず、ポインターが離れると見出しを元に戻す。
 判定は毎 frame のうさぎのクリック範囲を使い、うさぎが移動してポインターから離れると下線も外れる。
 マウス移動は Garden を閉じず、session の選択や背面の端末入力・テキスト選択を発生させない。
 Garden を開き直すと前回の hover は消える。右一覧がない小さい端末では下線を表示しない。
@@ -1610,10 +1620,12 @@ failed にする。ただし観測済み runtime の数と stable identity は�
 両 observation の status は [daemon の現在の活動を反映した集約](05-daemon.md#agent-phase-の投影)を使い、
 以前の dispatch の完了表示が新しい prompt の実行を隠さない。
 
-複数 runtime は注目順（`waiting → running → ready → interrupted → sleep → idle → done`）に並べ、同 phase の
+右一覧での複数 runtime は注目順（`waiting → running → ready → interrupted → sleep → idle → done`）に並べ、同 phase の
 tie-break を stable `AgentRuntimeId` 順にする。この順序と状態内訳の語彙は
 [Session sidebar rows](#session-sidebar-rows) の agent 行と共有する（同じ session の Agent が
-2 つの surface で違う数・違う順に見えることが無いよう、投影も 1 つに束ねる）。Garden 内では描画上限を設けず、
+2 つの一覧で違う数・違う順に見えることが無いよう、投影も 1 つに束ねる）。
+庭の区画は session 内で runtime ID 順に割り当て、同じ顔ぶれなら phase の変化で区画を交換しない。
+Garden 内では描画上限を設けず、
 responsive layout が全 runtime をより小さい表現へ切り替える。うさぎの上や区画には pose と重複する `walking` のような
 action caption を表示しない。
 controller が runtime の `Ended` / `Exited` を観測した runtime（tab は残っており、inventory も保持している）は

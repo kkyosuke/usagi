@@ -162,7 +162,9 @@ Config / Quit はメニューの直下、操作ヒントは画面最下部に表
 Clone は `e`、全体の Config は `c` から開きます。
 サイドバーでは、既定で子 session を親の直下にまとめ、Switch で[表示順を並べ替え](document/03-tui.md#session-sidebar-rows)られます。ワークスペースを開き直しても、その順序を引き継ぎます。
 [Session Garden](document/03-tui.md#session-garden) では、[Agent の状態に沿って動くうさぎ](document/03-tui.md#区画とうさぎ)と庭、project ごとの一覧から作業状況を確認できます。うさぎへマウスを重ねると対応する行を強調し、クリックで Agent を開けます。PR のマージ時には短いお祝いを表示します。
-広いカラー端末では、[湖のあるドット絵の庭](document/assets/session-garden-night.png)に朝日が昇り、夜には月と星が浮かびます。全羽が入りきらないときは[文字絵の庭](document/assets/session-garden.gif)に切り替わります。
+広いカラー端末の[湖畔の庭](document/assets/session-garden-night.png)では、朝に小鳥が飛び、昼に雲が流れ、夕暮れに小屋の窓が灯ります。夜には月と、ときどき流れ星も見えます。
+うさぎが増えると[小さなドット絵](document/assets/session-garden-small.png)、[文字絵の庭](document/assets/session-garden.gif)の順に切り替わります。入力待ちになっても隣のうさぎと場所を交換しません。
+右の一覧に対応する行が見えないときは、うさぎにマウスを重ねると一覧の上端に方向と名前、短い ID が出ます。
 
 削除した中断タブの[表示規則](document/03-tui.md#区画とうさぎ)は、Garden の右一覧・件数と左サイドバーで共通です。
 中断 Agent の Closeup でも、Ctrl+C は[終了確認](document/03-tui.md)を通します。

@@ -548,7 +548,7 @@ fn indexed_night_keeps_the_trees_visible_against_the_sky() {
 #[test]
 fn pixel_capacity_and_monochrome_preserve_every_runtime() {
     use crate::presentation::theme::{Appearance, push_appearance};
-    let sessions = (0..6).map(session).collect::<Vec<_>>();
+    let sessions = (0..7).map(session).collect::<Vec<_>>();
     let scene = |height: usize, n: usize| {
         let view = render(height, 99, "repo", &sessions[..n], ViewOptions::default()).unwrap();
         let column = view.sidebar.unwrap().column;
@@ -560,7 +560,8 @@ fn pixel_capacity_and_monochrome_preserve_every_runtime() {
     };
     assert!(plain(&scene(21, 5)).contains('▄'));
     assert!(!plain(&scene(20, 5)).contains('▄'));
-    assert!(!plain(&scene(21, 6)).contains('▄'));
+    assert!(plain(&scene(21, 6)).contains('▄'));
+    assert!(!plain(&scene(21, 7)).contains('▄'));
     let _guard = push_appearance(Appearance {
         no_color: true,
         ..Default::default()
@@ -679,4 +680,152 @@ fn pixel_diff_replays_the_same_terminal_colors_as_a_full_paint() {
             }
         }
     }
+}
+
+#[test]
+fn growing_the_viewport_never_shrinks_the_meadow() {
+    for width in 99..=240 {
+        let left = scene_width(width);
+        assert!(left <= scene_width(width + 1));
+        assert!((MIN_PANEL_WIDTH..=MAX_PANEL_WIDTH).contains(&(width - left - 1)));
+    }
+    let values = (0..10).map(session).collect::<Vec<_>>();
+    for width in 158..=161 {
+        assert_eq!(
+            pixels::size(32, scene_width(width), &values[..9]),
+            Some(pixels::Size::Regular)
+        );
+    }
+    let width = scene_width(120);
+    assert_eq!(
+        pixels::size(24, width, &values[..6]),
+        Some(pixels::Size::Regular)
+    );
+    assert_eq!(
+        pixels::size(24, width, &values[..9]),
+        Some(pixels::Size::Small)
+    );
+    assert_eq!(pixels::size(24, width, &values), None);
+}
+
+#[test]
+fn waiting_changes_sidebar_order_but_never_trades_plots() {
+    let mut value = session(0);
+    let mut second = session(1).agents[0];
+    second.phase = AgentPhase::Waiting;
+    value.agents.insert(0, second);
+    let mut updated = value.clone();
+    updated.agents.reverse();
+    updated.agents[0].phase = AgentPhase::Waiting;
+    for (height, width) in [(24, 120), (18, 120), (16, 70)] {
+        let other = |target: &GardenSession| {
+            let view = render(
+                height,
+                width,
+                "repo",
+                std::slice::from_ref(target),
+                ViewOptions::default(),
+            )
+            .unwrap();
+            let rabbit = view
+                .hitboxes
+                .iter()
+                .find(|h| h.agent == Some(second.runtime_id))
+                .copied()
+                .unwrap();
+            let hover = render(
+                height,
+                width,
+                "repo",
+                std::slice::from_ref(target),
+                ViewOptions {
+                    pointer: Some((
+                        u16::try_from(rabbit.column).unwrap(),
+                        u16::try_from(rabbit.row).unwrap(),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            if view.sidebar.is_some() {
+                assert!(
+                    hover
+                        .rows
+                        .iter()
+                        .any(|r| r.contains("00000001") && r.contains("\x1b[4m"))
+                );
+                let text = plain(&hover);
+                assert_eq!(
+                    text.find("00000001") < text.find("00000000"),
+                    target == &value
+                );
+            }
+            rabbit
+        };
+        assert_eq!(other(&value), other(&updated));
+    }
+}
+
+#[test]
+fn offscreen_hover_keeps_identity_direction_and_current_scroll() {
+    let mut values = (0..6).map(session).collect::<Vec<_>>();
+    values[5].sidebar.name = "庭のセッション".repeat(10);
+    values[0].sidebar.name.clear();
+    values[0].label = "first".into();
+    let scene = |pointer, scroll| {
+        render(
+            24,
+            120,
+            "repo",
+            &values,
+            ViewOptions {
+                scroll,
+                pointer,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let before = scene(None, 0);
+    let point = |i: usize| {
+        let b = before.hitboxes[i];
+        Some((
+            u16::try_from(b.column).unwrap(),
+            u16::try_from(b.row).unwrap(),
+        ))
+    };
+    let down = scene(point(5), 0);
+    assert_eq!(down.sidebar, before.sidebar);
+    assert_eq!(down.hitboxes, before.hitboxes);
+    let title = strip_ansi(&down.rows[1]);
+    assert!(title.contains("↓ 庭のセッション") && title.contains("… · 00000005"));
+    assert_eq!(
+        crate::presentation::widgets::display_width(&down.rows[1]),
+        120
+    );
+    let up = scene(point(0), usize::MAX);
+    assert!(strip_ansi(&up.rows[1]).contains("↑ first · 00000000"));
+    assert_eq!(up.sidebar, scene(None, usize::MAX).sidebar);
+    assert_eq!(scene(point(5), usize::MAX).rows[1], before.rows[1]);
+    assert_eq!(scene(Some((0, 0)), 0), before);
+}
+
+#[test]
+fn offscreen_heading_requires_a_known_agent_row_and_session() {
+    let sessions = [session(0), session(1)];
+    let content = content_rows(&sessions, "repo", 34);
+    let view = render(21, 99, "repo", &sessions, ViewOptions::default()).unwrap();
+    let viewport = SidebarViewport {
+        page_size: 1,
+        ..view.sidebar.unwrap()
+    };
+    let rabbit = view.hitboxes[0];
+    let mut home = rabbit;
+    home.agent = None;
+    assert_eq!(offscreen_heading(home, &content, &sessions, viewport), None);
+    assert_eq!(offscreen_heading(rabbit, &[], &sessions, viewport), None);
+    assert_eq!(
+        offscreen_heading(rabbit, &content, &sessions[1..], viewport),
+        None
+    );
 }

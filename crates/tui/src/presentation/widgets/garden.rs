@@ -447,15 +447,22 @@ impl DenseMode {
     }
 }
 
+/// A status change may promote an agent in the sidebar. It must not move
+/// a different rabbit into the plot under the pointer.
+fn plot_agents(session: &GardenSession) -> Vec<GardenAgent> {
+    if !session.agents_observed {
+        return Vec::new();
+    }
+    let mut agents = session.agents.clone();
+    agents.sort_unstable_by_key(|agent| agent.runtime_id);
+    agents
+}
+
 fn dense_items(sessions: &[GardenSession]) -> Vec<DenseItem<'_>> {
     sessions
         .iter()
         .flat_map(|session| {
-            let agents = if session.agents_observed {
-                agent_status::ordered(&session.agents)
-            } else {
-                Vec::new()
-            };
+            let agents = plot_agents(session);
             let total = agents.len();
             if agents.is_empty() {
                 vec![DenseItem {
@@ -1207,7 +1214,7 @@ fn agent_plot(
     tick: u64,
     reduced_motion: bool,
 ) -> ([String; PLOT_CONTENT_ROWS - 1], Vec<PlacedRabbit>) {
-    let agents = agent_status::ordered(&session.agents);
+    let agents = plot_agents(session);
     debug_assert_ne!(
         agents,
         [] as [crate::presentation::widgets::agent_status::AgentStatus; 0]
@@ -2310,7 +2317,7 @@ mod tests {
     }
 
     /// うさぎ 1 羽は 1 agent なので、羽ごとに hitbox を返す。dense card へ
-    /// 切り替わっても注意順と stable identity を保つ。
+    /// 切り替わっても runtime ID 順を保つ。
     #[test]
     fn every_visible_rabbit_owns_the_cells_it_is_drawn_in() {
         let waiting = agent("f0000000-0000-4000-8000-000000000001", AgentPhase::Waiting);
@@ -2339,11 +2346,11 @@ mod tests {
                 .map(|rabbit| rabbit.agent.expect("a rabbit names its runtime"))
                 .collect::<Vec<_>>(),
             vec![
-                waiting.runtime_id,
                 running.runtime_id,
                 ready.runtime_id,
                 folded.runtime_id,
                 hidden.runtime_id,
+                waiting.runtime_id,
             ],
         );
         let rows = plain(&frame);
