@@ -102,6 +102,43 @@ def capture(path, extra):
     return head, staged, working
 
 
+# Exact files seeded by the daemon in a fresh session. Other ignored files may
+# be user work or setup output, even when they share one of these directories.
+SEEDS = {
+    b".work/.gitignore": b"*\n",
+    b"artifacts/.gitignore": b"# Generated artifacts are retained separately from Git.\n*\n",
+    b"artifacts/.index.json": b"[]\n",
+}
+
+
+def clean_target(target):
+    status = git(target, "status", "--porcelain=v1", "-z", "--no-renames",
+                 "--untracked-files=all", "--ignored")
+    for entry in status.split(b"\0"):
+        if not entry:
+            continue
+        key = entry[3:]
+        if not entry.startswith(b"!! ") or key not in SEEDS:
+            return False
+        path = target / os.fsdecode(key)
+        if path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1:
+            return False
+        with path.open("rb") as stream:
+            if stream.read(len(SEEDS[key]) + 1) != SEEDS[key]:
+                return False
+    return True
+
+
+def check_patches(*patches):
+    for patch in patches:
+        if patch:
+            items = git(Path.cwd(), "apply", "--numstat", "-z", "-", data=patch)
+            for item in items.rstrip(b"\0").split(b"\0"):
+                path = item.split(b"\t", 2)[2]
+                require(path.split(b"/", 1)[0].lower() not in {b".work", b"artifacts"},
+                        "patch touches daemon-managed paths")
+
+
 def ref_for(workspace, content):
     return f"refs/usagi/checkpoints/{workspace}/{hashlib.sha256(content).hexdigest()}"
 
@@ -113,6 +150,7 @@ def save(args, snapshot, file):
     head, staged, working = capture(source, args.include)
     require(capture(managed(args.session, ids), args.include) == (head, staged, working),
             "source changed during capture")
+    check_patches(staged, working)
     content = json.dumps(dict(label=args.name, source=args.session, ids=ids, head=head,
                               patches=[base64.b64encode(p).decode() for p in (staged, working)])).encode()
     ref = ref_for(ids[0], content)
@@ -140,6 +178,7 @@ def restore(args, snapshot, record):
     root = Path.cwd()
     head = record["head"]
     staged, working = [base64.b64decode(p, validate=True) for p in record["patches"]]
+    check_patches(staged, working)
     name = label(args.into)
     path = root / ".usagi" / "sessions" / name
     require(name != record["source"] and all(row["name"] != name for row in snapshot["sessions"])
@@ -158,7 +197,7 @@ def restore(args, snapshot, record):
     for check in [("--check",), ()]:
         target = managed(name, ids, empty=True)
         require(value(target, "rev-parse", "HEAD") == head and
-                not git(target, "status", "--porcelain=v1", "--untracked-files=all", "--ignored"),
+                clean_target(target),
                 "target HEAD changed or setup left files")
         for mode, patch in [(("--cached",), staged), ((), working)]:
             if patch:

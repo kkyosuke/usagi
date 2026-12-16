@@ -25,6 +25,15 @@ if sys.argv[3] == "create":
     data["sessions"].append(row)
     db.write_text(json.dumps(data))
     data["created_session"] = name
+    (target / ".work").mkdir()
+    (target / "artifacts").mkdir()
+    (target / ".work/.gitignore").write_bytes(b"*\\n")
+    (target / "artifacts/.gitignore").write_bytes(b"# Generated artifacts are retained separately from Git.\\n*\\n")
+    (target / "artifacts/.index.json").write_bytes(b"[]\\n")
+    if os.environ.get("SETUP") == "ignored":
+        (target / "artifacts/extra").write_text("user data")
+    if os.environ.get("SETUP") == "modified":
+        (target / "artifacts/.index.json").write_text("changed")
     if os.environ.get("SETUP") == "dirty":
         (target / "a").write_text("setup change")
     if os.environ.get("SETUP") == "mismatch":
@@ -91,6 +100,8 @@ class Checkpoint(unittest.TestCase):
         copy = self.sessions / "copy"
         self.assertEqual(index.read_bytes(), before)
         self.assertEqual(self.git("show", ":a", cwd=copy), b"staged\0data")
+        self.assertEqual((copy / "artifacts/.index.json").read_bytes(), b"[]\n")
+        self.assertEqual((copy / ".work/.gitignore").read_bytes(), b"*\n")
         self.assertEqual((copy / "a").read_bytes(), b"working\0data")
         self.assertEqual(self.git("show", ":new", cwd=copy), b"added")
         self.assertEqual((copy / "new").read_text(), "edited again")
@@ -125,7 +136,7 @@ class Checkpoint(unittest.TestCase):
         (self.source / "a").write_text("private content")
         self.invoke("save", "dev", "point")
         self.invoke("restore", "point", "--into", "dev", ok=False)
-        for mode in ["dirty", "mismatch"]:
+        for mode in ["dirty", "mismatch", "ignored", "modified"]:
             self.env["SETUP"] = mode
             self.invoke("restore", "point", "--into", mode, ok=False)
         self.assertEqual((self.sessions / "dirty/a").read_text(), "setup change")
@@ -140,6 +151,15 @@ class Checkpoint(unittest.TestCase):
         self.source.mkdir()
         self.git("init", "-q", "-b", "usagi/dev", cwd=self.source)
         self.invoke("save", "dev", "foreign", ok=False)
+
+    def test_reject_changes_in_daemon_directories(self):
+        (self.source / "artifacts").mkdir()
+        (self.source / "artifacts/change").write_text("user data")
+        self.invoke("save", "dev", "bad", "--include", "artifacts/change", ok=False)
+        (self.source / ".work").mkdir()
+        (self.source / ".work/data").write_text("staged")
+        self.git("add", ".work/data", cwd=self.source)
+        self.invoke("save", "dev", "bad", ok=False)
 
     def test_checkpoint_integrity_before_session_creation(self):
         self.invoke("save", "dev", "point")
