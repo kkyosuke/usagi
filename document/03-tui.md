@@ -59,8 +59,8 @@ lifecycle は [5. daemon](05-daemon.md) を参照する。全画面を横断し�
 ## 画面と入力
 
 Welcome はマスコットと Success の太字のロゴ、`Open last projects`、`Open / add projects`、
-`Clone repository` をまとめる。Welcome・Open・New・Config はマスコットの位置を端末の高さで固定するため、絞り込みや通知によって行がずれることはない。Config / Quit はメニューの直下、
-操作ヒントだけを最下行に表示する。高さ 20 行未満では項目間の余白を省く。Welcome では 13 行以上なら起動時のマスコットを同じ位置に保ち、13 行未満では操作項目と通知を優先してマスコットを省く。
+`Clone repository` をまとめる。Open・New・Config はマスコットの位置を端末の高さで固定する。Config / Quit はメニューの直下、
+操作ヒントだけを最下行に表示する。高さ 20 行未満では項目間の余白を省く。Welcome は高さ 13 行以上で起動時のマスコットを同じ位置に保つ。13 行未満のとき、または 13〜19 行で折り返した通知が収まらないときはマスコットを省く。
 前回の作業があれば再開を初期選択にし、project 名を薄く 1 行で添える。件数・active project の補足行、
 Recent のカード、番号ショートカットは置かない。履歴がなければ Open を選ぶ。
 Config / Quit も上下移動に加え `←`/`h`・`→`/`l` の横移動で選択できる。各項目は角括弧で囲まず、選択中の項目には先頭に `›` マーカーと accent 色の太字を付け（`NO_COLOR` 環境でも選択位置を判別できる）、
@@ -1967,6 +1967,7 @@ sidebar のクリック対象は表示済み frame の配置から解決する�
 
 一覧は Pull Request と同じ中央モーダルで、session 名・active / retained・ファイル名を行に表示する。
 workspace 直下の成果物は session 欄に `workspace` と表示する。
+統合検索などから直接開いた場合は、選択した 1 件をすぐに一覧に表示する。
 選択中の相対 path も表示するため、同名のファイルや異なる保管 snapshot を区別できる。
 文字入力で session 名や path を絞り、↑↓ で選ぶ。Enter は選択ファイルを OS の関連付けアプリで開く。
 

@@ -5508,7 +5508,9 @@ fn open_artifact_path(state: &mut AppState, target: Target, path: String) -> Vec
         Target::Root(_) => PreviewFileFilter::AllArtifacts,
         Target::Session(_) => PreviewFileFilter::Artifacts,
     };
+    // Direct opens already have their only row and never request a listing.
     overlay.set_files(vec![path], Vec::new());
+    overlay.loading = false;
     state.closeup_action_forced = false;
     state.overlay = Some(Overlay::Preview);
     state.preview_overlay = Some(overlay);
