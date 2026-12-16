@@ -149,7 +149,7 @@ impl Tool for MemoryDelete {
         "memory_delete"
     }
     fn description(&self) -> &'static str {
-        "不要・誤りのメモリを name 指定で削除するときに使う。削除は元に戻せない。"
+        "不要・誤りのメモリを name 指定で削除するときに使う。人間が履歴を有効にしている場合は削除前の版が残る。"
     }
     fn input_schema(&self) -> &'static str {
         r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#

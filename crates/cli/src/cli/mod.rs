@@ -113,6 +113,8 @@ pub enum RunOutcome {
     RequestDaemonReplacement { force: bool },
     /// stdio MCP server の起動を依頼する。
     LaunchMcp,
+    /// Resolve the current adopted workspace before accessing its history.
+    MemoryHistory(commands::MemoryHistory),
     /// 孤立 resource の棚卸しまたは削除を合成ルートへ依頼する。
     Clean {
         /// 候補へ削除効果を適用するか。
@@ -240,6 +242,11 @@ pub enum Command {
     },
     /// Open the interactive TUI Config screen
     Config,
+    /// Manage opt-in previous versions of workspace Memory
+    MemoryHistory {
+        #[command(subcommand)]
+        action: commands::MemoryHistory,
+    },
     /// Diagnose required tools, daemon health, and Agent integrations
     Doctor {
         /// Repair fixable issues and re-run diagnostics
@@ -579,6 +586,7 @@ impl Command {
                 command: command.unwrap_or(DaemonCommand::Start),
             }),
             Command::Mcp => Box::new(McpEntry),
+            Command::MemoryHistory { action } => Box::new(action),
             Command::Session { json, command } => Box::new(Session { json, command }),
             // エージェント統合フックは commands/ ではなく hooks/ に置く。
             Command::AgentPhase { phase, hook_event } => {

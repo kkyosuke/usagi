@@ -3227,3 +3227,47 @@ fn cli_session_keep_alive_sleep_all_and_cache_status_round_trip() {
 
     stop_daemon(&home);
 }
+
+#[test]
+fn memory_history_controls_adopted_mcp_snapshots_without_overwriting() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    let (workspace, session) = linked_session("history");
+    let history = |args: &[&str]| {
+        let args: Vec<_> = std::iter::once(OsStr::new("memory-history"))
+            .chain(args.iter().map(OsStr::new))
+            .collect();
+        home.command_at(Channel::Local, &session, &args)
+            .output()
+            .unwrap()
+    };
+    assert!(!history(&["enable"]).status.success());
+    start_daemon_for(&home, workspace.path());
+    assert!(
+        String::from_utf8(history(&["list"]).stdout)
+            .unwrap()
+            .contains("disabled")
+    );
+    assert!(history(&["enable"]).status.success());
+    let requests = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"name\":\"fact\",\"title\":\"Fact\",\"body\":\"private contents\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"name\":\"fact\",\"body\":\"updated\"}}}\n",
+    );
+    let output = run_mcp(&home, &session, requests);
+    assert!(output.status.success());
+    let listing = String::from_utf8(history(&["list"]).stdout).unwrap();
+    assert!(!listing.contains("private contents"));
+    let id = listing.lines().nth(1).unwrap().split('\t').next().unwrap();
+    assert!(!history(&["restore", id]).status.success());
+    assert!(history(&["restore", id, "--as", "copy"]).status.success());
+    let root = daemon_fixture::agent_memory_root(&home.data_dir(), workspace.path());
+    let store = usagi_core::infrastructure::store::memory::MemoryStore::new(root);
+    assert_eq!(store.read("fact").unwrap().unwrap().body, "updated");
+    assert_eq!(
+        store.read("copy").unwrap().unwrap().body,
+        "private contents"
+    );
+    assert!(history(&["disable", "--purge"]).status.success());
+    assert!(!history(&["restore", id, "--as", "other"]).status.success());
+    stop_daemon(&home);
+}

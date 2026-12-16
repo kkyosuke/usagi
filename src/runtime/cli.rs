@@ -233,6 +233,18 @@ mod action_io {
                     }
                 }
             }
+            RunOutcome::MemoryHistory(action) => {
+                let Some(root) = manual_memory_root(&std::env::current_dir()?)? else {
+                    writeln!(
+                        err,
+                        "Memory history requires an adopted workspace. Run usagi open first."
+                    )?;
+                    return Ok(ExitCode::FAILURE);
+                };
+                let store = usagi_core::infrastructure::store::memory::MemoryStore::new(root);
+                action.execute(&store, out)?;
+                Ok(ExitCode::SUCCESS)
+            }
             RunOutcome::Clean { apply, force } => clean::run(out, err, apply, force),
             RunOutcome::CaptureCodexSession => {
                 let stdin = std::io::stdin();
