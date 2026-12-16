@@ -225,6 +225,8 @@ Agent は組み込みの MCP server を通じて session の作成・観測・�
 
 ## 開発
 
+Codex Cloud で開発する場合は、[初期セットアップ](document/13-codex-setup.md) で Rust の導入から環境の保存まで確認できます。
+
 toolchain は `rust-toolchain.toml` に固定されています。環境構築、開発フロー、品質 gate、PR の手順は
 [開発規約](document/06-conventions.md) を参照してください。
 
