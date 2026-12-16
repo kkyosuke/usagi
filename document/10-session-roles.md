@@ -189,6 +189,13 @@ code-defined scope safety prompt
 role より前に置くため role instruction で絞り込める。scope safety prompt は tool 名を 1 つも書かないので、
 tool 系統の可用性は `<tools>` だけが述べる。
 
+macOS では root と session の両方の scope safety prompt に、画面検証・スクリーンショット・PDF 出力などで
+Chrome / Chromium を自動起動するときの指示を含める。Agent は直接起動、スクリプト、ライブラリのいずれでも
+ブラウザの起動引数に `--use-mock-keychain` を含め、検証専用の新しい一時プロファイルを使う。
+直接起動時は `--user-data-dir` でそのディレクトリを指定する。普段のプロファイルや実際の認証情報は使わず、
+ユーザーのキーチェーン設定は変更しない。これは起動・再開時の Agent への指示であり、
+usagi が任意の子プロセスの引数や既存のスクリプトを書き換えることはない。
+
 Claude adapter は合成済み文字列を単一 `--append-system-prompt` 値、Codex
 adapter は単一 `developer_instructions=<TOML string>` 値として ephemeral provision に渡す。initial user prompt へ連結しない。
 

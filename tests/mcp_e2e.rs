@@ -1018,6 +1018,21 @@ fn assert_shipping_role_argv(
         Some((&role, instructions)),
     );
     let system_prompt = shipping_system_prompt(capture);
+    // The flag belongs in browser guidance, never in the Agent CLI's own argv.
+    for flag in ["--use-mock-keychain", "--user-data-dir"] {
+        assert_eq!(
+            system_prompt.matches(flag).count(),
+            usize::from(cfg!(target_os = "macos")),
+            "unexpected browser guidance for {}",
+            capture.runtime,
+        );
+        assert!(
+            !capture
+                .arguments
+                .iter()
+                .any(|argument| argument.starts_with(flag))
+        );
+    }
     assert!(
         system_prompt == expected,
         "shipping system prompt composition or ordering changed"
