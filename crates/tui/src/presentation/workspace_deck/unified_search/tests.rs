@@ -62,6 +62,7 @@ fn results(deck: &WorkspaceDeck) -> Results {
         }],
         knowledge: Knowledge {
             documents: vec![Document {
+                fingerprint: [1; 32],
                 path: ".usagi/memory/exact.md".into(),
                 title: "zzzxmatch title".into(),
                 detail: "detail".into(),

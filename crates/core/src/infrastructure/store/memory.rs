@@ -292,8 +292,19 @@ impl MemoryStore {
     ///
     /// Returns an error only before the source removal commits.
     pub fn remove_with_outcome(&self, name: &str) -> Result<MutationOutcome<bool>> {
+        let _ = memory_file_name(name)?;
+        let lock = self.lock()?;
+        self.remove_locked(&lock, name)
+    }
+
+    /// Remove a memory while holding this store's lock across a version
+    /// check and the removal, preserving the usual derived-file repair.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only before the source removal commits.
+    pub fn remove_locked(&self, _lock: &StoreLock, name: &str) -> Result<MutationOutcome<bool>> {
         let file = memory_file_name(name)?;
-        let _lock = self.lock()?;
         crate::infrastructure::persistence::markdown_store::ensure_not_symlink(self.dir())?;
         let path = self.dir().join(file);
         let metadata = match fs::symlink_metadata(&path) {

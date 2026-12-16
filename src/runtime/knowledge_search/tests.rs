@@ -1,6 +1,22 @@
 use super::*;
 use std::fs;
 
+fn delete(
+    port: &mut KnowledgeSearch,
+    path: &str,
+    cancelled: Arc<AtomicBool>,
+) -> Result<bool, String> {
+    let document = target(port, path);
+    port.delete_memory(&document, cancelled)
+}
+
+fn target(port: &mut KnowledgeSearch, path: &str) -> Document {
+    port.read(path).map_or_else(
+        |_| document_from_bytes(path.into(), b""),
+        |preview| preview.document,
+    )
+}
+
 fn memory(root: &Path, file: &str, name: &str, body: &str) {
     fs::create_dir_all(root.join(".usagi/memory")).unwrap();
     fs::write(root.join(".usagi/memory").join(file), format!("---\nname: {name}\ntitle: Remember this\ntype: project\ncreated_at: 2026-10-20T00:00:00Z\nupdated_at: 2026-10-20T00:00:00Z\n---\n{body}\n")).unwrap();
@@ -21,7 +37,7 @@ fn knowledge_search_uses_body_matching_and_exact_source_identity() {
     assert_eq!(results.documents[0].title, "memory-name · Remember this");
     assert_eq!(results.documents[0].detail, "project");
     for doc in results.documents {
-        let lines = reader.read(&doc.path).unwrap().join("\n");
+        let lines = reader.read(&doc.path).unwrap().lines.join("\n");
         assert!(lines.to_lowercase().contains("needle"));
     }
     assert_eq!(reader.search("日本語", Arc::default()).documents.len(), 1);
@@ -139,6 +155,7 @@ fn knowledge_search_with_fallback_prefers_primary_store_when_provisioned() {
         reader
             .read(&results.documents[0].path)
             .unwrap()
+            .lines
             .join("\n")
             .contains("from-fallback")
     );
@@ -154,6 +171,7 @@ fn knowledge_search_with_fallback_prefers_primary_store_when_provisioned() {
         reader
             .read(&results.documents[0].path)
             .unwrap()
+            .lines
             .join("\n")
             .contains("from-primary")
     );
@@ -284,9 +302,12 @@ fn knowledge_search_crud_creates_edits_preserves_metadata_and_deletes() {
     assert_eq!(persisted.related, vec!["other-note".to_owned()]);
     assert_eq!(persisted.body, "updated body");
     assert!(
-        store_port
-            .delete_memory(".usagi/memory/release-checklist.md", Arc::default())
-            .unwrap()
+        delete(
+            &mut store_port,
+            ".usagi/memory/release-checklist.md",
+            Arc::default()
+        )
+        .unwrap()
     );
     assert!(
         !tmp.path()
@@ -323,16 +344,8 @@ fn knowledge_search_crud_preserves_mixed_case_filename_and_deletes_noncanonical(
     assert!(!tmp.path().join(".usagi/memory/my-note.md").exists());
 
     // Editing without an expected fingerprint recreates cleanly under overwrite=true.
-    assert!(
-        store_port
-            .delete_memory(".usagi/memory/My_Note.md", Arc::default())
-            .unwrap()
-    );
-    assert!(
-        !store_port
-            .delete_memory(".usagi/memory/My_Note.md", Arc::default())
-            .unwrap()
-    );
+    assert!(delete(&mut store_port, ".usagi/memory/My_Note.md", Arc::default()).unwrap());
+    assert!(!delete(&mut store_port, ".usagi/memory/My_Note.md", Arc::default()).unwrap());
     let recreated = store_port
         .save_memory(
             &EditableMemory {
@@ -347,17 +360,16 @@ fn knowledge_search_crud_preserves_mixed_case_filename_and_deletes_noncanonical(
         )
         .unwrap();
     assert_eq!(recreated.name, "My_Note");
-    assert!(
-        store_port
-            .delete_memory(".usagi/memory/My_Note.md", Arc::default())
-            .unwrap()
-    );
+    assert!(delete(&mut store_port, ".usagi/memory/My_Note.md", Arc::default()).unwrap());
     // Delete non-canonical files cleanly.
     memory(tmp.path(), "noncanonical.md", "different-slug", "body");
     assert!(
-        store_port
-            .delete_memory(".usagi/memory/noncanonical.md", Arc::default())
-            .unwrap()
+        delete(
+            &mut store_port,
+            ".usagi/memory/noncanonical.md",
+            Arc::default()
+        )
+        .unwrap()
     );
     assert!(!tmp.path().join(".usagi/memory/noncanonical.md").exists());
 }
@@ -525,15 +537,11 @@ fn knowledge_search_load_and_delete_reject_invalid_noncanonical_oversized_and_sy
         "Failed to load memory"
     );
     assert_eq!(
-        store_port
-            .delete_memory(".usagi/memory/link.md", Arc::default())
-            .unwrap_err(),
+        delete(&mut store_port, ".usagi/memory/link.md", Arc::default()).unwrap_err(),
         "Failed to delete memory"
     );
     assert_eq!(
-        store_port
-            .delete_memory("README.md", Arc::default())
-            .unwrap_err(),
+        delete(&mut store_port, "README.md", Arc::default()).unwrap_err(),
         "Invalid Memory source"
     );
 }
@@ -647,9 +655,7 @@ fn knowledge_search_mutations_and_fallback_refuse_symlinked_usagi_directories() 
     );
     assert!(!outside_usagi.join("memory/escape-write.md").exists());
     assert_eq!(
-        sym_port
-            .delete_memory(".usagi/memory/keep.md", Arc::default())
-            .unwrap_err(),
+        delete(&mut sym_port, ".usagi/memory/keep.md", Arc::default()).unwrap_err(),
         "Failed to delete memory"
     );
     assert!(outside_usagi.join("memory/keep.md").exists());
@@ -671,9 +677,7 @@ fn knowledge_search_mutations_and_fallback_refuse_symlinked_usagi_directories() 
     );
     assert!(!outside_usagi.join("memory/escape-write.md").exists());
     assert_eq!(
-        sym_mem_port
-            .delete_memory(".usagi/memory/keep.md", Arc::default())
-            .unwrap_err(),
+        delete(&mut sym_mem_port, ".usagi/memory/keep.md", Arc::default()).unwrap_err(),
         "Failed to delete memory"
     );
     assert!(outside_usagi.join("memory/keep.md").exists());
@@ -759,11 +763,7 @@ fn delete_memory_only_removes_the_exact_file_stem() {
     memory(tmp.path(), "my-note.md", "my-note", "keep me");
 
     let mut port = KnowledgeSearch::new(tmp.path());
-    assert!(
-        !port
-            .delete_memory(".usagi/memory/My_Note.md", Arc::default())
-            .unwrap()
-    );
+    assert!(!delete(&mut port, ".usagi/memory/My_Note.md", Arc::default()).unwrap());
     assert!(tmp.path().join(".usagi/memory/my-note.md").exists());
 }
 
@@ -802,10 +802,7 @@ fn knowledge_search_cas_detects_concurrent_edit_and_delete() {
     );
 
     // Concurrent external delete is rejected instead of silently recreating the file.
-    assert!(
-        port.delete_memory(".usagi/memory/shared.md", Arc::default())
-            .unwrap()
-    );
+    assert!(delete(&mut port, ".usagi/memory/shared.md", Arc::default()).unwrap());
     let delete_err = port
         .save_memory(
             &EditableMemory {
@@ -853,8 +850,7 @@ fn knowledge_search_unlocked_load_and_cancellable_crud_respect_store_lock() {
         "Failed to save memory"
     );
     assert_eq!(
-        port.delete_memory(".usagi/memory/note.md", cancelled)
-            .unwrap_err(),
+        delete(&mut port, ".usagi/memory/note.md", cancelled).unwrap_err(),
         "Failed to delete memory"
     );
     drop(held);
@@ -891,20 +887,13 @@ fn knowledge_search_with_fallback_migrates_once_and_never_resurrects_deleted_leg
     );
 
     // Deleting the last memory in primary must NEVER resurrect the legacy fallback memory.
-    assert!(
-        port.delete_memory(".usagi/memory/legacy.md", Arc::default())
-            .unwrap()
-    );
+    assert!(delete(&mut port, ".usagi/memory/legacy.md", Arc::default()).unwrap());
     assert_eq!(port.search("", Arc::default()).documents, Vec::new());
 
     // Direct delete on an uninitialized primary migrates legacy first and then deletes in primary.
     let primary2 = tempfile::tempdir().unwrap();
     let mut port2 = KnowledgeSearch::with_fallback(primary2.path(), fallback.path());
-    assert!(
-        port2
-            .delete_memory(".usagi/memory/legacy.md", Arc::default())
-            .unwrap()
-    );
+    assert!(delete(&mut port2, ".usagi/memory/legacy.md", Arc::default()).unwrap());
     assert_eq!(port2.search("", Arc::default()).documents, Vec::new());
     assert!(fallback.path().join(".usagi/memory/legacy.md").exists());
 
@@ -918,9 +907,12 @@ fn knowledge_search_with_fallback_migrates_once_and_never_resurrects_deleted_leg
         let mut readonly_port =
             KnowledgeSearch::with_fallback(readonly_primary.path(), fallback.path());
         assert_eq!(
-            readonly_port
-                .delete_memory(".usagi/memory/legacy.md", Arc::default())
-                .unwrap_err(),
+            delete(
+                &mut readonly_port,
+                ".usagi/memory/legacy.md",
+                Arc::default()
+            )
+            .unwrap_err(),
             "Failed to delete memory"
         );
         fs::set_permissions(readonly_primary.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -971,7 +963,7 @@ fn knowledge_search_cancels_initial_migration_while_waiting_for_the_lock() {
     let signal = Arc::clone(&cancelled);
     let (tx, rx) = mpsc::channel();
     let worker = std::thread::spawn(move || {
-        tx.send(port.delete_memory(".usagi/memory/legacy.md", signal))
+        tx.send(delete(&mut port, ".usagi/memory/legacy.md", signal))
             .unwrap();
     });
     let waiting = rx.recv_timeout(Duration::from_millis(100));
@@ -983,4 +975,90 @@ fn knowledge_search_cancels_initial_migration_while_waiting_for_the_lock() {
     assert_eq!(result.unwrap().unwrap_err(), "Failed to delete memory");
     assert!(!primary.path().join(".usagi/memory").exists());
     assert!(fallback.path().join(".usagi/memory/legacy.md").is_file());
+}
+
+#[test]
+fn knowledge_search_deletion_matches_only_the_version_displayed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut port = KnowledgeSearch::new(root.path());
+    memory(root.path(), "shared.md", "shared", "first");
+    let listed = port.search("", Arc::default()).documents.remove(0);
+    memory(root.path(), "shared.md", "shared", "second");
+    let preview = port.read(&listed.path).unwrap();
+    assert_ne!(preview.document.fingerprint, listed.fingerprint);
+    let conflict = port.delete_memory(&listed, Arc::default()).unwrap_err();
+    assert!(conflict.contains("refresh before deleting"));
+    let source = root.path().join(&listed.path);
+    assert!(fs::read_to_string(&source).unwrap().contains("second"));
+
+    // A delete and recreation under the same key must not pass the stale confirmation.
+    fs::remove_file(&source).unwrap();
+    memory(root.path(), "shared.md", "shared", "recreated");
+    assert!(
+        port.delete_memory(&preview.document, Arc::default())
+            .is_err()
+    );
+    assert!(fs::read_to_string(&source).unwrap().contains("recreated"));
+    let refreshed = port.search("recreated", Arc::default()).documents.remove(0);
+    assert!(port.delete_memory(&refreshed, Arc::default()).unwrap());
+    assert!(!port.delete_memory(&refreshed, Arc::default()).unwrap());
+}
+
+#[test]
+fn knowledge_search_delete_checks_after_waiting_for_a_writer() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let mut port = KnowledgeSearch::new(root.path());
+    memory(root.path(), "shared.md", "shared", "initial");
+    let document = port.search("", Arc::default()).documents.remove(0);
+    let store = MemoryStore::new(root.path());
+    let lock = store.lock().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        tx.send(port.delete_memory(&document, Arc::default()))
+            .unwrap();
+    });
+    let waiting = rx.recv_timeout(Duration::from_millis(100));
+    let mut record = store.read_locked("shared").unwrap().unwrap();
+    record.body = "from writer".into();
+    store.write_locked(&lock, &record).unwrap();
+    drop(lock);
+    worker.join().unwrap();
+    assert!(matches!(waiting, Err(mpsc::RecvTimeoutError::Timeout)));
+    assert!(
+        rx.recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("refresh before deleting")
+    );
+    assert_eq!(store.read("shared").unwrap().unwrap().body, "from writer");
+}
+
+#[test]
+fn knowledge_search_refuses_unavailable_delete_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let mut port = KnowledgeSearch::new(root.path());
+    memory(root.path(), "large.md", "large", &"x".repeat(512 * 1024));
+    let results = port.search("large", Arc::default());
+    assert!(results.documents.is_empty());
+    assert_eq!(results.errors.len(), 1);
+    memory(root.path(), "silent.md", "silent", "null\0byte");
+    assert!(port.read(".usagi/memory/silent.md").is_err());
+}
+
+#[test]
+fn knowledge_search_delete_refuses_lock_and_dirty_marker_failures() {
+    for entry in [".lock", ".derived-dirty"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut port = KnowledgeSearch::new(root.path());
+        memory(root.path(), "keep.md", "keep", "original");
+        let document = port.read(".usagi/memory/keep.md").unwrap().document;
+        fs::create_dir(root.path().join(".usagi/memory").join(entry)).unwrap();
+        assert_eq!(
+            port.delete_memory(&document, Arc::default()).unwrap_err(),
+            "Failed to delete memory"
+        );
+        assert!(root.path().join(document.path).exists());
+    }
 }

@@ -142,7 +142,7 @@ impl UnifiedSearchPort for UnifiedSearch {
     }
 
     fn read(&mut self, path: &str) -> Result<Vec<String>, String> {
-        self.knowledge.read(path)
+        self.knowledge.read(path).map(|preview| preview.lines)
     }
 }
 
