@@ -1,6 +1,6 @@
 # 12. インストールと更新
 
-> [ドキュメント目次](README.md) ｜ ← 前へ [11. キーバインド](11-keybindings.md)
+> [ドキュメント目次](README.md) ｜ ← 前へ [11. キーバインド](11-keybindings.md) ｜ 次へ → [13. Codex Cloud の初期セットアップ](13-codex-setup.md)
 
 利用者向けの対応環境、インストール、更新、shell 補完の正本である。
 公開 CLI の command tree は [1. プロジェクト概要](01-overview.md#入口面)、
