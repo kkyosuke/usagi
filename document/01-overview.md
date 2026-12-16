@@ -103,6 +103,7 @@ TUI の cleanup と自動回収は [3. TUI](03-tui.md) を参照する。
 | コマンド | 動作 |
 |---|---|
 | `usagi session list [--json]` | 現在の workspace の managed session 一覧を表示する（既定は人間向け表形式、`--json` で snapshot JSON） |
+| `usagi session overview [--json]` | 全 managed session の lifecycle、Agent の状態、変更パス数と、複数の session が変更したパスを表示する（[集計方法と上限](04-ipc.md#managed-session-request)） |
 | `usagi session create [name] [--role <id>] [--base <ref>] [--pr <ref> \| --issue <ref>] [--json]` | managed session を作り、作成された session 名（および PR/Issue 元情報）を表示する。`--pr` / `--issue` 指定時は `name` 省略可（PR/Issue から命名・初期メモ投入、`--pr` は `origin` から PR head を取得して base にする） |
 | `usagi session remove <name> [--force [--purge-orphan]]` | managed session の削除を daemon に要求する。診断済み integrity orphan の破棄には両 flag が必要 |
 | `usagi session sleep <name> \| --all` | 再開可能で idle な Agent の process / PTY を止め、session と会話履歴を保持する。`--all` は keep-alive 保護中を除く全 available session の対象 Agent をまとめて sleep する |

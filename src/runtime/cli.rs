@@ -854,6 +854,48 @@ fn format_session_list_human(body: &serde_json::Value) -> String {
         .join("\n")
 }
 
+fn format_session_overview_human(body: &serde_json::Value) -> String {
+    use usagi_core::domain::presentation_text::sanitize_presentation_line;
+    use usagi_core::infrastructure::session_snapshot::SessionOverview;
+    let Ok(overview) = serde_json::from_value::<SessionOverview>(body.clone()) else {
+        return "Session overview unavailable".into();
+    };
+    let mut lines = vec!["SESSION\tLIFECYCLE\tAGENT\tCHANGED PATHS".to_owned()];
+    let mut unavailable = 0;
+    for row in &overview.sessions {
+        let count = if let Some(files) = row.changed_files {
+            files.to_string()
+        } else {
+            unavailable += 1;
+            "unavailable".to_owned()
+        };
+        lines.push(format!(
+            "{}\t{}\t{}\t{count}",
+            sanitize_presentation_line(&row.name),
+            serde_json::json!(row.lifecycle)
+                .as_str()
+                .expect("enum label"),
+            serde_json::json!(row.agent_phase)
+                .as_str()
+                .expect("enum label"),
+        ));
+    }
+    lines.push(format!(
+        "Sessions: {}   Unavailable: {}   Overlapping paths (scanned): {}",
+        overview.sessions.len(),
+        unavailable,
+        overview.overlaps.len()
+    ));
+    for (path, owners) in overview.overlaps {
+        lines.push(format!(
+            "{}\t{}",
+            sanitize_presentation_line(&path),
+            sanitize_presentation_line(&owners.join(", "))
+        ));
+    }
+    lines.join("\n")
+}
+
 fn format_created_session_human(
     name: &str,
     operation_id: &str,
@@ -897,7 +939,9 @@ fn format_daemon_reply(reply: &DaemonReply, format: usagi_cli::cli::DaemonOutput
                     .to_string()
                 }
             }
-            DaemonOutputFormat::Human | DaemonOutputFormat::SessionList => {
+            DaemonOutputFormat::Human
+            | DaemonOutputFormat::SessionList
+            | DaemonOutputFormat::SessionOverview => {
                 if let Some(name) = non_empty_string_field(body, "created_session") {
                     format_created_session_human(&name, operation_id, *revision, body)
                 } else {
@@ -907,6 +951,7 @@ fn format_daemon_reply(reply: &DaemonReply, format: usagi_cli::cli::DaemonOutput
         },
         DaemonReply::Ok(value) => match format {
             DaemonOutputFormat::SessionList => format_session_list_human(value),
+            DaemonOutputFormat::SessionOverview => format_session_overview_human(value),
             DaemonOutputFormat::Human | DaemonOutputFormat::Json => value.to_string(),
         },
     }
@@ -1895,6 +1940,39 @@ mod tests {
             "op [unavailable]: stopped"
         );
         assert!(format_client_error("op", &ClientError::BootstrapContended).contains("[busy]:"));
+    }
+
+    #[test]
+    fn session_overview_distinguishes_unavailable_counts_from_zero() {
+        use usagi_cli::cli::DaemonOutputFormat;
+        let body = serde_json::json!({
+            "workspace_id": usagi_core::domain::id::WorkspaceId::new(),
+            "revision": 2,
+            "sessions": [
+                {"name":"alpha", "lifecycle":"available", "agent_phase":"running", "changed_files":2},
+                {"name":"beta", "lifecycle":"available", "agent_phase":"waiting", "changed_files":1},
+                {"name":"gamma", "lifecycle":"failed", "agent_phase":"none", "changed_files":null},
+                {"name":"delta", "lifecycle":"available", "agent_phase":"none", "changed_files":0}
+            ],
+            "overlaps": {"src/main.rs": ["alpha","beta"]}
+        });
+        let table = super::format_daemon_reply(
+            &DaemonReply::Ok(body.clone()),
+            DaemonOutputFormat::SessionOverview,
+        );
+        assert!(table.contains("alpha\tavailable\trunning\t2"));
+        assert!(table.contains("gamma\tfailed\tnone\tunavailable"));
+        assert!(table.contains("delta\tavailable\tnone\t0"));
+        assert!(table.contains("Sessions: 4   Unavailable: 1   Overlapping paths (scanned): 1"));
+        assert!(table.contains("src/main.rs\talpha, beta"));
+        assert_eq!(
+            super::format_daemon_reply(&DaemonReply::Ok(body.clone()), DaemonOutputFormat::Json),
+            body.to_string()
+        );
+        assert_eq!(
+            super::format_session_overview_human(&serde_json::Value::Null),
+            "Session overview unavailable"
+        );
     }
 
     #[test]

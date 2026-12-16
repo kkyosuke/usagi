@@ -235,6 +235,25 @@ pub struct SessionListSnapshot {
     pub root_agent_phase: Option<AgentPhase>,
 }
 
+/// Reduced, caller-scoped observation for the opt-in CLI overview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOverview {
+    pub workspace_id: WorkspaceId,
+    pub revision: u64,
+    pub sessions: Vec<SessionOverviewRow>,
+    /// Workspace-relative path to changed session names, in lexical order.
+    pub overlaps: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// A missing count means that a full comparison was unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOverviewRow {
+    pub name: String,
+    pub lifecycle: SessionLifecycle,
+    pub agent_phase: AgentPhase,
+    pub changed_files: Option<usize>,
+}
+
 /// Git state for the single checkout owned by a managed session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionWorktreeStatus {
