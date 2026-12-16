@@ -237,6 +237,8 @@ toolchain は `rust-toolchain.toml` に固定されています。環境構築�
 クラウド環境の親ディレクトリの所有権が通常と異なる場合は、
 [`USAGI_TRUST_ROOT` で検査の起点を指定](document/05-daemon.md#private-directory-の検査起点)できます。
 
+セッションの変更をステージ状態ごと退避するには、[Git 作業のチェックポイント](.agents/session-checkpoint.md) を参照してください。
+
 ## ライセンス
 
 [MIT](LICENSE)
