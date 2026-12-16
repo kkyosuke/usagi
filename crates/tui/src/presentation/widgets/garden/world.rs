@@ -4,6 +4,8 @@
 //! entirely visible and independently clickable. Density changes sprite size,
 //! never the landscape or the runtime membership.
 
+pub(super) mod pixels;
+
 use super::{
     ANIMATION_CYCLE_TICKS, AgentPhase, DispatchAgentStatus, FOOTER_ROWS, GardenFrame, GardenHitbox,
     GardenSession, HEADER_ROWS, Role, SIDE_PADDING, SessionLifecycle, Style, agent_status,
@@ -540,6 +542,19 @@ pub(super) fn render_without_session_homes(
     )
 }
 
+fn observed_agents(
+    sessions: &[GardenSession],
+) -> impl Iterator<Item = (&GardenSession, super::GardenAgent)> {
+    sessions.iter().flat_map(|session| {
+        let agents = if session.agents_observed {
+            agent_status::ordered(&session.agents)
+        } else {
+            Vec::new()
+        };
+        agents.into_iter().map(move |agent| (session, agent))
+    })
+}
+
 fn render_with_session_homes(
     height: usize,
     width: usize,
@@ -555,17 +570,7 @@ fn render_with_session_homes(
         tick % ANIMATION_CYCLE_TICKS
     };
     let mut canvas = Canvas::new(width - SIDE_PADDING * 2, height - HEADER_ROWS - FOOTER_ROWS);
-    let agents = sessions
-        .iter()
-        .flat_map(|session| {
-            let agents = if session.agents_observed {
-                agent_status::ordered(&session.agents)
-            } else {
-                Vec::new()
-            };
-            agents.into_iter().map(move |agent| (session, agent))
-        })
-        .collect::<Vec<_>>();
+    let agents = observed_agents(sessions).collect::<Vec<_>>();
     let agent_rows = agents.len().div_ceil(canvas.width / 2);
     if agent_rows > canvas.height - SCENERY_HEIGHT {
         // At this physical limit even two-cell rabbits plus the scenery cannot

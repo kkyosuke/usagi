@@ -2646,7 +2646,7 @@ fn garden_frame(
 ) -> Option<widgets::garden::sidebar::GardenView> {
     let sessions = home.garden_sessions.as_ref()?;
     let (height, width) = widgets::normalize_size(raw_height, raw_width);
-    widgets::garden::sidebar::render(
+    widgets::garden::sidebar::render_at(
         height,
         width,
         &home.garden_scope,
@@ -2657,6 +2657,7 @@ fn garden_frame(
             scroll: home.garden_sidebar_scroll,
             pointer: home.garden_pointer,
         },
+        now.with_timezone(&chrono::Local).time(),
     )
 }
 

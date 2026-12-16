@@ -1,10 +1,32 @@
 use usagi_core::domain::id::{AgentRuntimeId, SessionId, WorkspaceId};
 use usagi_core::domain::session_lifecycle::{AgentPhase, SessionLifecycle};
-use usagi_tui::presentation::widgets::garden::sidebar::{SessionDetails, ViewOptions, render};
+use usagi_tui::presentation::theme::{push_appearance, resolve_from_env};
+use usagi_tui::presentation::widgets::garden::sidebar::{
+    SessionDetails, ViewOptions, render, render_at,
+};
 use usagi_tui::presentation::widgets::garden::{GardenAgent, GardenSession};
 
 fn main() {
+    let _appearance = push_appearance(resolve_from_env(usagi_core::domain::settings::Theme::Dark));
     let sessions = sample_sessions();
+    if let Some(time) =
+        std::env::args().find_map(|arg| arg.strip_prefix("--at=").map(str::to_owned))
+    {
+        let frame = render_at(
+            39,
+            165,
+            "2 open projects",
+            &reference_sessions(&sessions),
+            ViewOptions {
+                tick: 11,
+                ..Default::default()
+            },
+            chrono::NaiveTime::parse_from_str(&time, "%H:%M").expect("--at=HH:MM"),
+        )
+        .expect("reference viewport");
+        println!("{}", frame.rows.join("\n"));
+        return;
+    }
     if std::env::args().any(|arg| arg == "--animation") {
         animation_scene(&sessions);
         return;

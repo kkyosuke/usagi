@@ -473,7 +473,18 @@ fn garden_frame_material_uses_every_open_projects_projection() {
     assert!(!observed.iter().any(|row| row.contains("project inactive")));
     assert!(observed.iter().any(|row| row.contains("2 sessions")));
     assert!(observed.iter().any(|row| row.contains("1 usagi")));
-    assert!(observed.iter().any(|row| row.contains("-.-")));
+    assert!(observed.iter().any(|row| row.contains('▄')));
+    // The same idle dispatch retains its resting pose on the monochrome path.
+    let _guard =
+        crate::presentation::theme::push_appearance(crate::presentation::theme::Appearance {
+            no_color: true,
+            ..Default::default()
+        });
+    assert!(
+        render_home_material(&material)
+            .iter()
+            .any(|row| row.contains("-.-"))
+    );
     assert!(observed.iter().any(|row| row.contains("completed")));
     assert!(!observed.iter().any(|row| row.contains("1 run")));
 }
