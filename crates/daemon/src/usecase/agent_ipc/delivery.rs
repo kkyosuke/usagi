@@ -340,8 +340,22 @@ impl AgentRuntime {
         // A prompt on its way is activity before the provider's hook reports
         // it, except for automated reminder retries that must not keep an
         // unattended agent awake indefinitely.
-        if record_activity && let Some(runtime) = self.coordinator.runtime_for_terminal(terminal) {
-            self.note_activity(runtime.agent_runtime_id);
+        if let Some(runtime) = self.coordinator.runtime_for_terminal(terminal) {
+            // A headless turn consumes only the launch argument. A successful
+            // PTY write cannot acknowledge delivery to an interactive editor.
+            let record = self
+                .coordinator
+                .record_for(&runtime)
+                .map_err(map_runtime_error)?;
+            if record.launch.request.mode == super::LaunchMode::Headless {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    "headless turn cannot receive live prompts; resume its next inventory target after exit",
+                ));
+            }
+            if record_activity {
+                self.note_activity(runtime.agent_runtime_id);
+            }
         }
         self.pty.select_terminal(terminal);
         self.pty.write_all(prompt.as_bytes()).map_err(failed)?;

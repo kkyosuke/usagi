@@ -759,6 +759,7 @@ CLI / TUI port と MCP `agent_resume_inventory` が共通 contract を使う。s
 
 AGY と Codex の headless 再開は別 kind の `ResumeAgentHeadless`（wire: `resume_agent_headless`）を使い、同じ exact target と
 非空・NUL を含まない `prompt` を要求する。CLI の `--headless-prompt` / MCP の `headless_prompt` がこの kind を選ぶ。
+CLI では `--headless-prompt` の直後の引数を、`--version` などで始まっていても本文として扱う。
 Codex は UUID の完全一致を要求し、単独の `-` は標準入力を意味するため拒否する。
 mode と prompt も operation semantic に含めるので、異なる turn への operation 再利用は拒否する。別 operation でも
 消費済み source を別の turn として再利用できず、次の turn は更新された inventory target を指定する。

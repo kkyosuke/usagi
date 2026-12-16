@@ -1133,7 +1133,8 @@ claim が成功した数、再開用 ID を得た数、再起動計画と同じ�
 
 [定期検査](../.github/workflows/agent-cli.yml) は週次と手動で固定版と最新版の CLI を検査する。
 Rust の `codex_cli_compatibility_fixture` が出力する合成データの設定を実 Codex に渡し、
-Claude の再開後の指示をローカル模擬 API で照合する。利用者の既存設定や認証情報を引き継がない。
+Claude の再開後の指示をローカル模擬 API で照合する。最新版では [Codex の非対話再開](../scripts/smoke-codex-resume.py) でも
+存在しない ID の拒否、同一会話とモデルの継承、本文の重複がないことを確認する。利用者の既存設定や認証情報を引き継がない。
 実モデルを使う [AGY 検査](../scripts/smoke-agy.py) は別途明示実行する。
 `--subagent` は子の開始・終了と親の終了順も検査するため、対応版で子を呼び出せる環境が必要になる。
 
@@ -2193,6 +2194,8 @@ MCP caller credential を継承せず、dispatch scope も取得しない。inte
 `codex resume <id>`、Antigravity では `agy --conversation <id>` の一時 provision に追加する。旧 Claude record の `DaemonIssued` provenance と、profile
 revision 4 以前の [Codex structured capture request](04-ipc.md#codex-structured-capture-request) は既存履歴・live
 process の移行互換にだけ使う。
+非対話の実行中は追加の live prompt や自動催促を PTY に書き込まない。追加の作業は終了後に
+inventory から次の exact target を取得して依頼する。
 
 起動時 hook を取り逃した Claude / Codex runtime は、その後の structured prompt / tool / Stop hook が持つ current ID で補完する。
 既知の ID を異なる起動後 hook で上書きせず、同じ ID の報告は phase だけを更新する。

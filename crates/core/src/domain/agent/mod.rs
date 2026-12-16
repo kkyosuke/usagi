@@ -957,6 +957,21 @@ mod tests {
     }
 
     #[test]
+    fn only_canonical_provider_uuids_are_distinct_from_thread_names() {
+        for (value, canonical) in [
+            ("019a34d2-874a-73d3-a80e-1bea518dc64e", true),
+            ("019A34D2-874A-73D3-A80E-1BEA518DC64E", false),
+            ("019a34d2874a73d3a80e1bea518dc64e", false),
+            ("thread-name", false),
+        ] {
+            assert_eq!(
+                ProviderSessionId::new(value).unwrap().is_canonical_uuid(),
+                canonical,
+            );
+        }
+    }
+
+    #[test]
     fn constructors_reject_invalid_public_values() {
         assert_eq!(
             AgentProfileId::new("Claude"),

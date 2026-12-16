@@ -60,6 +60,29 @@ fn current_adapter_reprovisions_compatible_structured_captures_only() {
     }
 }
 
+fn assert_headless_rejects_live_input(agent: &mut AgentRuntime, turn: &AgentAdmission) {
+    let operation = OperationId::parse(&turn.operation_id).unwrap();
+    assert_eq!(
+        agent
+            .prompt(
+                turn.terminal.workspace_id,
+                turn.terminal.session_id,
+                "late follow-up",
+                PromptMode::Live,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        agent
+            .prompt_run_without_activity(operation, "reminder")
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // One conversation checks headless admission, replay, capture, and continuation identity together.
 fn agy_headless_resume_fences_the_new_turn_and_preserves_capture() {
@@ -114,6 +137,7 @@ fn agy_headless_resume_fences_the_new_turn_and_preserves_capture() {
             context(),
         )
         .unwrap();
+    assert_headless_rejects_live_input(&mut runtime, &resumed);
     let snapshot = runtime.coordinator.snapshot();
     let record = snapshot
         .records
@@ -283,6 +307,7 @@ fn codex_headless_resume_fences_the_id_and_can_resume_the_same_thread_again() {
             AgentLaunchContext::new(AgentLaunchSource::Manual, AgentLaunchEntry::SessionResume),
         )
         .unwrap();
+    assert_headless_rejects_live_input(&mut agent, &resumed);
     let credential = agent.mcp_callers.keys().next().unwrap().clone();
     assert_eq!(
         agent
