@@ -47,6 +47,8 @@ pub enum PaletteMode {
 pub struct Appearance {
     pub palette: PaletteMode,
     pub no_color: bool,
+    /// Terminal advertised direct RGB colours via COLORTERM.
+    pub true_color: bool,
 }
 
 impl Appearance {
@@ -56,6 +58,7 @@ impl Appearance {
         Self {
             palette: resolve_palette(theme, colorfgbg),
             no_color: env_no_color(no_color),
+            true_color: false,
         }
     }
 }
@@ -97,13 +100,20 @@ pub fn env_no_color(value: Option<&OsStr>) -> bool {
 pub fn resolve_from_env(theme: Theme) -> Appearance {
     let colorfgbg = std::env::var("COLORFGBG").ok();
     let no_color = std::env::var_os("NO_COLOR");
-    Appearance::resolve(theme, colorfgbg.as_deref(), no_color.as_deref())
+    Appearance {
+        true_color: matches!(
+            std::env::var("COLORTERM").as_deref(),
+            Ok("truecolor" | "24bit")
+        ),
+        ..Appearance::resolve(theme, colorfgbg.as_deref(), no_color.as_deref())
+    }
 }
 
 thread_local! {
     static CURRENT_APPEARANCE: Cell<Appearance> = const { Cell::new(Appearance {
         palette: PaletteMode::Dark,
         no_color: false,
+        true_color: false,
     }) };
 }
 
@@ -613,6 +623,7 @@ mod tests {
             super::Appearance {
                 palette: super::PaletteMode::Light,
                 no_color: true,
+                true_color: false,
             }
         );
         let _ = super::resolve_from_env(Theme::Dark);
@@ -627,6 +638,7 @@ mod tests {
             let _guard = push_appearance(Appearance {
                 palette: PaletteMode::Light,
                 no_color: false,
+                true_color: false,
             });
             assert_eq!(Role::Accent.color(), Color::Ansi256(24));
             assert_eq!(Role::Success.color(), Color::Ansi256(28));
@@ -691,6 +703,7 @@ mod tests {
             let _guard = push_appearance(Appearance {
                 palette: PaletteMode::Dark,
                 no_color: true,
+                true_color: false,
             });
             // NO_COLOR omits foreground/background color codes while keeping bold/reverse.
             assert_eq!(Role::Danger.style().paint("plain"), "plain");

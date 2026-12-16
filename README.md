@@ -160,7 +160,8 @@ Config / Quit はメニューの直下、操作ヒントは画面最下部に表
 フォルダが見つからない project は Projects に `⚠ Folder missing` と表示されます。その行で `Enter` を押すと、登録と履歴から取り除けます。
 Clone は `e`、全体の Config は `c` から開きます。
 サイドバーでは、既定で子 session を親の直下にまとめ、Switch で[表示順を並べ替え](document/03-tui.md#session-sidebar-rows)られます。ワークスペースを開き直しても、その順序を引き継ぎます。
-[Session Garden](document/assets/session-garden.gif) では、[Agent の状態に沿って動くうさぎ](document/03-tui.md#区画とうさぎ)と庭、project ごとの一覧から作業状況を確認できます。うさぎへマウスを重ねると対応する行を強調し、クリックで Agent を開けます。PR のマージ時には短いお祝いを表示します。
+[Session Garden](document/03-tui.md#session-garden) では、[Agent の状態に沿って動くうさぎ](document/03-tui.md#区画とうさぎ)と庭、project ごとの一覧から作業状況を確認できます。うさぎへマウスを重ねると対応する行を強調し、クリックで Agent を開けます。PR のマージ時には短いお祝いを表示します。
+広いカラー端末では、[湖のあるドット絵の庭](document/assets/session-garden-night.png)に朝日が昇り、夜には月と星が浮かびます。全羽が入りきらないときは[文字絵の庭](document/assets/session-garden.gif)に切り替わります。
 
 削除した中断タブの[表示規則](document/03-tui.md#区画とうさぎ)は、Garden の右一覧・件数と左サイドバーで共通です。
 中断 Agent の Closeup でも、Ctrl+C は[終了確認](document/03-tui.md)を通します。

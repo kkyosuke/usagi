@@ -486,3 +486,197 @@ fn hovering_a_rabbit_underlines_its_session_without_changing_targets_or_status_c
         assert!(!scrolled.rows.iter().any(|row| row.contains("\u{1b}[4m")));
     }
 }
+
+#[test]
+fn local_time_changes_the_lake_without_moving_targets() {
+    use crate::presentation::theme::{Appearance, push_appearance};
+    let _guard = push_appearance(Appearance {
+        true_color: true,
+        ..Default::default()
+    });
+    let sessions = [session(0), session(1)];
+    let scene = |hour, minute, tick| {
+        render_at(
+            39,
+            165,
+            "repo",
+            &sessions,
+            ViewOptions {
+                reduced_motion: true,
+                tick,
+                ..Default::default()
+            },
+            NaiveTime::from_hms_opt(hour, minute, 0).unwrap(),
+        )
+        .unwrap()
+    };
+    let night = scene(22, 30, 0);
+    assert_eq!(night, scene(22, 30, 99));
+    assert!(plain(&night).contains("22:30  Night"));
+    assert!(night.rows[2].contains("\x1b[48;2;"));
+    for (hour, label) in [
+        (5, "Dawn"),
+        (7, "Dawn"),
+        (12, "Day"),
+        (16, "Dusk"),
+        (18, "Dusk"),
+    ] {
+        let view = scene(hour, 15, 22);
+        assert!(view.rows[1].contains(label));
+        assert_ne!(view.rows[2], night.rows[2]);
+        assert_eq!(view.hitboxes, night.hitboxes);
+        assert!(
+            view.rows
+                .iter()
+                .all(|row| crate::presentation::widgets::display_width(row) == 165)
+        );
+    }
+    let empty = render(24, 120, "repo", &[], ViewOptions::default()).unwrap();
+    assert!(plain(&empty).contains("No sessions in the garden"));
+}
+
+#[test]
+fn indexed_night_keeps_the_trees_visible_against_the_sky() {
+    use crate::presentation::theme::{Appearance, push_appearance};
+    let _guard = push_appearance(Appearance::default());
+    let scene = render(39, 165, "repo", &[], ViewOptions::default()).unwrap();
+    // The first treetop and the sky used to round to the same blue.
+    assert!(scene.rows[3].contains("\x1b[48;5;17m"));
+    assert!(scene.rows[3].contains("\x1b[48;5;234m"));
+}
+
+#[test]
+fn pixel_capacity_and_monochrome_preserve_every_runtime() {
+    use crate::presentation::theme::{Appearance, push_appearance};
+    let sessions = (0..6).map(session).collect::<Vec<_>>();
+    let scene = |height: usize, n: usize| {
+        let view = render(height, 99, "repo", &sessions[..n], ViewOptions::default()).unwrap();
+        let column = view.sidebar.unwrap().column;
+        assert_eq!(
+            view.hitboxes.iter().filter(|h| h.column < column).count(),
+            n
+        );
+        view
+    };
+    assert!(plain(&scene(21, 5)).contains('▄'));
+    assert!(!plain(&scene(20, 5)).contains('▄'));
+    assert!(!plain(&scene(21, 6)).contains('▄'));
+    let _guard = push_appearance(Appearance {
+        no_color: true,
+        ..Default::default()
+    });
+    // Switching to the text meadow must switch the frame key with it.
+    let canonical = canonical_tick(21, 99, &sessions[..5], 17, false).unwrap();
+    let frame = |tick| {
+        render(
+            21,
+            99,
+            "repo",
+            &sessions[..5],
+            ViewOptions {
+                tick,
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(frame(canonical), frame(17));
+    let mono = scene(21, 5);
+    assert!(!plain(&mono).contains('▄'));
+    assert!(!mono.rows.join("").contains("[48;"));
+}
+
+#[test]
+fn pixel_targets_match_all_poses_and_survive_animation_and_scroll() {
+    let mut sessions = (0..10).map(session).collect::<Vec<_>>();
+    sessions[1].agents[0].phase = AgentPhase::Waiting;
+    sessions[2].agents[0].phase = AgentPhase::Interrupted;
+    sessions[3].pr_merged = true;
+    sessions[4].lifecycle = SessionLifecycle::Creating;
+    sessions[5].lifecycle = SessionLifecycle::Failed;
+    sessions[6].lifecycle = SessionLifecycle::Deleting;
+    sessions[7].agent_status = Some(super::super::DispatchAgentStatus::Idle);
+    sessions[9].agents_observed = false;
+    sessions[9].agents.clear();
+    for tick in (0..300).step_by(5) {
+        let view = render(
+            39,
+            165,
+            "repo",
+            &sessions,
+            ViewOptions {
+                tick,
+                scroll: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let column = view.sidebar.unwrap().column;
+        let rabbits = view
+            .hitboxes
+            .iter()
+            .filter(|h| h.column < column)
+            .collect::<Vec<_>>();
+        assert_eq!(rabbits.len(), 9);
+        for (i, rabbit) in rabbits.iter().enumerate() {
+            assert_eq!(rabbit.agent, Some(sessions[i].agents[0].runtime_id));
+            assert!(rabbit.row + rabbit.height <= 38 && rabbit.column + rabbit.width <= column);
+            for other in &rabbits[..i] {
+                assert!(
+                    rabbit.column + rabbit.width <= other.column
+                        || other.column + other.width <= rabbit.column
+                        || rabbit.row + rabbit.height <= other.row
+                        || other.row + other.height <= rabbit.row
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pixel_diff_replays_the_same_terminal_colors_as_a_full_paint() {
+    use crate::presentation::{
+        frame::{Frame, FrameRenderer},
+        theme::{Appearance, push_appearance},
+    };
+    use usagi_core::usecase::vt_screen::VtScreen;
+    for true_color in [false, true] {
+        let _guard = push_appearance(Appearance {
+            true_color,
+            ..Default::default()
+        });
+        let mut renderer = FrameRenderer::new();
+        let mut screen = VtScreen::new(24, 100);
+        for tick in [0, 1, 15, 31, 91, 217] {
+            let view = render(
+                24,
+                100,
+                "repo",
+                &[session(0)],
+                ViewOptions {
+                    tick,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut full = VtScreen::new(24, 100);
+            full.advance(view.rows.join("\r\n").as_bytes());
+            let diff = renderer.render(Frame::from_lines(100, 24, &view.rows));
+            for span in diff.spans {
+                screen.advance(
+                    format!("\x1b[{};{}H{}", span.row + 1, span.column + 1, span.text).as_bytes(),
+                );
+            }
+            for y in 2..23 {
+                for x in 2..63 {
+                    let actual = &screen.grid()[y][x];
+                    let expected = &full.grid()[y][x];
+                    assert_eq!(
+                        (actual.ch(), actual.style()),
+                        (expected.ch(), expected.style()),
+                        "tick={tick} ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+}

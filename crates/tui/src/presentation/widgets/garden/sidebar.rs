@@ -3,8 +3,10 @@
 
 use std::ops::Deref;
 
+use chrono::NaiveTime;
 use usagi_core::domain::{id::WorkspaceId, session_lifecycle::SessionLifecycle};
 
+use super::world::pixels;
 use super::{GardenFrame, GardenHitbox, GardenSession, agent_status};
 use crate::presentation::theme::{GardenTone, Role, Style};
 use crate::presentation::widgets::pad_to_width;
@@ -74,6 +76,20 @@ pub fn render(
     sessions: &[GardenSession],
     options: ViewOptions,
 ) -> Option<GardenView> {
+    render_at(height, width, scope, sessions, options, NaiveTime::MIN)
+}
+
+/// The local clock controls the landscape only. Animation and hit testing
+/// share the tick from the material that was actually drawn.
+#[must_use]
+pub fn render_at(
+    height: usize,
+    width: usize,
+    scope: &str,
+    sessions: &[GardenSession],
+    options: ViewOptions,
+    local_time: NaiveTime,
+) -> Option<GardenView> {
     let left_width = scene_width(width);
     let mut frame = if left_width == width {
         super::render(
@@ -84,6 +100,8 @@ pub fn render(
             options.tick,
             options.reduced_motion,
         )?
+    } else if pixels::fits(height, left_width, sessions) {
+        pixels::render(height, left_width, sessions, options, local_time)
     } else {
         super::render_without_session_homes(
             height,
@@ -185,6 +203,8 @@ pub fn canonical_tick(
     let left_width = scene_width(width);
     if left_width == width {
         super::canonical_tick(height, left_width, sessions, tick, reduced_motion)
+    } else if pixels::fits(height, left_width, sessions) {
+        Some(pixels::canonical_tick(tick, reduced_motion))
     } else {
         super::canonical_tick_without_session_homes(
             height,
@@ -337,7 +357,8 @@ fn session_rows(rows: &mut Vec<ListRow>, session: &GardenSession) {
         rows.push(ListRow {
             emphasize_on_hover: true,
             text: format!(
-                "      {} {}  {}",
+                "    {} {} {}  {}",
+                super::garden_rabbit_style(super::stable_hash(&runtime)).paint("■"),
                 style.paint(glyph),
                 style.paint(&pad_to_width(status, 11)),
                 Style::new().dim().paint(&runtime[..8]),
