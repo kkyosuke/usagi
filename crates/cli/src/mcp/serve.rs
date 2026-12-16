@@ -252,25 +252,35 @@ fn serve_with_client(
     version: &str,
     client: &mut dyn DaemonClient,
 ) -> io::Result<()> {
-    serve_with_client_and_memory_root(input, out, version, client, None)
+    serve_with_client_and_memory_root(input, out, version, client, |_| Ok(None))
 }
 
-/// Serves line-oriented JSON-RPC through the supplied daemon client with an
-/// explicit `memory_root` override (used when manual `usagi mcp` runs inside an
-/// adopted workspace so it reads/writes the same daemon-managed `agent-memory`
-/// store as TUI and claimed agents).
+type ManualMemoryRoot = fn(&Path) -> io::Result<Option<PathBuf>>;
+
+fn manual_memory_override(
+    families: McpToolFamilies,
+    root: &Path,
+    resolve: ManualMemoryRoot,
+) -> io::Result<Option<PathBuf>> {
+    if families.memory {
+        resolve(root)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Serve manual MCP, resolving the shared store only when Memory is enabled.
 ///
 /// # Errors
 ///
-/// Returns only stdin/stdout IO errors; daemon failures are encoded as
-/// JSON-RPC responses so one failed tool call does not stop the server.
+/// Returns an error on configuration, enabled Memory migration, or stdio failure.
 #[coverage(off)] // coverage: reason=composition owner=root-cli expires=2027-01-31 tests=default_serve_returns_a_structured_unavailable_error_for_session_tools
 pub fn serve_with_client_and_memory_root(
     input: impl BufRead,
     out: &mut dyn Write,
     version: &str,
     client: &mut dyn DaemonClient,
-    memory_root: Option<&Path>,
+    resolve: ManualMemoryRoot,
 ) -> io::Result<()> {
     let store_root = std::env::current_dir()?;
     let workspace_root = resolve_workspace_root(
@@ -278,6 +288,7 @@ pub fn serve_with_client_and_memory_root(
         std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
     );
     let (snapshot, families, session_roles) = load_runtime_configuration(&workspace_root, false)?;
+    let memory_root = manual_memory_override(families, &workspace_root, resolve)?;
     serve_with_client_and_capabilities(
         input,
         out,
@@ -286,7 +297,7 @@ pub fn serve_with_client_and_memory_root(
         ServerCapabilities {
             tools: &ServerTools::new_with_roles(&snapshot, families, session_roles),
             caller_credential: None,
-            memory_root: memory_root.unwrap_or(&workspace_root),
+            memory_root: memory_root.as_deref().unwrap_or(&workspace_root),
         },
     )
 }
@@ -1180,6 +1191,27 @@ mod tests {
         serve_with_client_and_features, serve_with_client_and_snapshot, session_tool_response,
         tools_call, tools_list_result,
     };
+
+    #[test]
+    fn disabled_manual_memory_skips_migration_even_if_the_store_is_unavailable() {
+        let failed_migration: super::ManualMemoryRoot =
+            |_| Err(std::io::Error::other("migration failed"));
+        let root = Path::new("workspace");
+        let disabled = McpToolFamilies { memory: false };
+        assert!(
+            super::manual_memory_override(disabled, root, failed_migration)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::manual_memory_override(McpToolFamilies::all(), root, failed_migration).is_err()
+        );
+        let resolved = super::manual_memory_override(McpToolFamilies::all(), root, |path| {
+            Ok(Some(path.join("shared")))
+        })
+        .unwrap();
+        assert_eq!(resolved, Some(root.join("shared")));
+    }
 
     #[test]
     fn claimed_memory_policy_forces_memory_off_when_daemon_omits_memory_root() {

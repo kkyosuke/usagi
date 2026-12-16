@@ -14,12 +14,16 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::memory::{Memory, MemorySummary};
+use crate::domain::frontmatter::FrontmatterDoc as _;
+use crate::domain::memory::{MAX_MEMORY_FILE_BYTES, Memory, MemorySummary};
 use crate::infrastructure::paths::STATE_DIR;
 use crate::infrastructure::persistence::markdown_store::{
     MarkdownEntry, MarkdownSource, MarkdownStore,
@@ -123,6 +127,18 @@ fn memory_file_name(name: &str) -> Result<String> {
     }
     Ok(file)
 }
+
+/// The serialized document, including related names, exceeds the editor limit.
+#[derive(Debug)]
+pub struct MemoryFileTooLarge;
+
+impl std::fmt::Display for MemoryFileTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Memory file is too large including metadata (max 320 KiB)")
+    }
+}
+
+impl std::error::Error for MemoryFileTooLarge {}
 
 /// File-based persistence rooted at a repository's `.usagi/memory/` directory.
 pub struct MemoryStore {
@@ -247,8 +263,13 @@ impl MemoryStore {
         let target = self.dir().join(memory_file_name(&memory.name)?);
         validate_memory_write_limits(memory)?;
         crate::infrastructure::persistence::markdown_store::ensure_not_symlink(&target)?;
+        let markdown = memory.to_markdown();
+        anyhow::ensure!(
+            markdown.len() as u64 <= MAX_MEMORY_FILE_BYTES,
+            MemoryFileTooLarge
+        );
         self.inner.mark_derived_dirty()?;
-        self.inner.write_markdown(memory)?;
+        self.inner.write_markdown(memory, &markdown)?;
         let refresh = self.inner.rebuild_derived().map(|_| ());
         Ok(self.inner.finish_committed((), refresh))
     }
@@ -447,7 +468,6 @@ fn validate_memory_write_limits(memory: &Memory) -> Result<()> {
 /// between TUI editing and concurrent MCP updates or deletes.
 #[must_use]
 pub fn memory_fingerprint(memory: &Memory) -> String {
-    use crate::domain::frontmatter::FrontmatterDoc as _;
     use sha2::{Digest as _, Sha256};
 
     let mut hasher = Sha256::new();
@@ -513,12 +533,21 @@ fn read_legacy_memory_candidate(path: &Path) -> Option<(String, String)> {
     Some((name, text))
 }
 
+fn check_migration_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    anyhow::ensure!(
+        !cancelled.load(Ordering::Acquire),
+        "memory migration cancelled"
+    );
+    Ok(())
+}
+
 fn migrate_candidates_under_lock(
     _migration_lock: &StoreLock,
     primary_root: &Path,
     primary_usagi: &Path,
     primary_memory: &Path,
     candidates: &[(String, String)],
+    cancelled: Arc<AtomicBool>,
 ) -> Result<bool> {
     if path_present(primary_memory) {
         return Ok(false);
@@ -531,9 +560,11 @@ fn migrate_candidates_under_lock(
     create_private_dir_all(&staging)?;
     let commit = (|| -> Result<()> {
         for (file_name, text) in candidates {
+            check_migration_cancelled(&cancelled)?;
             let target = staging.join(file_name);
             crate::infrastructure::persistence::json_file::write_text_atomic(&target, text)?;
         }
+        check_migration_cancelled(&cancelled)?;
         fs::rename(&staging, primary_memory).context(format!(
             "failed to commit migrated memory directory {}",
             primary_memory.display()
@@ -543,7 +574,7 @@ fn migrate_candidates_under_lock(
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
-    let store = MemoryStore::new(primary_root);
+    let store = MemoryStore::new(primary_root).with_lock_cancellation(cancelled);
     let _store_lock = store.lock()?;
     let _ = store.inner.rebuild_derived();
     Ok(true)
@@ -565,6 +596,20 @@ fn migrate_candidates_under_lock(
 /// Returns an error if `<primary>` or `<primary>/.usagi` is a symlink or
 /// initializing the destination store fails.
 pub fn migrate_repo_memory_if_uninitialized(repo_root: &Path, primary_root: &Path) -> Result<bool> {
+    migrate_repo_memory_cancellable(repo_root, primary_root, Arc::default())
+}
+
+/// Migrate legacy memory while allowing the TUI to interrupt scans, staging and lock waits.
+///
+/// # Errors
+/// Returns migration errors or a cancellation error. Once renamed, the migrated
+/// directory remains authoritative even when a derived-index refresh is cancelled.
+pub fn migrate_repo_memory_cancellable(
+    repo_root: &Path,
+    primary_root: &Path,
+    cancelled: Arc<AtomicBool>,
+) -> Result<bool> {
+    check_migration_cancelled(&cancelled)?;
     if repo_root == primary_root {
         return Ok(false);
     }
@@ -578,31 +623,37 @@ pub fn migrate_repo_memory_if_uninitialized(repo_root: &Path, primary_root: &Pat
 
     let repo_usagi = repo_root.join(STATE_DIR);
     let repo_memory = repo_usagi.join(MEMORY_DIR_NAME);
-    if path_is_symlink(&repo_usagi)
-        || !fs::symlink_metadata(&repo_memory).is_ok_and(|meta| meta.is_dir())
-    {
+    if path_is_symlink(&repo_usagi) {
         return Ok(false);
     }
+    match fs::symlink_metadata(&repo_memory) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
 
-    let Ok(entries) = fs::read_dir(&repo_memory) else {
-        return Ok(false);
-    };
-    let candidates: Vec<(String, String)> = entries
-        .flatten()
-        .filter_map(|entry| read_legacy_memory_candidate(&entry.path()))
-        .collect();
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&repo_memory)? {
+        check_migration_cancelled(&cancelled)?;
+        if let Some(candidate) = read_legacy_memory_candidate(&entry?.path()) {
+            candidates.push(candidate);
+        }
+    }
     if candidates.is_empty() {
         return Ok(false);
     }
 
     create_private_dir_all(&primary_usagi)?;
-    let migration_lock = StoreLock::acquire(&primary_usagi)?;
+    let migration_lock =
+        StoreLock::acquire_cancellable(&primary_usagi, || cancelled.load(Ordering::Acquire))?;
     migrate_candidates_under_lock(
         &migration_lock,
         primary_root,
         &primary_usagi,
         &primary_memory,
         &candidates,
+        cancelled,
     )
 }
 
@@ -1628,6 +1679,46 @@ mod tests {
         assert!(store.inner.load_fresh_index().unwrap().is_some());
     }
 
+    #[test]
+    fn cancelled_migration_cleans_staging_and_keeps_the_destination_uninitialized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().join("primary");
+        let state = primary.join(STATE_DIR);
+        let lock = StoreLock::acquire(&state).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(true));
+        assert!(
+            migrate_candidates_under_lock(
+                &lock,
+                &primary,
+                &state,
+                &state.join(MEMORY_DIR_NAME),
+                &[("note.md".into(), "content".into())],
+                cancelled,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 1); // only .lock
+    }
+
+    #[test]
+    fn serialized_size_includes_metadata_and_rejected_updates_preserve_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(tmp.path());
+        let mut note = memory("bounded", "title");
+        note.body = "b".repeat(crate::domain::memory::MAX_MEMORY_BODY_BYTES);
+        note.related = vec!["a".into()];
+        let remaining = usize::try_from(MAX_MEMORY_FILE_BYTES).unwrap() - note.to_markdown().len();
+        note.related[0].push_str(&"x".repeat(remaining));
+        store.write(&note).unwrap();
+        let mut oversized = note.clone();
+        oversized.related[0].push('z');
+        let error = store.write(&oversized).unwrap_err();
+        assert!(error.is::<MemoryFileTooLarge>());
+        assert!(error.to_string().contains("320 KiB"));
+        assert_eq!(store.read("bounded").unwrap(), Some(note));
+        assert!(!store.inner.derived_is_dirty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn migrate_repo_memory_runs_once_and_skips_symlinks_and_oversized_files() {
@@ -1677,7 +1768,8 @@ mod tests {
                 &primary,
                 &primary_usagi,
                 &primary_usagi.join(MEMORY_DIR_NAME),
-                &[("missing-subdir/bad.md".into(), "body".into())]
+                &[("missing-subdir/bad.md".into(), "body".into())],
+                Arc::default()
             )
             .is_err()
         );
@@ -1714,7 +1806,8 @@ mod tests {
                 &primary,
                 &primary_usagi,
                 &primary_usagi.join(MEMORY_DIR_NAME),
-                &[("keep.md".into(), "ignored".into())]
+                &[("keep.md".into(), "ignored".into())],
+                Arc::default()
             )
             .unwrap()
         );
@@ -1732,24 +1825,36 @@ mod tests {
         symlink(tmp.path(), sym_primary.join(".usagi")).unwrap();
         assert!(migrate_repo_memory_if_uninitialized(&repo, &sym_primary).is_err());
 
-        // Repo with unreadable .usagi/memory returns Ok(false).
-        let locked_repo = tmp.path().join("locked-repo");
-        fs::create_dir_all(locked_repo.join(".usagi/memory")).unwrap();
-        fs::set_permissions(
-            locked_repo.join(".usagi/memory"),
-            fs::Permissions::from_mode(0o000),
-        )
-        .unwrap();
-        let fresh_primary = tmp.path().join("fresh-primary");
-        fs::create_dir_all(&fresh_primary).unwrap();
-        assert!(!migrate_repo_memory_if_uninitialized(&locked_repo, &fresh_primary).unwrap());
-
-        fs::set_permissions(
-            locked_repo.join(".usagi/memory"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_skips_linked_sources_but_fails_on_inaccessible_directories() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        MemoryStore::new(&repo)
+            .write(&memory("legacy", "old"))
+            .unwrap();
+        let primary = tmp.path().join("primary");
+        let linked = tmp.path().join("linked");
+        fs::create_dir_all(&linked).unwrap();
+        symlink(repo.join(STATE_DIR), linked.join(STATE_DIR)).unwrap();
+        assert!(!migrate_repo_memory_if_uninitialized(&linked, &primary).unwrap());
+        fs::remove_file(linked.join(STATE_DIR)).unwrap();
+        fs::create_dir(linked.join(STATE_DIR)).unwrap();
+        symlink(repo.join(".usagi/memory"), linked.join(".usagi/memory")).unwrap();
+        assert!(!migrate_repo_memory_if_uninitialized(&linked, &primary).unwrap());
+
+        for dir in [repo.join(".usagi/memory"), repo.join(STATE_DIR)] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let result = migrate_repo_memory_if_uninitialized(&repo, &primary);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(result.is_err());
+            assert!(!primary.join(".usagi/memory").exists());
+        }
+        assert!(migrate_repo_memory_if_uninitialized(&repo, &primary).unwrap());
     }
 
     #[cfg(unix)]
