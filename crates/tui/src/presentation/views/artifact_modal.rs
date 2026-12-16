@@ -2,7 +2,7 @@
 
 use crate::presentation::theme::{Role, Style};
 use crate::presentation::widgets::{self, modal};
-use crate::usecase::application::controller::{PreviewFileFilter, PreviewOverlay};
+use crate::usecase::application::controller::{ArtifactAction, PreviewFileFilter, PreviewOverlay};
 
 const INNER_WIDTH: usize = 88;
 const BODY_HEIGHT: usize = 15;
@@ -70,22 +70,20 @@ pub(crate) fn open_feedback(state: &PreviewOverlay, inner: usize) -> Option<Stri
         }
         modal::error_line(&message, inner)
     } else {
-        modal::content_line(
-            &Style::new().dim().paint(if open.is_copy() {
-                if open.is_opening() {
-                    "Copying path…"
-                } else {
-                    "Path copied."
-                }
-            } else if open.is_opening() {
-                "Opening in external app…"
-            } else if open.is_unconfirmed() {
+        let message = match open.action() {
+            ArtifactAction::CompleteDirectory(_) if open.is_opening() => "Looking for folders…",
+            ArtifactAction::CompleteDirectory(_) => "No matching folders.",
+            ArtifactAction::SaveTo(_) if open.is_opening() => "Saving file…",
+            ArtifactAction::SaveTo(directory) => &format!("Saved to {directory}"),
+            ArtifactAction::CopyPath if open.is_opening() => "Copying path…",
+            ArtifactAction::CopyPath => "Path copied.",
+            ArtifactAction::Open if open.is_opening() => "Opening in external app…",
+            ArtifactAction::Open if open.is_unconfirmed() => {
                 "Open result unconfirmed. Check the external app."
-            } else {
-                "Open request sent."
-            }),
-            inner,
-        )
+            }
+            ArtifactAction::Open => "Open request sent.",
+        };
+        modal::content_line(&Style::new().dim().paint(message), inner)
     })
 }
 
@@ -93,6 +91,10 @@ fn body(state: &PreviewOverlay, height: usize, inner: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let feedback = open_feedback(state, inner).filter(|_| height > 0);
     let footer = height > 1 || (height > 0 && feedback.is_none());
+    let hints = modal::footer(
+        "↑↓ move  Enter open  Tab preview  Ctrl-S save  Ctrl-C copy path  type filter  Esc close",
+    );
+    let split = inner < widgets::display_width(&hints) && height >= 6;
     if height >= 4 {
         lines.push(modal::caption(state.file_filter().label()));
         lines.push(format!(
@@ -104,7 +106,7 @@ fn body(state: &PreviewOverlay, height: usize, inner: usize) -> Vec<String> {
                 state.total_files()
             )),
         ));
-        if height >= 6 {
+        if height >= 6 && !(split && height <= 8 && feedback.is_some()) {
             lines.push(modal::caption("session          state      artifact"));
         }
     }
@@ -114,6 +116,7 @@ fn body(state: &PreviewOverlay, height: usize, inner: usize) -> Vec<String> {
         lines.len()
             + usize::from(purpose.is_some())
             + usize::from(footer)
+            + usize::from(split)
             + usize::from(detail)
             + usize::from(feedback.is_some()),
     );
@@ -157,12 +160,12 @@ fn body(state: &PreviewOverlay, height: usize, inner: usize) -> Vec<String> {
     if let Some(purpose) = purpose {
         lines.push(modal::content_line(&format!("Review: {purpose}"), inner));
     }
-    if footer {
-        let hints = modal::footer(
-            "↑↓ move  Enter open  Tab preview  Ctrl-C copy path  type filter  Esc close",
-        );
+    if split {
+        lines.push(modal::footer("↑↓ move  Enter open  Tab preview  Esc close"));
+        lines.push(modal::footer("Ctrl-S save  Ctrl-C copy path  type filter"));
+    } else if footer {
         lines.push(if inner < widgets::display_width(&hints) {
-            modal::footer("Enter open  Tab preview  Ctrl-C copy path")
+            modal::footer("Ctrl-S save  Ctrl-C copy path  Enter open")
         } else {
             hints
         });
@@ -179,6 +182,53 @@ pub fn render_over(
     state: &PreviewOverlay,
 ) -> Vec<String> {
     let inner = modal::modal_inner_width(width, INNER_WIDTH);
+    if let Some(prompt) = state.save_prompt() {
+        let directory = &prompt.directory;
+        let input = widgets::windowed_block_caret(
+            directory.value(),
+            directory.cursor(),
+            inner.saturating_sub(modal::BODY_INDENT_WIDTH),
+            &Role::Accent.style(),
+        );
+        let status = if let Some(error) = prompt.error {
+            modal::error_line(error, inner)
+        } else if !prompt.matches.is_empty() {
+            modal::caption(
+                &prompt
+                    .matches
+                    .iter()
+                    .take(6)
+                    .map(|name| format!("{name}/"))
+                    .collect::<Vec<_>>()
+                    .join("  "),
+            )
+        } else {
+            open_feedback(state, inner)
+                .unwrap_or_else(|| modal::caption("Existing folder, e.g. ~/Downloads"))
+        };
+        let pending = state.artifact_open().is_some_and(|open| {
+            open.is_opening() && matches!(open.action(), ArtifactAction::SaveTo(_))
+        });
+        let name = prompt.path.rsplit('/').next().unwrap_or_default();
+        return modal::render_body_over(
+            height,
+            width,
+            base,
+            &format!("Save a copy · {name}"),
+            INNER_WIDTH,
+            4,
+            vec![
+                modal::content_line(&input, inner),
+                status,
+                modal::caption("Keeps the name. No overwrite."),
+                modal::footer(if pending {
+                    "Esc hide"
+                } else {
+                    "Tab complete  Enter save  Esc cancel"
+                }),
+            ],
+        );
+    }
     let body_height = modal::reserved_body_height(height, width, BODY_HEIGHT);
     modal::render_body_over(
         height,
@@ -196,8 +246,8 @@ mod tests {
     use super::*;
     use crate::presentation::widgets::{display_width, strip_ansi};
     use crate::usecase::application::controller::{
-        AppEvent, AppKey, AppState, BackendEvent, PreviewFileFilter, SafeError, SafeMessage,
-        Target, update,
+        AppEvent, AppKey, AppState, BackendEvent, Effect, PreviewFileFilter, SafeError,
+        SafeMessage, Target, update,
     };
     use usagi_core::domain::id::{SessionId, WorkspaceId};
 
@@ -322,7 +372,13 @@ mod tests {
         assert!(rendered.contains("↑"));
         assert!(rendered.contains("Enter open"));
         let standard = frame(&state, 12, 80).join("\n");
-        for hint in ["↑↓ move", "Ctrl-C copy path", "type filter", "Esc close"] {
+        for hint in [
+            "↑↓ move",
+            "Ctrl-C copy path",
+            "Ctrl-S save",
+            "type filter",
+            "Esc close",
+        ] {
             assert!(standard.contains(hint), "{standard}");
         }
         let narrow = frame(&state, 12, 50);
@@ -330,6 +386,7 @@ mod tests {
         assert!(narrow.iter().all(|line| display_width(line) == 50));
         assert!(narrow.join("\n").contains("Enter open"));
         assert!(narrow.join("\n").contains("Ctrl-C copy path"));
+        assert!(narrow.join("\n").contains("Ctrl-S save"));
         for height in [0, 4, 8, 9, 24] {
             let _ = frame(&state, height, 100);
         }
@@ -374,6 +431,205 @@ mod tests {
             }),
         );
         assert!(text(&state).contains("Artifacts unavailable"));
+    }
+
+    fn directory_reply(state: &AppState, names: &[&str]) -> AppEvent {
+        use crate::usecase::application::controller::ArtifactOpenOutcome;
+        let overlay = state.preview_overlay().unwrap();
+        AppEvent::Backend(BackendEvent::ArtifactOpenFinished {
+            target: overlay.target(),
+            request_id: overlay.artifact_open().unwrap().request_id(),
+            path: "artifacts/report.md".into(),
+            filter: overlay.file_filter(),
+            result: Ok(ArtifactOpenOutcome::Directories(
+                names.iter().map(|name| (*name).to_owned()).collect(),
+            )),
+        })
+    }
+
+    fn destination(state: &AppState) -> &str {
+        state
+            .preview_overlay()
+            .unwrap()
+            .save_prompt()
+            .unwrap()
+            .directory
+            .value()
+    }
+
+    #[test]
+    fn tab_completes_the_home_prefix_cycles_folders_and_descends_into_the_unique_match() {
+        let mut state = loaded(vec!["artifacts/report.md".into()]);
+        let key = |state: &mut AppState, key| update(state, AppEvent::Key(key));
+        let _ = key(&mut state, AppKey::SaveRoles);
+        assert_eq!(destination(&state), "~/");
+        let _ = key(&mut state, AppKey::Char('D'));
+        let effects = key(&mut state, AppKey::Tab);
+        assert!(matches!(effects.as_slice(), [Effect::Artifact {
+            action: ArtifactAction::CompleteDirectory(value), ..
+        }] if value == "~/D"));
+        assert!(text(&state).contains("Looking for folders"));
+        assert_eq!(key(&mut state, AppKey::Enter), [] as [Effect; 0]);
+        let reply = directory_reply(&state, &["Documents", "Downloads"]);
+        let _ = update(&mut state, reply);
+        assert_eq!(destination(&state), "~/Do");
+        assert!(text(&state).contains("Documents/  Downloads/"));
+        for expected in ["~/Documents/", "~/Downloads/"] {
+            assert_eq!(key(&mut state, AppKey::Tab), [] as [Effect; 0]);
+            assert_eq!(destination(&state), expected);
+        }
+        let _ = key(&mut state, AppKey::Char('報'));
+        let _ = key(&mut state, AppKey::Tab);
+        let reply = directory_reply(&state, &["報告 書"]);
+        let _ = update(&mut state, reply);
+        assert_eq!(destination(&state), "~/Downloads/報告 書/");
+        let _ = key(&mut state, AppKey::Tab);
+        let reply = directory_reply(&state, &[]);
+        let _ = update(&mut state, reply);
+        assert!(text(&state).contains("No matching folders"));
+        assert!(
+            matches!(key(&mut state, AppKey::Enter).as_slice(), [Effect::Artifact {
+            action: ArtifactAction::SaveTo(value), ..
+        }] if value == "~/Downloads/報告 書/")
+        );
+    }
+
+    #[test]
+    fn late_completions_never_replace_new_edits_or_a_reopened_prompt() {
+        let mut state = loaded(vec!["artifacts/report.md".into()]);
+        let key = |state: &mut AppState, key| update(state, AppEvent::Key(key));
+        for action in [AppKey::SaveRoles, AppKey::Backspace, AppKey::Tab] {
+            let _ = key(&mut state, action);
+        }
+        assert_eq!(destination(&state), "~/");
+        let reply = directory_reply(&state, &["old"]);
+        let _ = key(&mut state, AppKey::Paste("/tmp/other".into()));
+        let _ = update(&mut state, reply);
+        assert_eq!(destination(&state), "/tmp/other");
+        let _ = key(&mut state, AppKey::Tab);
+        let reply = directory_reply(&state, &["other"]);
+        let _ = key(&mut state, AppKey::Escape);
+        assert!(state.preview_overlay().unwrap().artifact_open().is_none());
+        let _ = key(&mut state, AppKey::SaveRoles);
+        let _ = update(&mut state, reply);
+        assert_eq!(destination(&state), "~/");
+    }
+
+    #[test]
+    fn saving_a_filtered_file_keeps_the_folder_editable_until_success() {
+        use crate::usecase::application::controller::ArtifactOpenOutcome;
+        let mut state = loaded(vec!["artifacts/one.md".into(), "artifacts/cat.md".into()]);
+        let key = |state: &mut AppState, key| update(state, AppEvent::Key(key));
+        let _ = key(&mut state, AppKey::Char('c'));
+        assert_eq!(key(&mut state, AppKey::SaveRoles), [] as [Effect; 0]);
+        assert!(text(&state).contains("Save a copy · cat.md"));
+        assert!(text(&state).contains("~/Downloads"));
+        let _ = key(&mut state, AppKey::Backspace);
+        let _ = key(&mut state, AppKey::Backspace);
+        assert_eq!(key(&mut state, AppKey::Enter), [] as [Effect; 0]);
+        assert!(text(&state).contains("Enter a destination folder"));
+        for invalid in ["~/one\n~/two".to_owned(), "a".repeat(4097)] {
+            let _ = key(&mut state, AppKey::Paste(invalid));
+            assert_eq!(key(&mut state, AppKey::Enter), [] as [Effect; 0]);
+            assert!(text(&state).contains("single folder path"));
+        }
+        for edit in [
+            AppKey::Paste("~/保存 c".into()),
+            AppKey::Home,
+            AppKey::Right,
+            AppKey::End,
+            AppKey::Left,
+            AppKey::Delete,
+            AppKey::Backspace,
+            AppKey::Char('先'),
+            AppKey::Down,
+            AppKey::CtrlC,
+        ] {
+            assert_eq!(key(&mut state, edit), [] as [Effect; 0]);
+        }
+        assert!(text(&state).contains("~/保存先"));
+        for attempt in 0..2 {
+            let effects = key(&mut state, AppKey::Enter);
+            let overlay = state.preview_overlay().unwrap();
+            let target = overlay.target();
+            let request_id = overlay.artifact_open().unwrap().request_id();
+            let filter = PreviewFileFilter::AllArtifacts;
+            let path = "artifacts/cat.md".to_owned();
+            let folder = if attempt == 0 {
+                "~/保存先"
+            } else {
+                "~/保存先2"
+            };
+            assert_eq!(
+                effects,
+                [Effect::Artifact {
+                    action: ArtifactAction::SaveTo(folder.into()),
+                    target,
+                    request_id,
+                    path: path.clone(),
+                    filter,
+                }]
+            );
+            assert!(text(&state).contains("Saving file"));
+            assert_eq!(key(&mut state, AppKey::Enter), [] as [Effect; 0]);
+            let result = if attempt == 0 {
+                Err(SafeError {
+                    message: SafeMessage::new("Already exists"),
+                    error_id: "preview-save-exists".into(),
+                })
+            } else {
+                Ok(ArtifactOpenOutcome::Saved)
+            };
+            let _ = update(
+                &mut state,
+                AppEvent::Backend(BackendEvent::ArtifactOpenFinished {
+                    target,
+                    request_id,
+                    path,
+                    filter,
+                    result,
+                }),
+            );
+            if attempt == 0 {
+                assert!(text(&state).contains("Already exists"));
+                assert!(text(&state).contains("~/保存先"));
+                let _ = key(&mut state, AppKey::Char('2'));
+                assert!(!text(&state).contains("Already exists"));
+            }
+        }
+        let compact = frame(&state, 12, 80).join("\n");
+        assert!(compact.contains("Saved to ~/保存先2"));
+        assert!(compact.contains("cat.md"));
+        let overlay = state.preview_overlay().unwrap();
+        assert!(overlay.save_prompt().is_none());
+        assert_eq!(overlay.filter(), "c");
+        assert_eq!(overlay.selected_file(), Some("artifacts/cat.md"));
+    }
+
+    #[test]
+    fn save_prompt_tracks_the_end_of_long_paths_and_cancel_never_changes_the_filter() {
+        let mut state = loaded(vec!["artifacts/report.md".into()]);
+        for key in [
+            AppKey::SaveRoles,
+            AppKey::Paste(format!("~/{}末尾", "あ".repeat(80))),
+        ] {
+            let _ = update(&mut state, AppEvent::Key(key));
+        }
+        let small = frame(&state, 13, 50);
+        assert!(small.join("\n").contains("末尾"));
+        assert!(small.join("\n").contains("Esc cancel"));
+        assert_eq!(
+            update(&mut state, AppEvent::Key(AppKey::Escape)),
+            [] as [Effect; 0]
+        );
+        assert_eq!(state.preview_overlay().unwrap().filter(), "");
+        assert!(text(&state).contains("Ctrl-S save"));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('z')));
+        assert_eq!(
+            update(&mut state, AppEvent::Key(AppKey::SaveRoles)),
+            [] as [Effect; 0]
+        );
+        assert!(state.preview_overlay().unwrap().save_prompt().is_none());
     }
 
     #[test]

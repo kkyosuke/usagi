@@ -1,4 +1,4 @@
-//! Bounded native Artifact opening, with filesystem copies off the render thread.
+//! Bounded Artifact actions with filesystem copies off the render thread.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, SyncSender};
@@ -11,7 +11,9 @@ use usagi_tui::usecase::application::controller::{
 };
 use usagi_tui::usecase::application::daemon_backend::Completions;
 
-use super::file_preview::{artifact_copy_path, artifact_open_view};
+use super::file_preview::{
+    artifact_copy_path, artifact_open_view, complete_save_directory, stage_artifact_save,
+};
 use super::preview_authority::PreviewAuthority;
 use usagi_tui::usecase::application::terminal_selection::ClipboardPort;
 
@@ -107,7 +109,19 @@ fn perform(
             .map_err(preview_error)
     };
     validate()?;
-    match request.action {
+    match &request.action {
+        ArtifactAction::CompleteDirectory(input) => {
+            let names = complete_save_directory(input, dirs::home_dir()).map_err(preview_error)?;
+            validate()?;
+            Ok(ArtifactOpenOutcome::Directories(names))
+        }
+        ArtifactAction::SaveTo(folder) => {
+            let save = stage_artifact_save(&request.root, &request.path, request.filter, folder)
+                .map_err(preview_error)?;
+            validate()?;
+            save.publish().map_err(preview_error)?;
+            Ok(ArtifactOpenOutcome::Saved)
+        }
         ArtifactAction::CopyPath => {
             let path = artifact_copy_path(&request.root, &request.path, request.filter)
                 .map_err(preview_error)?;
@@ -282,6 +296,75 @@ mod tests {
         request.path = "artifacts/missing.md".into();
         assert!(copy(&request, &mut AllowPreview, &mut clipboard).is_err());
         assert_eq!(clipboard.writes.len(), 1);
+        assert!(views.try_recv().is_err());
+    }
+
+    #[test]
+    fn save_exports_one_binary_after_revalidation_without_clobbering_or_opening_it() {
+        use crate::runtime::preview_authority::AllowPreview;
+        let root = fixture();
+        let output = tempfile::tempdir().unwrap();
+        let folder = output.path().join("保存 先");
+        fs::create_dir(&folder).unwrap();
+        let relative = "artifacts/data/写真 1.png";
+        let source = root.path().join(relative);
+        fs::create_dir(source.parent().unwrap()).unwrap();
+        let bytes = [0, 1, 255, 0, 128];
+        fs::write(&source, bytes).unwrap();
+        let (opened, views) = mpsc::channel();
+        let mut browser = Browser {
+            opened,
+            release: None,
+            fail: false,
+        };
+        let mut clipboard = Clipboard::default();
+        let (completions, _) = Completions::channel();
+        let mut request = Request {
+            root: root.path().to_owned(),
+            target: Target::Session(usagi_core::domain::id::SessionId::new()),
+            id: RequestId::new(),
+            path: relative.into(),
+            filter: PreviewFileFilter::Artifacts,
+            action: ArtifactAction::CompleteDirectory(format!("{}/保", output.path().display())),
+            completions,
+        };
+        let mut run = |request: &Request, authority: &mut dyn PreviewAuthority| {
+            perform(request, &mut browser, authority, &mut clipboard)
+        };
+        assert_eq!(
+            run(&request, &mut AllowPreview),
+            Ok(ArtifactOpenOutcome::Directories(vec!["保存 先".to_owned()]))
+        );
+        let mut revoked = Revoked {
+            checks: 0,
+            deny_at: 2,
+        };
+        assert_eq!(
+            run(&request, &mut revoked).unwrap_err().error_id,
+            "preview-scope"
+        );
+        request.action = ArtifactAction::SaveTo(folder.to_str().unwrap().into());
+        for deny_at in [1, 2] {
+            let mut revoked = Revoked { checks: 0, deny_at };
+            assert_eq!(
+                run(&request, &mut revoked).unwrap_err().error_id,
+                "preview-scope"
+            );
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        }
+        assert_eq!(
+            run(&request, &mut AllowPreview),
+            Ok(ArtifactOpenOutcome::Saved)
+        );
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        fs::write(&source, "new content").unwrap();
+        assert_eq!(
+            run(&request, &mut AllowPreview).unwrap_err().error_id,
+            "preview-save-exists"
+        );
+        assert_eq!(fs::read(folder.join("写真 1.png")).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(clipboard.writes, [] as [String; 0]);
         assert!(views.try_recv().is_err());
     }
 

@@ -34,8 +34,11 @@ pub(crate) const MAX_PREVIEW_FILES: usize = 20_000;
 pub(crate) const MAX_PREVIEW_BYTES: usize = 512 * 1024;
 /// Maximum bytes retained from `git ls-files` before the child is terminated.
 pub(crate) const MAX_PREVIEW_LIST_BYTES: usize = 8 * 1024 * 1024;
-/// Total bytes retained for one native view, including relative HTML assets.
-const MAX_ARTIFACT_OPEN_BYTES: u64 = 64 * 1024 * 1024;
+/// Byte budget for one export or one native view including relative assets.
+const MAX_ARTIFACT_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reject a broad completion instead of presenting a truncated list as complete.
+const MAX_SAVE_FOLDER_MATCHES: usize = 128;
 
 const PREVIEW_LIST_POLICY: ChildPolicy = ChildPolicy {
     timeout: Duration::from_secs(2),
@@ -53,6 +56,11 @@ pub(crate) enum FilePreviewError {
     Binary,
     NotUtf8,
     NativeViewTooLarge,
+    SaveFolder,
+    FolderListUnavailable,
+    TooManyFolders,
+    SaveExists,
+    SaveFailed,
     UnsupportedFormat,
     ScopeUnavailable,
 }
@@ -68,12 +76,15 @@ impl FilePreviewError {
             Self::ScopeUnavailable => {
                 "The preview target changed or is unavailable. Reopen the file list."
             }
+            Self::SaveFolder => "Use a writable folder such as ~/Downloads.",
+            Self::FolderListUnavailable => "Cannot list folders at that path.",
+            Self::TooManyFolders => "Too many folders. Type more characters.",
+            Self::SaveExists => "Name already exists. Choose another folder.",
+            Self::SaveFailed => "Could not save this artifact. Check space and permissions.",
             Self::TooLarge => "Files larger than 512 KiB cannot be previewed.",
             Self::Binary => "Binary files cannot be previewed.",
             Self::NotUtf8 => "Only UTF-8 text files can be previewed.",
-            Self::NativeViewTooLarge => {
-                "Artifact files and assets larger than 64 MiB cannot be opened."
-            }
+            Self::NativeViewTooLarge => "Artifact copies are limited to 64 MiB including assets.",
         }
     }
 
@@ -87,6 +98,11 @@ impl FilePreviewError {
             Self::Binary => "preview-binary",
             Self::NotUtf8 => "preview-not-utf8",
             Self::NativeViewTooLarge => "preview-native-too-large",
+            Self::SaveFolder => "preview-save-folder",
+            Self::FolderListUnavailable => "preview-folder-list",
+            Self::TooManyFolders => "preview-too-many-folders",
+            Self::SaveExists => "preview-save-exists",
+            Self::SaveFailed => "preview-save-failed",
             Self::UnsupportedFormat => "preview-native-format",
             Self::ScopeUnavailable => "preview-scope",
         }
@@ -379,12 +395,11 @@ fn artifact_source(
     })
 }
 
-/// Return the published file's own path, never a temporary viewer snapshot.
-pub(crate) fn artifact_copy_path(
+fn published_artifact_source(
     root: &Path,
     path: &str,
     filter: PreviewFileFilter,
-) -> Result<String, FilePreviewError> {
+) -> Result<ArtifactSource, FilePreviewError> {
     let source = artifact_source(root, path, filter)?;
     if !usagi_core::infrastructure::artifacts::published_selection(
         &source.source_directory,
@@ -395,6 +410,16 @@ pub(crate) fn artifact_copy_path(
     {
         return Err(FilePreviewError::FileUnavailable);
     }
+    Ok(source)
+}
+
+/// Return the published file's own path, never a temporary viewer snapshot.
+pub(crate) fn artifact_copy_path(
+    root: &Path,
+    path: &str,
+    filter: PreviewFileFilter,
+) -> Result<String, FilePreviewError> {
+    let source = published_artifact_source(root, path, filter)?;
     source
         .root
         .join(path)
@@ -403,6 +428,109 @@ pub(crate) fn artifact_copy_path(
         .ok()
         .filter(|value| usagi_core::domain::presentation_text::presentation_text_is_safe(value))
         .ok_or(FilePreviewError::FileUnavailable)
+}
+
+fn save_folder(input: &Path, home: Option<PathBuf>) -> Result<PathBuf, FilePreviewError> {
+    let folder = if let Ok(relative) = input.strip_prefix("~") {
+        home.ok_or(FilePreviewError::SaveFolder)?.join(relative)
+    } else {
+        input.to_owned()
+    };
+    if !folder.is_absolute() {
+        return Err(FilePreviewError::SaveFolder);
+    }
+    Ok(folder)
+}
+
+/// Return complete child names only. Keep a trailing slash meaningful and
+/// never treat a read error as evidence that a partially read match is unique.
+pub(crate) fn complete_save_directory(
+    input: &str,
+    home: Option<PathBuf>,
+) -> Result<Vec<String>, FilePreviewError> {
+    let slash = input.rfind('/').ok_or(FilePreviewError::SaveFolder)?;
+    let (parent, prefix) = input.split_at(slash + 1);
+    let folder = save_folder(Path::new(parent), home)?;
+    let unavailable = FilePreviewError::FolderListUnavailable;
+    let mut names = Vec::new();
+    for child in fs::read_dir(folder).or(Err(unavailable))? {
+        let child = child.or(Err(unavailable))?;
+        if let Ok(name) = child.file_name().into_string()
+            && name.starts_with(prefix)
+            && (!prefix.is_empty() || !name.starts_with('.'))
+            && name.chars().all(presentation_character_is_safe)
+            && child.file_type().or(Err(unavailable))?.is_dir()
+        {
+            if names.len() == MAX_SAVE_FOLDER_MATCHES {
+                return Err(FilePreviewError::TooManyFolders);
+            }
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// The final name becomes visible only after the worker rechecks its authority.
+/// Dropping a failed or revoked request also removes its partial copy.
+pub(crate) struct ArtifactSave {
+    staged: tempfile::NamedTempFile,
+    destination: PathBuf,
+}
+
+impl ArtifactSave {
+    pub(crate) fn publish(self) -> Result<(), FilePreviewError> {
+        if let Err(error) = self.staged.persist_noclobber(self.destination) {
+            return Err(match error.error.kind() {
+                io::ErrorKind::AlreadyExists => FilePreviewError::SaveExists,
+                _ => FilePreviewError::SaveFailed,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Export only the selected entry, keeping its basename and original bytes.
+pub(crate) fn stage_artifact_save(
+    root: &Path,
+    path: &str,
+    filter: PreviewFileFilter,
+    folder: &str,
+) -> Result<ArtifactSave, FilePreviewError> {
+    let folder = save_folder(Path::new(folder), dirs::home_dir())?;
+    let mut source = published_artifact_source(root, path, filter)?;
+    let name = source
+        .selected
+        .file_name()
+        .ok_or(FilePreviewError::OutsideRoot)?;
+    let size = source.file.metadata().map_err(file_unavailable)?.len();
+    if size > MAX_ARTIFACT_COPY_BYTES {
+        return Err(FilePreviewError::NativeViewTooLarge);
+    }
+    let mut staged =
+        tempfile::NamedTempFile::new_in(&folder).or(Err(FilePreviewError::SaveFolder))?;
+    copy_export(&mut source.file, &mut staged, size)?;
+    staged
+        .as_file()
+        .sync_data()
+        .or(Err(FilePreviewError::SaveFailed))?;
+    Ok(ArtifactSave {
+        staged,
+        destination: folder.join(name),
+    })
+}
+
+// Bound a growing file and refuse a truncated copy.
+fn copy_export(
+    input: &mut dyn Read,
+    output: &mut dyn io::Write,
+    size: u64,
+) -> Result<(), FilePreviewError> {
+    let copied = io::copy(&mut input.take(size), output).or(Err(FilePreviewError::SaveFailed))?;
+    if copied != size {
+        return Err(FilePreviewError::FileUnavailable);
+    }
+    Ok(())
 }
 
 fn artifact_open_view_with(
@@ -461,7 +589,7 @@ fn artifact_open_view_with(
         return Err(FilePreviewError::FileUnavailable);
     };
     let directory = create().map_err(file_unavailable)?;
-    let mut remaining = MAX_ARTIFACT_OPEN_BYTES;
+    let mut remaining = MAX_ARTIFACT_COPY_BYTES;
     copy_artifact_file(&file, &directory.path().join(&selected), &mut remaining)?;
     for relative in entries {
         if relative != selected {
@@ -1264,6 +1392,121 @@ mod tests {
     }
 
     #[test]
+    fn artifact_save_folder_accepts_absolute_paths_and_expands_only_a_home_component() {
+        let home = Path::new("/home/test");
+        let folder = |input: &str| save_folder(Path::new(input), Some(home.to_owned()));
+        assert_eq!(folder("~"), Ok(home.to_owned()));
+        assert_eq!(folder("~/My Files/"), Ok(home.join("My Files")));
+        assert_eq!(folder("/tmp/保存"), Ok(PathBuf::from("/tmp/保存")));
+        for invalid in ["", ".", "Downloads", "~other/temp"] {
+            assert_eq!(folder(invalid), Err(FilePreviewError::SaveFolder));
+        }
+        assert_eq!(
+            save_folder(Path::new("~"), None),
+            Err(FilePreviewError::SaveFolder)
+        );
+    }
+
+    #[test]
+    fn artifact_directory_completion_lists_only_safe_matching_directories() {
+        let home = tempdir().unwrap();
+        for name in ["Downloads", "Documents", "保存 先", ".hidden", "Do\nunsafe"] {
+            fs::create_dir(home.path().join(name)).unwrap();
+        }
+        fs::create_dir(home.path().join("Documents/Work")).unwrap();
+        fs::write(home.path().join("Document.txt"), "file").unwrap();
+        std::os::unix::fs::symlink(home.path(), home.path().join("Do-link")).unwrap();
+        let complete = |input| complete_save_directory(input, Some(home.path().to_owned()));
+        assert_eq!(
+            complete("~/").unwrap(),
+            ["Documents", "Downloads", "保存 先"]
+        );
+        assert_eq!(complete("~/Do").unwrap(), ["Documents", "Downloads"]);
+        assert_eq!(complete("~/保").unwrap(), ["保存 先"]);
+        assert_eq!(complete("~/Documents/").unwrap(), ["Work"]);
+        assert_eq!(complete("~/.").unwrap(), [".hidden"]);
+        assert_eq!(complete("~/No").unwrap(), [] as [String; 0]);
+        assert_eq!(complete("relative"), Err(FilePreviewError::SaveFolder));
+        assert_eq!(complete("relative/"), Err(FilePreviewError::SaveFolder));
+        assert_eq!(
+            complete("~/absent/"),
+            Err(FilePreviewError::FolderListUnavailable)
+        );
+    }
+
+    #[test]
+    fn artifact_directory_completion_never_truncates_a_broad_prefix() {
+        let home = tempdir().unwrap();
+        for i in 0..=MAX_SAVE_FOLDER_MATCHES {
+            fs::create_dir(home.path().join(format!("match-{i}"))).unwrap();
+        }
+        let complete = |input| complete_save_directory(input, Some(home.path().to_owned()));
+        assert_eq!(complete("~/m"), Err(FilePreviewError::TooManyFolders));
+        assert_eq!(complete("~/match-0").unwrap(), ["match-0"]);
+    }
+
+    #[test]
+    fn artifact_export_is_bounded_and_reports_short_reads_and_write_errors() {
+        let mut data = Vec::new();
+        copy_export(&mut &b"growing"[..], &mut data, 4).unwrap();
+        assert_eq!(data, b"grow");
+        assert_eq!(
+            copy_export(&mut io::empty(), &mut data, 1),
+            Err(FilePreviewError::FileUnavailable)
+        );
+        assert_eq!(
+            copy_export(&mut &b"bytes"[..], &mut io::Cursor::new([0; 1]), 5),
+            Err(FilePreviewError::SaveFailed)
+        );
+    }
+
+    #[test]
+    fn artifact_save_enforces_the_publication_and_size_limits_and_preserves_collisions() {
+        let root = tempdir().unwrap();
+        let output = tempdir().unwrap();
+        let artifacts = root.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let file = File::create(artifacts.join("item.pdf")).unwrap();
+        let stage = |folder: &Path| {
+            stage_artifact_save(
+                root.path(),
+                "artifacts/item.pdf",
+                PreviewFileFilter::Artifacts,
+                folder.to_str().unwrap(),
+            )
+        };
+        let index = artifacts.join(".index.json");
+        fs::write(&index, "[]").unwrap();
+        assert!(matches!(
+            stage(output.path()),
+            Err(FilePreviewError::FileUnavailable)
+        ));
+        fs::write(index, r#"["item.pdf"]"#).unwrap();
+        file.set_len(MAX_ARTIFACT_COPY_BYTES + 1).unwrap();
+        assert!(matches!(
+            stage(output.path()),
+            Err(FilePreviewError::NativeViewTooLarge)
+        ));
+        file.set_len(0).unwrap();
+        let missing = output.path().join("missing");
+        assert!(matches!(stage(&missing), Err(FilePreviewError::SaveFolder)));
+        assert!(!missing.exists());
+
+        let pending = stage(output.path()).unwrap();
+        let destination = output.path().join("item.pdf");
+        assert!(!destination.exists());
+        std::os::unix::fs::symlink(&missing, &destination).unwrap();
+        assert_eq!(pending.publish(), Err(FilePreviewError::SaveExists));
+        assert_eq!(fs::read_link(&destination).unwrap(), missing);
+        assert!(!missing.exists());
+        assert_eq!(fs::read_dir(output.path()).unwrap().count(), 1);
+
+        let pending = stage(output.path()).unwrap();
+        output.close().unwrap();
+        assert_eq!(pending.publish(), Err(FilePreviewError::SaveFailed));
+    }
+
+    #[test]
     fn every_error_has_a_safe_message_and_stable_id() {
         for error in [
             FilePreviewError::FilesUnavailable,
@@ -1274,6 +1517,11 @@ mod tests {
             FilePreviewError::Binary,
             FilePreviewError::NotUtf8,
             FilePreviewError::NativeViewTooLarge,
+            FilePreviewError::SaveFolder,
+            FilePreviewError::FolderListUnavailable,
+            FilePreviewError::TooManyFolders,
+            FilePreviewError::SaveExists,
+            FilePreviewError::SaveFailed,
             FilePreviewError::UnsupportedFormat,
             FilePreviewError::ScopeUnavailable,
         ] {
@@ -1501,7 +1749,7 @@ mod tests {
         fs::write(output.join("report/assets/chart.png"), "chart").unwrap();
         File::create(output.join("unrelated.log"))
             .unwrap()
-            .set_len(MAX_ARTIFACT_OPEN_BYTES + 1)
+            .set_len(MAX_ARTIFACT_COPY_BYTES + 1)
             .unwrap();
         fs::write(output.join(".index.json"), r#"[{"path":"report/spec.md","purpose":"Review the chart","assets":["assets/chart.png"]}]"#).unwrap();
         let (_, _, _, purposes) =
@@ -1579,7 +1827,7 @@ mod tests {
         ));
         fs::remove_file(temp.path().join("artifacts/link")).unwrap();
         let huge = File::create(temp.path().join("artifacts/large.pdf")).unwrap();
-        huge.set_len(MAX_ARTIFACT_OPEN_BYTES + 1).unwrap();
+        huge.set_len(MAX_ARTIFACT_COPY_BYTES + 1).unwrap();
         fs::write(temp.path().join("artifacts/image.png"), [1, 2, 3]).unwrap();
         let image = artifact_open_view(
             temp.path(),
@@ -1708,7 +1956,7 @@ mod tests {
         let source = temp.path().join("source");
         fs::write(&source, "report").unwrap();
         let copy = temp.path().join("copy");
-        let mut remaining = MAX_ARTIFACT_OPEN_BYTES;
+        let mut remaining = MAX_ARTIFACT_COPY_BYTES;
         fs::write(&copy, "occupied").unwrap();
         assert!(matches!(
             copy_artifact_file(&File::open(&source).unwrap(), &copy, &mut remaining),

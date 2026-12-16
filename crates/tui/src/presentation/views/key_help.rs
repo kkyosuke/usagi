@@ -380,6 +380,7 @@ impl Context {
                 ("type / paste", "filter artifacts / search after /"),
                 ("↑ / ↓", "select artifact / scroll preview"),
                 ("Enter", "open selected artifact from list"),
+                ("Ctrl-S", "save file to folder, Enter to confirm"),
                 ("Ctrl-C", "copy absolute path outside text search"),
                 ("Tab", "preview from list / open app from preview"),
                 ("Esc", "back / close"),

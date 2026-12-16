@@ -4,6 +4,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use usagi_core::domain::id::RequestId;
 use usagi_core::domain::presentation_text::presentation_character_is_safe;
 
+use crate::usecase::application::environment_source::EnvironmentSourceEditor;
 use crate::usecase::fuzzy::path_match;
 
 use super::{AppKey, AppState, Effect, SafeError, Target};
@@ -216,14 +217,18 @@ struct PreviewDisplay {
 }
 
 /// Platform action requested for one selected artifact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactAction {
     Open,
     CopyPath,
+    /// Save the selected file under its original name in this directory.
+    SaveTo(String),
+    /// List destination folder names matching this input.
+    CompleteDirectory(String),
 }
 
 /// Result of a platform action on an artifact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactOpenOutcome {
     /// The platform helper exited successfully; GUI display is not observed.
     Sent,
@@ -231,9 +236,13 @@ pub enum ArtifactOpenOutcome {
     Unconfirmed,
     /// The selected artifact's absolute path is on the clipboard.
     PathCopied,
+    /// A new file was created in the requested directory.
+    Saved,
+    /// Matching child directory names, sorted by the worker.
+    Directories(Vec<String>),
 }
 
-/// Native viewer work belonging to one selected artifact and request.
+/// Platform work belonging to one selected artifact and request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactOpenState {
     action: ArtifactAction,
@@ -254,8 +263,8 @@ impl ArtifactOpenState {
     }
 
     #[must_use]
-    pub fn is_copy(&self) -> bool {
-        self.action == ArtifactAction::CopyPath
+    pub const fn action(&self) -> &ArtifactAction {
+        &self.action
     }
 
     #[must_use]
@@ -268,6 +277,59 @@ impl ArtifactOpenState {
         self.result
             .as_ref()
             .and_then(|result| result.as_ref().err())
+    }
+}
+
+/// The file stays fixed while the directory editor owns input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArtifactSavePrompt {
+    pub path: String,
+    pub directory: EnvironmentSourceEditor,
+    pub error: Option<&'static str>,
+    pub matches: Vec<String>,
+    base: String,
+    next: usize,
+}
+
+impl ArtifactSavePrompt {
+    fn insert(&mut self, text: &str) {
+        // Never silently truncate or join pasted paths into a different destination.
+        let replace = self.directory.value() == "~/"
+            && self.directory.cursor() == 2
+            && text.starts_with(['/', '~']);
+        let previous = if replace {
+            0
+        } else {
+            self.directory.value().len()
+        };
+        if text.len() + previous > 4096 || !text.chars().all(presentation_character_is_safe) {
+            self.error = Some("Use a single folder path of at most 4096 bytes.");
+        } else if replace {
+            self.directory.replace(text);
+        } else {
+            self.directory.insert(text);
+        }
+    }
+
+    fn complete(&mut self, names: &[String]) {
+        let first = &names[0];
+        let value = self.directory.value();
+        let base = &value[..value.rfind('/').map_or(0, |index| index + 1)];
+        if names.len() == 1 {
+            self.directory.replace(format!("{base}{first}/"));
+            return;
+        }
+        // The first and last sorted names bound the shared Unicode prefix.
+        let prefix: String = first
+            .chars()
+            .zip(names.last().unwrap().chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(ch, _)| ch)
+            .collect();
+        self.base = base.to_owned();
+        self.directory.replace(format!("{base}{prefix}"));
+        self.matches = names.to_vec();
+        self.next = 0;
     }
 }
 
@@ -313,6 +375,7 @@ pub struct PreviewOverlay {
     pub(super) loading: bool,
     pub(super) error: Option<SafeError>,
     artifact_open: Option<ArtifactOpenState>,
+    save_prompt: Option<ArtifactSavePrompt>,
 }
 
 impl PreviewOverlay {
@@ -341,6 +404,7 @@ impl PreviewOverlay {
             loading: true,
             error: None,
             artifact_open: None,
+            save_prompt: None,
         }
     }
 
@@ -371,7 +435,11 @@ impl PreviewOverlay {
         self.purposes.get(self.selected_file()?).map(String::as_str)
     }
 
-    /// Status of the explicit external-open request for the current artifact.
+    pub(crate) fn save_prompt(&self) -> Option<&ArtifactSavePrompt> {
+        self.save_prompt.as_ref()
+    }
+
+    /// Status of the explicit platform request for the current artifact.
     #[must_use]
     pub const fn artifact_open(&self) -> Option<&ArtifactOpenState> {
         self.artifact_open.as_ref()
@@ -708,23 +776,108 @@ impl PreviewOverlay {
     }
 }
 
+fn request_artifact(
+    overlay: &mut PreviewOverlay,
+    path: String,
+    action: ArtifactAction,
+) -> Vec<Effect> {
+    let request_id = RequestId::new();
+    overlay.artifact_open = Some(ArtifactOpenState {
+        action: action.clone(),
+        request_id,
+        path: path.clone(),
+        result: None,
+    });
+    vec![Effect::Artifact {
+        action,
+        target: overlay.target,
+        request_id,
+        path,
+        filter: overlay.file_filter,
+    }]
+}
+
+fn update_save_prompt(overlay: &mut PreviewOverlay, key: &AppKey) -> Vec<Effect> {
+    let completing = overlay
+        .artifact_open
+        .as_ref()
+        .is_some_and(|open| matches!(open.action, ArtifactAction::CompleteDirectory(_)));
+    if matches!(key, AppKey::Escape) {
+        overlay.save_prompt = None;
+        if completing {
+            overlay.artifact_open = None;
+        }
+        return Vec::new();
+    }
+    // A new edit supersedes a pending completion. Never submit on a pending Tab.
+    if overlay
+        .artifact_open
+        .as_ref()
+        .is_some_and(ArtifactOpenState::is_opening)
+        && (!completing || matches!(key, AppKey::Enter | AppKey::Tab))
+    {
+        return Vec::new();
+    }
+    let prompt = overlay.save_prompt.as_mut().unwrap();
+    if matches!(key, AppKey::Enter) {
+        if prompt.error.is_some() {
+            return Vec::new();
+        }
+        if prompt.directory.value().is_empty() {
+            prompt.error = Some("Enter a destination folder.");
+            return Vec::new();
+        }
+        let path = prompt.path.clone();
+        prompt.matches.clear();
+        let action = ArtifactAction::SaveTo(prompt.directory.value().to_owned());
+        return request_artifact(overlay, path, action);
+    }
+    prompt.error = None;
+    if matches!(key, AppKey::Tab) {
+        if let Some(name) = prompt.matches.get(prompt.next) {
+            prompt.directory.replace(format!("{}{name}/", prompt.base));
+            prompt.next = (prompt.next + 1) % prompt.matches.len();
+            return Vec::new();
+        }
+        if matches!(prompt.directory.value(), "" | "~") {
+            prompt.directory.replace("~/");
+        }
+        let path = prompt.path.clone();
+        let action = ArtifactAction::CompleteDirectory(prompt.directory.value().to_owned());
+        return request_artifact(overlay, path, action);
+    }
+    prompt.matches.clear();
+    match key {
+        AppKey::Left | AppKey::Right => prompt.directory.move_cursor(matches!(key, AppKey::Right)),
+        AppKey::Home | AppKey::CtrlA | AppKey::End => {
+            prompt.directory.move_edge(matches!(key, AppKey::End));
+        }
+        AppKey::Backspace => prompt.directory.backspace(),
+        AppKey::Delete => prompt.directory.delete_forward(),
+        AppKey::Char(c) => prompt.insert(&c.to_string()),
+        AppKey::Paste(text) => prompt.insert(text),
+        _ => return Vec::new(),
+    }
+    overlay.artifact_open = None;
+    Vec::new()
+}
+
 /// Preview overlay input. The finder accepts a fuzzy filter, switches repository
 /// file groups, and opens its selected file. The document searches, changes its
 /// display projection, scrolls, and returns to the cached finder on Esc.
 pub(super) fn update_preview_overlay(state: &mut AppState, key: &AppKey) -> Vec<Effect> {
-    let Some(document_open) = state
-        .preview_overlay
-        .as_ref()
-        .map(|overlay| overlay.path.is_some())
-    else {
+    let Some(overlay) = state.preview_overlay.as_mut() else {
         state.overlay = None;
         return vec![Effect::CancelPreview];
     };
 
-    let overlay = state.preview_overlay.as_ref().unwrap();
+    let document_open = overlay.path.is_some();
+    if overlay.save_prompt.is_some() {
+        return update_save_prompt(overlay, key);
+    }
     if overlay.file_filter.is_artifacts()
         && !overlay.is_search_editing()
-        && (matches!(key, AppKey::CtrlC)
+        && (matches!(key, AppKey::CtrlC | AppKey::SaveRoles)
             || (matches!(key, AppKey::Enter) && !document_open)
             || (matches!(key, AppKey::Tab) && document_open))
     {
@@ -736,26 +889,25 @@ pub(super) fn update_preview_overlay(state: &mut AppState, key: &AppKey) -> Vec<
         else {
             return Vec::new();
         };
-        let overlay = state.preview_overlay.as_mut().unwrap();
-        let request_id = RequestId::new();
+        // SaveRoles is the shared management Ctrl-S chord.
+        if matches!(key, AppKey::SaveRoles) {
+            overlay.artifact_open = None;
+            overlay.save_prompt = Some(ArtifactSavePrompt {
+                path,
+                directory: EnvironmentSourceEditor::new("~/"),
+                error: None,
+                matches: Vec::new(),
+                base: String::new(),
+                next: 0,
+            });
+            return Vec::new();
+        }
         let action = if matches!(key, AppKey::CtrlC) {
             ArtifactAction::CopyPath
         } else {
             ArtifactAction::Open
         };
-        overlay.artifact_open = Some(ArtifactOpenState {
-            action,
-            request_id,
-            path: path.clone(),
-            result: None,
-        });
-        return vec![Effect::Artifact {
-            action,
-            target: overlay.target,
-            request_id,
-            path,
-            filter: overlay.file_filter,
-        }];
+        return request_artifact(overlay, path, action);
     }
     let mut effects =
         if !document_open && overlay.file_filter.is_artifacts() && matches!(key, AppKey::Tab) {
@@ -802,6 +954,17 @@ pub(super) fn artifact_open_finished(
         .as_mut()
         .filter(|open| open.request_id == request_id && open.path == path && open.result.is_none())
     {
+        if let Ok(ArtifactOpenOutcome::Directories(names)) = result
+            && !names.is_empty()
+            && let Some(prompt) = overlay.save_prompt.as_mut()
+        {
+            prompt.complete(names);
+            overlay.artifact_open = None;
+            return;
+        }
+        if matches!(result, Ok(ArtifactOpenOutcome::Saved)) {
+            overlay.save_prompt = None;
+        }
         open.result = Some(result.clone());
     }
 }

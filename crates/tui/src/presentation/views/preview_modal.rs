@@ -48,6 +48,9 @@ pub fn render_over(
     base: &[String],
     state: &PreviewOverlay,
 ) -> Vec<String> {
+    if state.save_prompt().is_some() {
+        return super::artifact_modal::render_over(height, width, base, state);
+    }
     if let Some(path) = state.path() {
         return render_document(height, width, base, state, path);
     }
@@ -444,7 +447,7 @@ fn render_document(
         format!("Preview · {path} · /{query} [{match_position}]")
     };
     let footer = if state.file_filter().is_artifacts() && !state.is_search_editing() {
-        "Esc: files  Tab: open app  Ctrl-C: copy path  /: search  ↑↓: scroll".to_owned()
+        "Ctrl-S: save  Ctrl-C: copy path  Tab: open app  /: search  Esc: files".to_owned()
     } else if state.is_search_editing() {
         search_footer(state.search(), inner)
     } else {
@@ -1525,5 +1528,14 @@ mod tests {
             vec!["result".to_owned()],
         );
         assert!(joined(&state).contains("Tab: open app"));
+        assert!(joined(&state).contains("Ctrl-S: save"));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('/')));
+        let _ = update(&mut state, AppEvent::Key(AppKey::SaveRoles));
+        assert!(state.preview_overlay().unwrap().save_prompt().is_none());
+        let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
+        let _ = update(&mut state, AppEvent::Key(AppKey::SaveRoles));
+        assert!(joined(&state).contains("Save a copy · report.md"));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        assert!(joined(&state).contains("result"));
     }
 }
