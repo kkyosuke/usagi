@@ -4,7 +4,7 @@ use crate::presentation::theme::{Role, Style};
 use crate::presentation::widgets::{self, modal};
 use crate::usecase::application::controller::{ArtifactAction, PreviewFileFilter, PreviewOverlay};
 
-const INNER_WIDTH: usize = 88;
+const INNER_WIDTH: usize = 90;
 const BODY_HEIGHT: usize = 15;
 
 /// Project the validated storage path into session, retention state, and name.
@@ -371,6 +371,11 @@ mod tests {
         assert!(rendered.contains("report-29.md"));
         assert!(rendered.contains("↑"));
         assert!(rendered.contains("Enter open"));
+        let wide = frame(&state, 13, 95);
+        assert!(wide.iter().any(|row| row.contains("Enter open")
+            && row.contains("Ctrl-S save")
+            && row.contains("Ctrl-C copy path")
+            && row.contains("Esc close")));
         let standard = frame(&state, 12, 80).join("\n");
         for hint in [
             "↑↓ move",
