@@ -1014,6 +1014,7 @@ mod tests {
         state: AgentRuntimeInventoryState,
     ) -> AgentRuntimeInventoryItem {
         AgentRuntimeInventoryItem {
+            reported_phase: None,
             operation_id: None,
             agent_id: None,
             launch_provenance: None,
@@ -1486,6 +1487,7 @@ mod tests {
         let interrupted = AgentInventory {
             workspace_id: workspace,
             runtimes: vec![AgentRuntimeInventoryItem {
+                reported_phase: None,
                 operation_id: None,
                 agent_id: None,
                 launch_provenance: None,

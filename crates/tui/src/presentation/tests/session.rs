@@ -12,6 +12,7 @@ fn session_refresh_discovers_an_agent_started_after_its_session_was_observed() {
     let session = SessionId::new();
     let terminal = scoped_terminal_ref(workspace, Some(session));
     let agent = AgentRuntimeInventoryItem {
+        reported_phase: None,
         operation_id: None,
         agent_id: None,
         launch_provenance: None,
@@ -1757,6 +1758,7 @@ fn session_membership_change_requests_one_observation_and_cleans_owned_intent() 
                 runtimes: initial_pairs
                     .iter()
                     .map(|(terminal, continuation)| AgentRuntimeInventoryItem {
+                        reported_phase: None,
                         operation_id: None,
                         agent_id: None,
                         launch_provenance: None,
@@ -1811,6 +1813,7 @@ fn session_membership_change_requests_one_observation_and_cleans_owned_intent() 
             agents: Ok(AgentInventory {
                 workspace_id: workspace,
                 runtimes: vec![AgentRuntimeInventoryItem {
+                    reported_phase: None,
                     operation_id: None,
                     agent_id: None,
                     launch_provenance: None,

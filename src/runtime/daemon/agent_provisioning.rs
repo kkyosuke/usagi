@@ -166,6 +166,7 @@ impl OutputJournal for DiscardJournal {
 /// Resolves the checkout path for a launch scope through the single managed
 /// session writer, so agents never receive a client supplied path.
 pub(super) struct RootCodexProvisioner {
+    pub(super) codex_version: Arc<std::sync::Mutex<Option<[u32; 3]>>>,
     pub(super) workspaces: Workspaces,
     pub(super) mcp_command: PathBuf,
     pub(super) data_home: paths::DataHome,
@@ -200,7 +201,15 @@ impl CodexProvisioner for RootCodexProvisioner {
             .map_err(|()| CodexProvisionFailure::MaterializationFailed)?;
         let mut arguments = tools
             .as_ref()
-            .map(|_| codex_integration_arguments(&self.mcp_command))
+            .map(|_| {
+                codex_integration_arguments(
+                    &self.mcp_command,
+                    *self
+                        .codex_version
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )
+            })
             .transpose()
             .map_err(|()| CodexProvisionFailure::MaterializationFailed)?
             .unwrap_or_default();
@@ -591,14 +600,14 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
             .transpose()
             .map_err(|()| ClaudeProvisionFailure::MaterializationFailed)?
             .unwrap_or_default();
-        arguments.extend(
-            claude_settings_arguments(&self.mcp_command)
-                .map_err(|()| ClaudeProvisionFailure::MaterializationFailed)?,
-        );
         let version = *self
             .claude_version
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        arguments.extend(
+            claude_settings_arguments(&self.mcp_command, version)
+                .map_err(|()| ClaudeProvisionFailure::MaterializationFailed)?,
+        );
         arguments.extend(usagi_daemon::usecase::claude::snapshot_arguments(
             context.resume,
             version,
@@ -1146,9 +1155,15 @@ pub(super) fn claude_sandbox_launcher(
 /// The payload is passed inline so no host path or rendered product payload has
 /// to be materialized on disk.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_role_prompt_contract_reaches_every_shipping_agent_argv
-pub(super) fn claude_settings_arguments(usagi: &Path) -> Result<Vec<String>, ()> {
+pub(super) fn claude_settings_arguments(
+    usagi: &Path,
+    version: Option<[u32; 3]>,
+) -> Result<Vec<String>, ()> {
     let usagi = usagi.to_str().ok_or(())?;
-    Ok(vec!["--settings".to_owned(), scoped_settings_json(usagi)])
+    Ok(vec![
+        "--settings".to_owned(),
+        scoped_settings_json(usagi, version),
+    ])
 }
 
 /// The scope-specific system prompt passed as one opaque argv value. Unlike the
@@ -1285,7 +1300,10 @@ pub(super) fn mcp_environment(
 /// [`SpawnProvision`] so the durable launch plan never stores configuration
 /// paths or rendered product payloads.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_role_prompt_contract_reaches_every_shipping_agent_argv
-pub(super) fn codex_integration_arguments(command: &Path) -> Result<Vec<String>, ()> {
+pub(super) fn codex_integration_arguments(
+    command: &Path,
+    version: Option<[u32; 3]>,
+) -> Result<Vec<String>, ()> {
     let command = command.to_str().ok_or(())?;
     let mut arguments = codex_product_mcp_arguments(command);
     arguments.extend(["-c".into(), r"features.hooks = true".into()]);
@@ -1293,12 +1311,18 @@ pub(super) fn codex_integration_arguments(command: &Path) -> Result<Vec<String>,
         // Interactive Codex runs with approval_policy=never inside usagi's
         // outer sandbox, so PermissionRequest cannot fire. Notification is a
         // Claude-only hook event. Do not advertise either as a Codex signal.
-        if matches!(event, "Notification" | "PermissionRequest") {
+        if matches!(event, "Notification" | "PermissionRequest" | "StopFailure")
+            || (event == "Interrupt" && version < Some([0, 150, 0]))
+        {
             continue;
         }
         let phase_command = format!("{} agent-phase {}", shell_quote(command), phase.as_token());
         let phase_command = serde_json::to_string(&phase_command).map_err(|_| ())?;
-        let timeout = if event == "SessionEnd" { 3 } else { 10 };
+        let timeout = if matches!(event, "SessionEnd" | "Interrupt") {
+            3
+        } else {
+            10
+        };
         // `agent-phase ready` consumes the same SessionStart payload and sends
         // both its current session ID and phase in one private request. This
         // keeps startup, resume, clear, and compact transitions ordered.

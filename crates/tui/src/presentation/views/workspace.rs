@@ -1258,7 +1258,7 @@ impl HomeProjection {
                     // A stale or foreign session cannot create a row or a plot.
                     continue;
                 }
-                let Some(phase) = present_agent_phase(item.state) else {
+                let Some(phase) = present_agent_phase(item.state, item.reported_phase) else {
                     // Exited, reclaimed, and unavailable runtimes own no tab.
                     continue;
                 };
@@ -2598,17 +2598,20 @@ pub fn right_pane_tab_at(
     widgets::session_tab::tab_at(split.right, &header, &tabs, right_column)
 }
 
-/// Whether one durable inventory state still owns a Closeup tab, and the coarse
-/// phase to draw for it until a runtime-local push refines it.
+/// Whether an inventory state still owns a Closeup tab and its display phase.
+/// Only a live process can carry a more precise lifecycle hook report.
 ///
 /// `None` means the runtime is gone: `Exited` / `Reclaimed` were closed and
 /// `Unavailable` (spawn failure, unprovable ownership) never became attachable.
 /// None of the three is an interrupted tab either, so drawing them would put a
 /// rabbit and a sidebar glyph on an Agent the user cannot open.
-pub(crate) const fn present_agent_phase(state: AgentRuntimeInventoryState) -> Option<AgentPhase> {
+pub(crate) fn present_agent_phase(
+    state: AgentRuntimeInventoryState,
+    reported_phase: Option<AgentPhase>,
+) -> Option<AgentPhase> {
     match state {
         AgentRuntimeInventoryState::Reserved => Some(AgentPhase::Ready),
-        AgentRuntimeInventoryState::Live => Some(AgentPhase::Running),
+        AgentRuntimeInventoryState::Live => reported_phase.or(Some(AgentPhase::Running)),
         AgentRuntimeInventoryState::Interrupted => Some(AgentPhase::Interrupted),
         AgentRuntimeInventoryState::Sleeping
         | AgentRuntimeInventoryState::Exited
@@ -4763,6 +4766,7 @@ mod tests {
                 at: now(),
             };
             AgentRuntimeInventoryItem {
+                reported_phase: None,
                 runtime,
                 operation_id: None,
                 agent_id: None,
@@ -5174,6 +5178,7 @@ mod tests {
             workspace_id: workspace,
             runtimes: vec![
                 AgentRuntimeInventoryItem {
+                    reported_phase: None,
                     operation_id: None,
                     agent_id: None,
                     launch_provenance: None,
@@ -5183,6 +5188,7 @@ mod tests {
                     resumed_from: None,
                 },
                 AgentRuntimeInventoryItem {
+                    reported_phase: None,
                     operation_id: None,
                     agent_id: None,
                     launch_provenance: None,
@@ -5231,6 +5237,7 @@ mod tests {
         let inventory = AgentInventory {
             workspace_id: workspace,
             runtimes: vec![AgentRuntimeInventoryItem {
+                reported_phase: None,
                 operation_id: None,
                 agent_id: None,
                 launch_provenance: None,
@@ -5286,6 +5293,7 @@ mod tests {
             runtimes: [live.clone(), history.clone(), dismissed, superseded.clone()]
                 .into_iter()
                 .map(|runtime| AgentRuntimeInventoryItem {
+                    reported_phase: None,
                     operation_id: None,
                     agent_id: None,
                     launch_provenance: None,
@@ -7063,6 +7071,7 @@ mod tests {
         let root = AgentRuntimeRef::new(AgentRuntimeId::new(), root_terminal, None)
             .expect("a root runtime owns a root terminal");
         let item = |runtime, state| AgentRuntimeInventoryItem {
+            reported_phase: None,
             operation_id: None,
             agent_id: None,
             launch_provenance: None,
@@ -7071,7 +7080,7 @@ mod tests {
             state,
             resumed_from: None,
         };
-        let inventory = AgentInventory {
+        let mut inventory = AgentInventory {
             workspace_id: workspace,
             runtimes: vec![
                 // The duplicate inventory row must not flatten Waiting to Live.
@@ -7107,6 +7116,20 @@ mod tests {
         assert!(text.contains("◆ waiting"), "{text}");
         assert!(text.contains("● running"), "{text}");
         assert!(!text.contains("no agents"));
+
+        // A second active runtime can fail without changing the first one's phase.
+        inventory.runtimes[1].reported_phase = Some(AgentPhase::AuthFailed);
+        let home = HomeProjection::from_state(
+            &state,
+            "atlas",
+            &[projected_session(session, "garden", "/work/garden")],
+        )
+        .with_agent_inventory(Some(&inventory));
+        let text = strip(&render_home_at(24, 100, &home, now()).join("\n"));
+        assert!(
+            text.contains("◆ waiting") && text.contains("! auth failed"),
+            "{text}"
+        );
     }
 
     /// 区画に居るのは tab を持つ Agent だけである。exited / reclaimed / unavailable は
@@ -7128,7 +7151,11 @@ mod tests {
             (AgentRuntimeInventoryState::Reclaimed, None),
         ];
         for (state, expected) in cases {
-            assert_eq!(super::present_agent_phase(state), expected, "{state:?}");
+            assert_eq!(
+                super::present_agent_phase(state, None),
+                expected,
+                "{state:?}"
+            );
         }
     }
 
@@ -7165,6 +7192,7 @@ mod tests {
             workspace_id: workspace,
             runtimes: vec![
                 AgentRuntimeInventoryItem {
+                    reported_phase: None,
                     operation_id: None,
                     agent_id: None,
                     launch_provenance: None,
@@ -7174,6 +7202,7 @@ mod tests {
                     resumed_from: None,
                 },
                 AgentRuntimeInventoryItem {
+                    reported_phase: None,
                     operation_id: None,
                     agent_id: None,
                     launch_provenance: None,
@@ -7229,6 +7258,7 @@ mod tests {
         let inventory = AgentInventory {
             workspace_id: workspace,
             runtimes: vec![AgentRuntimeInventoryItem {
+                reported_phase: None,
                 operation_id: None,
                 agent_id: None,
                 launch_provenance: None,
@@ -7709,6 +7739,7 @@ mod tests {
             (
                 runtime_id,
                 AgentRuntimeInventoryItem {
+                    reported_phase: None,
                     operation_id: None,
                     agent_id: None,
                     launch_provenance: None,

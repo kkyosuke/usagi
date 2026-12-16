@@ -248,6 +248,7 @@ fn organization_status(
         Some(SessionLifecycle::Deleting) => "deleting",
         Some(SessionLifecycle::Failed) => "failed",
         Some(SessionLifecycle::Available) | None => match (agent, agent_phase) {
+            (_, Some(phase)) if phase.turn_stopped() => super::widgets::agent_status::label(phase),
             (Some(AgentStatus::Failed), _) => "failed",
             (_, Some(AgentPhase::Waiting)) => "waiting",
             (Some(AgentStatus::Starting), _) => "starting",
@@ -273,7 +274,11 @@ pub(super) fn director_header_status(
     let mut status = super::views::workspace::DirectorHeaderStatus::default();
     let root_state_phase = state.phase_for(Target::Root(state.workspace()));
     let root_daemon_phase = ui.workspace.root_agent_phase();
-    if root_state_phase == TargetPhase::Waiting || root_daemon_phase == Some(AgentPhase::Waiting) {
+    if root_daemon_phase.is_some_and(AgentPhase::turn_stopped) {
+        status.failed = status.failed.saturating_add(1);
+    } else if root_state_phase == TargetPhase::Waiting
+        || root_daemon_phase == Some(AgentPhase::Waiting)
+    {
         status.waiting = status.waiting.saturating_add(1);
     } else if root_state_phase == TargetPhase::Running
         || root_daemon_phase == Some(AgentPhase::Running)
@@ -320,7 +325,10 @@ pub(super) fn director_header_status(
         let agent = role.and_then(|role| role.agent_status);
         let role_phase = role.and_then(|role| role.agent_phase);
         let phase = state.phase_for(Target::Session(*session_id));
-        if lifecycle == Some(SessionLifecycle::Failed) || agent == Some(AgentStatus::Failed) {
+        if lifecycle == Some(SessionLifecycle::Failed)
+            || agent == Some(AgentStatus::Failed)
+            || role_phase.is_some_and(AgentPhase::turn_stopped)
+        {
             status.failed = status.failed.saturating_add(1);
         } else if matches!(
             lifecycle,
@@ -687,6 +695,22 @@ mod tests {
     use usagi_core::domain::agent::ModelSelector;
     use usagi_core::domain::id::WorkspaceId;
     use usagi_core::domain::settings::{AvailableModels, DefaultModel};
+
+    #[test]
+    fn exceptional_turns_override_the_live_dispatch_label() {
+        use usagi_core::domain::{agent::AgentStatus, session_lifecycle::AgentPhase};
+        for (phase, label) in [
+            (AgentPhase::Paused, "paused"),
+            (AgentPhase::AuthFailed, "auth failed"),
+            (AgentPhase::RateLimited, "rate limited"),
+            (AgentPhase::TurnFailed, "turn failed"),
+        ] {
+            assert_eq!(
+                organization_status(None, Some(AgentStatus::Running), Some(phase)),
+                label
+            );
+        }
+    }
 
     #[test]
     fn director_new_projection_includes_workspace_configured_models() {

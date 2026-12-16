@@ -246,7 +246,11 @@ fn agent_motion(
     if reduced_motion {
         let (point, activity) = match phase {
             AgentPhase::Waiting => (places.home, Activity::Waiting),
-            AgentPhase::Interrupted => (places.home, Activity::Interrupted),
+            AgentPhase::Paused
+            | AgentPhase::RateLimited
+            | AgentPhase::AuthFailed
+            | AgentPhase::TurnFailed
+            | AgentPhase::Interrupted => (places.home, Activity::Interrupted),
             AgentPhase::Ended | AgentPhase::Exited | AgentPhase::Sleeping => {
                 (places.shade, Activity::Sleeping)
             }
@@ -265,7 +269,11 @@ fn agent_motion(
             facing: Facing::Right,
             activity: Activity::Waiting,
         },
-        AgentPhase::Interrupted => Motion {
+        AgentPhase::Paused
+        | AgentPhase::RateLimited
+        | AgentPhase::AuthFailed
+        | AgentPhase::TurnFailed
+        | AgentPhase::Interrupted => Motion {
             point: places.home,
             facing: Facing::Right,
             activity: Activity::Interrupted,

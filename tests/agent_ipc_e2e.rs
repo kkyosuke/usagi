@@ -2241,6 +2241,7 @@ fn root_ipc_agent_phase_report_without_a_live_credential_fails_closed() {
 
     let forged = client
         .request(DaemonRequest::AgentPhaseReport {
+            turn: None,
             phase: AgentPhase::Waiting,
             native_session_id: None,
             caller_context: Some(McpCallerContext {
@@ -2256,6 +2257,7 @@ fn root_ipc_agent_phase_report_without_a_live_credential_fails_closed() {
     // before the Agent owner is consulted.
     let empty = client
         .request(DaemonRequest::AgentPhaseReport {
+            turn: None,
             phase: AgentPhase::Ready,
             native_session_id: None,
             caller_context: Some(McpCallerContext {

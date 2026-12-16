@@ -254,6 +254,7 @@ fn exact_resume_inventory_round_trips_only_public_resource_fences() {
     let inventory = AgentInventory {
         workspace_id: workspace,
         runtimes: vec![AgentRuntimeInventoryItem {
+            reported_phase: None,
             operation_id: Some(OperationId::new()),
             agent_id: Some(AgentId::new()),
             launch_provenance: None,

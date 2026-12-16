@@ -717,7 +717,11 @@ fn dense_agent_appearance(
         Some(DispatchAgentStatus::Running) | None => {
             let face = match agent.phase {
                 AgentPhase::Waiting => "(o.o)?",
-                AgentPhase::Interrupted => "(-.-)!",
+                AgentPhase::Paused
+                | AgentPhase::RateLimited
+                | AgentPhase::AuthFailed
+                | AgentPhase::TurnFailed
+                | AgentPhase::Interrupted => "(-.-)!",
                 AgentPhase::Sleeping | AgentPhase::Ended | AgentPhase::Exited => "(-.-)",
                 AgentPhase::Absent | AgentPhase::Ready => "(. .)",
                 AgentPhase::Running => "(o.o)",
@@ -1040,10 +1044,10 @@ fn needs_attention(session: &GardenSession) -> bool {
     session.pending_decisions > 0
         || session.lifecycle == SessionLifecycle::Failed
         || session.agent_status == Some(DispatchAgentStatus::Failed)
-        || session
-            .agents
-            .iter()
-            .any(|agent| matches!(agent.phase, AgentPhase::Waiting | AgentPhase::Interrupted))
+        || session.agents.iter().any(|agent| {
+            agent.phase.turn_stopped()
+                || matches!(agent.phase, AgentPhase::Waiting | AgentPhase::Interrupted)
+        })
 }
 
 fn inactive_status(session: &GardenSession) -> &'static str {
@@ -1413,8 +1417,12 @@ fn agent_appearance(
                 ["", ears, "( o.o)?", "c(\")(\")"],
             )
         }
-        AgentPhase::Interrupted => (
-            "interrupted",
+        AgentPhase::Paused
+        | AgentPhase::RateLimited
+        | AgentPhase::AuthFailed
+        | AgentPhase::TurnFailed
+        | AgentPhase::Interrupted => (
+            agent_status::label(agent_phase),
             Role::Warning.style(),
             feature,
             ["", " /)/)", "( -.-)!", "c(\")(\")"],
@@ -1721,6 +1729,28 @@ mod tests {
             ears_axis.abs_diff(face_axis) <= 1,
             "{name} ears axis {ears_axis}/2 drifted from face axis {face_axis}/2: {pose:?}"
         );
+    }
+
+    #[test]
+    fn stopped_turns_need_attention_while_the_process_stays_live() {
+        for phase in [
+            AgentPhase::Paused,
+            AgentPhase::AuthFailed,
+            AgentPhase::RateLimited,
+            AgentPhase::TurnFailed,
+        ] {
+            let item = session(STEADY_ID, "status", SessionLifecycle::Available, phase);
+            assert!(super::needs_attention(&item));
+            for reduced in [true, false] {
+                let rows = only_with_motion(SessionLifecycle::Available, phase, 0, reduced);
+                assert!(
+                    rows.join(" ").contains(super::agent_status::label(phase)),
+                    "{rows:?}"
+                );
+            }
+            let text = super::dense_rabbit(&item, item.agents[0]);
+            assert!(text.contains(super::agent_status::label(phase)), "{text}");
+        }
     }
 
     #[test]

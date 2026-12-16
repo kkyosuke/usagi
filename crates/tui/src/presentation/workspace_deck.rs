@@ -779,7 +779,7 @@ impl WorkspaceDeck {
             let Some(session_id) = item.runtime.session_id else {
                 continue;
             };
-            let Some(phase) = present_agent_phase(item.state) else {
+            let Some(phase) = present_agent_phase(item.state, item.reported_phase) else {
                 continue;
             };
             observed.entry(session_id).or_default().push(GardenAgent {
@@ -2254,6 +2254,7 @@ mod tests {
                     .into_iter()
                     .map(
                         |(runtime, state)| usagi_core::domain::agent::AgentRuntimeInventoryItem {
+                            reported_phase: None,
                             operation_id: None,
                             agent_id: None,
                             launch_provenance: None,
@@ -2333,10 +2334,22 @@ mod tests {
         // Re-observing the same inventory changes no draw material.
         assert!(!deck.apply_garden_inventory(&inventory_with_status(
             beta.workspace_id,
-            vec![(live, AgentRuntimeInventoryState::Live)],
+            vec![(live.clone(), AgentRuntimeInventoryState::Live)],
             beta.session_ids[0],
             AgentStatus::Idle,
         )));
+        let mut stopped = inventory_with_status(
+            beta.workspace_id,
+            vec![(live, AgentRuntimeInventoryState::Live)],
+            beta.session_ids[0],
+            AgentStatus::Running,
+        );
+        stopped.inventory.runtimes[0].reported_phase = Some(AgentPhase::RateLimited);
+        assert!(deck.apply_garden_inventory(&stopped));
+        assert_eq!(
+            plot_of(&deck, beta.workspace_id).agents[0].phase,
+            AgentPhase::RateLimited
+        );
         // The Agent leaving is membership too: the rabbit goes with it.
         assert!(deck.apply_garden_inventory(&inventory(beta.workspace_id, Vec::new())));
         let plot = plot_of(&deck, beta.workspace_id);

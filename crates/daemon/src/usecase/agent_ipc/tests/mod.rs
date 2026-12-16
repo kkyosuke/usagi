@@ -860,9 +860,20 @@ fn workspace_observation_promotes_reported_work_over_terminal_dispatch_history()
                     .session_statuses[&session],
                 status
             );
-            for phase in [AgentPhase::Running, AgentPhase::Waiting] {
+            for phase in [
+                AgentPhase::Running,
+                AgentPhase::Waiting,
+                AgentPhase::Paused,
+                AgentPhase::RateLimited,
+                AgentPhase::AuthFailed,
+                AgentPhase::TurnFailed,
+            ] {
                 runtime.report_agent_phase(&credential, phase).unwrap();
                 assert_eq!(runtime.session_phase(session), phase);
+                assert_eq!(
+                    runtime.inventory(workspace).runtimes[0].reported_phase,
+                    Some(phase)
+                );
                 assert_eq!(
                     runtime
                         .workspace_observation(workspace)
@@ -898,6 +909,10 @@ fn workspace_observation_promotes_reported_work_over_terminal_dispatch_history()
             runtime
                 .reported_phases
                 .insert(runtime_id, AgentPhase::Running);
+            assert_eq!(
+                runtime.inventory(workspace).runtimes[0].reported_phase,
+                None
+            );
             assert_ne!(
                 runtime
                     .workspace_observation(workspace)
@@ -1247,6 +1262,18 @@ fn operation_replay_eviction_breaks_timestamp_ties_by_identity() {
     assert!(runtime.operations.contains_key(&operations[1]));
 }
 
+fn submit_turn(runtime: &mut AgentRuntime) {
+    let cred = runtime.mcp_callers.keys().next().unwrap().clone();
+    let turn = usagi_core::domain::session_lifecycle::HookTurn {
+        started_us: 1,
+        fingerprint: None,
+    };
+    runtime
+        .report_hook_phase(&cred, AgentPhase::Running, None, Some(turn))
+        .unwrap();
+    assert_eq!(runtime.submitted_turns.len(), 1);
+}
+
 #[test]
 fn normal_exit_releases_ephemeral_caller_and_phase_state() {
     let mut runtime = runtime();
@@ -1259,15 +1286,14 @@ fn normal_exit_releases_ephemeral_caller_and_phase_state() {
         .runtime_for_terminal(&admission.terminal)
         .unwrap()
         .agent_runtime_id;
-    runtime
-        .reported_phases
-        .insert(runtime_id, AgentPhase::Running);
+    submit_turn(&mut runtime);
     assert_eq!(runtime.mcp_callers.len(), 1);
 
     runtime.exit(&admission.terminal, 0).unwrap();
 
     assert!(runtime.mcp_callers.is_empty());
     assert!(!runtime.reported_phases.contains_key(&runtime_id));
+    assert!(runtime.submitted_turns.is_empty());
     assert!(runtime.operations.contains_key(&operation));
 }
 
@@ -1286,12 +1312,7 @@ fn session_close_removes_the_agent_from_runtime_inventory_and_replay() {
     runtime
         .launch(&operation, &launch_intent, &FakeScope(Ok(scope())))
         .unwrap();
-    let runtime_id = runtime.coordinator.snapshot().records[0]
-        .runtime
-        .agent_runtime_id;
-    runtime
-        .reported_phases
-        .insert(runtime_id, AgentPhase::Running);
+    submit_turn(&mut runtime);
 
     assert_eq!(
         runtime.managed_session_ids(),
@@ -1306,6 +1327,7 @@ fn session_close_removes_the_agent_from_runtime_inventory_and_replay() {
     assert!(!runtime.operations.contains_key(&operation));
     assert!(runtime.mcp_callers.is_empty());
     assert!(runtime.reported_phases.is_empty());
+    assert!(runtime.submitted_turns.is_empty());
 }
 
 #[test]

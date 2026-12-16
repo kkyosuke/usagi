@@ -3433,7 +3433,7 @@ fn director_header_status_aggregates_root_and_delegated_hierarchy_without_human_
             },
         ),
     ]));
-    let ui = io_runtime(view, Box::new(UnavailableSessionCommandPort));
+    let mut ui = io_runtime(view, Box::new(UnavailableSessionCommandPort));
 
     let runtime_ref = |session_id: Option<SessionId>| AgentRuntimeRef {
         agent_runtime_id: usagi_core::domain::id::AgentRuntimeId::new(),
@@ -3460,6 +3460,10 @@ fn director_header_status_aggregates_root_and_delegated_hierarchy_without_human_
         }
     );
 
+    ui.workspace
+        .set_root_agent_phase(Some(AgentPhase::AuthFailed));
+    assert_eq!(director_header_status(&ui, runtime.state()).failed, 3);
+    ui.workspace.set_root_agent_phase(None);
     // Root Director Running adds 1 to running.
     let root_rt = runtime_ref(None);
     let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::RuntimePhase {

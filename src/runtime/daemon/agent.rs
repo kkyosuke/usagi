@@ -617,9 +617,11 @@ pub(super) fn open_agent_runtime(
             .ok()
             .as_deref(),
     );
+    let codex_version = Arc::new(Mutex::new(None));
     let claude_version = Arc::new(Mutex::new(None));
     let mut probe = SystemAgentReadiness::new(shutdown);
     if !sandbox_passthrough {
+        probe.codex_version = Some(Arc::clone(&codex_version));
         probe.claude_version = Some(Arc::clone(&claude_version));
     }
     let readiness: Arc<dyn AgentReadinessProbe> = Arc::new(probe);
@@ -629,6 +631,7 @@ pub(super) fn open_agent_runtime(
     // safe unknown-profile error rather than crash the daemon.
     let _ = registry.register_supported(
         CodexAdapter::new(RootCodexProvisioner {
+            codex_version,
             workspaces: Arc::clone(&workspaces),
             mcp_command: mcp_command.clone(),
             data_home: data_home.clone(),

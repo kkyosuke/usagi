@@ -26,7 +26,8 @@ mod fixture;
 
 /// Revision 5 captures the current provider conversation and lifecycle phase
 /// atomically through the common `SessionStart` hook.
-pub const PROFILE_REVISION: u32 = 5;
+/// Revision 6 reports interrupted turns on supported clients.
+pub const PROFILE_REVISION: u32 = 6;
 
 /// The non-secret outcome that the renderer may use to build a durable plan.
 pub struct CodexProvision {

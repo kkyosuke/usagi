@@ -1398,6 +1398,7 @@ mod provenance_tests {
                 worktree_id: WorktreeId::new(),
             };
             AgentRuntimeInventoryItem {
+                reported_phase: None,
                 operation_id: Some(operation),
                 agent_id: Some(agent),
                 runtime: AgentRuntimeRef::new(AgentRuntimeId::new(), terminal, session_id).unwrap(),

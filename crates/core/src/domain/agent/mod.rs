@@ -541,6 +541,10 @@ pub enum AgentRuntimeInventoryState {
 /// provider-native identity or process provision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRuntimeInventoryItem {
+    /// Last live lifecycle report for this exact runtime. Absent for older
+    /// daemons, unobserved hooks and processes which are no longer live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_phase: Option<crate::domain::session_lifecycle::AgentPhase>,
     pub runtime: AgentRuntimeRef,
     /// Known durable operation, independent of optional legacy launch audit.
     #[serde(default, skip_serializing_if = "Option::is_none")]

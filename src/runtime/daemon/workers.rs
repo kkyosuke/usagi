@@ -127,6 +127,7 @@ pub(super) struct ReadinessState {
 pub(super) struct SystemAgentReadiness {
     /// Only the numeric feature level survives the probe. Test-only PTY fixtures
     /// don't implement version probes and use the legacy argument set.
+    pub(super) codex_version: Option<Arc<Mutex<Option<[u32; 3]>>>>,
     pub(super) claude_version: Option<Arc<Mutex<Option<[u32; 3]>>>>,
     pub(super) state: Mutex<ReadinessState>,
     pub(super) completed: Condvar,
@@ -140,6 +141,7 @@ pub(super) struct SystemAgentReadiness {
 impl SystemAgentReadiness {
     pub(super) fn new(abort: Arc<AtomicBool>) -> Self {
         Self {
+            codex_version: None,
             claude_version: None,
             state: Mutex::new(ReadinessState::default()),
             completed: Condvar::new(),
@@ -191,10 +193,13 @@ impl SystemAgentReadiness {
         let Ok(mut state) = self.state.lock() else {
             return AgentReadiness::Unavailable;
         };
-        let version_probe = self
-            .claude_version
-            .as_ref()
-            .filter(|_| program == DefaultModel::Claude.command());
+        let version_probe = if program == DefaultModel::Claude.command() {
+            self.claude_version.as_ref()
+        } else if program == DefaultModel::OpenAi.command() {
+            self.codex_version.as_ref()
+        } else {
+            None
+        };
         let slot = state.providers.entry(product.to_owned()).or_default();
         if slot.running {
             // A coalesced caller must also allow the optional version child
@@ -239,7 +244,7 @@ impl SystemAgentReadiness {
             );
             let parsed = match observed {
                 super::ChildObservation::Success(line) => {
-                    usagi_daemon::usecase::claude::cli_version(&line)
+                    usagi_core::domain::settings::cli_version(&line)
                 }
                 _ => None,
             };

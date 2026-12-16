@@ -458,6 +458,7 @@ fn readiness_timeout_coalesces_and_reaps_the_exact_child() {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let script = program.to_string_lossy().into_owned();
     let readiness = Arc::new(SystemAgentReadiness {
+        codex_version: None,
         claude_version: None,
         state: Mutex::new(ReadinessState::default()),
         completed: Condvar::new(),
@@ -6717,7 +6718,7 @@ fn unavailable_pr_inventory_falls_back_to_safe_branch_deletion() {
 fn product_mcp_arguments_start_usagi_mcp_from_the_daemon_binary() {
     let command = Path::new("/opt/usagi/bin/usagi");
 
-    let codex = codex_integration_arguments(command).unwrap();
+    let codex = codex_integration_arguments(command, Some([0, 150, 0])).unwrap();
     assert_eq!(
         &codex[..12],
         [
@@ -6735,9 +6736,13 @@ fn product_mcp_arguments_start_usagi_mcp_from_the_daemon_binary() {
             "features.hooks = true",
         ]
     );
-    assert_eq!(codex.len(), 24);
+    assert_eq!(codex.len(), 26);
+    assert_eq!(
+        codex_integration_arguments(command, None).unwrap().len(),
+        24
+    );
     for (event, phase) in AGENT_PHASE_HOOK_EVENTS {
-        if matches!(event, "Notification" | "PermissionRequest") {
+        if matches!(event, "Notification" | "PermissionRequest" | "StopFailure") {
             assert!(
                 !codex
                     .iter()
@@ -6794,14 +6799,14 @@ fn rendered_codex_hook_toml_parses_and_executes_every_wired_command() {
     .unwrap();
     std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let arguments = codex_integration_arguments(&command).unwrap();
+    let arguments = codex_integration_arguments(&command, Some([0, 150, 0])).unwrap();
     let (pairs, remainder) = arguments.as_chunks::<2>();
     assert_eq!(remainder, [] as [String; 0]);
     let assignments = pairs
         .iter()
         .filter_map(|pair| pair[1].strip_prefix("hooks.").map(str::to_owned))
         .collect::<Vec<_>>();
-    assert_eq!(assignments.len(), 6);
+    assert_eq!(assignments.len(), 7);
 
     for assignment in assignments {
         let (event_and_key, groups) = assignment.split_once(" = ").unwrap();
@@ -6835,13 +6840,13 @@ fn rendered_codex_hook_toml_parses_and_executes_every_wired_command() {
     for expected in [
         "agent-phase ready|",
         "agent-phase running|",
-        "agent-phase waiting|",
+        "agent-phase paused|",
         "agent-phase ended|",
         "agent-phase exited|",
     ] {
         assert!(calls.contains(expected), "missing {expected}: {calls}");
     }
-    assert_eq!(calls.lines().count(), 6, "{calls}");
+    assert_eq!(calls.lines().count(), 7, "{calls}");
 }
 
 #[test]
@@ -7085,7 +7090,7 @@ fn pure_daemon_helpers_keep_their_decisions_measured() {
 #[test]
 fn integration_and_system_prompt_precede_resume_and_durable_prompt() {
     let mut codex_arguments =
-        codex_integration_arguments(Path::new("/opt/usagi/bin/usagi")).unwrap();
+        codex_integration_arguments(Path::new("/opt/usagi/bin/usagi"), None).unwrap();
     codex_arguments.extend(codex_system_prompt_arguments(
         SandboxMode::Session,
         None,
@@ -7951,7 +7956,7 @@ fn agy_workspace_documents_are_scoped_and_shell_safe() {
     assert_eq!(
         integration["PostToolUse"][0]["hooks"][0]["command"],
         serde_json::json!(format!(
-            "{} agent-phase waiting --hook-event PostToolUse",
+            "{} agent-phase running --hook-event PostToolUse",
             shell_quote("/Applications/Usagi's Tools/usagi")
         ))
     );
@@ -9595,7 +9600,7 @@ fn a_session_claude_is_confined_to_its_worktree_and_gets_the_guard_hook() {
         ]
     );
 
-    let arguments = claude_settings_arguments(usagi).unwrap();
+    let arguments = claude_settings_arguments(usagi, None).unwrap();
     assert_eq!(arguments[0], "--settings");
     let settings: serde_json::Value = serde_json::from_str(&arguments[1]).unwrap();
     let pre_tool_use = settings["hooks"]["PreToolUse"][0]["hooks"]
@@ -9896,7 +9901,7 @@ fn a_root_claude_keeps_the_repository_read_only_and_gets_the_guard_hook() {
     assert_eq!(&launcher.prefix[..3], ["claude-sandbox", "--mode", "root"]);
     assert_eq!(launcher.prefix.last().unwrap(), "--");
 
-    let arguments = claude_settings_arguments(usagi).unwrap();
+    let arguments = claude_settings_arguments(usagi, None).unwrap();
     let settings: serde_json::Value = serde_json::from_str(&arguments[1]).unwrap();
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["hooks"][1]["args"],

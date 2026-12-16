@@ -83,6 +83,7 @@ session 削除の `--force` は、保管に失敗した成果物も破棄しま�
 TUI を閉じても、稼働中 daemon が判断待ち・CI 失敗・レビュー可能を desktop に通知します。
 通知条件と OS の要件は [desktop notifications](document/05-daemon.md#desktop-notifications) を参照してください。
 
+Director と Garden では、対応する CLI の手動中断、利用制限、認証エラーを区別できます。[状態の判定](document/05-daemon.md#agent-phase-の投影)を参照してください。
 Claude Code は対応版で再開直後から更新したロールを使用します。Antigravity CLI の親子会話の扱いは [Agent の再開](document/05-daemon.md#agent-ownership)を参照してください。
 対応する Agent は Claude、Google Antigravity CLI（`agy`）、OpenAI Codex です。通常の shell も同じ画面で利用できます。
 起動時に環境変数の警告が出た場合は、[Workspace Config の Env に設定できない変数](document/09-env.md#workspace-が-bind-できない変数)を確認してください。
