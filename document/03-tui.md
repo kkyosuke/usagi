@@ -2007,7 +2007,7 @@ workspace 直下の `artifacts/`、`.usagi/sessions/<name>/artifacts/` と `.usa
 
 ### Git diff
 
-選択中 session または workspace root の unified diff を読み取り専用の中央モーダルで表示する。入口は workspace 共通の `Ctrl-O u`（選択中 session があればその worktree、なければ workspace root）、Closeup の `diff [base]`、Overview の `diff [base]`、およびコマンドパレットの `diff` である。モーダル内のキー割り当ては [11. キーバインド](11-keybindings.md#modal-と-drawer) を正本とする。
+選択中 session または workspace root の unified diff を読み取り専用の中央モーダルで表示する。選択先自体が Git 作業ツリーのルートであることを確認し、上位のリポジトリしか見つからない場合は差分を表示しない。入口は workspace 共通の `Ctrl-O u`（選択中 session があればその worktree、なければ workspace root）、Closeup の `diff [base]`、Overview の `diff [base]`、およびコマンドパレットの `diff` である。モーダル内のキー割り当ては [11. キーバインド](11-keybindings.md#modal-と-drawer) を正本とする。
 
 | 比較モード | 内容 |
 |---|---|
