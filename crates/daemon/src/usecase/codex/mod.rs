@@ -27,13 +27,15 @@ mod fixture;
 /// Revision 5 captures the current provider conversation and lifecycle phase
 /// atomically through the common `SessionStart` hook.
 /// Revision 6 reports interrupted turns on supported clients.
-pub const PROFILE_REVISION: u32 = 6;
+/// Revision 7 supports one exact, non-interactive follow-up.
+pub const PROFILE_REVISION: u32 = 7;
 
 /// Root non-interactive approval setting, shared with the CLI compatibility probe.
 pub const ROOT_HEADLESS_POLICY: &str = r#"approval_policy="never""#;
 
 /// The non-secret outcome that the renderer may use to build a durable plan.
 pub struct CodexProvision {
+    pub cli_version: Option<[u32; 3]>,
     pub working_directory: PathBuf,
     pub environment_allowlist: BTreeSet<EnvironmentVariableName>,
     pub spawn: SpawnProvision,
@@ -163,6 +165,7 @@ impl<P> CodexAdapter<P> {
                     AgentCapability::Resume,
                     AgentCapability::InitialPrompt,
                     AgentCapability::Headless,
+                    AgentCapability::HeadlessResume,
                     AgentCapability::PhaseReporting,
                     AgentCapability::McpWiring,
                     AgentCapability::SystemPrompt,
@@ -214,14 +217,14 @@ impl<P: CodexProvisioner> AgentAdapter for CodexAdapter<P> {
             })?;
         let provider_resume =
             validate_provider_resume(request, &profile).map_err(AdapterError::Validation)?;
+        let plan = render_plan(request, &profile, &mut provision, self.program)
+            .map_err(AdapterError::Validation)?;
         if let Some(reference) = &provider_resume {
             provision.spawn.append_sensitive_arguments([
                 "resume".to_owned(),
                 reference.native_session_id.expose_sensitive().to_owned(),
             ]);
         }
-        let plan = render_plan(request, &profile, &provision, self.program)
-            .map_err(AdapterError::Validation)?;
         let mut durable_request = request.clone();
         durable_request.provider_resume = None;
         Ok(ResolvedLaunch {
@@ -235,7 +238,7 @@ impl<P: CodexProvisioner> AgentAdapter for CodexAdapter<P> {
 fn render_plan(
     request: &LaunchRequest,
     profile: &AgentProfile,
-    provision: &CodexProvision,
+    provision: &mut CodexProvision,
     program: &str,
 ) -> Result<LaunchPlan, LaunchValidationError> {
     let root = request.scope.session_id.is_none();
@@ -259,11 +262,11 @@ fn render_plan(
             "--ask-for-approval".into(),
             "never".into(),
         ],
-        (LaunchMode::Headless, false) => vec![
+        (LaunchMode::Headless, false) if !request.resume => vec![
             "exec".into(),
             "--dangerously-bypass-approvals-and-sandbox".into(),
         ],
-        (LaunchMode::Headless, true) => vec![
+        (LaunchMode::Headless, _) => vec![
             "-c".into(),
             ROOT_HEADLESS_POLICY.into(),
             "exec".into(),
@@ -271,7 +274,22 @@ fn render_plan(
             codex_sandbox.into(),
         ],
     };
-    if let Some(model) = &request.model {
+    if request.mode == LaunchMode::Headless && request.resume {
+        // Starting in 0.178.0 exec resume inherits model/provider/effort.
+        // The parent exec owns --sandbox. Put its flags before the private
+        // resume command and keep just the literal prompt after the ID.
+        if provision.cli_version < Some([0, 178, 0]) {
+            return Err(LaunchValidationError::UnsupportedCapability {
+                capability: AgentCapability::HeadlessResume,
+            });
+        }
+        if request.initial_prompt.as_deref() == Some("-") {
+            return Err(LaunchValidationError::InvalidArgumentVector);
+        }
+        provision
+            .spawn
+            .append_sensitive_arguments(std::mem::take(&mut argv));
+    } else if let Some(model) = &request.model {
         argv.extend(["-m".into(), model.as_str().into()]);
     }
     if let Some(prompt) = &request.initial_prompt {
@@ -303,6 +321,10 @@ fn validate_provider_resume(
         .as_ref()
         .filter(|reference| {
             reference.provider == ProviderKind::Codex
+                && (request.mode != LaunchMode::Headless
+                    || (reference.provenance
+                        == usagi_core::domain::agent::ProviderCaptureProvenance::ProviderStructured
+                        && reference.native_session_id.is_canonical_uuid()))
                 && reference.adapter_revision == profile.revision
                 && reference.scope == request.scope
         })

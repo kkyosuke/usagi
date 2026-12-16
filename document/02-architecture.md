@@ -612,6 +612,11 @@ dispatch / delegate 由来の initial prompt は untrusted な opaque data で�
 terminator `--` の直後に単一の positional value として置く。これにより `--version`、`--settings`、permission
 flag、subcommand に似た prompt も provider option として再解釈されない。
 
+Codex の非対話再開は 0.178.0 以上と確認できた場合だけ許可する。
+`codex -c … exec --sandbox <scope> resume <uuid> -- <prompt>` の順にし、ID とその前の引数は
+一時 provision に置く。CLI がスレッド名にも解釈できる値は拒否する。保存されたモデルを再利用し、
+標準入力からの追加送信や以前の初期入力の再送はしない。終了後の続きは次の inventory target で開く。
+
 Antigravity は task だけを `--prompt-interactive <prompt>`（対話）または `--print <prompt>`（headless）の
 単一の opaque value に渡す。scope / role / tool contract は `PreInvocation` hook の
 `injectSteps[].ephemeralMessage` から transient system message として毎回注入する。初回 user prompt との合成や

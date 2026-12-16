@@ -94,6 +94,16 @@ impl AgentRuntime {
         let semantic =
             usagi_core::infrastructure::ipc::agent_headless_resume_semantic_key(target, prompt);
         let ticket = self.prepare_resume_readiness_for(operation_id, target, &semantic)?;
+        if prompt == "-"
+            && ticket
+                .as_ref()
+                .is_some_and(|ticket| ticket.product() == "codex")
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                "Codex treats a single dash as stdin; supply a literal prompt",
+            ));
+        }
         if ticket.as_ref().is_some_and(|ticket| {
             !ticket
                 .capabilities
@@ -821,10 +831,7 @@ impl AgentRuntime {
         };
         // Pin the audited destinations. A future adapter revision must
         // explicitly opt in after checking its stored launch semantics.
-        let current = match reference.provider {
-            ProviderKind::Claude | ProviderKind::Agy => 7,
-            ProviderKind::Codex => 6,
-        };
+        let current = 7;
         if (5..current).contains(&captured)
             && reference.provenance == ProviderCaptureProvenance::ProviderStructured
             && self

@@ -199,17 +199,13 @@ impl CodexProvisioner for RootCodexProvisioner {
             .then(|| configured_mcp_tools(&self.data_home.selected(), &workspace_root))
             .transpose()
             .map_err(|()| CodexProvisionFailure::MaterializationFailed)?;
+        let cli_version = *self
+            .codex_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut arguments = tools
             .as_ref()
-            .map(|_| {
-                codex_integration_arguments(
-                    &self.mcp_command,
-                    *self
-                        .codex_version
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                )
-            })
+            .map(|_| codex_integration_arguments(&self.mcp_command, cli_version))
             .transpose()
             .map_err(|()| CodexProvisionFailure::MaterializationFailed)?
             .unwrap_or_default();
@@ -297,6 +293,7 @@ impl CodexProvisioner for RootCodexProvisioner {
             );
         }
         Ok(CodexProvision {
+            cli_version,
             working_directory,
             environment_allowlist: launch_allowlist(context, &user),
             spawn,

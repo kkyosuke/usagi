@@ -34,6 +34,7 @@ impl FakeCodexProvisioner {
     fn ready() -> Self {
         Self {
             result: Some(Ok(CodexProvision {
+                cli_version: Some([0, 178, 0]),
                 working_directory: PathBuf::from("/worktree"),
                 environment_allowlist: [EnvironmentVariableName::new("USAGI_RUNTIME").unwrap()]
                     .into_iter()
@@ -310,7 +311,7 @@ fn rejects_resume_without_exact_structured_metadata() {
 }
 
 #[test]
-fn headless_requires_a_prompt_and_does_not_accept_resume() {
+fn headless_requires_a_prompt_and_exact_resume_metadata() {
     let mut adapter = CodexAdapter::new(FakeCodexProvisioner::ready());
     let mut missing_prompt = request(LaunchMode::Headless);
     missing_prompt.initial_prompt = None;
@@ -324,11 +325,83 @@ fn headless_requires_a_prompt_and_does_not_accept_resume() {
     assert!(matches!(
         adapter.resolve(&resume),
         Err(AdapterError::Validation(
-            LaunchValidationError::UnsupportedCapability {
-                capability: AgentCapability::HeadlessResume
-            }
+            LaunchValidationError::ProviderResumeMismatch
         ))
     ));
+}
+
+#[test]
+fn headless_resume_inherits_model_and_keeps_the_uuid_before_one_literal_prompt() {
+    const ID: &str = "019a34d2-874a-73d3-a80e-1bea518dc64e";
+    for root in [true, false] {
+        let mut req = request(LaunchMode::Headless);
+        if root {
+            req.scope.session_id = None;
+        }
+        req.resume = true;
+        req.initial_prompt = Some("--new turn".into());
+        req.provider_resume = Some(ProviderResumeRef {
+            provider: ProviderKind::Codex,
+            native_session_id: ProviderSessionId::new(ID).unwrap(),
+            adapter_revision: PROFILE_REVISION,
+            scope: req.scope.clone(),
+            provenance: ProviderCaptureProvenance::ProviderStructured,
+            last_known_status: ProviderResumeStatus::Interrupted,
+            last_known_phase: None,
+        });
+        let resolve = |req: &LaunchRequest, version| {
+            let mut fake = FakeCodexProvisioner::ready();
+            fake.result.as_mut().unwrap().as_mut().unwrap().cli_version = version;
+            CodexAdapter::new(fake).resolve(req)
+        };
+        let current = Some([0, 178, 0]);
+        let launch = resolve(&req, current).unwrap();
+        let args = launch.provision.arguments();
+        assert!(args.ends_with(&[
+            "-c".into(),
+            super::ROOT_HEADLESS_POLICY.into(),
+            "exec".into(),
+            "--sandbox".into(),
+            if root {
+                "read-only".into()
+            } else {
+                "workspace-write".into()
+            },
+            "resume".into(),
+            ID.into()
+        ]));
+        assert_eq!(launch.snapshot.plan.argv, ["--", "--new turn"]);
+        assert!(
+            !serde_json::to_string(&launch.snapshot)
+                .unwrap()
+                .contains(ID)
+        );
+        for version in [None, Some([0, 177, 0])] {
+            assert!(matches!(
+                resolve(&req, version),
+                Err(AdapterError::Validation(
+                    LaunchValidationError::UnsupportedCapability {
+                        capability: AgentCapability::HeadlessResume
+                    }
+                ))
+            ));
+        }
+        req.initial_prompt = Some("-".into());
+        assert!(matches!(
+            resolve(&req, current),
+            Err(AdapterError::Validation(
+                LaunchValidationError::InvalidArgumentVector
+            ))
+        ));
+        req.provider_resume.as_mut().unwrap().native_session_id =
+            ProviderSessionId::new("thread-name").unwrap();
+        assert!(matches!(
+            resolve(&req, current),
+            Err(AdapterError::Validation(
+                LaunchValidationError::ProviderResumeMismatch
+            ))
+        ));
+    }
 }
 
 #[test]
@@ -416,6 +489,7 @@ fn durable_snapshot_contains_no_provisioned_values_and_fails_closed_on_revision_
 #[test]
 fn provisioned_environment_is_an_allowlist_not_an_environment_value_map() {
     let provision = CodexProvision {
+        cli_version: Some([0, 178, 0]),
         working_directory: PathBuf::from("/worktree"),
         environment_allowlist: BTreeSet::new(),
         spawn: SpawnProvision::new([], Vec::new()),

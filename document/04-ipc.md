@@ -750,15 +750,17 @@ safe な typed failure となる。native ID は
 inventory、IPC、hook、error、log へ出さない。provider capture、fence、redaction、new PTY spawn の正本は
 [Provider-native conversation resume](05-daemon.md#provider-native-conversation-resume) とする。
 
-Claude と AGY の structured capture は revision 5・6 から 7 へ、Codex は 5 から 6 へ同じ会話を引き継げる。
+Claude・AGY・Codex の structured capture は revision 5・6 から 7 へ同じ会話を引き継げる。
 target の revision は保存済み source と一致させたまま、検証後の新規 launch にだけ現行 revision の設定を適用する。
 旧 DaemonIssued capture や互換性を確認していない組み合わせにはこの移行を適用しない。
 
 CLI の `resume-exact`、TUI の exact resume port、MCP `session_resume` は同じ exact contract を使い、inventory は
 CLI / TUI port と MCP `agent_resume_inventory` が共通 contract を使う。session ID / name だけを指定する resume request は受け付けない。
 
-AGY の headless 再開は別 kind の `ResumeAgentHeadless`（wire: `resume_agent_headless`）を使い、同じ exact target と
+AGY と Codex の headless 再開は別 kind の `ResumeAgentHeadless`（wire: `resume_agent_headless`）を使い、同じ exact target と
 非空・NUL を含まない `prompt` を要求する。CLI の `--headless-prompt` / MCP の `headless_prompt` がこの kind を選ぶ。
+CLI では `--headless-prompt` の直後の引数を、`--version` などで始まっていても本文として扱う。
+Codex は UUID の完全一致を要求し、単独の `-` は標準入力を意味するため拒否する。
 mode と prompt も operation semantic に含めるので、異なる turn への operation 再利用は拒否する。別 operation でも
 消費済み source を別の turn として再利用できず、次の turn は更新された inventory target を指定する。
 `HeadlessResume` capability のない profile は readiness / spawn 前に拒否する。旧 daemon は未知の kind として拒否し、

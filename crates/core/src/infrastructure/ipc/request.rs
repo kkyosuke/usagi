@@ -172,7 +172,7 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_context: Option<McpCallerContext>,
     },
-    /// Resume one exact AGY conversation and execute a new headless turn.
+    /// Resume one exact AGY or Codex conversation and execute a new headless turn.
     /// A separate wire kind makes older daemons reject this intent instead of
     /// silently treating it as an ordinary interactive resume.
     ResumeAgentHeadless {
