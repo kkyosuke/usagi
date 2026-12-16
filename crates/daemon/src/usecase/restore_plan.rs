@@ -303,6 +303,7 @@ mod tests {
         let mk_rt = |cont, session, state, w| {
             let t = term(w, session, wt);
             AgentRuntimeInventoryItem {
+                integration: None,
                 reported_phase: None,
                 runtime: AgentRuntimeRef::new(AgentRuntimeId::new(), t, session).unwrap(),
                 operation_id: None,
@@ -642,6 +643,7 @@ mod tests {
         let cont_no_target = AgentContinuationRef::new();
         let cont_unavailable = AgentContinuationRef::new();
         let mk_rt = |cont| AgentRuntimeInventoryItem {
+            integration: None,
             reported_phase: None,
             runtime: AgentRuntimeRef::new(AgentRuntimeId::new(), term(ws, None, wt), None).unwrap(),
             operation_id: None,
@@ -747,6 +749,7 @@ mod tests {
         let interrupted_cont = AgentContinuationRef::new();
 
         let mk_rt = |cont, state| AgentRuntimeInventoryItem {
+            integration: None,
             reported_phase: None,
             runtime: AgentRuntimeRef::new(
                 AgentRuntimeId::new(),
@@ -848,6 +851,7 @@ mod tests {
             (same_session_conts[0], same_session_conts[1]);
         let no_meta_missing_cont = AgentContinuationRef::new();
         let mk_rt = |session, cont| AgentRuntimeInventoryItem {
+            integration: None,
             reported_phase: None,
             runtime: AgentRuntimeRef::new(AgentRuntimeId::new(), term(ws, session, wt), session)
                 .unwrap(),

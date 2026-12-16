@@ -95,8 +95,10 @@ fn inventory(
             return Err(unavailable("Agent inventory is unavailable"));
         };
         let agent_count = agent.retirement_blocker_count(workspace);
+        let agent_integrations = Some(agent.integration_counts(workspace));
         drop(agent);
         summaries.push(TenantSummary {
+            agent_integrations,
             root: paths::wire_workspace_root(tenant.root()),
             sessions,
             live_runtimes: terminal_count.saturating_add(agent_count),

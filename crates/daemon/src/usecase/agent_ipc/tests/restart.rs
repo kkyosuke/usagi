@@ -524,6 +524,17 @@ fn daemon_restart_plan_revalidates_every_live_agent_before_interrupting() {
     agent
         .report_agent_phase(&credential, AgentPhase::Waiting)
         .unwrap();
+    let counts = agent.integration_counts(workspace);
+    assert_eq!(
+        (
+            counts.live,
+            counts.hooks,
+            counts.mcp,
+            counts.captured,
+            counts.ready
+        ),
+        (1, 1, 0, 1, 1)
+    );
     let plan = agent.plan_daemon_restart_agents(&expected, false).unwrap();
     assert_eq!(plan.agents.len(), 1);
     assert_eq!(plan.agents[0].runtime.terminal, admission.terminal);
@@ -666,7 +677,24 @@ fn daemon_restart_plan_refuses_every_unprovable_agent_authority() {
         ErrorCode::InvalidArgument
     );
     let mut snapshot = incomplete.coordinator.snapshot();
+    let mut incompatible = snapshot.records[0].clone();
+    incompatible.resume_source = None;
+    let status = incomplete
+        .live_integration(&incompatible, &[&incompatible])
+        .unwrap();
+    assert_eq!(
+        status.resume,
+        usagi_core::domain::agent::ResumeEvidence::Captured
+    );
     snapshot.records[0].provider_resume = None;
+    let status = incomplete
+        .live_integration(&snapshot.records[0], &[&snapshot.records[0]])
+        .unwrap();
+    assert_eq!(
+        status.resume,
+        usagi_core::domain::agent::ResumeEvidence::Unobserved
+    );
+    assert!(!status.hook_observed && !status.mcp_observed);
     incomplete.coordinator = RuntimeCoordinator::hydrate(snapshot, 16, 64 * 1024, 64).unwrap();
     assert_eq!(
         incomplete

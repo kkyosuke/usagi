@@ -2254,6 +2254,7 @@ mod tests {
                     .into_iter()
                     .map(
                         |(runtime, state)| usagi_core::domain::agent::AgentRuntimeInventoryItem {
+                            integration: None,
                             reported_phase: None,
                             operation_id: None,
                             agent_id: None,

@@ -119,7 +119,7 @@ curl -fsSL https://raw.githubusercontent.com/KKyosuke/usagi/main/scripts/install
 ```
 
 ```bash
-usagi doctor  # 必要なツールと設定を確認
+usagi doctor  # CLI の起動オプション、設定、接続実績、再開準備を確認
 ```
 
 `usagi update` は、実行中 Agent や複数プロジェクトの端末を継続するため daemon の切り替えを保留した場合も binary の更新成功を表示し、切り替えをバックグラウンドで自動再試行します。

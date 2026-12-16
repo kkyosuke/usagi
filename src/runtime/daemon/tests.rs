@@ -6783,6 +6783,29 @@ fn product_mcp_arguments_start_usagi_mcp_from_the_daemon_binary() {
 }
 
 #[cfg(unix)]
+/// The scheduled smoke reads this fixture via `cargo test -- --show-output`.
+/// The production builders get only synthetic, non-sensitive values.
+#[test]
+fn codex_cli_compatibility_fixture() {
+    let mut overrides =
+        codex_integration_arguments(Path::new("/fixture/usagi"), Some([0, 175, 0])).unwrap();
+    overrides.extend(codex_developer_instructions_arguments("fixture role"));
+    overrides.extend([
+        "-c".into(),
+        usagi_daemon::usecase::codex::ROOT_HEADLESS_POLICY.into(),
+    ]);
+    let (pairs, remainder) = overrides.as_chunks::<2>();
+    assert_eq!(remainder, [] as [String; 0]);
+    for [option, value] in pairs {
+        assert_eq!(option, "-c");
+        value.parse::<toml::Table>().unwrap();
+    }
+    println!(
+        "USAGI_OVERRIDES={}",
+        serde_json::to_string(&overrides).unwrap()
+    );
+}
+
 #[test]
 fn rendered_codex_hook_toml_parses_and_executes_every_wired_command() {
     use std::os::unix::fs::PermissionsExt as _;
