@@ -11,7 +11,11 @@ if [[ $# -gt 1 ]]; then
   exit 2
 fi
 
-lockfile=${1:-Cargo.lock}
+if [[ $# -eq 1 ]]; then
+  lockfile=$1
+else
+  lockfile=Cargo.lock
+fi
 if [[ ! -f "$lockfile" ]]; then
   echo "run-cargo-audit: lockfile not found: $lockfile" >&2
   exit 1
@@ -26,7 +30,12 @@ fi
 args=(audit "--file=$lockfile")
 ignore_list=${SECURITY_AUDIT_IGNORE:-}
 if [[ -n "$ignore_list" ]]; then
-  # read strips a single trailing empty field after a trailing delimiter.
+  # read stops at newlines and strips a single trailing empty field after a
+  # trailing delimiter.
+  if [[ "$ignore_list" == *$'\n'* ]]; then
+    echo "run-cargo-audit: newline in SECURITY_AUDIT_IGNORE" >&2
+    exit 1
+  fi
   if [[ "$ignore_list" == *, ]]; then
     echo "run-cargo-audit: trailing comma in SECURITY_AUDIT_IGNORE" >&2
     exit 1

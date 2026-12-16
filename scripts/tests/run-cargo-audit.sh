@@ -19,6 +19,15 @@ exit "${FAKE_EXIT:-0}"
 SH
 chmod +x "$fake_audit"
 
+# Default lockfile and unset SECURITY_AUDIT_IGNORE pass audit and --file=Cargo.lock.
+(
+  cd "$fixture"
+  unset SECURITY_AUDIT_IGNORE
+  ARGS_LOG="$args_log" CARGO_AUDIT_BIN="$fake_audit" bash "$runner"
+)
+expected=$(printf '%s\n' audit "--file=Cargo.lock")
+test "$(cat "$args_log")" = "$expected"
+
 # Empty ignore list passes only audit and --file.
 ARGS_LOG="$args_log" CARGO_AUDIT_BIN="$fake_audit" SECURITY_AUDIT_IGNORE="" \
   bash "$runner" "$lockfile"
@@ -27,23 +36,42 @@ test "$(cat "$args_log")" = "$expected"
 
 # Single and multiple advisories expand to repeated --ignore flags.
 ARGS_LOG="$args_log" CARGO_AUDIT_BIN="$fake_audit" \
+  SECURITY_AUDIT_IGNORE="RUSTSEC-2029-0001" \
+  bash "$runner" "$lockfile"
+expected=$(printf '%s\n' audit "--file=$lockfile" --ignore RUSTSEC-2029-0001)
+test "$(cat "$args_log")" = "$expected"
+
+ARGS_LOG="$args_log" CARGO_AUDIT_BIN="$fake_audit" \
   SECURITY_AUDIT_IGNORE="RUSTSEC-2029-0001,RUSTSEC-2029-0002" \
   bash "$runner" "$lockfile"
 expected=$(printf '%s\n' audit "--file=$lockfile" --ignore RUSTSEC-2029-0001 --ignore RUSTSEC-2029-0002)
 test "$(cat "$args_log")" = "$expected"
 
-# Non-zero exit from cargo-audit (vulnerability found) is propagated.
-if ARGS_LOG="$args_log" CARGO_AUDIT_BIN="$fake_audit" FAKE_EXIT=1 SECURITY_AUDIT_IGNORE="" \
-  bash "$runner" "$lockfile" >/dev/null 2>&1; then
-  echo "expected non-zero cargo-audit exit to fail" >&2
-  exit 1
-fi
+# Non-zero exit codes from cargo-audit (vulnerability or runtime error) are propagated.
+for expected_exit in 1 2; do
+  set +e
+  ARGS_LOG="$args_log" CARGO_AUDIT_BIN="$fake_audit" FAKE_EXIT="$expected_exit" \
+    SECURITY_AUDIT_IGNORE="" bash "$runner" "$lockfile" >/dev/null 2>&1
+  status=$?
+  set -e
+  test "$status" -eq "$expected_exit"
+done
 
-# Malformed ignore entries and flag injection are rejected before invoking cargo-audit.
+# Malformed ignore entries, newlines, whitespace, and flag injection are rejected
+# before invoking cargo-audit.
 for bad in \
+  "," \
   "RUSTSEC-2029-0001," \
   ",RUSTSEC-2029-0001" \
   "RUSTSEC-2029-0001,,RUSTSEC-2029-0002" \
+  " RUSTSEC-2029-0001" \
+  "RUSTSEC-2029-0001 " \
+  $'\n' \
+  $'RUSTSEC-2029-0001\n' \
+  $'RUSTSEC-2029-0001\nRUSTSEC-2029-0002' \
+  $'RUSTSEC-2029-0001\n--deny=warnings' \
+  $'RUSTSEC-2029-0001,\n' \
+  $'RUSTSEC-2029-0001\r' \
   "CVE-2029-0001" \
   "--deny=warnings" \
   "RUSTSEC-2029-0001 --no-fetch"; do
@@ -59,13 +87,28 @@ for bad in \
   fi
 done
 
-# Missing lockfile fails before invoking cargo-audit.
+# Missing or explicitly empty lockfile fails before invoking cargo-audit.
+for bad_lockfile in "$fixture/missing.lock" ""; do
+  rm -f "$args_log"
+  if (
+    cd "$fixture"
+    ARGS_LOG="$args_log" CARGO_AUDIT_BIN="$fake_audit" SECURITY_AUDIT_IGNORE="" \
+      bash "$runner" "$bad_lockfile" >/dev/null 2>&1
+  ); then
+    echo "invalid lockfile was accepted: '$bad_lockfile'" >&2
+    exit 1
+  fi
+  test ! -e "$args_log"
+done
+
+# Extra positional arguments exit 2 before invoking cargo-audit.
 rm -f "$args_log"
-if ARGS_LOG="$args_log" CARGO_AUDIT_BIN="$fake_audit" SECURITY_AUDIT_IGNORE="" \
-  bash "$runner" "$fixture/missing.lock" >/dev/null 2>&1; then
-  echo "missing lockfile was accepted" >&2
-  exit 1
-fi
+set +e
+ARGS_LOG="$args_log" CARGO_AUDIT_BIN="$fake_audit" SECURITY_AUDIT_IGNORE="" \
+  bash "$runner" "$lockfile" extra >/dev/null 2>&1
+status=$?
+set -e
+test "$status" -eq 2
 test ! -e "$args_log"
 
 # Missing binary exits 127.
