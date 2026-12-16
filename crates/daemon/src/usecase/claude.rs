@@ -25,7 +25,8 @@ use super::runtime::{
 /// instead of assigning `--session-id` before spawn.
 /// Revision 6 refreshes the prompt when resuming on supported Claude builds.
 /// Revision 7 distinguishes interruption and API failures from normal completion.
-pub const PROFILE_REVISION: u32 = 7;
+/// Revision 8 supports role-specific reasoning effort.
+pub const PROFILE_REVISION: u32 = 8;
 
 /// Claude otherwise reuses the initial system prompt across explicit resumes,
 /// even when the current role or the available tools have changed.

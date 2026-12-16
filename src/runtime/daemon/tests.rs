@@ -6790,6 +6790,16 @@ fn codex_cli_compatibility_fixture() {
     let mut overrides =
         codex_integration_arguments(Path::new("/fixture/usagi"), Some([0, 175, 0])).unwrap();
     overrides.extend(codex_developer_instructions_arguments("fixture role"));
+    let role = (
+        usagi_core::domain::role::RoleId::new("reviewer").unwrap(),
+        String::new(),
+        toml::from_str("codex = 'medium'").unwrap(),
+    );
+    overrides.extend(agent_provisioning::role_effort_arguments(
+        DefaultModel::OpenAi,
+        Some(&role),
+        &provision_context(None),
+    ));
     overrides.extend([
         "-c".into(),
         usagi_daemon::usecase::codex::ROOT_HEADLESS_POLICY.into(),
@@ -6803,6 +6813,69 @@ fn codex_cli_compatibility_fixture() {
     println!(
         "USAGI_OVERRIDES={}",
         serde_json::to_string(&overrides).unwrap()
+    );
+}
+
+#[test]
+fn role_effort_refreshes_on_resume_and_leaves_unconfigured_models_unchanged() {
+    use agent_provisioning::{resolve_effective_role_from_catalog, role_effort_arguments};
+    use usagi_core::domain::role::RoleScope;
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let path = data.path().join("roles.toml");
+    let load = |level: &str| {
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+version = 1
+[defaults]
+root = "reviewer"
+[roles.reviewer]
+summary = "Reviewer"
+scopes = ["root"]
+instructions = "Review"
+[roles.reviewer.effort]
+claude = "{level}"
+codex = {{ "gpt-5.5" = "xhigh" }}
+agy = "medium"
+"#
+            ),
+        )
+        .unwrap();
+        resolve_effective_role_from_catalog(data.path(), workspace.path(), None, RoleScope::Root)
+            .unwrap()
+            .unwrap()
+    };
+    let mut context = provision_context(None);
+    let role = load("low");
+    assert_eq!(
+        role_effort_arguments(DefaultModel::Claude, None, &context),
+        [] as [String; 0]
+    );
+    assert_eq!(
+        role_effort_arguments(DefaultModel::Claude, Some(&role), &context),
+        ["--effort", "low"]
+    );
+    assert_eq!(
+        role_effort_arguments(DefaultModel::Agy, Some(&role), &context),
+        ["--effort", "medium"]
+    );
+    assert_eq!(
+        role_effort_arguments(DefaultModel::OpenAi, Some(&role), &context),
+        [] as [String; 0]
+    );
+    context.model = Some(usagi_core::domain::agent::ModelSelector::new("gpt-5.5").unwrap());
+    assert_eq!(
+        role_effort_arguments(DefaultModel::OpenAi, Some(&role), &context),
+        ["-c", r#"model_reasoning_effort="xhigh""#]
+    );
+    context.resume = true;
+    let updated = load("high");
+    assert_eq!(updated.0, role.0);
+    assert_eq!(
+        role_effort_arguments(DefaultModel::Claude, Some(&updated), &context),
+        ["--effort", "high"]
     );
 }
 
@@ -7765,6 +7838,7 @@ fn orphan_cleanup_keeps_a_branch_another_workspace_of_the_repository_registers()
 
 fn provision_context(session: Option<SessionId>) -> ProvisionContext {
     ProvisionContext {
+        model: None,
         resume: false,
         scope: usagi_core::domain::agent::LaunchScope {
             workspace_id: WorkspaceId::new(),
@@ -14624,7 +14698,11 @@ fn resolve_effective_role_from_catalog_logs_actionable_diagnostics_on_malformed_
             Some(&worker_id),
             RoleScope::Session,
         ),
-        Ok(Some((worker_id.clone(), "worker-inst".to_owned())))
+        Ok(Some((
+            worker_id.clone(),
+            "worker-inst".to_owned(),
+            usagi_core::domain::role::RoleEffort::default()
+        )))
     );
     assert_eq!(
         agent_provisioning::resolve_effective_role_from_catalog(
@@ -14633,7 +14711,11 @@ fn resolve_effective_role_from_catalog_logs_actionable_diagnostics_on_malformed_
             None,
             RoleScope::Root,
         ),
-        Ok(Some((lead_id.clone(), "lead-inst".to_owned())))
+        Ok(Some((
+            lead_id.clone(),
+            "lead-inst".to_owned(),
+            usagi_core::domain::role::RoleEffort::default()
+        )))
     );
     // Legacy session with no assigned role stays generic even when a catalog exists.
     assert_eq!(

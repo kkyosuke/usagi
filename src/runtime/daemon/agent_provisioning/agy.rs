@@ -106,7 +106,7 @@ impl AgyProvisioner for RootAgyProvisioner {
             read_only_roots: &read_only_roots,
         };
         validate_claude_sandbox_policy(&policy).map_err(|_| fail())?;
-        let (arguments, integration) = agy_workspace_arguments(
+        let (mut arguments, integration) = agy_workspace_arguments(
             &self.data_home,
             context.scope.workspace_id,
             &self.mcp_command,
@@ -116,6 +116,11 @@ impl AgyProvisioner for RootAgyProvisioner {
             &working_directory,
         )
         .map_err(|()| fail())?;
+        arguments.extend(super::role_effort_arguments(
+            DefaultModel::Agy,
+            role.as_ref(),
+            context,
+        ));
         read_only_roots.extend(integration);
         let mut spawn = SpawnProvision::new(
             launch_environment(
@@ -162,7 +167,7 @@ impl AgyProvisioner for RootAgyProvisioner {
                 prompt_scope(mode),
                 tools.as_ref().map(|tools| tools.families),
                 role.as_ref()
-                    .map(|(id, instructions)| (id, instructions.as_str())),
+                    .map(|(id, instructions, _)| (id, instructions.as_str())),
             ),
         })
     }

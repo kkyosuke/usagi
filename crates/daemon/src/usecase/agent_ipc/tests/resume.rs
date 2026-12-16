@@ -31,7 +31,7 @@ fn current_adapter_reprovisions_compatible_structured_captures_only() {
         let record = &mut snapshot.records[0];
         record.launch.plan.profile_revision = 5;
         record.provider_resume.as_mut().unwrap().adapter_revision = 5;
-        let current = 7;
+        let current = 8;
         assert_eq!(agent.compatible_resume_revision(record), current);
         record.provider_resume.as_mut().unwrap().provenance =
             ProviderCaptureProvenance::DaemonIssued;

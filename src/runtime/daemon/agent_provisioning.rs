@@ -65,6 +65,31 @@ fn working_directories(
     Ok((working_directory, workspace_root))
 }
 
+type LaunchRole = (
+    usagi_core::domain::role::RoleId,
+    String,
+    usagi_core::domain::role::RoleEffort,
+);
+
+/// Apply only ephemeral per-launch overrides, independent of the user prompt.
+pub(super) fn role_effort_arguments(
+    provider: DefaultModel,
+    role: Option<&LaunchRole>,
+    context: &ProvisionContext,
+) -> Vec<String> {
+    let model = context
+        .model
+        .as_ref()
+        .map(usagi_core::domain::agent::ModelSelector::as_str);
+    let Some(level) = role.and_then(|(_, _, effort)| effort.level(provider, model)) else {
+        return Vec::new();
+    };
+    match provider {
+        DefaultModel::Claude | DefaultModel::Agy => vec!["--effort".into(), level.into()],
+        DefaultModel::OpenAi => vec!["-c".into(), format!(r#"model_reasoning_effort="{level}""#)],
+    }
+}
+
 /// Loads the effective role catalog and resolves the launch role for `scope`,
 /// logging actionable diagnostics on catalog or resolution errors.
 pub(super) fn resolve_effective_role_from_catalog(
@@ -72,7 +97,7 @@ pub(super) fn resolve_effective_role_from_catalog(
     workspace_root: &Path,
     assigned: Option<&usagi_core::domain::role::RoleId>,
     scope: usagi_core::domain::role::RoleScope,
-) -> Result<Option<(usagi_core::domain::role::RoleId, String)>, ()> {
+) -> Result<Option<LaunchRole>, ()> {
     use usagi_core::domain::role::RoleScope;
     let catalog =
         usagi_core::infrastructure::role_catalog::load_effective(data_home, workspace_root)
@@ -98,7 +123,7 @@ pub(super) fn resolve_effective_role_from_catalog(
         catalog
             .roles
             .get(&id)
-            .map(|def| (id, def.instructions.clone()))
+            .map(|def| (id, def.instructions.clone(), def.effort.clone()))
     }))
 }
 
@@ -109,7 +134,7 @@ pub(super) fn effective_role_instruction(
     data_home: &paths::DataHome,
     workspace_root: &Path,
     context: &ProvisionContext,
-) -> Result<Option<(usagi_core::domain::role::RoleId, String)>, ()> {
+) -> Result<Option<LaunchRole>, ()> {
     use usagi_core::domain::role::RoleScope;
     let (assigned, scope) = match context.scope.session_id {
         Some(session_id) => {
@@ -209,11 +234,16 @@ impl CodexProvisioner for RootCodexProvisioner {
             .transpose()
             .map_err(|()| CodexProvisionFailure::MaterializationFailed)?
             .unwrap_or_default();
+        arguments.extend(role_effort_arguments(
+            DefaultModel::OpenAi,
+            role.as_ref(),
+            context,
+        ));
         arguments.extend(codex_system_prompt_arguments(
             mode,
             tools.as_ref().map(|tools| tools.families),
             role.as_ref()
-                .map(|(id, instructions)| (id, instructions.as_str())),
+                .map(|(id, instructions, _)| (id, instructions.as_str())),
         ));
         let user = configured_environment(self.environment.as_ref(), &workspace_root)
             .map_err(|_| CodexProvisionFailure::MaterializationFailed)?;
@@ -609,11 +639,16 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
             context.resume,
             version,
         ));
+        arguments.extend(role_effort_arguments(
+            DefaultModel::Claude,
+            role.as_ref(),
+            context,
+        ));
         arguments.extend(claude_system_prompt_arguments(
             mode,
             tools.as_ref().map(|tools| tools.families),
             role.as_ref()
-                .map(|(id, instructions)| (id, instructions.as_str())),
+                .map(|(id, instructions, _)| (id, instructions.as_str())),
         ));
         let user = configured_environment(self.environment.as_ref(), &workspace_root)
             .map_err(|_| ClaudeProvisionFailure::MaterializationFailed)?;

@@ -750,7 +750,7 @@ safe な typed failure となる。native ID は
 inventory、IPC、hook、error、log へ出さない。provider capture、fence、redaction、new PTY spawn の正本は
 [Provider-native conversation resume](05-daemon.md#provider-native-conversation-resume) とする。
 
-Claude・AGY・Codex の structured capture は revision 5・6 から 7 へ同じ会話を引き継げる。
+Claude・AGY・Codex の structured capture は revision 5〜7 から 8 へ同じ会話を引き継げる。
 target の revision は保存済み source と一致させたまま、検証後の新規 launch にだけ現行 revision の設定を適用する。
 旧 DaemonIssued capture や互換性を確認していない組み合わせにはこの移行を適用しない。
 

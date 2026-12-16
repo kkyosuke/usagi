@@ -647,7 +647,7 @@ AGY 1.2.0 の `agy --help`（workspace の並び順は AGY 1.5.5 で確認）と
 | 認証状態 | 専用 auth status command がないため `agy models` を preflight とする。budget は [readiness preflight](05-daemon.md#agent-cli-の-readiness-preflight) を参照する |
 
 AGY の MCP 委譲 selector の設定は [MCP の runtime/model 選択](07-mcp.md#runtimemodel-選択) を参照する。
-AGY integration revision は 7。旧 integration の live Agent の更新は
+AGY integration revision は 8。旧 integration の live Agent の更新は
 [daemon restart による Agent integration 更新](05-daemon.md#daemon-restart-による-agent-integration-更新) に従う。
 
 実 CLI の検証には [scripts/smoke-agy.py](../scripts/smoke-agy.py) を使う。ビルド後、

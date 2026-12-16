@@ -831,7 +831,7 @@ impl AgentRuntime {
         };
         // Pin the audited destinations. A future adapter revision must
         // explicitly opt in after checking its stored launch semantics.
-        let current = 7;
+        let current = 8;
         if (5..current).contains(&captured)
             && reference.provenance == ProviderCaptureProvenance::ProviderStructured
             && self

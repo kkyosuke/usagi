@@ -1239,6 +1239,9 @@ fn production_role_prompt_contract_reaches_every_shipping_agent_argv() {
         ROLE_SECRET,
     );
 
+    let catalog = mcp.workspace().join(".usagi/roles.toml");
+    let source = fs::read_to_string(&catalog).unwrap();
+    fs::write(&catalog, format!("{source}\n[roles.shipping-reviewer.effort]\nagy = 'low'\nclaude = 'medium'\ncodex = 'high'\n")).unwrap();
     let cases = [
         ("agy", "fixture-agy", "agy", "check Antigravity argv"),
         ("claude", "fixture-claude", "claude", "check Claude argv"),
@@ -1265,6 +1268,19 @@ fn production_role_prompt_contract_reaches_every_shipping_agent_argv() {
         responses.push(response);
         let capture = wait_for_fixture_argv(&mcp, executable, Some(prompt), ROLE_SECRET);
         assert_shipping_role_argv(&capture, "shipping-reviewer", ROLE_SECRET, Some(prompt));
+        let expected = match runtime {
+            "agy" => ["--effort", "low"],
+            "claude" => ["--effort", "medium"],
+            _ => ["-c", r#"model_reasoning_effort="high""#],
+        };
+        assert_eq!(
+            capture
+                .arguments
+                .windows(2)
+                .filter(|pair| *pair == expected)
+                .count(),
+            1
+        );
         if runtime == "agy" {
             assert_shipping_agy_workspace(&mcp, &capture);
         }
