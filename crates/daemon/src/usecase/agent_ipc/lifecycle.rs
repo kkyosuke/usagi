@@ -808,6 +808,29 @@ impl AgentRuntime {
         }
     }
 
+    /// Re-render private launch material for explicitly compatible structured
+    /// captures only. The original revision remains part of the public target
+    /// fence and must match both records before admission.
+    pub(super) fn compatible_resume_revision(
+        &self,
+        record: &crate::usecase::runtime::DurableRuntimeRecord,
+    ) -> u32 {
+        let captured = record.launch.plan.profile_revision;
+        if captured == 5
+            && record.provider_resume.as_ref().is_some_and(|r| {
+                r.provenance == ProviderCaptureProvenance::ProviderStructured
+                    && matches!(r.provider, ProviderKind::Claude | ProviderKind::Agy)
+            })
+            && self
+                .registry
+                .profile(&record.launch.plan.profile_id)
+                .is_ok_and(|profile| profile.revision == 6)
+        {
+            return 6;
+        }
+        captured
+    }
+
     pub(super) fn resume_source_availability(
         &self,
         record: &crate::usecase::runtime::DurableRuntimeRecord,
@@ -816,7 +839,7 @@ impl AgentRuntime {
         self.resume_source_availability_at_revision(
             record,
             records,
-            record.launch.plan.profile_revision,
+            self.compatible_resume_revision(record),
         )
     }
 

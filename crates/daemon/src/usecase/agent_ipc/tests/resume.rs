@@ -4,6 +4,61 @@ use super::*;
 use usagi_core::domain::agent::{AgentLaunchEntry, AgentLaunchSource};
 
 #[test]
+fn current_adapter_reprovisions_compatible_structured_captures_only() {
+    for (provider, mut agent, phase) in [
+        ("agy", agy_runtime(), AgentPhase::Running),
+        ("claude", structured_claude_runtime(), AgentPhase::Ready),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::write(fixture.path().join(provider), "fixture").unwrap();
+        agent.locator = Box::new(FixtureLocator(fixture.path().to_path_buf()));
+        let launch = intent(Some(provider));
+        let scope = FakeScope(Ok(scope()));
+        let initial = agent
+            .launch(&OperationId::new().to_string(), &launch, &scope)
+            .unwrap();
+        let credential = agent.mcp_callers.keys().next().unwrap().clone();
+        agent
+            .report_agent_phase_with_session(
+                &credential,
+                phase,
+                Some(ProviderSessionId::new("previous-conversation").unwrap()),
+            )
+            .unwrap();
+        agent.exit(&initial.terminal, 0).unwrap();
+        let mut snapshot = agent.coordinator.snapshot();
+        let record = &mut snapshot.records[0];
+        record.launch.plan.profile_revision = 5;
+        record.provider_resume.as_mut().unwrap().adapter_revision = 5;
+        assert_eq!(agent.compatible_resume_revision(record), 6);
+        record.provider_resume.as_mut().unwrap().provenance =
+            ProviderCaptureProvenance::DaemonIssued;
+        assert_eq!(agent.compatible_resume_revision(record), 5);
+        record.provider_resume.as_mut().unwrap().provenance =
+            ProviderCaptureProvenance::ProviderStructured;
+        agent.coordinator = RuntimeCoordinator::hydrate(snapshot, 16, 64 * 1024, 64).unwrap();
+        let target = agent
+            .inventory(launch.workspace)
+            .resumable
+            .into_iter()
+            .find_map(|i| i.target)
+            .unwrap();
+        assert_eq!(target.adapter_revision, 5);
+        let next = agent
+            .resume_exact(&OperationId::new().to_string(), &target, &scope)
+            .unwrap();
+        assert_eq!(initial.continuation, next.continuation);
+        let record = agent.coordinator.record_for(&next.runtime).unwrap();
+        let capture = record.provider_resume.as_ref().unwrap();
+        assert_eq!(capture.adapter_revision, 6);
+        assert_eq!(
+            capture.native_session_id.expose_sensitive(),
+            "previous-conversation"
+        );
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)] // One conversation checks headless admission, replay, capture, and continuation identity together.
 fn agy_headless_resume_fences_the_new_turn_and_preserves_capture() {
     let fixture = tempfile::tempdir().unwrap();

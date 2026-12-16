@@ -187,14 +187,23 @@ impl SystemAgentReadiness {
         arguments: &[&str],
         bounds: ReadinessBounds,
     ) -> AgentReadiness {
+        const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
         let Ok(mut state) = self.state.lock() else {
             return AgentReadiness::Unavailable;
         };
+        let version_probe = self
+            .claude_version
+            .as_ref()
+            .filter(|_| program == DefaultModel::Claude.command());
         let slot = state.providers.entry(product.to_owned()).or_default();
         if slot.running {
+            // A coalesced caller must also allow the optional version child
+            // to be reaped before the status command consumes its budget.
+            let extra =
+                version_probe.map_or(Duration::ZERO, |_| VERSION_TIMEOUT + self.terminate_grace);
             let Ok((state_after_wait, timeout)) = self.completed.wait_timeout_while(
                 state,
-                bounds.timeout + self.terminate_grace + Duration::from_secs(2),
+                bounds.timeout + self.terminate_grace + extra,
                 |state| {
                     state
                         .providers
@@ -217,14 +226,12 @@ impl SystemAgentReadiness {
         slot.result = None;
         drop(state);
 
-        if program == DefaultModel::Claude.command()
-            && let Some(version) = &self.claude_version
-        {
+        if let Some(version) = version_probe {
             let observed = super::observe_until(
                 program,
                 &["--version"],
                 super::ChildPolicy {
-                    timeout: Duration::from_secs(2),
+                    timeout: VERSION_TIMEOUT,
                     terminate_grace: self.terminate_grace,
                     output_limit: 16 * 1024,
                 },

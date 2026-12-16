@@ -23,7 +23,8 @@ use super::runtime::{
 /// Bump whenever Claude's launch-time hooks, sandbox, argv, or config changes.
 /// Revision 5 captures provider-owned conversation IDs from `SessionStart`
 /// instead of assigning `--session-id` before spawn.
-pub const PROFILE_REVISION: u32 = 5;
+/// Revision 6 refreshes the prompt when resuming on supported Claude builds.
+pub const PROFILE_REVISION: u32 = 6;
 
 /// Parse the public version without retaining paths or arbitrary probe text.
 #[must_use]
@@ -752,13 +753,12 @@ mod tests {
 
     #[test]
     fn exposes_its_profile_and_validates_its_own_durable_snapshot() {
-        let mut adapter =
-            ClaudeAdapter::with_revision(FakeClaudeProvisioner(Some(Ok(provision()))), 5);
+        let mut adapter = ClaudeAdapter::new(FakeClaudeProvisioner(Some(Ok(provision()))));
         assert_eq!(
             adapter.profile().id.as_str(),
             DefaultModel::Claude.profile_id()
         );
-        assert_eq!(adapter.profile().revision, 5);
+        assert_eq!(adapter.profile().revision, PROFILE_REVISION);
         assert!(
             adapter
                 .profile()
