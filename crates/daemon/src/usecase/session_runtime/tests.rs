@@ -3226,6 +3226,55 @@ fn perform_create_releases_the_session_lock_while_building_the_worktree() {
 }
 
 #[test]
+fn invalid_setup_config_rejects_new_creates_before_reservation_but_preserves_replay() {
+    let (tmp, mut runtime) = runtime(FakeSessionGit::ok());
+    let config = tmp.path().join(".usagi/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let id = operation();
+    let payload = json!({"name":"new-session"});
+    let before = runtime.state().unwrap();
+    for text in [
+        "[session]\nsetup_commands = ['secret'",
+        "[session]\nsetup_commands = ['secret']\n[session.cache_cleanup]\npaths = ['target']",
+    ] {
+        std::fs::write(&config, text).unwrap();
+        let error = runtime.create(&id, &payload).unwrap_err();
+        assert_eq!(error, SessionRuntimeError::InvalidSessionConfig);
+        let message = error.safe_message();
+        assert!(message.contains(".usagi/config.toml"));
+        assert!(message.contains("session.cache_cleanup"));
+        assert!(!message.contains("secret"));
+        assert_eq!(runtime.state().unwrap(), before);
+        assert!(!tmp.path().join(".usagi/sessions/new-session").exists());
+    }
+    std::fs::remove_file(&config).unwrap();
+    let created = runtime.create(&id, &payload).unwrap();
+    // A directory at the config path fails to read. Existing requests and
+    // fork PRs do not need to admit new setup commands.
+    std::fs::create_dir(&config).unwrap();
+    assert_eq!(
+        runtime.create(&id, &payload).unwrap().revision,
+        created.revision
+    );
+    assert_eq!(
+        runtime.create(&operation(), &payload).unwrap().revision,
+        created.revision
+    );
+    assert_eq!(
+        runtime
+            .create(&operation(), &json!({"name":"blocked"}))
+            .unwrap_err(),
+        SessionRuntimeError::InvalidSessionConfig
+    );
+    runtime
+        .create(
+            &operation(),
+            &json!({"name":"fork","skip_setup_commands":true}),
+        )
+        .unwrap();
+}
+
+#[test]
 fn configured_setup_commands_run_in_order_without_holding_the_session_lock() {
     let temporary = tempfile::tempdir().unwrap();
     let repository = temporary.path().join("repository");
@@ -3462,7 +3511,7 @@ fn setup_failure_is_durable_and_does_not_skip_later_commands_or_replay() {
     assert_eq!(
         error,
         SessionRuntimeError::DurableFailure(
-            "cannot initialize session \"failed-setup\": setup command 1 failed".into()
+            "cannot initialize session \"failed-setup\": setup command 1 failed. Check session.setup_commands in .usagi/config.toml before creating another session.".into()
         )
     );
     assert_eq!(

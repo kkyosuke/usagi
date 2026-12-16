@@ -188,9 +188,12 @@ setup_commands = [
 各要素は `/bin/sh -lc` に渡す 1 command line であり、空白だけの要素は無視する。設定は create の admission 時に
 workspace root から読み、その session incarnation の immutable `setup_plan` として保存してから実行する。このため
 実行中に config が変わっても command 列は変わらない。config file が無い場合は何も実行しない。
+既存の config file が読めない、TOML が不正、または `[session.cache_cleanup]` の保持条件が不正な場合は、
+新規 session の予約前に作成を拒否する。読み取り権限と設定を直してから同じ名前で再試行できる。
+完了した操作の再送、既存 session の再利用、fork PR など setup を明示的に省略する作成にはこの検査を適用しない。
 
 setup 中は lifecycle を `initializing` とし、任意長の command 実行中に共有 session lock を保持しない。全 command を
-保存順に試し、すべて成功した場合だけ `available` にする。1 件でも失敗した場合は安全な command index と
+保存順に試し、すべて成功した場合だけ `available` にする。1 件でも失敗した場合は空行を除いた最初の失敗 command の番号（1 始まり）と
 `failed(initialize)` を永続化し、通常の session create では作成済み worktree を残す。`session_delegate_brief` は
 dispatch 前の確定失敗として既存の durable compensation を開始するため、最終的に worktree と branch を削除する
 （[7. MCPサーバのdelegationのatomicity](07-mcp.md#delegation-の-atomicity)）。command の標準入出力や本文は client の error に載せない。
