@@ -254,3 +254,21 @@ fn unified_search_cancels_knowledge_lock_wait_and_joins_without_partial_results(
     assert_eq!(result.unwrap(), Results::default());
     assert!(!tmp.path().join(".usagi/memory/index.json").exists());
 }
+
+#[test]
+fn unified_search_reads_memory_preview_lines_without_the_delete_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = ".usagi/memory/report.md";
+    fs::create_dir_all(tmp.path().join(".usagi/memory")).unwrap();
+    let markdown = "---\nname: report\ntitle: Report\ntype: project\ncreated_at: 2026-10-20T00:00:00Z\nupdated_at: 2026-10-20T00:00:00Z\n---\nReport body\n";
+    fs::write(tmp.path().join(path), markdown).unwrap();
+    let mut port = UnifiedSearch::new(tmp.path(), Box::<Terminals>::default());
+    let results = port.search(&query(tmp.path()), Arc::default());
+    assert_eq!(results.knowledge.documents.len(), 1);
+    let document = &results.knowledge.documents[0];
+    assert_eq!(document.path, path);
+    assert_eq!(
+        port.read(&document.path).unwrap(),
+        markdown.lines().collect::<Vec<_>>()
+    );
+}

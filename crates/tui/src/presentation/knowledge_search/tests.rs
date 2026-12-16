@@ -7,6 +7,15 @@ use std::sync::{
 };
 use usagi_core::domain::memory::MemoryType;
 
+fn document(path: &str) -> Document {
+    Document {
+        path: path.into(),
+        title: "Sample".into(),
+        detail: "project".into(),
+        fingerprint: [9; 32],
+    }
+}
+
 fn sample_memory(name: &str) -> EditableMemory {
     EditableMemory {
         name: name.into(),
@@ -28,7 +37,7 @@ impl KnowledgeSearchPort for Port {
         assert_ne!(query, "panic");
         Results::default()
     }
-    fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
+    fn read(&mut self, _: &str) -> Result<MemoryPreview, String> {
         panic!("unavailable");
     }
     fn load_memory(&mut self, path: &str, _: Arc<AtomicBool>) -> Result<EditableMemory, String> {
@@ -51,8 +60,8 @@ impl KnowledgeSearchPort for Port {
             ..memory.clone()
         })
     }
-    fn delete_memory(&mut self, path: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
-        assert_ne!(path, "panic");
+    fn delete_memory(&mut self, target: &Document, _: Arc<AtomicBool>) -> Result<bool, String> {
+        assert_ne!(target.path, "panic");
         Ok(true)
     }
 }
@@ -133,7 +142,12 @@ fn knowledge_search_worker_returns_port_and_contains_read_search_and_crud_panics
     }
 
     for (path, expect_ok) in [(".usagi/memory/a.md", true), ("panic", false)] {
-        let job = spawn(port, (5, 0), Request::Delete(path.into()), sender.clone());
+        let job = spawn(
+            port,
+            (5, 0),
+            Request::Delete(document(path)),
+            sender.clone(),
+        );
         let completion = receiver
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
@@ -165,7 +179,11 @@ fn unavailable_knowledge_search_port_reports_errors_for_all_operations() {
             .save_memory(&sample_memory("a"), false, Arc::default())
             .is_err()
     );
-    assert!(fallback.delete_memory("missing", Arc::default()).is_err());
+    assert!(
+        fallback
+            .delete_memory(&document("missing"), Arc::default())
+            .is_err()
+    );
 }
 
 struct CancellablePort {
@@ -181,7 +199,7 @@ impl KnowledgeSearchPort for CancellablePort {
             .store(cancelled.load(Ordering::Acquire), Ordering::Release);
         Results::default()
     }
-    fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
+    fn read(&mut self, _: &str) -> Result<MemoryPreview, String> {
         unreachable!("this fixture only searches")
     }
     fn load_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<EditableMemory, String> {
@@ -195,7 +213,7 @@ impl KnowledgeSearchPort for CancellablePort {
     ) -> Result<EditableMemory, String> {
         unreachable!("this fixture only searches")
     }
-    fn delete_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
+    fn delete_memory(&mut self, _: &Document, _: Arc<AtomicBool>) -> Result<bool, String> {
         unreachable!("this fixture only searches")
     }
 }
@@ -241,7 +259,7 @@ fn request_and_editable_memory_derive_debug_clone_and_eq() {
             memory: mem,
             overwrite: true,
         },
-        Request::Delete(".usagi/memory/demo.md".into()),
+        Request::Delete(document(".usagi/memory/demo.md")),
     ];
     for request in &requests {
         assert_eq!(request.clone(), *request);

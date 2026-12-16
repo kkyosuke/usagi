@@ -16,6 +16,15 @@ pub struct Document {
     pub path: String,
     pub title: String,
     pub detail: String,
+    /// SHA-256 of the exact source bytes used for this row or preview.
+    pub fingerprint: [u8; 32],
+}
+
+/// Memory preview and its source identity from the same read.
+#[derive(Debug)]
+pub struct MemoryPreview {
+    pub lines: Vec<String>,
+    pub document: Document,
 }
 
 /// Editable fields of a single Memory document.
@@ -45,7 +54,7 @@ pub trait KnowledgeSearchPort: Send {
     /// Read the current exact source using the bounded preview policy.
     /// # Errors
     /// Returns safe feedback when the source is missing or cannot be previewed.
-    fn read(&mut self, path: &str) -> Result<Vec<String>, String>;
+    fn read(&mut self, path: &str) -> Result<MemoryPreview, String>;
     /// Load a canonical Memory document for editing.
     /// # Errors
     /// Returns safe feedback when the source is invalid, missing, non-canonical, or unreadable.
@@ -63,10 +72,14 @@ pub trait KnowledgeSearchPort: Send {
         overwrite: bool,
         cancelled: Arc<AtomicBool>,
     ) -> Result<EditableMemory, String>;
-    /// Delete a Memory source file by its exact store-relative path.
+    /// Delete only the displayed version of this Memory source.
     /// # Errors
     /// Returns safe feedback when the source path is invalid or removal fails.
-    fn delete_memory(&mut self, path: &str, cancelled: Arc<AtomicBool>) -> Result<bool, String>;
+    fn delete_memory(
+        &mut self,
+        document: &Document,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<bool, String>;
 }
 
 pub struct UnavailableKnowledgeSearch;
@@ -79,7 +92,7 @@ impl KnowledgeSearchPort for UnavailableKnowledgeSearch {
         }
     }
 
-    fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
+    fn read(&mut self, _: &str) -> Result<MemoryPreview, String> {
         Err("Document is unavailable".into())
     }
 
@@ -96,7 +109,7 @@ impl KnowledgeSearchPort for UnavailableKnowledgeSearch {
         Err("Memory editor is unavailable".into())
     }
 
-    fn delete_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
+    fn delete_memory(&mut self, _: &Document, _: Arc<AtomicBool>) -> Result<bool, String> {
         Err("Memory editor is unavailable".into())
     }
 }

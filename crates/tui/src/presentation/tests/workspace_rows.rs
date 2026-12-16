@@ -2666,7 +2666,7 @@ fn knowledge_search_frame_owns_queries_and_refresh_preserves_the_query() {
 mod knowledge_cancellation {
     use super::*;
     use crate::usecase::application::knowledge_search::{
-        EditableMemory, KnowledgeSearchPort, Results,
+        Document, EditableMemory, KnowledgeSearchPort, MemoryPreview, Results,
     };
     use std::sync::{atomic::AtomicBool, mpsc};
     use std::time::{Duration, Instant};
@@ -2688,7 +2688,7 @@ mod knowledge_cancellation {
                 ..Results::default()
             }
         }
-        fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
+        fn read(&mut self, _: &str) -> Result<MemoryPreview, String> {
             unreachable!("no document is selected")
         }
         fn load_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<EditableMemory, String> {
@@ -2702,7 +2702,7 @@ mod knowledge_cancellation {
         ) -> Result<EditableMemory, String> {
             unreachable!("no memory is saved")
         }
-        fn delete_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
+        fn delete_memory(&mut self, _: &Document, _: Arc<AtomicBool>) -> Result<bool, String> {
             unreachable!("no memory is deleted")
         }
     }
@@ -3360,7 +3360,7 @@ fn workspace_unsaved_surface_covers_session_rename_and_decision_drafts() {
 mod knowledge_save_guard {
     use super::*;
     use crate::usecase::application::knowledge_search::{
-        EditableMemory, KnowledgeSearchPort, Results,
+        Document, EditableMemory, KnowledgeSearchPort, MemoryPreview, Results,
     };
     use std::sync::{Arc, atomic::AtomicBool, mpsc};
     use std::time::{Duration, Instant};
@@ -3373,7 +3373,7 @@ mod knowledge_save_guard {
         fn search(&mut self, _: &str, _: Arc<AtomicBool>) -> Results {
             Results::default()
         }
-        fn read(&mut self, _: &str) -> Result<Vec<String>, String> {
+        fn read(&mut self, _: &str) -> Result<MemoryPreview, String> {
             unreachable!("no document read")
         }
         fn load_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<EditableMemory, String> {
@@ -3389,7 +3389,7 @@ mod knowledge_save_guard {
             self.release_save.lock().unwrap().recv().unwrap();
             Ok(memory.clone())
         }
-        fn delete_memory(&mut self, _: &str, _: Arc<AtomicBool>) -> Result<bool, String> {
+        fn delete_memory(&mut self, _: &Document, _: Arc<AtomicBool>) -> Result<bool, String> {
             unreachable!("no memory delete")
         }
     }

@@ -356,20 +356,20 @@ impl Search {
                     OverlayIntent::Stay
                 }
                 Key::Char('y' | 'Y') => {
-                    let path = document.path.clone();
+                    let target = document.clone();
                     *deleting = true;
                     *error = None;
                     self.status = "Deleting memory…".into();
-                    self.queue(Request::Delete(path));
+                    self.queue(Request::Delete(target));
                     OverlayIntent::Stay
                 }
                 Key::Enter => {
                     if *confirm {
-                        let path = document.path.clone();
+                        let target = document.clone();
                         *deleting = true;
                         *error = None;
                         self.status = "Deleting memory…".into();
-                        self.queue(Request::Delete(path));
+                        self.queue(Request::Delete(target));
                     } else {
                         let origin = (*return_to_read).then(|| document.clone());
                         self.cancel_to_origin(origin);
@@ -491,11 +491,19 @@ impl WorkspaceDeck {
                 search.status = search.status_with_feedback();
             }
             Response::Read(result) => {
-                let Mode::Read { lines, scroll, .. } = &mut search.mode else {
+                let Mode::Read {
+                    document,
+                    lines,
+                    scroll,
+                    ..
+                } = &mut search.mode
+                else {
                     return false;
                 };
                 match result {
-                    Ok(read_lines) => {
+                    Ok(preview) => {
+                        *document = preview.document;
+                        let read_lines = preview.lines;
                         let needle = search.input.value().to_lowercase();
                         *scroll = read_lines
                             .iter()

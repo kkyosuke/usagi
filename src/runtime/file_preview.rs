@@ -655,6 +655,11 @@ fn copy_with_budget(
 /// Read one UTF-8 regular file without allowing the requested path to escape
 /// the target workspace or session worktree.
 pub(crate) fn read_file(root: &Path, relative: &str) -> Result<Vec<String>, FilePreviewError> {
+    decode_file(read_file_bytes(root, relative)?)
+}
+
+/// Return the exact bounded bytes for callers that also need a content digest.
+pub(super) fn read_file_bytes(root: &Path, relative: &str) -> Result<Vec<u8>, FilePreviewError> {
     if !valid_relative_path(relative) {
         return Err(FilePreviewError::OutsideRoot);
     }
@@ -674,7 +679,7 @@ pub(crate) fn read_file(root: &Path, relative: &str) -> Result<Vec<String>, File
     file.take((MAX_PREVIEW_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(file_unavailable)?;
-    decode_file(bytes)
+    Ok(bytes)
 }
 
 /// Open every component relative to an already-open directory descriptor.
@@ -739,7 +744,7 @@ fn open_error(error: &std::io::Error) -> FilePreviewError {
     }
 }
 
-fn decode_file(bytes: Vec<u8>) -> Result<Vec<String>, FilePreviewError> {
+pub(super) fn decode_file(bytes: Vec<u8>) -> Result<Vec<String>, FilePreviewError> {
     if bytes.len() > MAX_PREVIEW_BYTES {
         return Err(FilePreviewError::TooLarge);
     }

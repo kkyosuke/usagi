@@ -1,10 +1,12 @@
 //! Workspace-scoped adapter over the existing Memory store.
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use usagi_core::domain::frontmatter::FrontmatterDoc as _;
 use usagi_core::domain::memory::{MAX_MEMORY_FILE_BYTES, Memory, slugify};
 use usagi_core::infrastructure::store::memory::{
     MemoryFileTooLarge, MemoryStore, memory_fingerprint, migrate_repo_memory_cancellable,
@@ -13,7 +15,7 @@ use usagi_core::usecase::memory;
 use usagi_core::usecase::ports::MemoryRepository;
 use usagi_tui::usecase::application::knowledge_search::{
     Document, EditableMemory, KnowledgeSearchPort, MAX_MEMORY_BODY_BYTES, MAX_MEMORY_NAME_CHARS,
-    MAX_MEMORY_TITLE_CHARS, RESULT_LIMIT, Results,
+    MAX_MEMORY_TITLE_CHARS, MemoryPreview, RESULT_LIMIT, Results,
 };
 
 pub(crate) struct KnowledgeSearch {
@@ -106,6 +108,29 @@ fn validate_memory_file_for_load(root: &Path, stem: &str) -> Result<(), String> 
     Ok(())
 }
 
+// Bind the displayed title and the deletion token to the same bounded
+// read. A cached search summary alone cannot identify a body-only change.
+fn document_from_bytes(path: String, bytes: &[u8]) -> Document {
+    let (title, detail) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| Memory::from_markdown(text).ok())
+        .map_or_else(
+            || (path.clone(), String::new()),
+            |memory| {
+                (
+                    format!("{} · {}", memory.name, memory.title),
+                    memory.kind.as_str().into(),
+                )
+            },
+        );
+    Document {
+        path,
+        title,
+        detail,
+        fingerprint: Sha256::digest(bytes).into(),
+    }
+}
+
 impl KnowledgeSearchPort for KnowledgeSearch {
     fn search(&mut self, query: &str, cancelled: Arc<AtomicBool>) -> Results {
         let mut result = Results::default();
@@ -126,18 +151,17 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         ) {
             Ok(memories) => {
                 result.omitted += memories.len().saturating_sub(RESULT_LIMIT);
-                result
-                    .documents
-                    .extend(
-                        memories
-                            .into_iter()
-                            .take(RESULT_LIMIT)
-                            .map(|item| Document {
-                                path: format!(".usagi/memory/{}", item.file),
-                                title: format!("{} · {}", item.name, item.title),
-                                detail: item.kind.as_str().into(),
-                            }),
-                    );
+                for item in memories
+                    .into_iter()
+                    .take(RESULT_LIMIT)
+                    .take_while(|_| !cancelled.load(Ordering::Acquire))
+                {
+                    let path = format!(".usagi/memory/{}", item.file);
+                    match super::file_preview::read_file_bytes(root, &path) {
+                        Ok(bytes) => result.documents.push(document_from_bytes(path, &bytes)),
+                        Err(error) => result.errors.push(error.message().into()),
+                    }
+                }
             }
             Err(_) => result
                 .errors
@@ -149,12 +173,16 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         result
     }
 
-    fn read(&mut self, path: &str) -> Result<Vec<String>, String> {
+    fn read(&mut self, path: &str) -> Result<MemoryPreview, String> {
         // Only exact immediate source filenames are admitted; the common
         // preview reader rejects symlinks, traversal, binary and oversized files.
         memory_source_stem(path)?;
-        super::file_preview::read_file(self.active_root(), path)
-            .map_err(|error| error.message().to_owned())
+        let bytes = super::file_preview::read_file_bytes(self.active_root(), path)
+            .map_err(|error| error.message().to_owned())?;
+        let document = document_from_bytes(path.into(), &bytes);
+        let lines =
+            super::file_preview::decode_file(bytes).map_err(|error| error.message().to_owned())?;
+        Ok(MemoryPreview { document, lines })
     }
 
     fn load_memory(
@@ -280,15 +308,33 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         }
     }
 
-    fn delete_memory(&mut self, path: &str, cancelled: Arc<AtomicBool>) -> Result<bool, String> {
+    fn delete_memory(
+        &mut self,
+        document: &Document,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<bool, String> {
+        let path = &document.path;
         let stem = memory_source_stem(path)?;
         if cancelled.load(Ordering::Acquire) {
             return Err("Failed to delete memory".to_owned());
         }
         let target_root = self.prepare_mutation_root("Failed to delete memory", &cancelled)?;
-        MemoryStore::new(target_root)
-            .with_lock_cancellation(cancelled)
-            .remove(stem)
+        let store = MemoryStore::new(target_root).with_lock_cancellation(cancelled);
+        let lock = store
+            .lock()
+            .map_err(|_| "Failed to delete memory".to_owned())?;
+        if matches!(std::fs::symlink_metadata(target_root.join(path)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(false);
+        }
+        let bytes = super::file_preview::read_file_bytes(target_root, path)
+            .map_err(|_| "Failed to delete memory".to_owned())?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != document.fingerprint {
+            return Err("Memory changed on disk; refresh before deleting".into());
+        }
+        store
+            .remove_locked(&lock, stem)
+            .map(|outcome| outcome.value)
             .map_err(|_| "Failed to delete memory".to_owned())
     }
 }

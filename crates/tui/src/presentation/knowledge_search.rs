@@ -1,6 +1,8 @@
 //! One background Memory worker, returned to the frame loop after each request.
 pub(super) use super::background_job::SearchJob as Job;
-use crate::usecase::application::knowledge_search::{EditableMemory, KnowledgeSearchPort, Results};
+use crate::usecase::application::knowledge_search::{
+    Document, EditableMemory, KnowledgeSearchPort, MemoryPreview, Results,
+};
 use std::sync::mpsc::Sender;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,12 +14,12 @@ pub(crate) enum Request {
         memory: EditableMemory,
         overwrite: bool,
     },
-    Delete(String),
+    Delete(Document),
 }
 
 pub(crate) enum Response {
     Search(Results),
-    Read(Result<Vec<String>, String>),
+    Read(Result<MemoryPreview, String>),
     Loaded(Result<EditableMemory, String>),
     Saved(Result<EditableMemory, String>),
     Deleted(Result<bool, String>),
@@ -62,9 +64,9 @@ pub(super) fn spawn(
                 }))
                 .unwrap_or_else(|_| Err("Failed to save memory".into())),
             ),
-            Request::Delete(path) => Response::Deleted(
+            Request::Delete(document) => Response::Deleted(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    port.delete_memory(&path, cancel)
+                    port.delete_memory(&document, cancel)
                 }))
                 .unwrap_or_else(|_| Err("Failed to delete memory".into())),
             ),

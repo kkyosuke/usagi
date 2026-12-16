@@ -3,6 +3,14 @@ use crate::presentation::workspace_deck::{render_overlay, tests::snapshot_with_s
 use crate::usecase::application::knowledge_search::{EditableMemory, MAX_MEMORY_BODY_BYTES};
 use usagi_core::domain::memory::MemoryType;
 
+fn preview(lines: Vec<String>) -> Response {
+    let mut document = results().documents.remove(0);
+    document.fingerprint = [2; 32];
+    Response::Read(Ok(
+        crate::usecase::application::knowledge_search::MemoryPreview { lines, document },
+    ))
+}
+
 fn deck() -> WorkspaceDeck {
     WorkspaceDeck::new(&snapshot_with_sessions("project", "/project", &["session"]))
 }
@@ -10,11 +18,13 @@ fn results() -> Results {
     Results {
         documents: vec![
             Document {
+                fingerprint: [1; 32],
                 path: ".usagi/memory/first.md".into(),
                 title: "first · First memory".into(),
                 detail: "project".into(),
             },
             Document {
+                fingerprint: [1; 32],
                 path: ".usagi/memory/noncanonical.md".into(),
                 title: "A memory".into(),
                 detail: "feedback".into(),
@@ -52,7 +62,7 @@ fn knowledge_search_preserves_exact_sources_and_fences_query_close_and_document_
     assert_eq!(request, Request::Search("needle".into()));
     assert!(deck.take_knowledge_request().is_none());
     assert!(!deck.apply_knowledge_response(old, Response::Search(results())));
-    assert!(!deck.apply_knowledge_response(token, Response::Read(Ok(vec![]))));
+    assert!(!deck.apply_knowledge_response(token, preview(vec![])));
     assert!(!deck.apply_knowledge_response(token, Response::Loaded(Err("wrong mode".into()))));
     assert!(!deck.apply_knowledge_response(token, Response::Saved(Err("wrong mode".into()))));
     assert!(!deck.apply_knowledge_response(token, Response::Deleted(Ok(true))));
@@ -82,11 +92,7 @@ fn knowledge_search_preserves_exact_sources_and_fences_query_close_and_document_
     assert!(!deck.apply_knowledge_response(read_token, Response::Search(results())));
     assert!(deck.apply_knowledge_response(
         read_token,
-        Response::Read(Ok(vec![
-            "before".into(),
-            "NEEDLE body".into(),
-            "after".into()
-        ]))
+        preview(vec!["before".into(), "NEEDLE body".into(), "after".into()])
     ));
     assert_eq!(read_scroll(&deck), 1);
     let frame = render_overlay(&deck, 30, 140, &[]).join("\n");
@@ -109,7 +115,7 @@ fn knowledge_search_preserves_exact_sources_and_fences_query_close_and_document_
     assert_eq!(search(&deck).input.value(), "needle");
     deck.handle_overlay_key(&Key::Escape);
     assert!(deck.take_knowledge_request().is_none());
-    assert!(!deck.apply_knowledge_response(read_token, Response::Read(Ok(vec![]))));
+    assert!(!deck.apply_knowledge_response(read_token, preview(vec![])));
     assert_eq!(search(&deck).rows().len(), 2);
     deck.handle_overlay_key(&Key::Enter);
     let (token, _) = deck.take_knowledge_request().unwrap();
@@ -180,7 +186,7 @@ fn knowledge_search_input_caps_refresh_navigation_empty_results_and_small_frames
     }
     deck.handle_overlay_key(&Key::Enter);
     let (token, _) = deck.take_knowledge_request().unwrap();
-    assert!(deck.apply_knowledge_response(token, Response::Read(Ok(vec!["no match".into()]))));
+    assert!(deck.apply_knowledge_response(token, preview(vec!["no match".into()])));
     assert_eq!(read_scroll(&deck), 0);
     deck.handle_overlay_key(&Key::Live(LiveTerminalAction::OpenKnowledgeSearch));
     assert!(matches!(search(&deck).mode, Mode::List));
@@ -393,7 +399,7 @@ fn knowledge_search_edit_existing_memory_loads_skips_readonly_name_and_returns_t
     assert!(deck.apply_knowledge_response(token, Response::Search(results())));
     deck.handle_overlay_key(&Key::Enter);
     let (read_token, _) = deck.take_knowledge_request().unwrap();
-    assert!(deck.apply_knowledge_response(read_token, Response::Read(Ok(vec!["hello".into()]))));
+    assert!(deck.apply_knowledge_response(read_token, preview(vec!["hello".into()])));
 
     deck.handle_overlay_key(&Key::Char('e'));
     let (load_err_token, req) = deck.take_knowledge_request().unwrap();
@@ -445,7 +451,7 @@ fn knowledge_search_edit_existing_memory_loads_skips_readonly_name_and_returns_t
     deck.handle_overlay_key(&Key::Escape);
     let (re_read_token, re_read_req) = deck.take_knowledge_request().unwrap();
     assert_eq!(re_read_req, Request::Read(".usagi/memory/first.md".into()));
-    assert!(deck.apply_knowledge_response(re_read_token, Response::Read(Ok(vec!["hello".into()]))));
+    assert!(deck.apply_knowledge_response(re_read_token, preview(vec!["hello".into()])));
 
     deck.handle_overlay_key(&Key::Char('n'));
     assert!(matches!(search(&deck).mode, Mode::Edit(_)));
@@ -460,7 +466,7 @@ fn knowledge_search_delete_confirmation_handles_cancel_failure_and_success() {
     assert!(deck.apply_knowledge_response(t, Response::Search(results())));
     deck.handle_overlay_key(&Key::Enter);
     let (t, _) = deck.take_knowledge_request().unwrap();
-    assert!(deck.apply_knowledge_response(t, Response::Read(Ok(vec!["hello".into()]))));
+    assert!(deck.apply_knowledge_response(t, preview(vec!["hello".into()])));
 
     deck.handle_overlay_key(&Key::CtrlX);
     let confirm_frame = render_overlay(&deck, 30, 110, &[]).join("\n");
@@ -473,7 +479,7 @@ fn knowledge_search_delete_confirmation_handles_cancel_failure_and_success() {
     deck.handle_overlay_key(&Key::Char('n'));
     let (t, req) = deck.take_knowledge_request().unwrap();
     assert_eq!(req, Request::Read(".usagi/memory/first.md".into()));
-    assert!(deck.apply_knowledge_response(t, Response::Read(Ok(vec!["hello".into()]))));
+    assert!(deck.apply_knowledge_response(t, preview(vec!["hello".into()])));
 
     deck.handle_overlay_key(&Key::Escape);
     deck.handle_overlay_key(&Key::CtrlX);
@@ -490,7 +496,7 @@ fn knowledge_search_delete_confirmation_handles_cancel_failure_and_success() {
     deck.handle_overlay_key(&Key::CtrlX);
     deck.handle_overlay_key(&Key::Char('y'));
     let (del_token, del_req) = deck.take_knowledge_request().unwrap();
-    assert_eq!(del_req, Request::Delete(".usagi/memory/first.md".into()));
+    assert_eq!(del_req, Request::Delete(results().documents.remove(0)));
     assert_eq!(deck.handle_overlay_key(&Key::Escape), OverlayIntent::Stay);
     assert!(
         render_overlay(&deck, 30, 110, &[])
@@ -566,7 +572,7 @@ fn knowledge_search_epoch_status_fence_read_navigation_and_empty_guard() {
     deck.handle_overlay_key(&Key::Enter);
     let (read_token, _) = deck.take_knowledge_request().unwrap();
     let doc_lines = (0..15).map(|i| format!("line {i}")).collect::<Vec<_>>();
-    assert!(deck.apply_knowledge_response(read_token, Response::Read(Ok(doc_lines))));
+    assert!(deck.apply_knowledge_response(read_token, preview(doc_lines)));
     assert_eq!(read_scroll(&deck), 0);
     assert_eq!(read_horizontal(&deck), 0);
 
@@ -736,7 +742,7 @@ fn knowledge_search_modes_derives_notice_stale_clear_and_confirm_delete_refresh_
     // Read mode derive coverage.
     deck.handle_overlay_key(&Key::Enter);
     let (t, _) = deck.take_knowledge_request().unwrap();
-    assert!(deck.apply_knowledge_response(t, Response::Read(Ok(vec!["line".into()]))));
+    assert!(deck.apply_knowledge_response(t, preview(vec!["line".into()])));
     assert_eq!(search(&deck).mode.clone(), search(&deck).mode);
     assert!(format!("{:?}", search(&deck).mode).contains("Read"));
 
@@ -920,7 +926,7 @@ fn knowledge_editor_protects_unsaved_drafts_on_escape_and_quit() {
     assert!(deck.apply_knowledge_response(token, Response::Search(results())));
     deck.handle_overlay_key(&Key::Enter);
     let (read_tok, _) = deck.take_knowledge_request().unwrap();
-    assert!(deck.apply_knowledge_response(read_tok, Response::Read(Ok(vec!["line".into()]))));
+    assert!(deck.apply_knowledge_response(read_tok, preview(vec!["line".into()])));
     deck.handle_overlay_key(&Key::Char('e'));
     let (load_tok, _) = deck.take_knowledge_request().unwrap();
     assert!(deck.apply_knowledge_response(
@@ -965,4 +971,22 @@ fn knowledge_editor_protects_unsaved_drafts_on_escape_and_quit() {
     let short_list =
         strip_ansi(&render_overlay(&deck, 12, 80, &vec![String::new(); 12]).join("\n"));
     assert!(short_list.contains("Esc"));
+}
+
+#[test]
+fn knowledge_search_reader_delete_targets_the_preview_not_the_search_result() {
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let (token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(token, Response::Search(results())));
+    deck.handle_overlay_key(&Key::Enter);
+    let (token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(token, preview(vec!["changed".into()])));
+    deck.handle_overlay_key(&Key::CtrlX);
+    deck.handle_overlay_key(&Key::Right);
+    deck.handle_overlay_key(&Key::Enter);
+    let (_, Request::Delete(target)) = deck.take_knowledge_request().unwrap() else {
+        panic!()
+    };
+    assert_eq!(target.fingerprint, [2; 32]);
 }
