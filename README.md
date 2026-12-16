@@ -220,6 +220,7 @@ Agent は組み込みの MCP server を通じて session の作成・観測・�
 | Agent 連携、委譲 | [MCP サーバ](document/07-mcp.md) / [session role](document/10-session-roles.md) |
 | 環境変数、secret | [環境変数設定](document/09-env.md) |
 | コード構成、依存関係 | [アーキテクチャ](document/02-architecture.md) |
+| Agent・セッション別の利用量と推定料金 | [利用量レポート](document/01-overview.md#利用量レポート) |
 | branch、commit、PR、品質基準 | [開発規約](document/06-conventions.md) |
 
 すべての仕様文書は [ドキュメント目次](document/README.md) から参照できます。

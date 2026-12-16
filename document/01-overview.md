@@ -9,6 +9,7 @@
 - [現在の実装状態](#現在の実装状態)
 - [入口面](#入口面)
   - [CLI](#cli)
+  - [利用量レポート](#利用量レポート)
   - [孤立資源の削除](#孤立資源の削除)
   - [daemon command](#daemon-command)
   - [session command](#session-command)
@@ -54,12 +55,45 @@ shell を同じ pane model で起動できる。画面、キー操作、設定 U
 | `usagi clean [--dry-run\|--apply [--force]]` | 孤立 workspace data、worktree、branch、process、capacity claim を照合する。既定は dry-run |
 | `usagi update [-v \| --select-version] [--restart-agents]` | 最新 release、または `-v` / `--select-version` で選択した release へ更新する（[利用手順](12-installation.md#更新)） |
 | `usagi completion <shell>` | shell 補完スクリプトを標準出力へ生成する（[設定例](12-installation.md#shell-補完)） |
+| `usagi usage --input <project/session/agent=path>...` | [利用量レポート](#利用量レポート) を JSON で出力する |
 | `usagi version` / `usagi --version` | 配布 version を表示する |
 | `usagi daemon [command]` | daemon process lifecycle を操作する |
 | `usagi session [--json] <command>` | daemon-owned session lifecycle / resume / prompt を操作する（`--json` で raw JSON 出力） |
 
 `usagi mcp` と Agent integration 用 hook command は配布バイナリに含まれるが、人間向け help には表示しない。
 MCP の起動、公開 tool、認証、daemon への反映経路は [7. MCP サーバ](07-mcp.md) が正本である。
+
+### 利用量レポート
+
+`--input` ごとにプロジェクト・セッション・Agent のラベルと、1 会話分の時系列順の JSONL ファイルを指定する。
+ラベルは利用者が付ける。daemon やホームディレクトリからの自動収集は行わない。
+次の例はリポジトリ内の [Codex](../crates/cli/tests/fixtures/usage/codex.jsonl) と
+[Claude](../crates/cli/tests/fixtures/usage/claude.jsonl) のサンプルを架空の単価で集計する。
+
+```bash
+usagi usage \
+  --input app/build/worker=crates/cli/tests/fixtures/usage/codex.jsonl \
+  --input app/build/reviewer=crates/cli/tests/fixtures/usage/claude.jsonl \
+  --group-by session --period all --budget-cents 1 \
+  --rates '{"codex/model-a":[100,10,0,500],"claude/model-b":[200,20,250,1000]}'
+```
+
+| 指定 | 意味 |
+|---|---|
+| `--group-by` | 既定の `detail` はラベル 3 項目と provider/model 別。`project`、`session`（プロジェクト内）、`agent`（同名を合算）、`model`（provider/model）でも集計できる |
+| `--period` | `all`（既定）、`day`、`week`（月曜始まりの ISO 週）、`month`。境界は UTC |
+| `--rates` | provider/model ごとに通常入力・キャッシュ読取・キャッシュ作成・出力の順で 100 万トークン当たりの整数セント（USD）を指定する |
+| `--budget-cents` | 各期間・グループの推定料金が指定セント以上なら、実行時の JSON に `budget_reached: true` を返す |
+
+例の `app/build` の実測値は通常入力 4,100、キャッシュ読取 2,500、キャッシュ作成 200、出力 1,250 トークン。
+`estimated_usd` は `"0.01150000"` となり、1 セントの予算に到達する。推定料金は実際の請求額とは異なる場合がある。
+単価が一部でも欠けると推定料金と予算判定は `null`、予算未指定時は判定が `null` になる。
+
+Codex は `session_meta` と `turn_context` を含む記録を使い、`event_msg` の `token_count` の累計差分を
+その時点のモデルと日時に計上する。入力からキャッシュ読取を分離し、推論分は出力に含める。
+Claude は `assistant` の `message.usage` を使い、同一 `message.id` は最後の記録を採用する。
+同一会話の二重指定、実測値を取得できないファイル、16 MiB 以上の行はエラーになる。
+集計範囲は指定した記録に限られる。会話途中からの抜粋や履歴が重複する分岐は避ける。
 
 ### 孤立資源の削除
 

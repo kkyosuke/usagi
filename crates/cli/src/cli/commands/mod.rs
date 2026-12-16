@@ -16,6 +16,7 @@ pub mod doctor;
 pub mod hop;
 pub mod open;
 pub mod update;
+pub mod usage;
 pub mod version;
 
 pub use completion::Completion;
@@ -24,4 +25,5 @@ pub use doctor::Doctor;
 pub use hop::Hop;
 pub use open::Open;
 pub use update::Update;
+pub use usage::Usage;
 pub use version::Version;

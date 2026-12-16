@@ -36,6 +36,7 @@ pub mod session_state;
 pub mod settings;
 pub mod terminal_observation;
 pub mod terminal_search;
+pub mod usage;
 pub mod vt_screen;
 pub mod workspace;
 pub mod workspace_guard;

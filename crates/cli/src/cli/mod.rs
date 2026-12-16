@@ -272,6 +272,11 @@ pub enum Command {
         /// Target shell for completion generation
         shell: Shell,
     },
+    /// Summarize explicit Codex or Claude JSONL exports as JSON
+    Usage {
+        #[command(flatten)]
+        options: commands::Usage,
+    },
     /// Print the installed usagi version
     Version,
     /// Manage the usagi daemon lifecycle (defaults to start)
@@ -549,6 +554,7 @@ impl Command {
     pub fn into_handler(self, version: &str) -> Box<dyn Run> {
         use commands as h;
         match self {
+            Command::Usage { options } => Box::new(options),
             Command::Hop => Box::new(h::Hop),
             Command::Open { path } => Box::new(h::Open { path }),
             Command::Config => Box::new(h::Config),
