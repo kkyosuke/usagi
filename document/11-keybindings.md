@@ -269,6 +269,9 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Pull Request | `Enter` / `Esc` | browserで開く / close |
 | Preview file finder | 文字 / paste / `Backspace` | fuzzy filter編集 |
 | Preview file finder | `←` / `→` | file group（All / Changed / Tracked）切替 |
+| Artifacts 一覧・本文 | `Ctrl-S` | 選択ファイルのコピー先フォルダを入力（本文の検索入力中は無効） |
+| Artifacts 保存先 | `Tab` | `~/` からフォルダ名を補完、複数候補を順に選択 |
+| Artifacts 保存先 | `Enter` / `Esc` | 既存フォルダに元の名前で保存（上書きなし） / 取消（確定後は画面だけ閉じる） |
 | Artifacts 一覧・本文 | `Ctrl-C` | 選択した成果物の絶対パスをコピー（本文の検索入力中は無効） |
 | Preview file finder | `↑` / `↓` / `Enter` / `Esc` | file選択 / preview（Artifact一覧では外部表示、Tabで本文） / close |
 | Preview document | `↑` / `↓` / `Esc` | scroll / file一覧へ戻る |

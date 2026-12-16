@@ -467,7 +467,7 @@ pub trait OverlayPort {
     }
     /// Fence out pending and in-flight diff results when the overlay closes.
     fn cancel_diff(&mut self) {}
-    /// Open an artifact or copy its path after validating its scope.
+    /// Open an artifact, save a copy, or copy its path after validating its scope.
     fn artifact_action(
         &mut self,
         _action: ArtifactAction,
