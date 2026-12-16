@@ -3252,13 +3252,10 @@ fn invalid_setup_config_rejects_new_creates_before_reservation_but_preserves_rep
     // A directory at the config path fails to read. Existing requests and
     // fork PRs do not need to admit new setup commands.
     std::fs::create_dir(&config).unwrap();
+    assert_eq!(runtime.create(&id, &payload).unwrap().body, created.body);
     assert_eq!(
-        runtime.create(&id, &payload).unwrap().revision,
-        created.revision
-    );
-    assert_eq!(
-        runtime.create(&operation(), &payload).unwrap().revision,
-        created.revision
+        runtime.create(&operation(), &payload).unwrap().body,
+        created.body
     );
     assert_eq!(
         runtime
