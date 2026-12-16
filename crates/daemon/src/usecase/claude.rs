@@ -25,6 +25,29 @@ use super::runtime::{
 /// instead of assigning `--session-id` before spawn.
 pub const PROFILE_REVISION: u32 = 5;
 
+/// Parse the public version without retaining paths or arbitrary probe text.
+#[must_use]
+pub fn cli_version(line: &str) -> Option<[u32; 3]> {
+    let mut parts = line.split_whitespace().next()?.split('.');
+    let version = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(version)
+}
+
+/// Claude otherwise reuses the initial system prompt across explicit resumes,
+/// even when the current role or the available tools have changed.
+#[must_use]
+pub fn snapshot_arguments(resume: bool, version: Option<[u32; 3]>) -> Vec<String> {
+    if resume && version >= Some([2, 1, 257]) {
+        vec!["--system-prompt-snapshot".into(), "off".into()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Claude's product-private provisioning result.
 ///
 /// Only the public plan inputs and common ephemeral [`SpawnProvision`] cross
@@ -325,6 +348,29 @@ mod tests {
             },
             required_capabilities: [AgentCapability::McpWiring].into_iter().collect(),
         }
+    }
+
+    #[test]
+    fn refreshed_prompt_is_limited_to_supported_resumes() {
+        for text in ["", "2", "2.1", "2.1.257.0", "2.1.257-dev", "unknown"] {
+            assert_eq!(super::cli_version(text), None);
+        }
+        for text in ["2.1.257", "2.1.348 (Claude Code)", "3.0.0"] {
+            let version = super::cli_version(text);
+            assert_eq!(
+                super::snapshot_arguments(true, version),
+                ["--system-prompt-snapshot", "off"]
+            );
+            assert_eq!(
+                super::snapshot_arguments(false, version),
+                Vec::<String>::new()
+            );
+        }
+        assert_eq!(super::snapshot_arguments(true, None), Vec::<String>::new());
+        assert_eq!(
+            super::snapshot_arguments(true, Some([2, 1, 256])),
+            Vec::<String>::new()
+        );
     }
 
     fn provision() -> ClaudeProvision {

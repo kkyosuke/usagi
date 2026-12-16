@@ -171,6 +171,10 @@ process launch だけに反映される。
 
 ## prompt 合成
 
+Claude Code 2.1.257 以降と確認できた場合、明示再開・自動再開には `--system-prompt-snapshot off` を渡す。
+初回の記録を再利用せず、再開したプロセスの最初のリクエストから現在の合成結果を使う。新規起動・旧版・版不明時には
+オプションを付けない。版不明時は CLI が会話圧縮まで以前の指示を使う場合がある。
+
 本節が Agent launch の system prompt 合成の正本である。prompt は次の 3 fragment を、この順で一度だけ合成する。
 
 ```text

@@ -617,7 +617,7 @@ Antigravity は task だけを `--prompt-interactive <prompt>`（対話）また
 `injectSteps[].ephemeralMessage` から transient system message として毎回注入する。初回 user prompt との合成や
 永続 trajectory step の追加をせず、exact resume でも現在の contract を再解決する。task のない対話起動では
 user turn を自動送信しない。exact resume は private な `--conversation <captured-id>` を使い、明示的な
-headless prompt が指定された場合だけ `--print <prompt>` を追加する。
+headless prompt が指定された場合だけ `--print <prompt>` を追加する。headless では `--disable-slash-commands` で先頭の `/` も本文として渡す。対話時のスキル展開は変更しない。
 
 durable snapshot が持てるのは `program`、`argv`、working directory、環境変数**名**の allowlist だけである。
 secret、raw hook payload、provisioned file path は `SpawnProvision` にだけ存在し、保存・event・error detail に
@@ -940,8 +940,8 @@ typed `RunOutcome` route を返す。通常 CLI の handler としてここに�
   `hook_event_name` が usagi の配線どおりその phase を意味することも検証する（event と phase の対応表は
   `usagi-core` の `domain::session_lifecycle` が正本で、hook を注入する adapter 側も同じ表を使う）。command hook は
   Claude には `command` と `args` を分けた exec form、Codex には起動時の inline TOML command hook、Antigravity には
-  専用 synthetic workspace の `.agents/hooks.json` command として注入する。Antigravity の stdin は event 名を含まないため、配線が
-  `--hook-event` で固定し、camelCase の `conversationId` を `PreInvocation` で capture する。成功時の stdout は provider の
+  専用 synthetic workspace の `.agents/hooks.json` command として注入する。Antigravity は配線が `--hook-event` で固定した event 名と
+  stdin の `hookEventName`（存在時）を照合し、camelCase の `conversationId` を `PreInvocation` で capture する。成功時の stdout は provider の
   event 契約（`PreToolUse` は `{"decision":"allow"}`、他 event は所定の JSON object）を返す。報告は
   kernel から得た hook PID・parent PID・process group を exact live runtime と照合して束縛し、caller は runtime /
   session / path を名指しできない。provider の direct child は inherited / self-led process group の双方を受理し、

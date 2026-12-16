@@ -185,6 +185,10 @@ fn render_plan(
         "--log-file".to_owned(),
         "/dev/null".to_owned(),
     ];
+    // Automated prompts are opaque text, even when a line begins with a skill name.
+    if request.mode == LaunchMode::Headless {
+        argv.push("--disable-slash-commands".into());
+    }
     if let Some(model) = &request.model {
         argv.extend(["--model".to_owned(), model.as_str().to_owned()]);
     }
@@ -319,6 +323,14 @@ mod tests {
 
         let headless = adapter().resolve(&request(LaunchMode::Headless)).unwrap();
         assert_eq!(headless.provision.arguments()[1], "--print");
+        assert!(
+            headless
+                .snapshot
+                .plan
+                .argv
+                .iter()
+                .any(|arg| arg == "--disable-slash-commands")
+        );
     }
 
     #[test]

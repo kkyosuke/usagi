@@ -2182,6 +2182,9 @@ process の移行互換にだけ使う。
 起動時 hook を取り逃した Claude / Codex runtime は、その後の structured prompt / tool / Stop hook が持つ current ID で補完する。
 既知の ID を異なる起動後 hook で上書きせず、同じ ID の報告は phase だけを更新する。
 Antigravity は各 invocation の `PreInvocation` だけで ID を capture し、後続 hook は phase だけを報告する。
+AGY 1.5.22 以降で `rootConversationId` が届いた場合、`conversationId` と異なる子の hook は CLI 内で応答を返し、
+親の再開先・phase・完了催促を更新しない。親 ID だけで現在の ID がなければ不正な報告として拒否する。
+親 ID がない旧版では従来どおり現在の ID を使う。
 
 この経路の互換条件は provider が documented lifecycle hook と native conversation ID field を提供することである。
 Antigravity は managed launch 専用 synthetic workspace の `.agents/hooks.json` と camelCase の `conversationId` を使う。Codex では通常の hook trust review も必要であり、daemon は
@@ -2378,7 +2381,9 @@ Agent owner lock の外で実行する。どの product にどの status command
 [agent CLI の closed vocabulary](03-tui.md#settings-scope-と-workspace-entry)（core domain settings）が持つ単一の決定関数が答える。
 Codex は `codex login status`、Claude は `claude auth status`、Antigravity は `agy models` を使う。
 vocabulary に無い product は probe を得られず fail closed で `unavailable` になる。
-probe は executable の存在と製品が返す non-secret readiness/authentication status だけを判定し、
+Claude の status 確認に先立ち、同じ lock 外で `--version` を最大 2 秒・各 16 KiB で照会する。
+保持するのは数値の版だけで、照会失敗は旧版互換の引数を選ぶ。[再開時のプロンプト](10-session-roles.md#prompt-合成)を参照する。
+認証 probe は executable の存在と製品が返す non-secret readiness/authentication status だけを判定し、
 credential、token、設定 path、CLI 出力、OS error を保存・wire・UIへ渡さない。probe は composition root で
 差し替え可能な境界であり、fixture executable を使う確認では実 CLI や実認証を必要としない。
 

@@ -125,6 +125,9 @@ pub(super) struct ReadinessState {
 /// that run share its safe success/failure result instead of creating another
 /// process or reader thread.
 pub(super) struct SystemAgentReadiness {
+    /// Only the numeric feature level survives the probe. Test-only PTY fixtures
+    /// don't implement version probes and use the legacy argument set.
+    pub(super) claude_version: Option<Arc<Mutex<Option<[u32; 3]>>>>,
     pub(super) state: Mutex<ReadinessState>,
     pub(super) completed: Condvar,
     pub(super) terminate_grace: Duration,
@@ -137,6 +140,7 @@ pub(super) struct SystemAgentReadiness {
 impl SystemAgentReadiness {
     pub(super) fn new(abort: Arc<AtomicBool>) -> Self {
         Self {
+            claude_version: None,
             state: Mutex::new(ReadinessState::default()),
             completed: Condvar::new(),
             terminate_grace: AGENT_READINESS_TERMINATE_GRACE,
@@ -190,7 +194,7 @@ impl SystemAgentReadiness {
         if slot.running {
             let Ok((state_after_wait, timeout)) = self.completed.wait_timeout_while(
                 state,
-                bounds.timeout + self.terminate_grace,
+                bounds.timeout + self.terminate_grace + Duration::from_secs(2),
                 |state| {
                     state
                         .providers
@@ -213,6 +217,29 @@ impl SystemAgentReadiness {
         slot.result = None;
         drop(state);
 
+        if program == DefaultModel::Claude.command()
+            && let Some(version) = &self.claude_version
+        {
+            let observed = super::observe_until(
+                program,
+                &["--version"],
+                super::ChildPolicy {
+                    timeout: Duration::from_secs(2),
+                    terminate_grace: self.terminate_grace,
+                    output_limit: 16 * 1024,
+                },
+                &self.abort,
+            );
+            let parsed = match observed {
+                super::ChildObservation::Success(line) => {
+                    usagi_daemon::usecase::claude::cli_version(&line)
+                }
+                _ => None,
+            };
+            *version
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = parsed;
+        }
         let result = bounded_readiness_command(
             program,
             arguments,

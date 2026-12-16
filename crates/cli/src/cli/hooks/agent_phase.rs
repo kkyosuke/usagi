@@ -45,8 +45,10 @@ impl Run for AgentPhase {
 /// 対象にせず file も開かない。
 #[derive(Debug, Deserialize)]
 struct PhaseHookInput {
-    #[serde(default)]
+    #[serde(default, alias = "hookEventName")]
     hook_event_name: Option<String>,
+    #[serde(default, rename = "rootConversationId")]
+    root_conversation_id: Option<ProviderSessionId>,
     #[serde(default, alias = "conversationId")]
     session_id: Option<ProviderSessionId>,
 }
@@ -79,6 +81,9 @@ const MAX_HOOK_PAYLOAD_BYTES: u64 = 1024 * 1024;
 /// request. The phase argument must be the phase usagi wired to the event which
 /// the payload names, so a report cannot claim a phase for another event.
 ///
+/// A child AGY conversation shares the parent process. Acknowledge its
+/// hooks locally without changing the parent runtime or its resume target.
+///
 /// # Errors
 ///
 /// Returns a non-sensitive error for an unknown phase token, malformed JSON, an
@@ -90,19 +95,22 @@ pub fn request_from_hook(
     phase: &str,
     declared_event: Option<&str>,
     credential: Option<String>,
-) -> Result<DaemonRequest, PhaseInputError> {
+) -> Result<Option<DaemonRequest>, PhaseInputError> {
     let phase = ReportedPhase::parse_token(phase)
         .filter(|phase| phase.is_reportable())
         .ok_or(PhaseInputError::UnknownPhase)?;
     let input = serde_json::from_reader::<_, PhaseHookInput>(reader.take(MAX_HOOK_PAYLOAD_BYTES))
         .map_err(|_| PhaseInputError::InvalidPayload)?;
+    if let (Some(configured), Some(reported)) = (declared_event, input.hook_event_name.as_deref())
+        && configured != reported
+    {
+        return Err(PhaseInputError::WrongEvent);
+    }
     let event = declared_event
         .or(input.hook_event_name.as_deref())
         .ok_or(PhaseInputError::InvalidPayload)?;
     let canonical = ReportedPhase::for_hook_event(event).or(match event {
-        // Antigravity's documented hooks do not repeat the configured event
-        // name in stdin. `PreInvocation` begins a model turn and also carries
-        // the provider conversation ID.
+        // Older AGY payloads omit the event name. PreInvocation carries the conversation ID.
         "PreInvocation" => Some(ReportedPhase::Running),
         _ => None,
     });
@@ -117,6 +125,17 @@ pub fn request_from_hook(
     if matches!(event, "SessionStart" | "PreInvocation") && input.session_id.is_none() {
         return Err(PhaseInputError::InvalidPayload);
     }
+    if declared_event.is_some()
+        && let Some(root) = input.root_conversation_id
+    {
+        let current = input
+            .session_id
+            .as_ref()
+            .ok_or(PhaseInputError::InvalidPayload)?;
+        if current != &root {
+            return Ok(None);
+        }
+    }
     // Claude/Codex's later hooks can repair a missed SessionStart. AGY uses
     // Running for both PreInvocation and PreToolUse, so its later hooks omit
     // the ID: existing daemons interpret an AGY Running ID as a starting event
@@ -125,13 +144,13 @@ pub fn request_from_hook(
         && (declared_event.is_none() || event == "PreInvocation"))
         .then_some(input.session_id)
         .flatten();
-    Ok(DaemonRequest::AgentPhaseReport {
+    Ok(Some(DaemonRequest::AgentPhaseReport {
         phase,
         native_session_id,
         caller_context: credential
             .filter(|value| !value.is_empty())
             .map(|credential| McpCallerContext { credential }),
-    })
+    }))
 }
 
 /// Report through the current daemon, including the compatibility boundary for
@@ -465,6 +484,44 @@ mod tests {
             request_from_hook(&mut Cursor::new(oversized), "ended", None, None).unwrap_err(),
             PhaseInputError::InvalidPayload
         );
+    }
+
+    #[test]
+    fn only_top_level_agy_hooks_reach_the_daemon() {
+        for (event, phase) in [
+            ("PreInvocation", "running"),
+            ("PreToolUse", "running"),
+            ("PostToolUse", "waiting"),
+            ("Stop", "ended"),
+        ] {
+            for (id, top) in [("parent", true), ("child", false)] {
+                let payload = serde_json::json!({"hookEventName":event, "conversationId":id, "rootConversationId":"parent"});
+                let report = request_from_hook(
+                    &mut Cursor::new(payload.to_string()),
+                    phase,
+                    Some(event),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(report.is_some(), top);
+            }
+        }
+        for (payload, error) in [
+            (
+                r#"{"hookEventName":"PreInvocation","conversationId":"parent"}"#,
+                PhaseInputError::WrongEvent,
+            ),
+            (
+                r#"{"hookEventName":"Stop","rootConversationId":"parent"}"#,
+                PhaseInputError::InvalidPayload,
+            ),
+        ] {
+            assert_eq!(
+                request_from_hook(&mut Cursor::new(payload), "ended", Some("Stop"), None)
+                    .unwrap_err(),
+                error
+            );
+        }
     }
 
     #[test]

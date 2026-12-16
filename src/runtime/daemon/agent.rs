@@ -590,7 +590,7 @@ pub(super) fn open_agent_runtime(
     };
     let store = ShardedAgentStore::new(state);
     let mut registry = AdapterRegistry::new();
-    let readiness: Arc<dyn AgentReadinessProbe> = Arc::new(SystemAgentReadiness::new(shutdown));
+
     let sandbox_home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|path| path.canonicalize().ok());
@@ -617,6 +617,12 @@ pub(super) fn open_agent_runtime(
             .ok()
             .as_deref(),
     );
+    let claude_version = Arc::new(Mutex::new(None));
+    let mut probe = SystemAgentReadiness::new(shutdown);
+    if !sandbox_passthrough {
+        probe.claude_version = Some(Arc::clone(&claude_version));
+    }
+    let readiness: Arc<dyn AgentReadinessProbe> = Arc::new(probe);
     repair_agent_codex_arg0_permissions(sandbox_home.as_deref());
     // Duplicate registration cannot happen for the literal profiles; a
     // failure here would only drop an adapter, so the launch would surface a
@@ -635,6 +641,7 @@ pub(super) fn open_agent_runtime(
             sandbox_passthrough,
         }),
         ClaudeAdapter::new(RootClaudeProvisioner {
+            claude_version,
             workspaces: Arc::clone(&workspaces),
             mcp_command: mcp_command.clone(),
             data_home: data_home.clone(),

@@ -458,6 +458,7 @@ fn readiness_timeout_coalesces_and_reaps_the_exact_child() {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let script = program.to_string_lossy().into_owned();
     let readiness = Arc::new(SystemAgentReadiness {
+        claude_version: None,
         state: Mutex::new(ReadinessState::default()),
         completed: Condvar::new(),
         terminate_grace: Duration::from_millis(50),
@@ -7736,6 +7737,7 @@ fn orphan_cleanup_keeps_a_branch_another_workspace_of_the_repository_registers()
 
 fn provision_context(session: Option<SessionId>) -> ProvisionContext {
     ProvisionContext {
+        resume: false,
         scope: usagi_core::domain::agent::LaunchScope {
             workspace_id: WorkspaceId::new(),
             session_id: session,
