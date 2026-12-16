@@ -63,6 +63,31 @@ mod action_io {
         write_client_error, write_daemon_outcome,
     };
 
+    // Called only after the MCP server has resolved the effective tool families.
+    fn manual_memory_root(root: &std::path::Path) -> std::io::Result<Option<PathBuf>> {
+        let Ok(data_dir) = usagi_core::infrastructure::paths::data_dir() else {
+            return Ok(None);
+        };
+        let Ok(states) =
+            usagi_core::infrastructure::workspace_state::adopted(&data_dir.join("daemon"))
+        else {
+            return Ok(None);
+        };
+        let adopted = states
+            .into_iter()
+            .filter_map(|state| {
+                let lifecycle =
+                    usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore::new(
+                        state.dir(),
+                    )
+                    .load()
+                    .ok()??;
+                Some((lifecycle.workspace_id, state.root().to_path_buf()))
+            })
+            .collect::<Vec<_>>();
+        resolve_manual_mcp_memory_root(&data_dir, root, &adopted)
+    }
+
     #[allow(clippy::too_many_lines)] // 1 つの決定表を分けると読み手が追う状態が増えるため、この関数はまとめて置く。
     pub(super) fn execute_action(
         outcome: RunOutcome,
@@ -192,42 +217,12 @@ mod action_io {
                         } else {
                             // Manual MCP remains useful for unprivileged store and
                             // observation tools; caller-scoped mutation stays absent.
-                            // Resolve the adopted workspace's daemon `agent-memory/<id>`
-                            // root when available so manual MCP shares one store with
-                            // TUI and claimed agents.
-                            let cwd = std::env::current_dir().ok();
-                            let workspace_root = std::env::var_os(
-                                usagi_core::infrastructure::paths::WORKSPACE_ROOT_ENV,
-                            )
-                            .filter(|value| !value.is_empty())
-                            .map(PathBuf::from)
-                            .or(cwd);
-                            let memory_root = workspace_root.as_deref().and_then(|root| {
-                                let data_dir =
-                                    usagi_core::infrastructure::paths::data_dir().ok()?;
-                                let daemon_dir = data_dir.join("daemon");
-                                let adopted =
-                                    usagi_core::infrastructure::workspace_state::adopted(&daemon_dir)
-                                        .ok()?
-                                        .into_iter()
-                                        .filter_map(|state| {
-                                            let lifecycle =
-                                                usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore::new(
-                                                    state.dir(),
-                                                )
-                                                .load()
-                                                .ok()??;
-                                            Some((lifecycle.workspace_id, state.root().to_path_buf()))
-                                        })
-                                        .collect::<Vec<_>>();
-                                Some(resolve_manual_mcp_memory_root(&data_dir, root, &adopted))
-                            }).transpose()?.flatten();
                             usagi_cli::mcp::serve_with_client_and_memory_root(
                                 stdin.lock(),
                                 out,
                                 info.version,
                                 &mut *client,
-                                memory_root.as_deref(),
+                                manual_memory_root,
                             )
                         }
                         .map(|()| ExitCode::SUCCESS)

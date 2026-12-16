@@ -541,7 +541,7 @@ daemon が起動した Agent の MCP child は、OS process lineage で claim �
 credential と同時に、`memory` tool family が有効な場合に限り memory 用の workspace 共有 root を受け取り、接続中は固定する（`memory_enabled = false` のときは `agent-memory/<workspace-id>` を作成・sandbox マウントせず、claim 応答でも `memory_root` を省略する）。
 memory root は Git 追跡外の daemon data home `agent-memory/<workspace-id>` であり、同じ workspace の
 root/session caller が共有する。provider が MCP child を
-別の cwd から起動しても保存先は変わらない。手動の未認証 `usagi mcp` でも、カレントディレクトリ（または `USAGI_WORKSPACE_ROOT`）が採用済み workspace またはその配下の session worktree に属する場合は同じ `agent-memory/<workspace-id>` へ解決し、未初期化のときは旧 `<repo>/.usagi/memory/` を一度だけ atomic に移行する。移行に失敗した場合、手動 MCP は起動を中止する。保存先へのアクセスを確認してから再起動すると移行を再試行できる。未採用ディレクトリまたは store root を返さない旧 daemon 接続時だけ互換経路として cwd を使う。成功時は usecase の結果 JSON を MCP の text content に入れて
+別の cwd から起動しても保存先は変わらない。手動の未認証 `usagi mcp` は Memory が無効なとき保存先の解決・移行を省略し、他の tool の提供を続ける。Memory が有効で、カレントディレクトリ（または `USAGI_WORKSPACE_ROOT`）が採用済み workspace またはその配下の session worktree に属する場合は同じ `agent-memory/<workspace-id>` へ解決し、未初期化のときは旧 `<repo>/.usagi/memory/` を一度だけ atomic に移行する。移行に失敗した場合、手動 MCP は起動を中止する。保存先へのアクセスを確認してから再起動すると移行を再試行できる。未採用ディレクトリまたは store root を返さない旧 daemon 接続時だけ互換経路として cwd を使う。成功時は usecase の結果 JSON を MCP の text content に入れて
 返し、作成・更新・削除は応答前に store root 配下の source Markdown へ永続化される。`memory_save` / `memory_get` は TUI と共通の上限（name 128 文字 / title 256 文字 / body 256 KiB、保存時は関連名などのメタデータを含む Markdown 全体で 320 KiB）と正規・非正規ファイル名フォールバックに従い、派生 index / TOC
 の refresh failure は committed source の成功応答を error に変えず、dirty marker により次の
 read で自己修復する。commit point と retry の正本は
