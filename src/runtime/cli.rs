@@ -220,8 +220,8 @@ mod action_io {
                                             Some((lifecycle.workspace_id, state.root().to_path_buf()))
                                         })
                                         .collect::<Vec<_>>();
-                                resolve_manual_mcp_memory_root(&data_dir, root, &adopted)
-                            });
+                                Some(resolve_manual_mcp_memory_root(&data_dir, root, &adopted))
+                            }).transpose()?.flatten();
                             usagi_cli::mcp::serve_with_client_and_memory_root(
                                 stdin.lock(),
                                 out,
@@ -962,9 +962,9 @@ fn resolve_manual_mcp_memory_root(
     data_dir: &Path,
     workspace_root: &Path,
     adopted: &[(usagi_core::domain::id::WorkspaceId, PathBuf)],
-) -> Option<PathBuf> {
+) -> std::io::Result<Option<PathBuf>> {
     let canonical_target = canonicalize_or_owned(workspace_root);
-    let (workspace_id, repo_root) = adopted
+    let Some((workspace_id, repo_root)) = adopted
         .iter()
         .filter_map(|(id, path)| {
             let canonical_ws = canonicalize_or_owned(path);
@@ -973,12 +973,21 @@ fn resolve_manual_mcp_memory_root(
                 .then_some((canonical_ws.components().count(), (*id, path.as_path())))
         })
         .max_by_key(|(depth, _)| *depth)
-        .map(|(_, matched)| matched)?;
+        .map(|(_, matched)| matched)
+    else {
+        return Ok(None);
+    };
     let primary = data_dir.join("agent-memory").join(workspace_id.to_string());
-    let _ = usagi_core::infrastructure::store::memory::migrate_repo_memory_if_uninitialized(
+    // An empty store created after an error would permanently suppress retries.
+    usagi_core::infrastructure::store::memory::migrate_repo_memory_if_uninitialized(
         repo_root, &primary,
-    );
-    Some(primary)
+    )
+    .map_err(|_| {
+        std::io::Error::other(
+            "Memory migration failed. Check workspace and data directory access, then restart usagi mcp.",
+        )
+    })?;
+    Ok(Some(primary))
 }
 
 // daemon bootstrap の trusted environment で sandbox backend を一度だけ探索する。macOS は既定パスの
@@ -2084,9 +2093,22 @@ mod tests {
             (missing_id, missing_path.clone()),
         ];
 
+        // A failed migration must never hand a writable empty store to manual MCP.
+        let state = data_dir
+            .join("agent-memory")
+            .join(nested_id.to_string())
+            .join(".usagi");
+        let bad_lock = state.join(".lock");
+        std::fs::create_dir_all(&bad_lock).unwrap();
+        let err = super::resolve_manual_mcp_memory_root(&data_dir, &subdir, &adopted).unwrap_err();
+        assert!(err.to_string().contains("Memory migration failed"));
+        assert!(!state.join("memory").exists());
+        std::fs::remove_dir(bad_lock).unwrap();
+
         // Subdirectory inside nested workspace selects deepest prefix and migrates legacy repo memories once.
-        let resolved_nested =
-            super::resolve_manual_mcp_memory_root(&data_dir, &subdir, &adopted).unwrap();
+        let resolved_nested = super::resolve_manual_mcp_memory_root(&data_dir, &subdir, &adopted)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             resolved_nested,
             data_dir.join("agent-memory").join(nested_id.to_string())
@@ -2095,7 +2117,9 @@ mod tests {
 
         // Parent repo outside nested matches parent workspace.
         let resolved_parent =
-            super::resolve_manual_mcp_memory_root(&data_dir, &parent_repo, &adopted).unwrap();
+            super::resolve_manual_mcp_memory_root(&data_dir, &parent_repo, &adopted)
+                .unwrap()
+                .unwrap();
         assert_eq!(
             resolved_parent,
             data_dir.join("agent-memory").join(parent_id.to_string())
@@ -2103,7 +2127,9 @@ mod tests {
 
         // Non-existent path exercises canonicalize fallback cleanly.
         let resolved_missing =
-            super::resolve_manual_mcp_memory_root(&data_dir, &missing_path, &adopted).unwrap();
+            super::resolve_manual_mcp_memory_root(&data_dir, &missing_path, &adopted)
+                .unwrap()
+                .unwrap();
         assert_eq!(
             resolved_missing,
             data_dir.join("agent-memory").join(missing_id.to_string())
@@ -2111,7 +2137,7 @@ mod tests {
 
         // Unadopted directory returns None so standalone MCP stays on the directory root.
         assert_eq!(
-            super::resolve_manual_mcp_memory_root(&data_dir, &outside, &adopted),
+            super::resolve_manual_mcp_memory_root(&data_dir, &outside, &adopted).unwrap(),
             None
         );
     }

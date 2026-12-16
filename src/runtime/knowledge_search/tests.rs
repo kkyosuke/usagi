@@ -575,7 +575,7 @@ fn knowledge_search_preread_rejects_nonregular_oversized_dir_symlinks_and_allows
         store_port
             .load_memory(".usagi/memory/huge.md", Arc::default())
             .unwrap_err()
-            .contains("256 KiB")
+            .contains("320 KiB")
     );
 
     // Editing an existing memory with a >128-char name succeeds under overwrite=true.
@@ -925,4 +925,62 @@ fn knowledge_search_with_fallback_migrates_once_and_never_resurrects_deleted_leg
         );
         fs::set_permissions(readonly_primary.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
+}
+
+#[test]
+fn knowledge_search_rejects_oversized_metadata_on_create_and_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new(tmp.path());
+    let mut patch = memory::MemoryPatch {
+        title: Some("Example".into()),
+        related: Some(vec!["a".repeat(110); 600]),
+        body: Some("b".repeat(MAX_MEMORY_BODY_BYTES)),
+        ..Default::default()
+    };
+    let err = memory::save_partial(&store, "example", patch.clone(), Utc::now()).unwrap_err();
+    assert!(err.is::<MemoryFileTooLarge>());
+    assert!(store.read_unlocked("example").unwrap().is_none());
+    patch.body = Some("original".into());
+    memory::save_partial(&store, "example", patch, Utc::now()).unwrap();
+    let mut port = KnowledgeSearch::new(tmp.path());
+    let source = ".usagi/memory/example.md";
+    let mut edited = port.load_memory(source, Arc::default()).unwrap();
+    edited.body = "b".repeat(MAX_MEMORY_BODY_BYTES);
+    assert!(
+        port.save_memory(&edited, true, Arc::default())
+            .unwrap_err()
+            .contains("320 KiB")
+    );
+    assert_eq!(
+        port.load_memory(source, Arc::default()).unwrap().body,
+        "original"
+    );
+}
+
+#[test]
+fn knowledge_search_cancels_initial_migration_while_waiting_for_the_lock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use usagi_core::infrastructure::persistence::store_lock::StoreLock;
+    let primary = tempfile::tempdir().unwrap();
+    let fallback = tempfile::tempdir().unwrap();
+    memory(fallback.path(), "legacy.md", "legacy", "original");
+    let held = StoreLock::acquire(&primary.path().join(".usagi")).unwrap();
+    let mut port = KnowledgeSearch::with_fallback(primary.path(), fallback.path());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancelled);
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        tx.send(port.delete_memory(".usagi/memory/legacy.md", signal))
+            .unwrap();
+    });
+    let waiting = rx.recv_timeout(Duration::from_millis(100));
+    cancelled.store(true, Ordering::Release);
+    let result = rx.recv_timeout(Duration::from_secs(3));
+    drop(held);
+    worker.join().unwrap();
+    assert!(matches!(waiting, Err(mpsc::RecvTimeoutError::Timeout)));
+    assert_eq!(result.unwrap().unwrap_err(), "Failed to delete memory");
+    assert!(!primary.path().join(".usagi/memory").exists());
+    assert!(fallback.path().join(".usagi/memory/legacy.md").is_file());
 }

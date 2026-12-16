@@ -319,7 +319,7 @@ Current session は対象 project / session を絞ってから上限を適用す
 ## Memory の検索
 
 `Ctrl-O m` で現在の workspace の Memory ストア（daemon data home の `agent-memory/<workspace-id>/.usagi/memory/`、未作成時の読み取りのみ workspace の `.usagi/memory/` へフォールバック）を検索する。
-初回作成・編集・削除または Agent 起動時に `agent-memory/<workspace-id>/.usagi/memory/` が未初期化であれば、旧 `<repo>/.usagi/memory/` の通常 Markdown ファイルを一度だけ atomic に移行する（最後の 1 件を削除して空になっても旧 repo 側の記憶を再復活させない）。複数 workspace を切り替えても各 workspace ごとの daemon memory root を保持する。
+初回作成・編集・削除または Agent 起動時に `agent-memory/<workspace-id>/.usagi/memory/` が未初期化であれば、旧 `<repo>/.usagi/memory/` の通常 Markdown ファイルを一度だけ atomic に移行する（最後の 1 件を削除して空になっても旧 repo 側の記憶を再復活させない）。初回移行のロック待ちもキャンセルできる。移行先の確定前に中止した場合は次回に再試行する。複数 workspace を切り替えても各 workspace ごとの daemon memory root を保持する。
 既存の Memory 検索と同じ大文字小文字を区別しない部分一致で、名前・タイトル・本文を対象にする。空の検索語では一覧を表示し、検索語は最大 256 文字。
 選択中 session の worktree や他の project のストアは含めない。検索画面で再度 `Ctrl-O m` を押すと検索語を保って即時再取得する。
 文字入力による検索更新は 80ms デバウンスで連続打鍵をまとめ、検索語の変更・画面を閉じる操作・project 切り替えでは、古い検索・保存・削除のストアロック待ちや走査を取り消し、遅れて届いた結果を表示しない。
@@ -342,7 +342,7 @@ Current session は対象 project / session を絞ってから上限を適用す
 検索時点からファイルが変更・削除された場合、現在の内容または取得失敗を表示する。
 
 作成時は `name`（最大 128 文字）を slug 化して重複作成と予約名 `memory`（`MEMORY.md` 衝突）を拒否し、編集時は既存の `name` を維持したまま
-`created_at` と `related` を保持して保存する（`title` は最大 256 文字、編集本文の上限は 256 KiB）。編集フォーム読込時の内容指紋（SHA-256）を保存時に検証し、編集中に外部（MCP 等）から更新・削除されていた場合は上書き・無言復活せずエラーを表示して下書きを保持する。削除は対象ファイルを取り除き `MEMORY.md` と索引を更新する。
+`created_at` と `related` を保持して保存する（`title` は最大 256 文字、編集本文の上限は 256 KiB）。メタデータを含む Markdown 全体が 320 KiB を超える保存は拒否し、既存の内容を維持する。編集フォーム読込時の内容指紋（SHA-256）を保存時に検証し、編集中に外部（MCP 等）から更新・削除されていた場合は上書き・無言復活せずエラーを表示して下書きを保持する。削除は対象ファイルを取り除き `MEMORY.md` と索引を更新する。
 検索・本文読み取り・作成・編集・削除は単一の背景 worker で処理し、入力変更や画面を閉じた後の古い応答は破棄する。
 編集フォーム表示中は `Ctrl-O m` 再押下で下書きを保持し、他の `Ctrl-O` オーバーレイや workspace 切替も下書き破棄を防ぐため案内を出して抑止する。
 保存・削除の実行中はモーダル操作およびグローバル `Ctrl-O` 切替・project bar クリックを抑止して完了を待ち、入力・貼り付け・未割り当てキーを背面の terminal へ送らない。

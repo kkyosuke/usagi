@@ -304,13 +304,13 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
             .with_context(|| format!("failed to parse {}", path.display()))
     }
 
-    pub(crate) fn write_markdown(&self, entry: &E::Entry) -> Result<PathBuf> {
+    pub(crate) fn write_markdown(&self, entry: &E::Entry, markdown: &str) -> Result<PathBuf> {
         ensure_not_symlink(&self.dir)?;
         fs::create_dir_all(&self.dir)
             .context(format!("failed to create {}", self.dir.display()))?;
         let target = self.dir.join(E::file_name(entry)?);
         ensure_not_symlink(&target)?;
-        json_file::write_text_atomic(&target, &entry.to_markdown())?;
+        json_file::write_text_atomic(&target, markdown)?;
         Ok(target)
     }
 

@@ -7,7 +7,7 @@ use std::sync::{
 };
 use usagi_core::domain::memory::{MAX_MEMORY_FILE_BYTES, Memory, slugify};
 use usagi_core::infrastructure::store::memory::{
-    MemoryStore, memory_fingerprint, migrate_repo_memory_if_uninitialized,
+    MemoryFileTooLarge, MemoryStore, memory_fingerprint, migrate_repo_memory_cancellable,
 };
 use usagi_core::usecase::memory;
 use usagi_core::usecase::ports::MemoryRepository;
@@ -46,10 +46,14 @@ impl KnowledgeSearch {
         }
     }
 
-    fn prepare_mutation_root(&self, error_message: &str) -> Result<&Path, String> {
+    fn prepare_mutation_root(
+        &self,
+        error_message: &str,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<&Path, String> {
         ensure_memory_dirs_not_symlink(&self.root, error_message)?;
         if self.root != self.fallback {
-            migrate_repo_memory_if_uninitialized(&self.fallback, &self.root)
+            migrate_repo_memory_cancellable(&self.fallback, &self.root, Arc::clone(cancelled))
                 .map_err(|_| error_message.to_owned())?;
         }
         Ok(&self.root)
@@ -96,7 +100,7 @@ fn validate_memory_file_for_load(root: &Path, stem: &str) -> Result<(), String> 
             return Err("Failed to load memory".to_owned());
         }
         if meta.len() > MAX_MEMORY_FILE_BYTES {
-            return Err("Memory body is too large to edit (max 256 KiB)".to_owned());
+            return Err(MemoryFileTooLarge.to_string());
         }
     }
     Ok(())
@@ -224,7 +228,7 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         if cancelled.load(Ordering::Acquire) {
             return Err("Failed to save memory".to_owned());
         }
-        let target_root = self.prepare_mutation_root("Failed to save memory")?;
+        let target_root = self.prepare_mutation_root("Failed to save memory", &cancelled)?;
         let now = Utc::now();
         let store = MemoryStore::new(target_root).with_lock_cancellation(cancelled);
         let outcome = store.transact(|transaction| {
@@ -271,6 +275,7 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         });
         match outcome {
             Ok(result) => result,
+            Err(error) if error.is::<MemoryFileTooLarge>() => Err(MemoryFileTooLarge.to_string()),
             Err(_) => Err("Failed to save memory".to_owned()),
         }
     }
@@ -280,7 +285,7 @@ impl KnowledgeSearchPort for KnowledgeSearch {
         if cancelled.load(Ordering::Acquire) {
             return Err("Failed to delete memory".to_owned());
         }
-        let target_root = self.prepare_mutation_root("Failed to delete memory")?;
+        let target_root = self.prepare_mutation_root("Failed to delete memory", &cancelled)?;
         MemoryStore::new(target_root)
             .with_lock_cancellation(cancelled)
             .remove(stem)
