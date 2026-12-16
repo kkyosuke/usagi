@@ -122,9 +122,8 @@ pub struct GardenSession {
 
 /// Garden に描く 1 agent。runtime identity は並び順と animation sequence に使う。
 ///
-/// sidebar の agent 行と同じ値を同じ順序で描くため、型と語彙そのものを共有する
-/// （[`agent_status`]）。庭とサイドバーが別々の projection を持つと、同じ session の
-/// Agent 数や優先順位が画面の 2 か所で食い違う。
+/// sidebar の agent 行と型・状態の語彙を共有する（[`agent_status`]）。
+/// 一覧の注目順と独立に、庭の各区画は session 内の runtime ID 順で決める。
 pub type GardenAgent = agent_status::AgentStatus;
 
 /// 0-based terminal cell rectangle。右端・下端は含まない。
