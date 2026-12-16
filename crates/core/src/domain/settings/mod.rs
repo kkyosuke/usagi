@@ -455,6 +455,29 @@ pub enum DefaultModel {
     OpenAi,
 }
 
+/// Parse the public version without retaining paths or arbitrary probe text.
+#[must_use]
+pub fn cli_version(line: &str) -> Option<[u32; 3]> {
+    let line = line.strip_prefix("codex-cli ").unwrap_or(line);
+    let mut parts = line.split_whitespace().next()?.split('.');
+    let version = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(version)
+}
+
+#[test]
+fn parses_only_stable_agent_cli_versions() {
+    assert_eq!(cli_version("codex-cli 0.178.0"), Some([0, 178, 0]));
+    assert_eq!(cli_version("2.1.348 (Claude Code)"), Some([2, 1, 348]));
+    assert_eq!(cli_version("1.5.31"), Some([1, 5, 31]));
+    for text in ["", "2", "2.1", "2.1.257.0", "2.1.257-dev", "unknown"] {
+        assert_eq!(cli_version(text), None);
+    }
+}
+
 impl DefaultModel {
     /// Every selectable model provider, in the order menus and completion list
     /// them.

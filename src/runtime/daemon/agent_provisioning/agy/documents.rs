@@ -67,7 +67,7 @@ pub(in crate::runtime::daemon) fn agy_workspace_documents(
                     "matcher": "*",
                     "hooks": [{
                         "type": "command",
-                        "command": hook("PostToolUse", "waiting"),
+                        "command": hook("PostToolUse", "running"),
                         "timeout": 10
                     }]
                 }],

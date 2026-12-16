@@ -451,6 +451,7 @@ mod metrics_schema_tests {
         assert_eq!(
             serde_json::from_value::<DaemonRequest>(legacy).unwrap(),
             DaemonRequest::AgentPhaseReport {
+                turn: None,
                 phase: AgentPhase::Ready,
                 native_session_id: None,
                 caller_context: Some(McpCallerContext {
@@ -460,6 +461,7 @@ mod metrics_schema_tests {
         );
 
         let current = DaemonRequest::AgentPhaseReport {
+            turn: None,
             phase: AgentPhase::Ready,
             native_session_id: Some(ProviderSessionId::new("provider-session").unwrap()),
             caller_context: None,
@@ -2803,6 +2805,7 @@ mod deadline_and_retry_tests {
                 payload: session_payload(),
             },
             DaemonRequest::AgentPhaseReport {
+                turn: None,
                 phase: AgentPhase::Waiting,
                 native_session_id: None,
                 caller_context: Some(McpCallerContext {

@@ -267,7 +267,9 @@ Updates に表示する。GitHub の PR レビュー・マージ待ち、CI 失�
 
 対応待ちがなければ「対応不要」、状態を確認できていない場合は「確認済みの対応待ちはない」と区別して表示する。
 状態を取得できない project 数は、自動で再試行中の情報として本文の下に表示し、選択できる対応項目にしない。
-Idle や正常終了だけでは人の対応待ちと判定しない。Agent の Waiting は通常の処理途中にも発生するため、
+Director と Garden は、[daemon の報告](05-daemon.md#agent-phase-の投影)に応じて `paused`、`rate limited`、`auth failed`、`turn failed` を区別する。
+これらは生存中のターンの停止であり、PTY が失われた `interrupted` とは別に扱う。
+Idle や正常終了だけでは人の対応待ちと判定しない。Agent の Waiting は CLI の権限確認などでも発生するため、
 明示的な質問がなければ Updates に表示し、人に terminal の確認を促さない。
 
 project bar の右端は操作から余白で分け、確認できた対応待ちがあるときだけ黄色で表示する。

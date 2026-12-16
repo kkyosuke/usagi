@@ -24,19 +24,8 @@ use super::runtime::{
 /// Revision 5 captures provider-owned conversation IDs from `SessionStart`
 /// instead of assigning `--session-id` before spawn.
 /// Revision 6 refreshes the prompt when resuming on supported Claude builds.
-pub const PROFILE_REVISION: u32 = 6;
-
-/// Parse the public version without retaining paths or arbitrary probe text.
-#[must_use]
-pub fn cli_version(line: &str) -> Option<[u32; 3]> {
-    let mut parts = line.split_whitespace().next()?.split('.');
-    let version = [
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    ];
-    parts.next().is_none().then_some(version)
-}
+/// Revision 7 distinguishes interruption and API failures from normal completion.
+pub const PROFILE_REVISION: u32 = 7;
 
 /// Claude otherwise reuses the initial system prompt across explicit resumes,
 /// even when the current role or the available tools have changed.
@@ -224,9 +213,12 @@ pub const WAITING_NOTIFICATION_MATCHER: &str = "permission_prompt|worker_permiss
 /// 通知する。matcher なしで配線すると、turn 終了の `Stop`（`ended`）が idle 通知の `waiting` で
 /// 上書きされ、放置された Agent が利用者待ちに見え続ける。
 #[must_use]
-pub fn scoped_settings_json(usagi_command: &str) -> String {
+pub fn scoped_settings_json(usagi_command: &str, version: Option<[u32; 3]>) -> String {
     let mut hooks = serde_json::Map::new();
     for (event, phase) in AGENT_PHASE_HOOK_EVENTS {
+        if matches!(event, "Interrupt" | "StopFailure") && version < Some([2, 1, 335]) {
+            continue;
+        }
         let mut entries = vec![serde_json::json!({
             "type": "command",
             "command": usagi_command,
@@ -354,10 +346,10 @@ mod tests {
     #[test]
     fn refreshed_prompt_is_limited_to_supported_resumes() {
         for text in ["", "2", "2.1", "2.1.257.0", "2.1.257-dev", "unknown"] {
-            assert_eq!(super::cli_version(text), None);
+            assert_eq!(usagi_core::domain::settings::cli_version(text), None);
         }
         for text in ["2.1.257", "2.1.348 (Claude Code)", "3.0.0"] {
-            let version = super::cli_version(text);
+            let version = usagi_core::domain::settings::cli_version(text);
             assert_eq!(
                 super::snapshot_arguments(true, version),
                 ["--system-prompt-snapshot", "off"]
@@ -630,8 +622,11 @@ mod tests {
 
     #[test]
     fn session_settings_wire_guard_and_lifecycle_phase_hooks() {
+        let old = scoped_settings_json("usagi", None);
+        assert!(!old.contains("Interrupt") && !old.contains("StopFailure"));
         let settings: serde_json::Value =
-            serde_json::from_str(&scoped_settings_json("/opt/my usagi")).unwrap();
+            serde_json::from_str(&scoped_settings_json("/opt/my usagi", Some([2, 1, 335])))
+                .unwrap();
         let pre_tool_use = &settings["hooks"]["PreToolUse"][0]["hooks"];
         // 空白を含む path も exec form の command 1 値として保たれる。
         assert_eq!(
@@ -680,7 +675,7 @@ mod tests {
 
     #[test]
     fn every_scope_keeps_guard_and_phase_hooks() {
-        let json = scoped_settings_json("/usr/bin/usagi");
+        let json = scoped_settings_json("/usr/bin/usagi", Some([2, 1, 335]));
         let settings: serde_json::Value = serde_json::from_str(&json).unwrap();
         let pre_tool_use = &settings["hooks"]["PreToolUse"][0]["hooks"];
         assert_eq!(pre_tool_use.as_array().unwrap().len(), 2);
@@ -694,7 +689,7 @@ mod tests {
 
     #[test]
     fn only_notifications_awaiting_the_user_report_waiting() {
-        let json = scoped_settings_json("/usr/bin/usagi");
+        let json = scoped_settings_json("/usr/bin/usagi", Some([2, 1, 335]));
         let settings: serde_json::Value = serde_json::from_str(&json).unwrap();
         // 応答完了後の `idle_prompt` と `auth_success` は matcher に含めない。含めると turn 終了の
         // `ended` が `waiting` で上書きされ、idle な Agent が自動 sleep の対象から外れ続ける。

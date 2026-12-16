@@ -816,17 +816,23 @@ impl AgentRuntime {
         record: &crate::usecase::runtime::DurableRuntimeRecord,
     ) -> u32 {
         let captured = record.launch.plan.profile_revision;
-        if captured == 5
-            && record.provider_resume.as_ref().is_some_and(|r| {
-                r.provenance == ProviderCaptureProvenance::ProviderStructured
-                    && matches!(r.provider, ProviderKind::Claude | ProviderKind::Agy)
-            })
+        let Some(reference) = record.provider_resume.as_ref() else {
+            return captured;
+        };
+        // Pin the audited destinations. A future adapter revision must
+        // explicitly opt in after checking its stored launch semantics.
+        let current = match reference.provider {
+            ProviderKind::Claude | ProviderKind::Agy => 7,
+            ProviderKind::Codex => 6,
+        };
+        if (5..current).contains(&captured)
+            && reference.provenance == ProviderCaptureProvenance::ProviderStructured
             && self
                 .registry
                 .profile(&record.launch.plan.profile_id)
-                .is_ok_and(|profile| profile.revision == 6)
+                .is_ok_and(|profile| profile.revision == current)
         {
-            return 6;
+            return current;
         }
         captured
     }

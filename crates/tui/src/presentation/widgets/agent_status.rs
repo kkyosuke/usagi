@@ -31,7 +31,11 @@ pub struct AgentStatus {
 #[must_use]
 pub const fn attention_rank(phase: AgentPhase) -> u8 {
     match phase {
-        AgentPhase::Waiting => 0,
+        AgentPhase::Waiting
+        | AgentPhase::Paused
+        | AgentPhase::RateLimited
+        | AgentPhase::AuthFailed
+        | AgentPhase::TurnFailed => 0,
         AgentPhase::Running => 1,
         AgentPhase::Ready => 2,
         AgentPhase::Interrupted => 3,
@@ -57,6 +61,8 @@ pub fn ordered(agents: &[AgentStatus]) -> Vec<AgentStatus> {
 pub const fn glyph(phase: AgentPhase) -> &'static str {
     match phase {
         AgentPhase::Waiting => "◆",
+        AgentPhase::Paused => "Ⅱ",
+        AgentPhase::RateLimited | AgentPhase::AuthFailed | AgentPhase::TurnFailed => "!",
         AgentPhase::Running => "●",
         AgentPhase::Ready => "○",
         AgentPhase::Interrupted => "◌",
@@ -70,7 +76,10 @@ pub const fn glyph(phase: AgentPhase) -> &'static str {
 #[must_use]
 pub fn style(phase: AgentPhase) -> Style {
     match phase {
-        AgentPhase::Waiting => Role::Warning.style().bold(),
+        AgentPhase::Waiting | AgentPhase::Paused => Role::Warning.style().bold(),
+        AgentPhase::RateLimited | AgentPhase::AuthFailed | AgentPhase::TurnFailed => {
+            Role::Danger.style().bold()
+        }
         AgentPhase::Running => Role::Success.style().bold(),
         AgentPhase::Ready => Role::Accent.style(),
         AgentPhase::Interrupted => Role::Warning.style().dim(),
@@ -84,6 +93,10 @@ pub fn style(phase: AgentPhase) -> Style {
 pub const fn short_label(phase: AgentPhase) -> &'static str {
     match phase {
         AgentPhase::Waiting => "wait",
+        AgentPhase::Paused => "pause",
+        AgentPhase::RateLimited => "limit",
+        AgentPhase::AuthFailed => "auth",
+        AgentPhase::TurnFailed => "error",
         AgentPhase::Running => "run",
         AgentPhase::Ready => "ready",
         AgentPhase::Interrupted => "int",
@@ -101,6 +114,10 @@ pub const fn short_label(phase: AgentPhase) -> &'static str {
 pub const fn label(phase: AgentPhase) -> &'static str {
     match phase {
         AgentPhase::Waiting => "waiting",
+        AgentPhase::Paused => "paused",
+        AgentPhase::RateLimited => "rate limited",
+        AgentPhase::AuthFailed => "auth failed",
+        AgentPhase::TurnFailed => "turn failed",
         AgentPhase::Running => "running",
         AgentPhase::Ready => "ready",
         AgentPhase::Interrupted => "interrupted",
@@ -116,7 +133,11 @@ const SUMMARY_GAP: usize = 2;
 /// 要約に並べる phase の代表と、その順序。
 ///
 /// [`attention_rank`] と同じ順で、`Ended` / `Exited` は `done` の 1 項目に畳む。
-const SUMMARY_ORDER: [AgentPhase; 7] = [
+const SUMMARY_ORDER: [AgentPhase; 11] = [
+    AgentPhase::AuthFailed,
+    AgentPhase::RateLimited,
+    AgentPhase::TurnFailed,
+    AgentPhase::Paused,
     AgentPhase::Waiting,
     AgentPhase::Running,
     AgentPhase::Ready,
@@ -134,10 +155,12 @@ pub(super) fn summary_parts(agents: &[AgentStatus]) -> Vec<String> {
     SUMMARY_ORDER
         .into_iter()
         .filter_map(|phase| {
-            let rank = attention_rank(phase);
             let count = agents
                 .iter()
-                .filter(|agent| attention_rank(agent.phase) == rank)
+                .filter(|agent| {
+                    agent.phase == phase
+                        || (phase == AgentPhase::Ended && agent.phase == AgentPhase::Exited)
+                })
                 .count();
             (count > 0).then(|| format!("{count} {}", short_label(phase)))
         })

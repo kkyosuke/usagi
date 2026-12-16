@@ -104,6 +104,8 @@ pub enum DaemonRequest {
     /// and the phase itself is a closed non-sensitive vocabulary.
     AgentPhaseReport {
         phase: AgentPhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<crate::domain::session_lifecycle::HookTurn>,
         /// Present for Claude/Codex structured lifecycle hooks except
         /// `SessionEnd`, or Antigravity's starting `PreInvocation` event.
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -23,7 +23,11 @@ impl AgentPhaseAggregation {
             AgentPhase::Absent => Self::Absent,
             AgentPhase::Ready => Self::Ready,
             AgentPhase::Running => Self::Running,
-            AgentPhase::Waiting => Self::Waiting,
+            AgentPhase::Waiting
+            | AgentPhase::Paused
+            | AgentPhase::RateLimited
+            | AgentPhase::AuthFailed
+            | AgentPhase::TurnFailed => Self::Waiting,
             AgentPhase::Sleeping
             | AgentPhase::Ended
             | AgentPhase::Exited
