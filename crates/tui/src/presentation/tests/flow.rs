@@ -3451,6 +3451,7 @@ fn selecting_an_interrupted_rabbit_opens_the_same_unresumable_prompt() {
     ui.agent_inventory = Some(AgentInventory {
         workspace_id: workspace,
         runtimes: vec![AgentRuntimeInventoryItem {
+            reported_phase: None,
             operation_id: None,
             agent_id: None,
             launch_provenance: None,

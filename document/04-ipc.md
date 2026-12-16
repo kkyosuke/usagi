@@ -683,7 +683,9 @@ durable な写像は [Agent phase の投影](05-daemon.md#agent-phase-の投影)
 
 `agent_inventory` は workspace root と全 managed session の live / interrupted history を同じ
 `AgentInventory` として返す。live runtime item は完全な `AgentRuntimeRef`、
-`AgentContinuationRef`、runtime state、optional source relation を持つ。resumable item は runtime ごとに
+`AgentContinuationRef`、runtime state、optional source relation を持つ。live runtime の hook 報告を観測したときは、その runtime の
+`reported_phase` も [報告用 phase](#agent-phase-report-request) の値で返す。旧 daemon・報告前・終了後は省略する。
+resumable item は runtime ごとに
 `available` と provider ID を含まない closed enum の safe reason を持ち、現 schema の record には
 `AgentResumeTarget` を載せる。加えて client が interrupted history を provider 単位で表示するための
 closed vocabulary だけを additive に載せる（`provider` = `claude` / `codex` / `agy`、`last_known_phase` = safe phase enum）。

@@ -125,6 +125,7 @@ fn an_agent_idle_for_the_threshold_sleeps_returns_its_history_and_resumes() {
         .unwrap();
     let grid_cells = 80 * 24;
     assert!(fixture.agent.coordinator.retained_screen_cells() > grid_cells);
+    submit_turn(&mut fixture.agent);
     fixture.report(&credential, AgentPhase::Ended);
 
     fixture.advance_hours(23);
@@ -141,6 +142,7 @@ fn an_agent_idle_for_the_threshold_sleeps_returns_its_history_and_resumes() {
         grid_cells
     );
     assert!(fixture.agent.reported_phases.is_empty());
+    assert!(fixture.agent.submitted_turns.is_empty());
     assert!(fixture.agent.mcp_callers.is_empty());
     // The last screen stays inspectable while the record is retained.
     assert!(fixture.agent.inspect_terminal(&terminal).is_ok());

@@ -2492,7 +2492,7 @@ Claude の `Notification` は、利用者の応答を待つ notification type（
   Home の集約（`done > waiting > running > ready > absent`）と core usecase の共有順位を使うため、最も人の
   対応を要する runtime が session 全体の phase になる。
 - unscoped な `session_list` / overview snapshot は加えて `root_agent_phase` を返し、当該 workspace の live な root
-  runtime（`session_id: None` かつ `Running`）を `waiting > running > ready > ended` の優先度で集約する（未報告の live root は
+  runtime（`session_id: None` かつ `Running`）を `waiting` と中断・ターン失敗を同順位の先頭とし、次いで `running > ready > ended` の優先度で集約する（未報告の live root は
   `ready`、live root 不在時は `none`、scoped MCP caller の応答では省略する）。
 - 報告 phase は in-memory であり、runtime の process binding と同じく daemon restart で失効する（restart 後は観測 state
   由来の phase に戻る）。
@@ -2506,7 +2506,7 @@ Claude の `Notification` は、利用者の応答を待つ notification type（
 - 未知 credential、失効 credential、非 live runtime、malformed request は何も記録せず safe error になる。
 
 表示用 `AgentStatus` の活動反映も本節を正本とする。同じ workspace / session の exact live runtime が lifecycle hook で
-`running` / `waiting` を報告している間は、過去の dispatch の完了・停止・失敗にかかわらず表示用 status を `Running` にする。
+`running` / `waiting` または上記の中断・ターン失敗を報告している間は、過去の dispatch の完了・停止・失敗にかかわらず表示用 status を `Running` にする。
 完了した dispatch の後に利用者が新しい prompt を送った場合も、現在の活動が Garden に反映される。
 `ready` / `ended` / `exited` の報告、live でない runtime、別 workspace、root scope はこの昇格を行わない。
 completion MCP の受理は provider の turn 終了を確定しないため、活動 phase を変更しない。受理後も lifecycle hook が

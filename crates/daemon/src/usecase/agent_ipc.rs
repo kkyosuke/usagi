@@ -1605,7 +1605,7 @@ impl AgentRuntime {
     }
 
     /// Returns the highest-priority live phase across root runtimes in
-    /// `workspace`, prioritizing `Waiting` > `Running` > `Ready` > `Ended`
+    /// `workspace`, prioritizing waiting or stopped turns > running > ready > ended
     /// so an active or attention-needing Director conversation is never masked
     /// by an older ended conversation.
     #[must_use]
@@ -1882,6 +1882,13 @@ impl AgentRuntime {
                 record
                     .continuation
                     .map(|continuation| AgentRuntimeInventoryItem {
+                        reported_phase: if record.state == super::runtime::RuntimeState::Running {
+                            self.reported_phases
+                                .get(&record.runtime.agent_runtime_id)
+                                .copied()
+                        } else {
+                            None
+                        },
                         runtime: record.runtime.clone(),
                         operation_id: Some(record.operation.operation_id),
                         agent_id: dispatch
@@ -2005,7 +2012,14 @@ impl AgentRuntime {
                 || record.state != super::runtime::RuntimeState::Running
                 || !matches!(
                     self.reported_phases.get(&record.runtime.agent_runtime_id),
-                    Some(AgentPhase::Running | AgentPhase::Waiting)
+                    Some(
+                        AgentPhase::Running
+                            | AgentPhase::Waiting
+                            | AgentPhase::Paused
+                            | AgentPhase::RateLimited
+                            | AgentPhase::AuthFailed
+                            | AgentPhase::TurnFailed
+                    )
                 )
             {
                 continue;
