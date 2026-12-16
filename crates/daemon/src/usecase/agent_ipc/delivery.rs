@@ -86,7 +86,11 @@ impl AgentRuntime {
                 .coordinator
                 .record_for(&caller.runtime)
                 .map_err(map_runtime_error)?;
-            let starting = phase == AgentPhase::Ready
+            // exec resume must never switch conversations, even on SessionStart.
+            let fixed = record.launch.request.mode == super::LaunchMode::Headless
+                && provider_for_profile(&record.launch.plan.profile_id)
+                    == Some(ProviderKind::Codex);
+            let starting = (phase == AgentPhase::Ready && !fixed)
                 || (phase == AgentPhase::Running
                     && provider_for_profile(&record.launch.plan.profile_id)
                         == Some(ProviderKind::Agy));

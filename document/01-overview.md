@@ -110,7 +110,7 @@ TUI の cleanup と自動回収は [3. TUI](03-tui.md) を参照する。
 | `usagi session agents` | 現在の workspace の Agent runtime を session 名・状態・作成元・起動履歴とともに JSON で列挙する |
 | `usagi session cache [--apply \| --status]` | 成果物の計測・回収を背景処理に渡す。`--status` で進捗・容量・回収候補・完了結果を確認する |
 | `usagi session resume-inventory [workspace-id]` | root / session の再開候補を列挙する（`workspace-id` 省略時は現在の workspace を自動解決する） |
-| `usagi session resume-exact <target-json>` | inventory が返した secret-free target を完全一致で再開する。AGY は `--headless-prompt <prompt>` で新しい turn を非対話実行する |
+| `usagi session resume-exact <target-json>` | inventory が返した secret-free target を完全一致で再開する。AGY と Codex 0.178.0 以降は `--headless-prompt <prompt>` で新しい turn を非対話実行する |
 | `usagi session prompt <name> <prompt> [--mode live\|queue]` | live Agent へ prompt を配送する（既定 `live` は live Agent が無ければ失敗し、`--mode queue` は準備完了時の配送キューへ積む） |
 
 `session` と手動起動した `mcp` は daemon が停止中なら自動起動する。未採用 repository は、その

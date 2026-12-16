@@ -419,6 +419,12 @@ impl ProviderSessionId {
         }
     }
 
+    /// A name is not sufficient for CLIs which also accept thread names.
+    #[must_use]
+    pub fn is_canonical_uuid(&self) -> bool {
+        uuid::Uuid::parse_str(&self.0).is_ok_and(|id| id.hyphenated().to_string() == self.0)
+    }
+
     /// Returns the opaque provider value. Callers must treat it as sensitive
     /// metadata and avoid logs or user-facing diagnostics.
     #[must_use]

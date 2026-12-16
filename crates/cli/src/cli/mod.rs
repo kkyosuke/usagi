@@ -515,7 +515,7 @@ pub enum SessionCommand {
     ResumeExact {
         /// Secret-free exact-target JSON object from `resume-inventory`.
         target: String,
-        /// Execute one new AGY turn non-interactively in the exact conversation.
+        /// Run one turn in the exact conversation using AGY or Codex 0.178.0+.
         #[arg(long)]
         headless_prompt: Option<String>,
     },

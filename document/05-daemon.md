@@ -2187,8 +2187,9 @@ group の hook に加えて、provider の direct child で inherited / self-led
 MCP caller credential を継承せず、dispatch scope も取得しない。interactive runtime と AGY headless runtime の structured starting hook
 （Claude / Codex の startup / resume / clear / compact と Claude の fork、Antigravity の model invocation）で
 `ProviderResumeRef` を `ProviderStructured` provenance の current ID へ
-置換するため、同じ process 内で会話が切り替わっても古い ID を再開対象に残さない。Claude / Codex の headless runtime は phase だけを
-反映し、resume metadata を作らない。AGY は headless 終了後も次の exact resume target を保持する。再開時は検証済みの同一 ID を Claude では `claude --resume <id>`、Codex では
+置換するため、同じ process 内で会話が切り替わっても古い ID を再開対象に残さない。Claude / Codex の新規 headless runtime は phase だけを
+反映し、resume metadata を作らない。Codex 0.178.0 以上で既存会話に headless 再開した場合は、
+起動時に照合した同じ ID を次の再開にも維持する。別 ID の hook は起動イベントも含め拒否する。AGY は headless 終了後も次の exact resume target を保持する。再開時は検証済みの同一 ID を Claude では `claude --resume <id>`、Codex では
 `codex resume <id>`、Antigravity では `agy --conversation <id>` の一時 provision に追加する。旧 Claude record の `DaemonIssued` provenance と、profile
 revision 4 以前の [Codex structured capture request](04-ipc.md#codex-structured-capture-request) は既存履歴・live
 process の移行互換にだけ使う。
