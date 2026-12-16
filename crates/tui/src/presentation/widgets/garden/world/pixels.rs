@@ -141,7 +141,13 @@ struct Scene {
 impl Scene {
     fn new(width: usize, rows: usize, time: NaiveTime, tick: u64) -> Self {
         let light = Light::at(time);
-        let palette = lake::SWATCHES.map(|swatch| light.color(swatch));
+        let mut swatches = lake::SWATCHES;
+        if !current_appearance().true_color {
+            for (swatch, night) in swatches.iter_mut().zip(lake::NIGHT_256) {
+                swatch[0] = night;
+            }
+        }
+        let palette = swatches.map(|swatch| light.color(swatch));
         let mut dots = Vec::with_capacity(width * rows * 2);
         let phase = usize::try_from(tick % ANIMATION_CYCLE_TICKS).expect("bounded tick");
         for y in 0..rows * 2 {
@@ -187,6 +193,12 @@ impl Scene {
 fn color(line: &mut String, plane: u8, [r, g, b]: Rgb, true_color: bool) {
     if true_color {
         write!(line, "\x1b[{plane};2;{r};{g};{b}m")
+    } else if r.max(g).max(b) < 80 {
+        // The cube has no intermediate shades below 95. Use the finer
+        // grey ramp (8, 18, 28, …) for silhouettes and shadows.
+        let grey = (r + g + b) / 3;
+        let index = 232 + grey.saturating_sub(3) / 10;
+        write!(line, "\x1b[{plane};5;{index}m")
     } else {
         // xterm's six levels are 0, 95, 135, 175, 215 and 255.
         let level = |c: u8| {

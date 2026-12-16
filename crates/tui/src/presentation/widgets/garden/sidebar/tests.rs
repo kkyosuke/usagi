@@ -536,6 +536,16 @@ fn local_time_changes_the_lake_without_moving_targets() {
 }
 
 #[test]
+fn indexed_night_keeps_the_trees_visible_against_the_sky() {
+    use crate::presentation::theme::{Appearance, push_appearance};
+    let _guard = push_appearance(Appearance::default());
+    let scene = render(39, 165, "repo", &[], ViewOptions::default()).unwrap();
+    // The first treetop and the sky used to round to the same blue.
+    assert!(scene.rows[3].contains("\x1b[48;5;17m"));
+    assert!(scene.rows[3].contains("\x1b[48;5;234m"));
+}
+
+#[test]
 fn pixel_capacity_and_monochrome_preserve_every_runtime() {
     use crate::presentation::theme::{Appearance, push_appearance};
     let sessions = (0..6).map(session).collect::<Vec<_>>();

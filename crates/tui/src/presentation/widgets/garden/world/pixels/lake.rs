@@ -81,6 +81,22 @@ pub(super) const LANDSCAPE: [&[u8; WIDTH]; HEIGHT] = [
     br"bcp\[\blc\[[_bb[[b[[bbc[[[[[[\[[[\[[\\\\\\\\gqg\\\gb\\\\\\\\\\\\[\\\\\\[[[[[[[[[[bh[[[[[pbc[[[[[\\\bcbcbbc\\bc\\",
 ];
 
+/// Alternate night endpoints for xterm's coarse colour cube. Keep the sky,
+/// hills and trees in distinct bands even near black. These are still RGB
+/// so dawn and dusk blend into the same daytime colours as true colour.
+#[rustfmt::skip]
+pub(super) const NIGHT_256: [[u8; 3]; 31] = [
+    [21, 25, 101], [34, 37, 130], [64, 70, 142], [103, 92, 167], // A–D
+    [142, 106, 174], [163, 130, 177], [200, 137, 176], // E–G
+    [132, 122, 177], [164, 157, 194], // H–I
+    [68, 57, 122], [33, 42, 98], [34, 35, 47], // J–L
+    [69, 76, 136], [151, 122, 151], [128, 132, 181], [106, 136, 161], [80, 84, 161], // M–Q
+    [26, 36, 54], [38, 57, 76], [16, 29, 43], [28, 48, 68], // R–U
+    [39, 84, 132], [34, 77, 119], [30, 72, 86], [27, 64, 83], // V–Y
+    [26, 53, 67], [20, 42, 63], [17, 31, 52], // Z and foreground
+    [58, 116, 124], [56, 117, 121], [22, 43, 66], // Grass details
+];
+
 /// Night, sunrise, daylight and sunset in sRGB.
 #[rustfmt::skip]
 pub(super) const SWATCHES: [[[u8; 3]; 4]; 50] = [
