@@ -296,16 +296,6 @@ pub fn render(
     };
     let spacious = height >= 20;
     let mut content = Vec::new();
-    // Keep the splash header when the compact menu, last projects, one notice
-    // row, utilities and footer all fit below it.
-    if height >= widgets::icon::height() + 10 {
-        content.extend(widgets::icon::centered(width).iter().map(|line| {
-            Role::Feature
-                .style()
-                .paint(&widgets::clip_to_width(line, width))
-        }));
-        content.push(String::new());
-    }
     if height >= 8 {
         content.push(mascot_screen::centered_line(
             width,
@@ -346,19 +336,27 @@ pub fn render(
             content.push(String::new());
         }
     }
-    // Reserve utilities and the footer before admitting optional notice rows.
+    // Keep room for recovery instructions before adding the compact splash.
     let top = mascot_screen::header_top_padding(height);
     let budget = height.saturating_sub(top + 2);
-    content.truncate(budget);
-    if let Some(notice) = welcome.notice() {
-        let available = budget.saturating_sub(content.len());
-        content.extend(
-            widgets::wrap_to_width(notice, block)
-                .iter()
-                .take(available)
-                .map(|line| mascot_screen::centered_line(width, line, Role::Warning.style())),
-        );
+    let notice = widgets::wrap_to_width(welcome.notice().unwrap_or_default(), block);
+    let header_height = widgets::icon::height() + 1;
+    if spacious || (height >= 13 && content.len() + header_height + notice.len() <= budget) {
+        let header = widgets::icon::centered(width).into_iter().map(|line| {
+            Role::Feature
+                .style()
+                .paint(&widgets::clip_to_width(&line, width))
+        });
+        content.splice(..0, header.chain(std::iter::once(String::new())));
     }
+    content.truncate(budget);
+    let available = budget.saturating_sub(content.len());
+    content.extend(
+        notice
+            .iter()
+            .take(available)
+            .map(|line| mascot_screen::centered_line(width, line, Role::Warning.style())),
+    );
     if spacious && content.len() < budget {
         content.push(String::new());
     }
@@ -503,6 +501,27 @@ mod tests {
             ] {
                 assert!(text.contains(label), "{text}");
             }
+        }
+    }
+
+    #[test]
+    fn compact_launcher_prioritizes_wrapped_recovery_steps_over_the_rabbit() {
+        let mut welcome = Welcome::new(vec![recent("alpha")]);
+        let notice = "cannot open /workspace/other: this daemon serves the workspace /workspace/root. Stop it with `usagi daemon stop`, then start usagi in /workspace/other.";
+        welcome.set_notice(Some(notice.into()));
+        for height in 13..20 {
+            let frame = render(height, 95, &welcome, Utc::now());
+            let plain: Vec<_> = frame.iter().map(|line| widgets::strip_ansi(line)).collect();
+            let lines = widgets::wrap_to_width(notice, BLOCK_WIDTH);
+            for line in &lines {
+                assert!(
+                    plain.iter().any(|row| row.trim() == line.trim()),
+                    "{height}: {line}"
+                );
+            }
+            assert_eq!(plain.len(), height);
+            assert_eq!(plain[0].trim() == "USAGI", height < 16);
+            assert!(plain.last().unwrap().contains("Enter open"));
         }
     }
 

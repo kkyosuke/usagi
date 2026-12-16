@@ -294,6 +294,43 @@ mod tests {
     }
 
     #[test]
+    fn direct_artifact_open_shows_the_row_through_native_completion() {
+        use crate::usecase::application::controller::ArtifactOpenOutcome;
+        let workspace = WorkspaceId::new();
+        let session = SessionId::new();
+        for target in [Target::Root(workspace), Target::Session(session)] {
+            let mut state = AppState::home(workspace, vec![session]);
+            let path = "artifacts/report.md".to_owned();
+            let _ = update(
+                &mut state,
+                AppEvent::OpenArtifact {
+                    target,
+                    path: path.clone(),
+                },
+            );
+            let overlay = state.preview_overlay().unwrap();
+            assert!(!overlay.is_loading());
+            assert_eq!(overlay.selected_file(), Some(path.as_str()));
+            let request_id = overlay.artifact_open().unwrap().request_id();
+            let filter = overlay.file_filter();
+            let _ = update(
+                &mut state,
+                AppEvent::Backend(BackendEvent::ArtifactOpenFinished {
+                    target,
+                    request_id,
+                    path,
+                    filter,
+                    result: Ok(ArtifactOpenOutcome::Sent),
+                }),
+            );
+            let screen = text(&state);
+            assert!(screen.contains("Open request sent."));
+            assert!(screen.contains("report.md"));
+            assert!(!screen.contains("Loading artifacts"));
+        }
+    }
+
+    #[test]
     fn published_file_shows_its_name_and_selected_review_purpose() {
         let path = format!("artifacts/review-{}/spec.md", "a".repeat(64));
         let mut state = loaded(Vec::new());
