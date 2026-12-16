@@ -281,7 +281,17 @@ mod action_io {
                     hook_event.as_deref(),
                     None,
                 ) {
-                    Ok(request) => request,
+                    Ok(Some(request)) => request,
+                    Ok(None) => {
+                        if let Some(response) =
+                            usagi_cli::cli::hooks::agent_phase::response_for_declared_event(
+                                hook_event.as_deref(),
+                            )
+                        {
+                            writeln!(out, "{response}")?;
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     Err(error) => {
                         writeln!(err, "agent phase report failed: {error}")?;
                         return Ok(ExitCode::FAILURE);

@@ -23,7 +23,31 @@ use super::runtime::{
 /// Bump whenever Claude's launch-time hooks, sandbox, argv, or config changes.
 /// Revision 5 captures provider-owned conversation IDs from `SessionStart`
 /// instead of assigning `--session-id` before spawn.
-pub const PROFILE_REVISION: u32 = 5;
+/// Revision 6 refreshes the prompt when resuming on supported Claude builds.
+pub const PROFILE_REVISION: u32 = 6;
+
+/// Parse the public version without retaining paths or arbitrary probe text.
+#[must_use]
+pub fn cli_version(line: &str) -> Option<[u32; 3]> {
+    let mut parts = line.split_whitespace().next()?.split('.');
+    let version = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(version)
+}
+
+/// Claude otherwise reuses the initial system prompt across explicit resumes,
+/// even when the current role or the available tools have changed.
+#[must_use]
+pub fn snapshot_arguments(resume: bool, version: Option<[u32; 3]>) -> Vec<String> {
+    if resume && version >= Some([2, 1, 257]) {
+        vec!["--system-prompt-snapshot".into(), "off".into()]
+    } else {
+        Vec::new()
+    }
+}
 
 /// Claude's product-private provisioning result.
 ///
@@ -325,6 +349,29 @@ mod tests {
             },
             required_capabilities: [AgentCapability::McpWiring].into_iter().collect(),
         }
+    }
+
+    #[test]
+    fn refreshed_prompt_is_limited_to_supported_resumes() {
+        for text in ["", "2", "2.1", "2.1.257.0", "2.1.257-dev", "unknown"] {
+            assert_eq!(super::cli_version(text), None);
+        }
+        for text in ["2.1.257", "2.1.348 (Claude Code)", "3.0.0"] {
+            let version = super::cli_version(text);
+            assert_eq!(
+                super::snapshot_arguments(true, version),
+                ["--system-prompt-snapshot", "off"]
+            );
+            assert_eq!(
+                super::snapshot_arguments(false, version),
+                Vec::<String>::new()
+            );
+        }
+        assert_eq!(super::snapshot_arguments(true, None), Vec::<String>::new());
+        assert_eq!(
+            super::snapshot_arguments(true, Some([2, 1, 256])),
+            Vec::<String>::new()
+        );
     }
 
     fn provision() -> ClaudeProvision {
@@ -706,13 +753,12 @@ mod tests {
 
     #[test]
     fn exposes_its_profile_and_validates_its_own_durable_snapshot() {
-        let mut adapter =
-            ClaudeAdapter::with_revision(FakeClaudeProvisioner(Some(Ok(provision()))), 5);
+        let mut adapter = ClaudeAdapter::new(FakeClaudeProvisioner(Some(Ok(provision()))));
         assert_eq!(
             adapter.profile().id.as_str(),
             DefaultModel::Claude.profile_id()
         );
-        assert_eq!(adapter.profile().revision, 5);
+        assert_eq!(adapter.profile().revision, PROFILE_REVISION);
         assert!(
             adapter
                 .profile()

@@ -27,7 +27,8 @@ use super::runtime::{
 /// the integration through an alias that keeps the launch's working directory
 /// first in AGY's sorted workspace list, keeps the `run_command` helper
 /// executable, and grants the conversation lock and crash report state.
-pub const PROFILE_REVISION: u32 = 5;
+/// Revision 6 keeps headless prompts literal and ignores child conversation phases.
+pub const PROFILE_REVISION: u32 = 6;
 
 /// Private launch context consumed by the provider-native system prompt hook.
 /// Values exist only in the spawned process environment, never in snapshots.
@@ -185,6 +186,10 @@ fn render_plan(
         "--log-file".to_owned(),
         "/dev/null".to_owned(),
     ];
+    // Automated prompts are opaque text, even when a line begins with a skill name.
+    if request.mode == LaunchMode::Headless {
+        argv.push("--disable-slash-commands".into());
+    }
     if let Some(model) = &request.model {
         argv.extend(["--model".to_owned(), model.as_str().to_owned()]);
     }
@@ -317,8 +322,21 @@ mod tests {
             "obey the scoped contract"
         );
 
-        let headless = adapter().resolve(&request(LaunchMode::Headless)).unwrap();
-        assert_eq!(headless.provision.arguments()[1], "--print");
+        let mut task = request(LaunchMode::Headless);
+        task.initial_prompt = Some("/review as literal text".into());
+        let headless = adapter().resolve(&task).unwrap();
+        assert_eq!(
+            &headless.provision.arguments()[1..],
+            ["--print", "/review as literal text"]
+        );
+        assert!(
+            headless
+                .snapshot
+                .plan
+                .argv
+                .iter()
+                .any(|arg| arg == "--disable-slash-commands")
+        );
     }
 
     #[test]

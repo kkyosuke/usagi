@@ -480,6 +480,7 @@ pub(super) fn repair_codex_arg0_permissions_with_limit(
 }
 
 pub(super) struct RootClaudeProvisioner {
+    pub(super) claude_version: Arc<std::sync::Mutex<Option<[u32; 3]>>>,
     pub(super) workspaces: Workspaces,
     pub(super) mcp_command: PathBuf,
     pub(super) data_home: paths::DataHome,
@@ -594,6 +595,14 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
             claude_settings_arguments(&self.mcp_command)
                 .map_err(|()| ClaudeProvisionFailure::MaterializationFailed)?,
         );
+        let version = *self
+            .claude_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        arguments.extend(usagi_daemon::usecase::claude::snapshot_arguments(
+            context.resume,
+            version,
+        ));
         arguments.extend(claude_system_prompt_arguments(
             mode,
             tools.as_ref().map(|tools| tools.families),

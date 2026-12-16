@@ -395,9 +395,8 @@ impl AgentRuntime {
             .as_ref()
             .expect("available exact source has provider resume metadata")
             .clone();
-        if let Some(revision) = repair_revision {
-            reference.adapter_revision = revision;
-        }
+        reference.adapter_revision =
+            repair_revision.unwrap_or_else(|| self.compatible_resume_revision(source));
         let profile_id = source.launch.plan.profile_id.clone();
         let terminal = TerminalRef {
             daemon_generation: self.active_generation()?,
