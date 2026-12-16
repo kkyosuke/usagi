@@ -37,9 +37,11 @@ class Mock(BaseHTTPRequestHandler):
         if not self.path.startswith("/v1/messages") or "count_tokens" in self.path:
             self.send(b'{"input_tokens":5}')
             return
-        if "LOCAL_TEST_" in json.dumps(req.get("messages")):
+        messages = json.dumps(req.get("messages"))
+        if "LOCAL_TEST_" in messages:
             system = json.dumps(req.get("system"))
-            self.server.seen.append((system.count(OLD), system.count(NEW)))
+            self.server.seen.append((system.count(OLD), system.count(NEW),
+                                     messages.count("LOCAL_TEST_0"), messages.count("LOCAL_TEST_1")))
         message = dict(id="msg_" + uuid.uuid4().hex, type="message", role="assistant",
                        model=req.get("model", "test"), content=[], stop_reason=None,
                        stop_sequence=None, usage=dict(input_tokens=5, output_tokens=0))
@@ -106,8 +108,10 @@ def verify(root, server, overrides):
                      "--tools", "", "--disable-slash-commands", *conversation,
                      "--append-system-prompt", marker, "--", f"LOCAL_TEST_{index}")
         result.check_returncode()
-        if not server.seen or set(server.seen) != {(1 - index, index)}:
-            raise RuntimeError(f"Unexpected Claude instruction counts on turn {index + 1}")
+        # A silent fallback to a fresh session would have the correct system
+        # marker but lose the first user turn.
+        if not server.seen or set(server.seen) != {(1 - index, index, 1, index)}:
+            raise RuntimeError(f"Unexpected Claude instruction or history counts on turn {index + 1}")
     print("Launch options, Codex overrides and Claude resumed instructions passed")
 
 

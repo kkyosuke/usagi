@@ -121,9 +121,13 @@ fn body(projection: DaemonProjection<'_>, body_height: usize) -> Vec<String> {
         lines.push(agent_capacity_line(metrics));
     }
     if lines.len() + 2 < content_budget {
-        lines.push(String::new());
+        // Preserve a tab and the overflow count on a short screen. The
+        // content budget already excludes the footer.
+        if lines.len() + 3 < content_budget {
+            lines.push(String::new());
+        }
         lines.push(modal::caption(&runtime_heading(runtimes)));
-        let runtime_budget = content_budget.saturating_sub(lines.len() + 1);
+        let runtime_budget = content_budget.saturating_sub(lines.len());
         lines.extend(runtime_lines(runtimes, runtime_budget));
     }
     lines.truncate(content_budget);
@@ -608,6 +612,28 @@ mod tests {
         let lines = runtime_lines(Some(&rows), 2);
         assert!(lines[0].contains("#second hook? MCP? ID? check"));
         assert!(lines[1].contains("#first hook+ MCP+ ID+ ready"));
+
+        let crowded = [row("first", true), row("second", false), row("third", true)];
+        let frame = strip(
+            &render_over(
+                22,
+                80,
+                &vec![" ".repeat(80); 22],
+                projection(
+                    Some(&metrics(3)),
+                    DaemonHealth::Ok,
+                    SessionStateCounts::default(),
+                    3,
+                    Some(&crowded),
+                    &DaemonControlState::default(),
+                ),
+            )
+            .join("\n"),
+        );
+        assert!(frame.contains("resume ready 2/3"), "{frame}");
+        assert!(frame.contains("#second hook? MCP? ID? check"), "{frame}");
+        assert!(frame.contains("↓ 2 more"), "{frame}");
+        assert!(frame.contains("Esc: close"), "{frame}");
     }
 
     #[test]

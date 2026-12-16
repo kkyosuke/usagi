@@ -117,10 +117,12 @@ def invoke(number, task, conversation=None):
 
 conversation = invoke(1, f'--version\nRemember this token for later: {memory}. Follow the current test role to complete its MCP probe.')
 if args.subagent:
-    events = iter(trace.read_text().splitlines())
-    for expected in ('parent PreInvocation', 'child PreInvocation', 'child Stop', 'parent Stop'):
-        if expected not in events:
-            raise RuntimeError(f'Missing or out-of-order event: {expected}')
+    # A repeated parent Stop must never mask a premature one. PreInvocation
+    # can recur during a tool loop, so only its first occurrence matters.
+    events = trace.read_text().splitlines()
+    expected = ['parent PreInvocation', 'child PreInvocation', 'child Stop', 'parent Stop']
+    if list(dict.fromkeys(events)) != expected or events.count('parent Stop') != 1:
+        raise RuntimeError('Missing or out-of-order AGY parent/child hooks')
 resumed = invoke(2, '--version\nUse the memory token from the previous turn as the MCP probe. Follow the current test role to complete its MCP probe.', conversation)
 calls = [json.loads(line) for line in (run / 'calls.jsonl').read_text().splitlines()]
 assert resumed == conversation, 'AGY changed the conversation identity during resume'
