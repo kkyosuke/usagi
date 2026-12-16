@@ -28,8 +28,8 @@ use chrono::{DateTime, Utc};
 pub use new::{NewForm, NewMode, NewRequest, NewValidationError, validate_new_form};
 pub use notes::{NoteCloseChoice, NoteEditor, NoteSection};
 pub use preview::{
-    ArtifactOpenOutcome, ArtifactOpenState, PreviewCandidate, PreviewFileFilter, PreviewOverlay,
-    PreviewPane, PreviewSearchMatch,
+    ArtifactAction, ArtifactOpenOutcome, ArtifactOpenState, PreviewCandidate, PreviewFileFilter,
+    PreviewOverlay, PreviewPane, PreviewSearchMatch,
 };
 pub use pull_requests::{PrFilter, PrOverlay};
 
@@ -2882,8 +2882,9 @@ pub enum Effect {
     },
     /// Discard pending and in-flight diff work after leaving the overlay.
     CancelDiff,
-    /// Open a selected generated artifact using the platform viewer.
-    OpenArtifact {
+    /// Perform an explicit platform action on the selected artifact.
+    Artifact {
+        action: ArtifactAction,
         target: Target,
         request_id: RequestId,
         path: String,
@@ -4664,7 +4665,7 @@ fn submit_daemon_action(state: &mut AppState, action: DaemonAction) -> Vec<Effec
 /// Resolve global quit chords at the frontmost-overlay boundary. Returning
 /// `Some` means the overlay consumed the key, so route-level detach handling can
 /// never observe it. New ordinary overlays inherit the fail-safe swallow branch;
-/// only the two explicit Ctrl-C close contracts mutate modal state.
+/// the Artifacts modal handles its own copy shortcut without dismissing.
 fn update_overlay_control_chord(
     state: &mut AppState,
     overlay: Overlay,
@@ -4672,6 +4673,15 @@ fn update_overlay_control_chord(
 ) -> Option<Vec<Effect>> {
     match key {
         AppKey::CtrlQ => Some(Vec::new()),
+        AppKey::CtrlC
+            if overlay == Overlay::Preview
+                && state
+                    .preview_overlay
+                    .as_ref()
+                    .is_some_and(|preview| preview.file_filter().is_artifacts()) =>
+        {
+            None
+        }
         AppKey::CtrlC => {
             match overlay {
                 // Close only the action modal and return input to its underlying

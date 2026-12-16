@@ -296,7 +296,9 @@ pub fn render(
     };
     let spacious = height >= 20;
     let mut content = Vec::new();
-    if spacious {
+    // Keep the splash header when the compact menu, last projects, one notice
+    // row, utilities and footer all fit below it.
+    if height >= widgets::icon::height() + 10 {
         content.extend(widgets::icon::centered(width).iter().map(|line| {
             Role::Feature
                 .style()
@@ -476,6 +478,31 @@ mod tests {
             assert!(text.contains("Config"));
             assert!(text.contains("Quit"));
             assert!(text.contains("Could not open project"));
+        }
+    }
+
+    #[test]
+    fn compact_launcher_keeps_the_splash_rabbit_above_all_actions_and_a_notice() {
+        use crate::presentation::views::splash;
+
+        let mut welcome = Welcome::new(vec![recent("alpha")]);
+        welcome.set_notice(Some("Could not open project".into()));
+        for height in [13, 19, 20] {
+            let frame = render(height, 95, &welcome, Utc::now());
+            let splash = splash::render(height, 95, splash::FRAMES - 1);
+            assert_eq!(&frame[..5], &splash[..5]);
+            assert_eq!(frame.len(), height);
+            let text = frame.join("\n");
+            for label in [
+                "alpha",
+                "Clone repository",
+                "Could not open project",
+                "Config",
+                "Quit",
+                "Enter open",
+            ] {
+                assert!(text.contains(label), "{text}");
+            }
         }
     }
 

@@ -71,7 +71,13 @@ pub(crate) fn open_feedback(state: &PreviewOverlay, inner: usize) -> Option<Stri
         modal::error_line(&message, inner)
     } else {
         modal::content_line(
-            &Style::new().dim().paint(if open.is_opening() {
+            &Style::new().dim().paint(if open.is_copy() {
+                if open.is_opening() {
+                    "Copying path…"
+                } else {
+                    "Path copied."
+                }
+            } else if open.is_opening() {
                 "Opening in external app…"
             } else if open.is_unconfirmed() {
                 "Open result unconfirmed. Check the external app."
@@ -152,9 +158,14 @@ fn body(state: &PreviewOverlay, height: usize, inner: usize) -> Vec<String> {
         lines.push(modal::content_line(&format!("Review: {purpose}"), inner));
     }
     if footer {
-        lines.push(modal::footer(
-            "↑↓ select / Enter open / Tab preview / type filter / Esc close",
-        ));
+        let hints = modal::footer(
+            "↑↓ move  Enter open  Tab preview  Ctrl-C copy path  type filter  Esc close",
+        );
+        lines.push(if inner < widgets::display_width(&hints) {
+            modal::footer("Enter open  Tab preview  Ctrl-C copy path")
+        } else {
+            hints
+        });
     }
     lines
 }
@@ -310,10 +321,15 @@ mod tests {
         assert!(rendered.contains("report-29.md"));
         assert!(rendered.contains("↑"));
         assert!(rendered.contains("Enter open"));
+        let standard = frame(&state, 12, 80).join("\n");
+        for hint in ["↑↓ move", "Ctrl-C copy path", "type filter", "Esc close"] {
+            assert!(standard.contains(hint), "{standard}");
+        }
         let narrow = frame(&state, 12, 50);
         assert_eq!(narrow.len(), 12);
         assert!(narrow.iter().all(|line| display_width(line) == 50));
         assert!(narrow.join("\n").contains("Enter open"));
+        assert!(narrow.join("\n").contains("Ctrl-C copy path"));
         for height in [0, 4, 8, 9, 24] {
             let _ = frame(&state, height, 100);
         }
@@ -361,6 +377,51 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_copies_the_filtered_selection_without_consuming_plain_c() {
+        use crate::usecase::application::controller::{
+            ArtifactAction, ArtifactOpenOutcome, Effect,
+        };
+        let mut state = loaded(vec!["artifacts/one.md".into(), "artifacts/cat.md".into()]);
+        assert!(text(&state).contains("Ctrl-C copy path"));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('c')));
+        let effects = update(&mut state, AppEvent::Key(AppKey::CtrlC));
+        let overlay = state.preview_overlay().unwrap();
+        let target = overlay.target();
+        let request_id = overlay.artifact_open().unwrap().request_id();
+        let path = "artifacts/cat.md".to_owned();
+        let filter = PreviewFileFilter::AllArtifacts;
+        assert_eq!(
+            effects,
+            [Effect::Artifact {
+                action: ArtifactAction::CopyPath,
+                target,
+                request_id,
+                path: path.clone(),
+                filter,
+            }]
+        );
+        assert!(text(&state).contains("Copying path"));
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::ArtifactOpenFinished {
+                target,
+                request_id,
+                path,
+                filter,
+                result: Ok(ArtifactOpenOutcome::PathCopied),
+            }),
+        );
+        assert!(text(&state).contains("Path copied."));
+        assert_eq!(state.preview_overlay().unwrap().filter(), "c");
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('z')));
+        assert_eq!(
+            update(&mut state, AppEvent::Key(AppKey::CtrlC)),
+            [] as [Effect; 0]
+        );
+        assert!(!text(&state).contains("Path copied."));
+    }
+
+    #[test]
     fn native_open_feedback_keeps_the_finder_and_controls_visible() {
         let mut state = loaded(vec![".usagi/sessions/reports/artifacts/tests.log".into()]);
         let effects = update(&mut state, AppEvent::Key(AppKey::Enter));
@@ -371,14 +432,13 @@ mod tests {
         let filter = overlay.file_filter();
         assert_eq!(
             effects,
-            [
-                crate::usecase::application::controller::Effect::OpenArtifact {
-                    target,
-                    request_id,
-                    path: path.clone(),
-                    filter,
-                }
-            ]
+            [crate::usecase::application::controller::Effect::Artifact {
+                action: crate::usecase::application::controller::ArtifactAction::Open,
+                target,
+                request_id,
+                path: path.clone(),
+                filter,
+            }]
         );
         assert!(text(&state).contains("Opening in external app"));
         let _ = update(

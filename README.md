@@ -57,6 +57,8 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 
 `Ctrl-O` → `Ctrl-F` で統合検索を開き、`Tab` で検索対象を切り替えられます。
 小さい画面でも選択中の結果を優先して表示します。
+`Ctrl-O` の次のキーを待つ間は、左下のモード名が `Ctrl-O …` に変わり、操作案内の位置は変わりません。
+起動時のうさぎは高さ 13 行の端末でもメニューと一緒に表示されます。
 
 セッション削除時に片付けたいローカルブランチは `usagi-tmp/<セッション名>/<枝名>` で作れます。
 セッション内の Agent は追加のローカルブランチをすべてこの名前で作るように指示されます。
@@ -64,6 +66,7 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 [セッション削除の仕様](document/05-daemon.md#session-teardown-worker)
 
 確認用ファイルは Agent が `.work/` から `artifact_publish` で公開します。一覧でファイルを選ぶと、Agent が添えた確認点を読めます。
+一覧や本文で `Ctrl-C` を押すと、ファイルの絶対パスをコピーできます。検索にはそのまま `c` を入力できます。
 Artifacts は本人だけが読める状態で保管し、外部アプリでは閲覧用のコピーを開きます。
 Agent は成果物の保存・一覧登録を確認してから、実ファイルへのリンクを報告するよう指示されます。
 session 削除の `--force` は、保管に失敗した成果物も破棄します。
@@ -80,6 +83,7 @@ TUI を閉じても、稼働中 daemon が判断待ち・CI 失敗・レビュ�
 通知条件と OS の要件は [desktop notifications](document/05-daemon.md#desktop-notifications) を参照してください。
 
 対応する Agent は Claude、Google Antigravity CLI（`agy`）、OpenAI Codex です。通常の shell も同じ画面で利用できます。
+起動時に環境変数の警告が出た場合は、[Workspace Config の Env に設定できない変数](document/09-env.md#workspace-が-bind-できない変数)を確認してください。
 Closeup の `agent -m <cli>` や Director の新規起動では `.usagi/config.toml` で設定した `<cli>:<model>` 指定にも対応し、`Ctrl-O e` でグローバル / workspace 共通の定型プロンプト（スニペット）を管理・挿入できます。MCP 委譲の設定は
 [runtime/model 選択](document/07-mcp.md#runtimemodel-選択)、CLI による機能差は
 [Antigravity CLI の互換範囲](document/02-architecture.md#antigravity-cli-の互換範囲)を参照してください。

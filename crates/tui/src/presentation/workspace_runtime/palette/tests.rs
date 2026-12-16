@@ -258,7 +258,7 @@ fn unified_search_artifact_activation_emits_exact_open_effect_and_rejects_stale_
         assert!(runtime.palette_action_available(workspace, &action));
         let effects = runtime.activate_palette_action(workspace, &action).unwrap();
         assert!(
-            matches!(effects.as_slice(), [Effect::OpenArtifact { target: actual, path: actual_path, .. }] if *actual == target && actual_path == path)
+            matches!(effects.as_slice(), [Effect::Artifact { target: actual, path: actual_path, .. }] if *actual == target && actual_path == path)
         );
         let _ = runtime.apply_event(AppEvent::Key(AppKey::Escape));
     }

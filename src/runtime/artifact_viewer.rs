@@ -94,14 +94,15 @@ mod tests {
 
     fn request(opener: &ArtifactOpener, root: &std::path::Path) -> mpsc::Receiver<AppEvent> {
         let (completion, events) = Completions::channel();
-        opener.request(
-            root.to_path_buf(),
-            Target::Session(SessionId::new()),
-            RequestId::new(),
-            "artifacts/report.md".into(),
-            PreviewFileFilter::Artifacts,
-            completion,
-        );
+        opener.request(crate::runtime::artifact_opener::Request {
+            root: root.to_path_buf(),
+            target: Target::Session(SessionId::new()),
+            id: RequestId::new(),
+            path: "artifacts/report.md".into(),
+            filter: PreviewFileFilter::Artifacts,
+            action: usagi_tui::usecase::application::controller::ArtifactAction::Open,
+            completions: completion,
+        });
         events
     }
 

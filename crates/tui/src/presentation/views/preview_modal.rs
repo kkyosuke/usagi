@@ -444,7 +444,7 @@ fn render_document(
         format!("Preview · {path} · /{query} [{match_position}]")
     };
     let footer = if state.file_filter().is_artifacts() && !state.is_search_editing() {
-        "Esc: files  Tab: open app  /: search  ↑↓: scroll".to_owned()
+        "Esc: files  Tab: open app  Ctrl-C: copy path  /: search  ↑↓: scroll".to_owned()
     } else if state.is_search_editing() {
         search_footer(state.search(), inner)
     } else {

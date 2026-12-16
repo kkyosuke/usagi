@@ -85,8 +85,8 @@ use usagi_tui::usecase::application::agent_tab_intent::{
     AgentTabIntentPortCommit,
 };
 use usagi_tui::usecase::application::controller::{
-    AppEvent, BackendEvent, DaemonAction, EnvironmentEntry, NewRequest, Notice, PendingToken,
-    PreviewFileFilter, RoleEditorScope, SafeError, SafeMessage, SessionBranchCatalog,
+    AppEvent, ArtifactAction, BackendEvent, DaemonAction, EnvironmentEntry, NewRequest, Notice,
+    PendingToken, PreviewFileFilter, RoleEditorScope, SafeError, SafeMessage, SessionBranchCatalog,
     SessionRoleCatalog, SessionRoleProjection, Target,
 };
 use usagi_tui::usecase::application::daemon_backend::{
@@ -845,8 +845,9 @@ impl BackendOverlayPort for ProductionOverlayPort {
             .request(target, request_id, path, filter, root);
     }
 
-    fn open_artifact(
+    fn artifact_action(
         &mut self,
+        action: ArtifactAction,
         target: Target,
         request_id: RequestId,
         path: String,
@@ -856,7 +857,15 @@ impl BackendOverlayPort for ProductionOverlayPort {
         match self.target_root(target) {
             Ok(root) => {
                 self.artifact_opener
-                    .request(root, target, request_id, path, filter, completions);
+                    .request(crate::runtime::artifact_opener::Request {
+                        root,
+                        target,
+                        id: request_id,
+                        path,
+                        filter,
+                        action,
+                        completions,
+                    });
             }
             Err(error) => completions.emit(AppEvent::Backend(BackendEvent::ArtifactOpenFinished {
                 target,

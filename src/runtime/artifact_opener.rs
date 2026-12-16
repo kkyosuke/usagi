@@ -6,25 +6,28 @@ use std::thread::JoinHandle;
 
 use usagi_core::domain::id::RequestId;
 use usagi_tui::usecase::application::controller::{
-    AppEvent, ArtifactOpenOutcome, BackendEvent, PreviewFileFilter, SafeError, SafeMessage, Target,
+    AppEvent, ArtifactAction, ArtifactOpenOutcome, BackendEvent, PreviewFileFilter, SafeError,
+    SafeMessage, Target,
 };
 use usagi_tui::usecase::application::daemon_backend::Completions;
 
-use super::file_preview::artifact_open_view;
+use super::file_preview::{artifact_copy_path, artifact_open_view};
 use super::preview_authority::PreviewAuthority;
+use usagi_tui::usecase::application::terminal_selection::ClipboardPort;
 
 /// Native helpers run on this worker and report exit or bounded uncertainty.
 pub(crate) trait ArtifactViewer: Send {
     fn open(&mut self, path: &str) -> Result<ArtifactOpenOutcome, String>;
 }
 
-struct Request {
-    root: PathBuf,
-    target: Target,
-    id: RequestId,
-    path: String,
-    filter: PreviewFileFilter,
-    completions: Completions,
+pub(crate) struct Request {
+    pub action: ArtifactAction,
+    pub root: PathBuf,
+    pub target: Target,
+    pub id: RequestId,
+    pub path: String,
+    pub filter: PreviewFileFilter,
+    pub completions: Completions,
 }
 
 /// One active request and one queued request; every request reports a fenced result.
@@ -41,7 +44,12 @@ impl ArtifactOpener {
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
             while let Ok(request) = receiver.recv() {
-                open(&request, &mut *browser, &mut *authority);
+                dispatch(
+                    &request,
+                    &mut *browser,
+                    &mut *authority,
+                    &mut super::clipboard::PlatformClipboard,
+                );
             }
         });
         Self {
@@ -50,23 +58,7 @@ impl ArtifactOpener {
         }
     }
 
-    pub(crate) fn request(
-        &self,
-        root: PathBuf,
-        target: Target,
-        request_id: RequestId,
-        path: String,
-        filter: PreviewFileFilter,
-        completions: Completions,
-    ) {
-        let request = Request {
-            root,
-            target,
-            id: request_id,
-            path,
-            filter,
-            completions,
-        };
+    pub(crate) fn request(&self, request: Request) {
         if let Err(mpsc::TrySendError::Full(request) | mpsc::TrySendError::Disconnected(request)) =
             self.sender.as_ref().unwrap().try_send(request)
         {
@@ -93,27 +85,53 @@ fn finish(request: &Request, result: Result<ArtifactOpenOutcome, SafeError>) {
         }));
 }
 
-fn open(request: &Request, browser: &mut dyn ArtifactViewer, authority: &mut dyn PreviewAuthority) {
-    let view = authority
-        .validate(request.target, &request.root)
-        .and_then(|()| artifact_open_view(&request.root, &request.path, request.filter));
-    let result = match view {
-        Ok(view) => match authority.validate(request.target, &request.root) {
-            Ok(()) => match browser.open(&view.path().to_string_lossy()) {
-                Ok(outcome) => {
-                    view.retain();
-                    Ok(outcome)
-                }
-                Err(_) => Err(SafeError {
+fn dispatch(
+    request: &Request,
+    browser: &mut dyn ArtifactViewer,
+    authority: &mut dyn PreviewAuthority,
+    clipboard: &mut dyn ClipboardPort,
+) {
+    let result = perform(request, browser, authority, clipboard);
+    finish(request, result);
+}
+
+fn perform(
+    request: &Request,
+    browser: &mut dyn ArtifactViewer,
+    authority: &mut dyn PreviewAuthority,
+    clipboard: &mut dyn ClipboardPort,
+) -> Result<ArtifactOpenOutcome, SafeError> {
+    let mut validate = || {
+        authority
+            .validate(request.target, &request.root)
+            .map_err(preview_error)
+    };
+    validate()?;
+    match request.action {
+        ArtifactAction::CopyPath => {
+            let path = artifact_copy_path(&request.root, &request.path, request.filter)
+                .map_err(preview_error)?;
+            validate()?;
+            clipboard.write_text(&path).map_err(|_| SafeError {
+                message: SafeMessage::new("Could not copy the artifact path."),
+                error_id: "artifact-clipboard".into(),
+            })?;
+            Ok(ArtifactOpenOutcome::PathCopied)
+        }
+        ArtifactAction::Open => {
+            let view = artifact_open_view(&request.root, &request.path, request.filter)
+                .map_err(preview_error)?;
+            validate()?;
+            let outcome = browser
+                .open(&view.path().to_string_lossy())
+                .map_err(|_| SafeError {
                     message: SafeMessage::new("Could not open this artifact in an external app."),
                     error_id: "artifact-viewer-open".into(),
-                }),
-            },
-            Err(error) => Err(preview_error(error)),
-        },
-        Err(error) => Err(preview_error(error)),
-    };
-    finish(request, result);
+                })?;
+            view.retain();
+            Ok(outcome)
+        }
+    }
 }
 
 fn preview_error(error: super::file_preview::FilePreviewError) -> SafeError {
@@ -170,15 +188,119 @@ mod tests {
 
     fn request(opener: &ArtifactOpener, root: &Path, path: &str) -> Receiver<AppEvent> {
         let (completions, events) = Completions::channel();
-        opener.request(
-            root.to_path_buf(),
-            Target::Session(usagi_core::domain::id::SessionId::new()),
-            RequestId::new(),
-            path.into(),
-            PreviewFileFilter::Artifacts,
+        opener.request(Request {
+            root: root.to_path_buf(),
+            target: Target::Session(usagi_core::domain::id::SessionId::new()),
+            id: RequestId::new(),
+            path: path.into(),
+            filter: PreviewFileFilter::Artifacts,
+            action: ArtifactAction::Open,
             completions,
-        );
+        });
         events
+    }
+
+    #[derive(Default)]
+    struct Clipboard {
+        writes: Vec<String>,
+        fail: bool,
+    }
+
+    impl ClipboardPort for Clipboard {
+        fn write_text(&mut self, text: &str) -> Result<(), String> {
+            if self.fail {
+                return Err("private helper diagnostic".into());
+            }
+            self.writes.push(text.into());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn copy_rechecks_the_published_path_and_authority_before_writing() {
+        use crate::runtime::preview_authority::AllowPreview;
+        let root = fixture();
+        let (opened, views) = mpsc::channel();
+        let mut browser = Browser {
+            opened,
+            release: None,
+            fail: false,
+        };
+        let mut clipboard = Clipboard::default();
+        let (completions, _) = Completions::channel();
+        let mut request = Request {
+            root: root.path().to_owned(),
+            target: Target::Session(usagi_core::domain::id::SessionId::new()),
+            id: RequestId::new(),
+            path: "artifacts/report.md".into(),
+            filter: PreviewFileFilter::Artifacts,
+            action: ArtifactAction::CopyPath,
+            completions,
+        };
+        let mut copy =
+            |request: &Request, authority: &mut dyn PreviewAuthority, clipboard: &mut Clipboard| {
+                perform(request, &mut browser, authority, clipboard)
+            };
+        assert_eq!(
+            copy(&request, &mut AllowPreview, &mut clipboard),
+            Ok(ArtifactOpenOutcome::PathCopied)
+        );
+        assert_eq!(
+            clipboard.writes,
+            [root
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(&request.path)
+                .to_str()
+                .unwrap()]
+        );
+        clipboard.fail = true;
+        let error = copy(&request, &mut AllowPreview, &mut clipboard).unwrap_err();
+        assert_eq!(error.error_id, "artifact-clipboard");
+        assert!(!error.message.as_str().contains("private"));
+        clipboard.fail = false;
+        let mut revoked = Revoked {
+            checks: 0,
+            deny_at: 2,
+        };
+        assert_eq!(
+            copy(&request, &mut revoked, &mut clipboard)
+                .unwrap_err()
+                .error_id,
+            "preview-scope"
+        );
+        fs::write(root.path().join("artifacts/.index.json"), "[]").unwrap();
+        assert_eq!(
+            copy(&request, &mut AllowPreview, &mut clipboard)
+                .unwrap_err()
+                .error_id,
+            "preview-file"
+        );
+        request.path = "artifacts/../outside.md".into();
+        assert!(copy(&request, &mut AllowPreview, &mut clipboard).is_err());
+        request.path = "artifacts/missing.md".into();
+        assert!(copy(&request, &mut AllowPreview, &mut clipboard).is_err());
+        assert_eq!(clipboard.writes.len(), 1);
+        assert!(views.try_recv().is_err());
+    }
+
+    #[test]
+    fn copy_workspace_paths_preserves_the_session_or_archive_and_unicode() {
+        let root = tempfile::tempdir().unwrap();
+        for relative in [
+            "artifacts/考察 1.pdf",
+            ".usagi/sessions/one/artifacts/report.md",
+            ".usagi/artifacts/one/00000000-0000-0000-0000-000000000000/report.md",
+        ] {
+            let file = root.path().join(relative);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "report").unwrap();
+            assert_eq!(
+                artifact_copy_path(root.path(), relative, PreviewFileFilter::AllArtifacts).unwrap(),
+                file.canonicalize().unwrap().to_str().unwrap()
+            );
+        }
     }
 
     #[test]

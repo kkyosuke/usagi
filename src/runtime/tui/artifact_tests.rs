@@ -333,7 +333,8 @@ fn load(port: &mut ProductionOverlayPort, target: Target, filter: PreviewFileFil
 
 fn native(port: &mut ProductionOverlayPort, target: Target, path: &str, id: RequestId) -> AppEvent {
     let (completions, events) = Completions::channel();
-    port.open_artifact(
+    port.artifact_action(
+        ArtifactAction::Open,
         target,
         id,
         path.into(),
@@ -462,7 +463,8 @@ fn queued_native_requests_never_dispatch_a_replacement_session() {
         access(root.path(), workspace, Arc::clone(&port.sessions)),
     );
     let (first_completion, first_events) = Completions::channel();
-    port.open_artifact(
+    port.artifact_action(
+        ArtifactAction::Open,
         Target::Root(workspace),
         RequestId::new(),
         "artifacts/report.md".into(),
@@ -475,7 +477,8 @@ fn queued_native_requests_never_dispatch_a_replacement_session() {
     );
     let request_id = RequestId::new();
     let (completion, events) = Completions::channel();
-    port.open_artifact(
+    port.artifact_action(
+        ArtifactAction::Open,
         Target::Session(old),
         request_id,
         "artifacts/report.md".into(),
@@ -528,7 +531,14 @@ fn workspace_artifacts_load_preview_and_dispatch_from_the_overview() {
         AppEvent::Backend(BackendEvent::PreviewLoaded { lines, .. }) if lines == [html]
     ));
     let (completion, events) = Completions::channel();
-    port.open_artifact(target, RequestId::new(), path.into(), filter, completion);
+    port.artifact_action(
+        ArtifactAction::Open,
+        target,
+        RequestId::new(),
+        path.into(),
+        filter,
+        completion,
+    );
     assert!(matches!(
         events.recv_timeout(Duration::from_secs(5)).unwrap(),
         AppEvent::Backend(BackendEvent::ArtifactOpenFinished { result: Err(error), .. }) if error.error_id == "artifact-viewer-open"
@@ -645,7 +655,7 @@ fn native_artifact_error_reaches_the_visible_home_and_text_preview_without_losin
     );
     let effects = update(&mut state, AppEvent::Key(AppKey::Enter));
     let id = match effects.as_slice() {
-        [Effect::OpenArtifact { request_id, .. }] => *request_id,
+        [Effect::Artifact { request_id, .. }] => *request_id,
         _ => panic!("native open missing"),
     };
     let event = native(

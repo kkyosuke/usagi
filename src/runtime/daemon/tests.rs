@@ -7223,12 +7223,27 @@ fn launch_environment_preparation_uses_no_agent_owner_and_requires_an_available_
     );
     WorkspaceSettingsStore::new(&root)
         .save(&LocalSettings {
-            env: BTreeMap::from([("PATH".into(), "refused".into())]),
+            env: BTreeMap::from([("GH_TOKEN".into(), "op://private/token".into())]),
             ..LocalSettings::default()
         })
         .unwrap();
     assert!(
-        matches!(agent.prepare_environment(workspace, true), Err(error) if error.code == ErrorCode::InvalidArgument)
+        matches!(agent.prepare_environment(workspace, true), Err(error)
+            if error.code == ErrorCode::InvalidArgument
+                && error.message.contains("Workspace Config > Env")
+                && !error.message.contains("private"))
+    );
+    let settings = WorkspaceSettingsStore::new(&root);
+    let invalid = LocalSettings {
+        env: (0..=usagi_core::domain::settings::MAX_ENV_BINDINGS)
+            .map(|i| (format!("KEY_{i}"), "value".into()))
+            .collect(),
+        ..LocalSettings::default()
+    };
+    std::fs::write(settings.path(), serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(
+        matches!(agent.prepare_environment(workspace, true), Err(error)
+        if error.message == "configured launch environment is invalid")
     );
     drop(owner);
 }

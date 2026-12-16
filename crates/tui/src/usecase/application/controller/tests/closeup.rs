@@ -1076,7 +1076,7 @@ fn assert_artifact_open(
         .unwrap()
         .request_id();
     assert!(
-        matches!(effects, [Effect::OpenArtifact { target: actual_target, request_id, path: actual_path, filter: actual_filter }]
+        matches!(effects, [Effect::Artifact { action: crate::usecase::application::controller::ArtifactAction::Open, target: actual_target, request_id, path: actual_path, filter: actual_filter }]
         if *actual_target == target && *request_id == request && actual_path == path && *actual_filter == filter)
     );
 }
