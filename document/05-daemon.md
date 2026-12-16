@@ -2381,7 +2381,7 @@ Agent owner lock の外で実行する。どの product にどの status command
 [agent CLI の closed vocabulary](03-tui.md#settings-scope-と-workspace-entry)（core domain settings）が持つ単一の決定関数が答える。
 Codex は `codex login status`、Claude は `claude auth status`、Antigravity は `agy models` を使う。
 vocabulary に無い product は probe を得られず fail closed で `unavailable` になる。
-Claude の status 確認に先立ち、同じ lock 外で `--version` を最大 2 秒・各 16 KiB で照会する。
+Claude と Codex の status 確認に先立ち、同じ lock 外で `--version` を最大 2 秒・各 16 KiB で照会する。
 保持するのは数値の版だけで、照会失敗は旧版互換の引数を選ぶ。[再開時のプロンプト](10-session-roles.md#prompt-合成)を参照する。
 認証 probe は executable の存在と製品が返す non-secret readiness/authentication status だけを判定し、
 credential、token、設定 path、CLI 出力、OS error を保存・wire・UIへ渡さない。probe は composition root で
@@ -2444,7 +2444,7 @@ child lifecycle だけを同じ bounded child runner に従わせる。
 daemon は managed session ごとに一つの Agent phase を lifecycle projection（`session_list` / `session_status` /
 overview の `agent_phase`）へ載せる。この phase の authority は **daemon が観測した runtime state** であり、
 エージェントが自分の lifecycle hook で報告した phase はその refinement にすぎない。本節がこの優先順位の正本である。
-projection の closed vocabulary は `none` / `ready` / `running` / `waiting` / `sleeping` / `ended` / `exited` /
+projection の closed vocabulary は `none` / `ready` / `running` / `waiting` / `paused` / `rate_limited` / `auth_failed` / `turn_failed` / `sleeping` / `ended` / `exited` /
 `interrupted` で、core の `AgentPhase` が token と parse の正本である。`none`、`sleeping`、`interrupted` は daemon
 観測専用であり、agent lifecycle hook からは報告できない。
 
@@ -2462,7 +2462,12 @@ projection の closed vocabulary は `none` / `ready` / `running` / `waiting` / 
 報告 phase は [agent phase report request](04-ipc.md#agent-phase-report-request) だけが運び、kernel 由来の hook
 process identity で報告元 runtime に束縛される。Claude の command hook は exec form なので provider の direct child として
 照合でき、Codex / Antigravity の command hook を含む inherited process group も受理する。各 provider は同じ phase 語彙を使う。
-Claude の `PermissionRequest` / `Notification` と Codex の `PostToolUse` は `waiting` を報告する。Codex は
+Claude の `PermissionRequest` と入力を求める `Notification` は `waiting` を報告する。
+`PostToolUse` は全 CLI で `running` を報告し、旧 hook の `waiting` も同じように解釈する。
+Claude Code 2.1.335 以上、Codex 0.150.0 以上では `Interrupt` を `paused` にする。
+同じ対応範囲の Claude では `StopFailure` を利用制限（`rate_limited`）、認証失敗（`auth_failed`）、それ以外（`turn_failed`）に分ける。
+この 4 状態ではプロセスを生存扱いのままにし、通常終了時の完了催促や未読通知の自動入力を行わない。
+Codex は
 `approval_policy = "never"` で起動するため `PermissionRequest` を配線しない。
 
 Claude の `Notification` は、利用者の応答を待つ notification type（`permission_prompt` / `worker_permission_prompt` /
@@ -2477,6 +2482,7 @@ Claude の `Notification` は、利用者の応答を待つ notification type（
 | `exited` | `exited` | 8 | 書かない |
 | `ended` | `ended` | 7 | `running` |
 | `waiting` | `waiting` | 6 | `running` |
+| `paused` / `rate_limited` / `auth_failed` / `turn_failed` | 同じ値 | 6 | `running` |
 | `running` | `running` | 5 | `running` |
 | `ready` | `ready` | 3 | `starting` |
 
@@ -2486,7 +2492,7 @@ Claude の `Notification` は、利用者の応答を待つ notification type（
   Home の集約（`done > waiting > running > ready > absent`）と core usecase の共有順位を使うため、最も人の
   対応を要する runtime が session 全体の phase になる。
 - unscoped な `session_list` / overview snapshot は加えて `root_agent_phase` を返し、当該 workspace の live な root
-  runtime（`session_id: None` かつ `Running`）を `waiting > running > ready > ended` の優先度で集約する（未報告の live root は
+  runtime（`session_id: None` かつ `Running`）を `waiting` と中断・ターン失敗を同順位の先頭とし、次いで `running > ready > ended` の優先度で集約する（未報告の live root は
   `ready`、live root 不在時は `none`、scoped MCP caller の応答では省略する）。
 - 報告 phase は in-memory であり、runtime の process binding と同じく daemon restart で失効する（restart 後は観測 state
   由来の phase に戻る）。
@@ -2500,7 +2506,7 @@ Claude の `Notification` は、利用者の応答を待つ notification type（
 - 未知 credential、失効 credential、非 live runtime、malformed request は何も記録せず safe error になる。
 
 表示用 `AgentStatus` の活動反映も本節を正本とする。同じ workspace / session の exact live runtime が lifecycle hook で
-`running` / `waiting` を報告している間は、過去の dispatch の完了・停止・失敗にかかわらず表示用 status を `Running` にする。
+`running` / `waiting` または上記の中断・ターン失敗を報告している間は、過去の dispatch の完了・停止・失敗にかかわらず表示用 status を `Running` にする。
 完了した dispatch の後に利用者が新しい prompt を送った場合も、現在の活動が Garden に反映される。
 `ready` / `ended` / `exited` の報告、live でない runtime、別 workspace、root scope はこの昇格を行わない。
 completion MCP の受理は provider の turn 終了を確定しないため、活動 phase を変更しない。受理後も lifecycle hook が

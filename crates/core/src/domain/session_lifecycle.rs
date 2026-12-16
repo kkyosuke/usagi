@@ -35,6 +35,11 @@ pub enum AgentPhase {
     Ready,
     Running,
     Waiting,
+    /// The process is live, but the last turn stopped without completing.
+    Paused,
+    RateLimited,
+    AuthFailed,
+    TurnFailed,
     /// The provider conversation is retained, but its Agent process and PTY
     /// were intentionally released.
     Sleeping,
@@ -44,17 +49,28 @@ pub enum AgentPhase {
     Interrupted,
 }
 
+/// Process-local ordering evidence for a user submit or an exceptional turn end.
+/// Never stored in durable state or projected into inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookTurn {
+    pub started_us: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<[u8; 32]>,
+}
+
 /// The documented provider lifecycle hook events usagi wires to a phase report,
 /// paired with the phase each event means.
 ///
 /// This table is the single source for both the adapter which injects the hooks
 /// into a launched agent and the hook entry which validates one report.  A hook
 /// event outside this table has no phase, so a report naming it is refused.
-pub const AGENT_PHASE_HOOK_EVENTS: [(&str, AgentPhase); 8] = [
+pub const AGENT_PHASE_HOOK_EVENTS: [(&str, AgentPhase); 10] = [
     ("SessionStart", AgentPhase::Ready),
     ("UserPromptSubmit", AgentPhase::Running),
     ("PreToolUse", AgentPhase::Running),
-    ("PostToolUse", AgentPhase::Waiting),
+    ("PostToolUse", AgentPhase::Running),
+    ("Interrupt", AgentPhase::Paused),
+    ("StopFailure", AgentPhase::TurnFailed),
     ("PermissionRequest", AgentPhase::Waiting),
     ("Notification", AgentPhase::Waiting),
     ("Stop", AgentPhase::Ended),
@@ -63,11 +79,15 @@ pub const AGENT_PHASE_HOOK_EVENTS: [(&str, AgentPhase); 8] = [
 
 impl AgentPhase {
     /// Every token which may appear in an Agent phase projection.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::Absent,
         Self::Ready,
         Self::Running,
         Self::Waiting,
+        Self::Paused,
+        Self::RateLimited,
+        Self::AuthFailed,
+        Self::TurnFailed,
         Self::Sleeping,
         Self::Ended,
         Self::Exited,
@@ -83,6 +103,10 @@ impl AgentPhase {
             Self::Ready => "ready",
             Self::Running => "running",
             Self::Waiting => "waiting",
+            Self::Paused => "paused",
+            Self::RateLimited => "rate_limited",
+            Self::AuthFailed => "auth_failed",
+            Self::TurnFailed => "turn_failed",
             Self::Sleeping => "sleeping",
             Self::Ended => "ended",
             Self::Exited => "exited",
@@ -97,6 +121,15 @@ impl AgentPhase {
         Self::ALL
             .into_iter()
             .find(|phase| phase.as_token() == token)
+    }
+
+    /// A stopped turn never authorizes a completion reminder or automatic input.
+    #[must_use]
+    pub const fn turn_stopped(self) -> bool {
+        matches!(
+            self,
+            Self::Paused | Self::RateLimited | Self::AuthFailed | Self::TurnFailed
+        )
     }
 
     /// Whether this phase may be reported by a wired lifecycle hook.
@@ -1223,13 +1256,13 @@ mod tests {
         );
         assert_eq!(
             AgentPhase::for_hook_event("PostToolUse"),
-            Some(AgentPhase::Waiting)
+            Some(AgentPhase::Running)
         );
         assert_eq!(
             AgentPhase::for_hook_event("PermissionRequest"),
             Some(AgentPhase::Waiting)
         );
-        assert_eq!(AGENT_PHASE_HOOK_EVENTS.len(), 8);
+        assert_eq!(AGENT_PHASE_HOOK_EVENTS.len(), 10);
     }
     #[test]
     fn creation_completion_and_reverse_snapshot_are_fenced() {

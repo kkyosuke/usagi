@@ -725,6 +725,7 @@ mod tests {
 
         fn runtime(&self, state: AgentRuntimeInventoryState) -> AgentRuntimeInventoryItem {
             AgentRuntimeInventoryItem {
+                reported_phase: None,
                 operation_id: None,
                 agent_id: None,
                 launch_provenance: None,
@@ -1031,6 +1032,7 @@ mod tests {
         let managed = Scope::session(workspace);
         let lineage = Lineage::new(&managed, ProviderKind::Claude);
         let replacement = AgentRuntimeInventoryItem {
+            reported_phase: None,
             operation_id: None,
             agent_id: None,
             launch_provenance: None,

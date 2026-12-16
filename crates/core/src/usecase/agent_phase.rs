@@ -23,7 +23,11 @@ impl AgentPhaseAggregation {
             AgentPhase::Absent => Self::Absent,
             AgentPhase::Ready => Self::Ready,
             AgentPhase::Running => Self::Running,
-            AgentPhase::Waiting => Self::Waiting,
+            AgentPhase::Waiting
+            | AgentPhase::Paused
+            | AgentPhase::RateLimited
+            | AgentPhase::AuthFailed
+            | AgentPhase::TurnFailed => Self::Waiting,
             AgentPhase::Sleeping
             | AgentPhase::Ended
             | AgentPhase::Exited
@@ -62,6 +66,10 @@ mod tests {
             (AgentPhase::Ready, AgentPhaseAggregation::Ready, 1),
             (AgentPhase::Running, AgentPhaseAggregation::Running, 2),
             (AgentPhase::Waiting, AgentPhaseAggregation::Waiting, 3),
+            (AgentPhase::Paused, AgentPhaseAggregation::Waiting, 3),
+            (AgentPhase::RateLimited, AgentPhaseAggregation::Waiting, 3),
+            (AgentPhase::AuthFailed, AgentPhaseAggregation::Waiting, 3),
+            (AgentPhase::TurnFailed, AgentPhaseAggregation::Waiting, 3),
             (AgentPhase::Sleeping, AgentPhaseAggregation::Done, 4),
             (AgentPhase::Ended, AgentPhaseAggregation::Done, 4),
             (AgentPhase::Exited, AgentPhaseAggregation::Done, 4),

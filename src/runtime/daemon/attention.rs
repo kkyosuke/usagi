@@ -279,16 +279,21 @@ fn session_attention(
             format!("Session {:?}", session.lifecycle),
         ));
     }
-    if phase == AgentPhase::Waiting
-        && !matches!(
-            status,
-            Some(AgentStatus::Running | AgentStatus::Starting | AgentStatus::Failed)
-        )
-    {
-        return Some((AttentionKind::System, "Agent is waiting".into()));
+    // The dispatch status can remain Running while its live CLI is blocked.
+    // Preserve the finer hook reason, without forwarding the provider payload.
+    let stopped = match phase {
+        AgentPhase::Interrupted => Some("Agent interrupted"),
+        AgentPhase::Paused => Some("Agent paused"),
+        AgentPhase::RateLimited => Some("Agent rate limited"),
+        AgentPhase::AuthFailed => Some("Agent authentication failed"),
+        AgentPhase::TurnFailed => Some("Agent turn failed"),
+        _ => None,
+    };
+    if let Some(reason) = stopped {
+        return Some((AttentionKind::Blocked, reason.into()));
     }
-    if phase == AgentPhase::Interrupted {
-        return Some((AttentionKind::Blocked, "Agent interrupted".into()));
+    if phase == AgentPhase::Waiting && status != Some(AgentStatus::Failed) {
+        return Some((AttentionKind::System, "Agent is waiting".into()));
     }
     match status {
         Some(AgentStatus::Failed) => Some((AttentionKind::Blocked, "Agent failed".into())),
@@ -461,7 +466,18 @@ mod tests {
                 session_attention(&row, AgentPhase::Waiting, Some(status))
                     .unwrap()
                     .0,
-                AttentionKind::Running
+                AttentionKind::System
+            );
+        }
+        for (phase, reason) in [
+            (AgentPhase::Paused, "Agent paused"),
+            (AgentPhase::RateLimited, "Agent rate limited"),
+            (AgentPhase::AuthFailed, "Agent authentication failed"),
+            (AgentPhase::TurnFailed, "Agent turn failed"),
+        ] {
+            assert_eq!(
+                session_attention(&row, phase, Some(AgentStatus::Running)),
+                Some((AttentionKind::Blocked, reason.into()))
             );
         }
         assert_eq!(

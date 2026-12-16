@@ -28,7 +28,8 @@ use super::runtime::{
 /// first in AGY's sorted workspace list, keeps the `run_command` helper
 /// executable, and grants the conversation lock and crash report state.
 /// Revision 6 keeps headless prompts literal and ignores child conversation phases.
-pub const PROFILE_REVISION: u32 = 6;
+/// Revision 7 reports tool completion as ongoing work.
+pub const PROFILE_REVISION: u32 = 7;
 
 /// Private launch context consumed by the provider-native system prompt hook.
 /// Values exist only in the spawned process environment, never in snapshots.

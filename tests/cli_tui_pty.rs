@@ -2493,7 +2493,7 @@ fn real_pty_mixed_agents_keep_every_runtime_visible_across_reopen_without_respaw
         assert!(!root_codex_argv.contains(hook), "{hook}: {root_codex_argv}");
     }
     assert!(
-        root_codex_argv.contains("agent-phase waiting"),
+        !root_codex_argv.contains("agent-phase waiting"),
         "{root_codex_argv}"
     );
     toggle_director_with_key(&mut master);

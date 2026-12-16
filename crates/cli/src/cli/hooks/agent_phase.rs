@@ -15,6 +15,8 @@
 use std::io::{self, Read, Write};
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use usagi_core::domain::session_lifecycle::HookTurn;
 use usagi_core::domain::{
     agent::ProviderSessionId, session_lifecycle::AgentPhase as ReportedPhase,
 };
@@ -45,6 +47,10 @@ impl Run for AgentPhase {
 /// 対象にせず file も開かない。
 #[derive(Debug, Deserialize)]
 struct PhaseHookInput {
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
     #[serde(default, alias = "hookEventName")]
     hook_event_name: Option<String>,
     #[serde(default, rename = "rootConversationId")]
@@ -96,6 +102,7 @@ pub fn request_from_hook(
     declared_event: Option<&str>,
     credential: Option<String>,
 ) -> Result<Option<DaemonRequest>, PhaseInputError> {
+    let started_us = chrono::Utc::now().timestamp_micros();
     let phase = ReportedPhase::parse_token(phase)
         .filter(|phase| phase.is_reportable())
         .ok_or(PhaseInputError::UnknownPhase)?;
@@ -114,11 +121,8 @@ pub fn request_from_hook(
         "PreInvocation" => Some(ReportedPhase::Running),
         _ => None,
     });
-    // v2.9-era launch material wired `PostToolUse` to `running`. Accept that
-    // one historical pairing so an already-running Agent does not fail its
-    // hook after the `usagi` executable is updated in place. New launch
-    // material reports `waiting`, which is the canonical mapping above.
-    let legacy_post_tool = event == "PostToolUse" && phase == ReportedPhase::Running;
+    // Already-running older providers still invoke the waiting hook after a tool.
+    let legacy_post_tool = event == "PostToolUse" && phase == ReportedPhase::Waiting;
     if canonical != Some(phase) && !legacy_post_tool {
         return Err(PhaseInputError::WrongEvent);
     }
@@ -136,6 +140,22 @@ pub fn request_from_hook(
             return Ok(None);
         }
     }
+    let phase = match event {
+        "PostToolUse" => ReportedPhase::Running,
+        "StopFailure" => match input.error.as_ref().and_then(serde_json::Value::as_str) {
+            Some("rate_limit") => ReportedPhase::RateLimited,
+            Some("authentication_failed" | "oauth_org_not_allowed" | "cloud_credential_error") => {
+                ReportedPhase::AuthFailed
+            }
+            _ => ReportedPhase::TurnFailed,
+        },
+        _ => phase,
+    };
+    let turn =
+        matches!(event, "UserPromptSubmit" | "Interrupt" | "StopFailure").then(|| HookTurn {
+            started_us,
+            fingerprint: input.turn_id.map(|id| Sha256::digest(id.as_bytes()).into()),
+        });
     // Claude/Codex's later hooks can repair a missed SessionStart. AGY uses
     // Running for both PreInvocation and PreToolUse, so its later hooks omit
     // the ID: existing daemons interpret an AGY Running ID as a starting event
@@ -145,6 +165,7 @@ pub fn request_from_hook(
         .then_some(input.session_id)
         .flatten();
     Ok(Some(DaemonRequest::AgentPhaseReport {
+        turn,
         phase,
         native_session_id,
         caller_context: credential
@@ -174,6 +195,7 @@ pub fn report_to_daemon(
         return result;
     }
     let DaemonRequest::AgentPhaseReport {
+        turn,
         phase,
         native_session_id: Some(native_session_id),
         caller_context,
@@ -198,6 +220,7 @@ pub fn report_to_daemon(
         Err(error) => return Err(error),
     }
     client.request(DaemonRequest::AgentPhaseReport {
+        turn,
         phase,
         native_session_id: None,
         caller_context,
@@ -247,7 +270,7 @@ mod tests {
             ("SessionStart", "ready"),
             ("UserPromptSubmit", "running"),
             ("PreToolUse", "running"),
-            ("PostToolUse", "waiting"),
+            ("PostToolUse", "running"),
             ("PermissionRequest", "waiting"),
             ("Notification", "waiting"),
             ("Stop", "ended"),
@@ -276,7 +299,40 @@ mod tests {
             if event != "SessionEnd" {
                 expected["native_session_id"] = serde_json::json!("provider-session");
             }
-            assert_eq!(serde_json::to_value(request).unwrap(), expected);
+            let mut value = serde_json::to_value(request).unwrap();
+            if event == "UserPromptSubmit" {
+                assert!(
+                    value.as_object_mut().unwrap().remove("turn").unwrap()["started_us"].is_i64()
+                );
+            }
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn exceptional_turns_report_only_closed_reasons_and_opaque_fingerprints() {
+        for (event, arg, error, expected) in [
+            ("Interrupt", "paused", "irrelevant", "paused"),
+            ("StopFailure", "turn_failed", "rate_limit", "rate_limited"),
+            (
+                "StopFailure",
+                "turn_failed",
+                "authentication_failed",
+                "auth_failed",
+            ),
+            ("StopFailure", "turn_failed", "other", "turn_failed"),
+            ("PostToolUse", "waiting", "ignored", "running"),
+        ] {
+            let payload = serde_json::json!({"session_id":"current","turn_id":"private-turn","hook_event_name":event,"error":error,"error_details":"private-detail"});
+            let request =
+                request_from_hook(&mut Cursor::new(payload.to_string()), arg, None, None).unwrap();
+            let value = serde_json::to_value(request).unwrap();
+            assert_eq!(value["phase"], expected);
+            assert_eq!(
+                value["turn"]["fingerprint"].is_array(),
+                event != "PostToolUse"
+            );
+            assert!(!value.to_string().contains("private-"));
         }
     }
 
@@ -315,6 +371,7 @@ mod tests {
 
     fn phase_request(phase: ReportedPhase, session: bool) -> DaemonRequest {
         DaemonRequest::AgentPhaseReport {
+            turn: None,
             phase,
             native_session_id: session.then(|| ProviderSessionId::new("current-session").unwrap()),
             caller_context: None,
@@ -348,6 +405,7 @@ mod tests {
             assert!(matches!(
                 &client.requests[2],
                 DaemonRequest::AgentPhaseReport {
+                    turn: None,
                     phase: ReportedPhase::Waiting,
                     native_session_id: None,
                     ..
@@ -491,7 +549,7 @@ mod tests {
         for (event, phase) in [
             ("PreInvocation", "running"),
             ("PreToolUse", "running"),
-            ("PostToolUse", "waiting"),
+            ("PostToolUse", "running"),
             ("Stop", "ended"),
         ] {
             for (id, top) in [("parent", true), ("child", false)] {
@@ -550,7 +608,7 @@ mod tests {
     fn antigravity_later_hooks_never_send_a_replaceable_conversation_id() {
         for (event, phase) in [
             ("PreToolUse", "running"),
-            ("PostToolUse", "waiting"),
+            ("PostToolUse", "running"),
             ("Stop", "ended"),
         ] {
             let request = request_from_hook(

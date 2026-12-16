@@ -267,7 +267,10 @@ Updates に表示する。GitHub の PR レビュー・マージ待ち、CI 失�
 
 対応待ちがなければ「対応不要」、状態を確認できていない場合は「確認済みの対応待ちはない」と区別して表示する。
 状態を取得できない project 数は、自動で再試行中の情報として本文の下に表示し、選択できる対応項目にしない。
-Idle や正常終了だけでは人の対応待ちと判定しない。Agent の Waiting は通常の処理途中にも発生するため、
+Director と Garden は、[daemon の報告](05-daemon.md#agent-phase-の投影)に応じて `paused`、`rate limited`、`auth failed`、`turn failed` を区別する。
+これらはプロセスが生存している状態でのターンの停止であり、PTY が失われた `interrupted` とは別に扱う。
+横断受信箱では `Check stopped task` に分類し、停止理由を表示する。
+Idle や正常終了だけでは人の対応待ちと判定しない。Agent の Waiting は CLI の権限確認などでも発生するため、
 明示的な質問がなければ Updates に表示し、人に terminal の確認を促さない。
 
 project bar の右端は操作から余白で分け、確認できた対応待ちがあるときだけ黄色で表示する。
@@ -1216,7 +1219,7 @@ Danger 表現で `failed` タグとその失敗理由（daemon の安全な `fai
 削除に失敗した session は赤い session 名と `remove failed` だけに縮め、backend の詳細を sidebar へ出さない。
 
 3 行目はその session に属する Agent の状態を示す。Agent 1 体につき記号 1 つを注目順
-（`waiting → running → ready → interrupted → idle → done`）に並べ、同 phase の tie-break を stable
+（入力待ち・中断・ターン失敗、次いで `running → ready → interrupted → sleep → idle → done`）に並べ、同順位の tie-break を stable
 `AgentRuntimeId` 順にするため、phase が変わらない限り並びは frame をまたいで動かない。記号の右には
 `1 wait · 2 run` のように phase ごとの件数を置き、幅が足りない場合は件数だけを落として記号列を残す。
 記号も置けない幅では、描けなかった Agent 数を `+N` に畳む。Agent を 1 体も持たない session は `—` を出し、
@@ -1595,7 +1598,8 @@ controller の runtime-local phase は session が生きている限り積み上
 中断元を重複表示しない。履歴そのものは daemon に保持する。
 
 phase は 2 つの投影を重ねて決める。同じ `AgentRuntimeId` を controller が既に観測していれば、daemon が報告した
-phase をそのまま保つ runtime-local phase を優先し、まだ観測していない runtime は inventory の粗い state
+phase をそのまま保つ runtime-local phase を優先する。まだ観測していない live runtime は inventory の
+`reported_phase` を使用する。報告前や旧 daemon の場合は inventory の state
 （`reserved → ready`、`live → running`、`interrupted → interrupted`）で描く。inventory を 1 度も観測していない
 （起動直後・`daemon` surface を開いた直後の再取得中）間は、controller が持つ runtime-local phase のうち
 exact terminal が live / interrupted pane に残るものだけを描き、削除済み履歴を復活させない。
@@ -1610,7 +1614,7 @@ failed にする。ただし観測済み runtime の数と stable identity は�
 両 observation の status は [daemon の現在の活動を反映した集約](05-daemon.md#agent-phase-の投影)を使い、
 以前の dispatch の完了表示が新しい prompt の実行を隠さない。
 
-複数 runtime は注目順（`waiting → running → ready → interrupted → sleep → idle → done`）に並べ、同 phase の
+複数 runtime は sidebar と同じ注目順に並べ、同順位の
 tie-break を stable `AgentRuntimeId` 順にする。この順序と状態内訳の語彙は
 [Session sidebar rows](#session-sidebar-rows) の agent 行と共有する（同じ session の Agent が
 2 つの surface で違う数・違う順に見えることが無いよう、投影も 1 つに束ねる）。Garden 内では描画上限を設けず、

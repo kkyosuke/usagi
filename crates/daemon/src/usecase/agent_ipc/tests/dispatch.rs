@@ -2632,6 +2632,9 @@ fn unreported_delegated_turn_end_reminds_once_escalates_on_second_end_and_skips_
         .unwrap();
 
     pty_mut(&mut runtime).writes.clear();
+    exercise_stopped_turns(&mut runtime, &reminded_cred);
+    assert!(!runtime.unreported_end_reminded.contains(&reminded_op));
+    assert_eq!(pty(&runtime).writes.len(), 0);
     pty_mut(&mut runtime).write_failure = true;
     runtime
         .report_agent_phase(&reminded_cred, AgentPhase::Ended)
@@ -3730,4 +3733,39 @@ fn fresh_root_director_mints_new_agent_id_when_prior_run_or_coordinator_record_e
         .unwrap();
     assert_ne!(third_agent, first_agent);
     assert_ne!(third_agent, second_agent);
+}
+
+fn exercise_stopped_turns(runtime: &mut AgentRuntime, cred: &str) {
+    use usagi_core::domain::session_lifecycle::HookTurn;
+    let stamp = |started_us, n| {
+        Some(HookTurn {
+            started_us,
+            fingerprint: Some([n; 32]),
+        })
+    };
+    let id = runtime.mcp_callers[cred].runtime.agent_runtime_id;
+    runtime
+        .report_hook_phase(cred, AgentPhase::Running, None, stamp(2, 2))
+        .unwrap();
+    for stale in [stamp(1, 2), stamp(3, 1)] {
+        runtime
+            .report_hook_phase(cred, AgentPhase::Paused, None, stale)
+            .unwrap();
+        assert_eq!(runtime.reported_phases[&id], AgentPhase::Running);
+    }
+    for phase in [
+        AgentPhase::Paused,
+        AgentPhase::RateLimited,
+        AgentPhase::AuthFailed,
+        AgentPhase::TurnFailed,
+    ] {
+        runtime
+            .report_hook_phase(cred, phase, None, stamp(4, 2))
+            .unwrap();
+        assert_eq!(runtime.reported_phases[&id], phase);
+
+        assert_eq!(super::super::reported_phase(phase).0, 6);
+    }
+    runtime.report_agent_phase(cred, AgentPhase::Ready).unwrap();
+    assert!(!runtime.submitted_turns.contains_key(&id));
 }

@@ -642,7 +642,7 @@ AGY 1.2.0 の `agy --help`（workspace の並び順は AGY 1.5.5 で確認）と
 | 認証状態 | 専用 auth status command がないため `agy models` を preflight とする。budget は [readiness preflight](05-daemon.md#agent-cli-の-readiness-preflight) を参照する |
 
 AGY の MCP 委譲 selector の設定は [MCP の runtime/model 選択](07-mcp.md#runtimemodel-選択) を参照する。
-AGY integration revision は 6。旧 integration の live Agent の更新は
+AGY integration revision は 7。旧 integration の live Agent の更新は
 [daemon restart による Agent integration 更新](05-daemon.md#daemon-restart-による-agent-integration-更新) に従う。
 
 実 CLI の検証には [scripts/smoke-agy.py](../scripts/smoke-agy.py) を使う。ビルド後、
@@ -936,7 +936,7 @@ typed `RunOutcome` route を返す。通常 CLI の handler としてここに�
   worktree 脱出を正しく拒否するため、`canonicalize` と path existence の read-only filesystem 照会を
   usecase 内で直接行うため純粋関数ではない。`cli/hooks/guard_workspace` は stdin → stdout の変換とこの判定の
   呼び出しを担う薄い adapter で、実 stdin は合成ルートが束ねる。`agent-phase <phase>` は phase を daemon へ報告する。引数の phase は
-  core の closed vocabulary（`ready` / `running` / `waiting` / `ended` / `exited`）で、hook の stdin JSON が名乗る
+  core の closed vocabulary（[報告用 phase](04-ipc.md#agent-phase-report-request)）で、hook の stdin JSON が名乗る
   `hook_event_name` が usagi の配線どおりその phase を意味することも検証する（event と phase の対応表は
   `usagi-core` の `domain::session_lifecycle` が正本で、hook を注入する adapter 側も同じ表を使う）。command hook は
   Claude には `command` と `args` を分けた exec form、Codex には起動時の inline TOML command hook、Antigravity には
@@ -1053,7 +1053,7 @@ Claude の live な起動経路は、常に次の 3 層を同時に配線する�
   current provider session ID も phase と一緒に報告する。
 - **Codex inline hooks**: daemon が `features.hooks = true` と lifecycle hook のinline TOMLを起動引数へ渡す。
   `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` / `SessionEnd` を
-  Claude と同じphaseへ写し、Codex の `PostToolUse` は `waiting` を報告する。`approval_policy = "never"` の起動では
+  Claude と同じ phase へ写し、対応版では `Interrupt` も配線する。`approval_policy = "never"` の起動では
   発火しない `PermissionRequest` と、Codex の hook event でない `Notification` は配線しない。inline hook は Codex
   自身の通常の trust review を通し、daemon は hook trust を一括 bypass しない。
   Claude と同様、すべての `SessionStart` は同じ phase hook で current provider session ID と phase を一緒に報告する。
@@ -1077,7 +1077,7 @@ Claude の live な起動経路は、常に次の 3 層を同時に配線する�
   `import_manifest.json`・`statusline.sh`・`title.sh` を含む既存/将来の customization は、列挙漏れに
   依存せず read-only のままである。Agent 自身による hook / MCP / command / prompt の永続注入と、管理外の
   `agy` への統合残留を防ぐ。利用者の既存 global/workspace customization は読み取れるが置換しない。`PreInvocation` で `running` と
-  `conversationId`、`PreToolUse` / `PostToolUse` で `running` / `waiting`、`Stop` で `ended` を報告する。
+  `conversationId`、`PreToolUse` / `PostToolUse` で `running`、`Stop` で `ended` を報告する。
   phase hook は stdin を `usagi agent-phase` が一度だけ消費し、daemon が受理した後に Antigravity 所定の JSON を stdout へ返す。
   追加の `PreInvocation` hook `usagi agy-system-prompt` が system context を返す。MCP を無効にした起動は
   `agy/prompt-only/.agents/` を使い、system hook だけを配線する。両構成は別 directory なので互いの設定を上書きしない。

@@ -492,6 +492,7 @@ pub struct AgentRuntime {
     /// Like the caller credentials, it is in-memory only: a phase report refines
     /// a live runtime's projection and must fail closed across daemon restart.
     reported_phases: BTreeMap<AgentRuntimeId, AgentPhase>,
+    submitted_turns: BTreeMap<AgentRuntimeId, usagi_core::domain::session_lifecycle::HookTurn>,
     /// When this daemon last observed activity on a runtime: a phase report, a
     /// client attach, terminal input, or a delivered prompt. It is the idle
     /// clock of the automatic sleep and, like the phases, in-memory only. A
@@ -566,6 +567,8 @@ impl AgentRuntime {
         self.mcp_callers
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id));
         self.reported_phases
+            .retain(|runtime, _| !runtime_ids.contains(runtime));
+        self.submitted_turns
             .retain(|runtime, _| !runtime_ids.contains(runtime));
         self.last_activity_ms
             .retain(|runtime, _| !runtime_ids.contains(runtime));
@@ -825,6 +828,7 @@ impl AgentRuntime {
             operation_bounds: AgentOperationBounds::default(),
             mcp_callers: BTreeMap::new(),
             reported_phases: BTreeMap::new(),
+            submitted_turns: BTreeMap::new(),
             last_activity_ms: BTreeMap::new(),
             inbox_wake_notified: BTreeMap::new(),
             unreported_end_reminded: BTreeSet::new(),
@@ -917,6 +921,7 @@ impl AgentRuntime {
             // daemon restart.
             mcp_callers: BTreeMap::new(),
             reported_phases: BTreeMap::new(),
+            submitted_turns: BTreeMap::new(),
             last_activity_ms: BTreeMap::new(),
             inbox_wake_notified: BTreeMap::new(),
             unreported_end_reminded: BTreeSet::new(),
@@ -1396,6 +1401,8 @@ impl AgentRuntime {
             .retain(|_, caller| !runtime_ids.contains(&caller.runtime.agent_runtime_id.as_str()));
         self.reported_phases
             .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
+        self.submitted_turns
+            .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
         self.last_activity_ms
             .retain(|runtime, _| !runtime_ids.contains(&runtime.as_str()));
     }
@@ -1598,7 +1605,7 @@ impl AgentRuntime {
     }
 
     /// Returns the highest-priority live phase across root runtimes in
-    /// `workspace`, prioritizing `Waiting` > `Running` > `Ready` > `Ended`
+    /// `workspace`, prioritizing waiting or stopped turns > running > ready > ended
     /// so an active or attention-needing Director conversation is never masked
     /// by an older ended conversation.
     #[must_use]
@@ -1617,7 +1624,11 @@ impl AgentRuntime {
                     .copied()
                     .unwrap_or(AgentPhase::Ready);
                 let priority = match phase {
-                    AgentPhase::Waiting => 4u8,
+                    AgentPhase::Waiting
+                    | AgentPhase::Paused
+                    | AgentPhase::RateLimited
+                    | AgentPhase::AuthFailed
+                    | AgentPhase::TurnFailed => 4u8,
                     AgentPhase::Running => 3,
                     AgentPhase::Ready => 2,
                     AgentPhase::Ended => 1,
@@ -1871,6 +1882,13 @@ impl AgentRuntime {
                 record
                     .continuation
                     .map(|continuation| AgentRuntimeInventoryItem {
+                        reported_phase: if record.state == super::runtime::RuntimeState::Running {
+                            self.reported_phases
+                                .get(&record.runtime.agent_runtime_id)
+                                .copied()
+                        } else {
+                            None
+                        },
                         runtime: record.runtime.clone(),
                         operation_id: Some(record.operation.operation_id),
                         agent_id: dispatch
@@ -1994,7 +2012,14 @@ impl AgentRuntime {
                 || record.state != super::runtime::RuntimeState::Running
                 || !matches!(
                     self.reported_phases.get(&record.runtime.agent_runtime_id),
-                    Some(AgentPhase::Running | AgentPhase::Waiting)
+                    Some(
+                        AgentPhase::Running
+                            | AgentPhase::Waiting
+                            | AgentPhase::Paused
+                            | AgentPhase::RateLimited
+                            | AgentPhase::AuthFailed
+                            | AgentPhase::TurnFailed
+                    )
                 )
             {
                 continue;
@@ -2185,6 +2210,7 @@ impl AgentRuntime {
             self.pty.release(terminal);
             self.mcp_callers
                 .retain(|_, caller| caller.runtime.agent_runtime_id != runtime.agent_runtime_id);
+            self.submitted_turns.remove(&runtime.agent_runtime_id);
             self.reported_phases.remove(&runtime.agent_runtime_id);
             self.last_activity_ms.remove(&runtime.agent_runtime_id);
         }
@@ -2972,7 +2998,13 @@ const fn reported_phase(phase: AgentPhase) -> (u8, AgentPhase) {
     let priority = match phase {
         AgentPhase::Absent => 0,
         AgentPhase::Ready => 3,
-        AgentPhase::Running | AgentPhase::Waiting | AgentPhase::Ended => 3 + aggregation_rank,
+        AgentPhase::Running
+        | AgentPhase::Waiting
+        | AgentPhase::Paused
+        | AgentPhase::RateLimited
+        | AgentPhase::AuthFailed
+        | AgentPhase::TurnFailed
+        | AgentPhase::Ended => 3 + aggregation_rank,
         AgentPhase::Sleeping | AgentPhase::Interrupted => aggregation_rank,
         AgentPhase::Exited => 4 + aggregation_rank,
     };
@@ -2989,9 +3021,13 @@ const fn reported_phase(phase: AgentPhase) -> (u8, AgentPhase) {
 const fn durable_provider_phase(phase: AgentPhase) -> Option<ProviderResumePhase> {
     match phase {
         AgentPhase::Ready => Some(ProviderResumePhase::Starting),
-        AgentPhase::Running | AgentPhase::Waiting | AgentPhase::Ended => {
-            Some(ProviderResumePhase::Running)
-        }
+        AgentPhase::Running
+        | AgentPhase::Waiting
+        | AgentPhase::Paused
+        | AgentPhase::RateLimited
+        | AgentPhase::AuthFailed
+        | AgentPhase::TurnFailed
+        | AgentPhase::Ended => Some(ProviderResumePhase::Running),
         AgentPhase::Absent
         | AgentPhase::Sleeping
         | AgentPhase::Exited

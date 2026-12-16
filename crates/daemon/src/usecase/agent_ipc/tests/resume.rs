@@ -7,6 +7,7 @@ use usagi_core::domain::agent::{AgentLaunchEntry, AgentLaunchSource};
 fn current_adapter_reprovisions_compatible_structured_captures_only() {
     for (provider, mut agent, phase) in [
         ("agy", agy_runtime(), AgentPhase::Running),
+        ("codex", codex_runtime(), AgentPhase::Ready),
         ("claude", structured_claude_runtime(), AgentPhase::Ready),
     ] {
         let fixture = tempfile::tempdir().unwrap();
@@ -30,7 +31,8 @@ fn current_adapter_reprovisions_compatible_structured_captures_only() {
         let record = &mut snapshot.records[0];
         record.launch.plan.profile_revision = 5;
         record.provider_resume.as_mut().unwrap().adapter_revision = 5;
-        assert_eq!(agent.compatible_resume_revision(record), 6);
+        let current = if provider == "codex" { 6 } else { 7 };
+        assert_eq!(agent.compatible_resume_revision(record), current);
         record.provider_resume.as_mut().unwrap().provenance =
             ProviderCaptureProvenance::DaemonIssued;
         assert_eq!(agent.compatible_resume_revision(record), 5);
@@ -50,7 +52,7 @@ fn current_adapter_reprovisions_compatible_structured_captures_only() {
         assert_eq!(initial.continuation, next.continuation);
         let record = agent.coordinator.record_for(&next.runtime).unwrap();
         let capture = record.provider_resume.as_ref().unwrap();
-        assert_eq!(capture.adapter_revision, 6);
+        assert_eq!(capture.adapter_revision, current);
         assert_eq!(
             capture.native_session_id.expose_sensitive(),
             "previous-conversation"

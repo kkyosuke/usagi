@@ -643,17 +643,21 @@ session request、response、event、status projection、error detail には現�
 ## agent phase report request
 
 `agent_phase_report` kind は、daemon が起動した agent のライフサイクルフックだけが送る private request である。
-field は closed vocabulary の `phase`（`ready` / `running` / `waiting` / `ended` / `exited`）、
+field は closed vocabulary の `phase`（`ready` / `running` / `waiting` / `paused` / `rate_limited` / `auth_failed` / `turn_failed` / `ended` / `exited`）、
 Claude / Codex の structured lifecycle hook、または Antigravity の `PreInvocation` が current ID を持つ場合に付ける opaque `native_session_id`、同じ process provision にだけ存在する
 daemon-minted credential である。client は runtime / session / worktree / path / provider を指定できず、daemon は
 credential から exact live runtime を、runtime profile から provider を決める。成功 response は body を持たない。
 
+`UserPromptSubmit` / `Interrupt` / `StopFailure` に限り、任意の `turn` に hook 処理開始時刻（Unix マイクロ秒）と、
+取得できた場合だけ turn ID の SHA-256 を渡す。daemon は同じ live runtime の直近の送信より古い報告や、
+送信時と異なる turn の中断・失敗を無視する。生の turn ID と API エラー本文は送らず、照合情報は永続化しない。
+
 phase は wire に載る前に hook 側で検証する。共通 validator の lifecycle vocabulary は `SessionStart` /
-`UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `PermissionRequest` / `Notification` / `Stop` / `SessionEnd` である。
+`UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `PermissionRequest` / `Notification` / `Stop` / `SessionEnd` / `Interrupt` / `StopFailure` である。
 Claude はこのうち `PreToolUse` を含む対応 event を、Codex は `SessionStart` / `UserPromptSubmit` / `PreToolUse` /
-`PostToolUse` / `Stop` / `SessionEnd` だけを配線する。Codex は `approval_policy = "never"` で起動するため
+`PostToolUse` / `Stop` / `SessionEnd` と対応版の `Interrupt` を配線する。Codex は `approval_policy = "never"` で起動するため
 `PermissionRequest` は発火せず、`Notification` も Codex event ではない。Antigravity は `PreInvocation` /
-`PreToolUse` / `PostToolUse` / `Stop` を専用 synthetic workspace の `.agents/hooks.json` から配線する。Antigravity の payload は event 名を含まないため、
+`PreToolUse` / `PostToolUse` / `Stop` を専用 synthetic workspace の `.agents/hooks.json` から配線する。Antigravity の旧版では payload が event 名を含まないため、
 hook command の hidden `--hook-event` で宣言し、camelCase の `conversationId` を受け取る。event と phase の対応が
 hook input または配線宣言と一致しない報告、未知 phase、malformed JSON、credential 欠落は request を作らない。
 `SessionStart` では current `session_id` と `ready`、`PreInvocation` では current `conversationId` と `running` を同じ
@@ -679,7 +683,9 @@ durable な写像は [Agent phase の投影](05-daemon.md#agent-phase-の投影)
 
 `agent_inventory` は workspace root と全 managed session の live / interrupted history を同じ
 `AgentInventory` として返す。live runtime item は完全な `AgentRuntimeRef`、
-`AgentContinuationRef`、runtime state、optional source relation を持つ。resumable item は runtime ごとに
+`AgentContinuationRef`、runtime state、optional source relation を持つ。live runtime の hook 報告を観測したときは、その runtime の
+`reported_phase` も [報告用 phase](#agent-phase-report-request) の値で返す。旧 daemon・報告前・終了後は省略する。
+resumable item は runtime ごとに
 `available` と provider ID を含まない closed enum の safe reason を持ち、現 schema の record には
 `AgentResumeTarget` を載せる。加えて client が interrupted history を provider 単位で表示するための
 closed vocabulary だけを additive に載せる（`provider` = `claude` / `codex` / `agy`、`last_known_phase` = safe phase enum）。
@@ -740,7 +746,7 @@ safe な typed failure となる。native ID は
 inventory、IPC、hook、error、log へ出さない。provider capture、fence、redaction、new PTY spawn の正本は
 [Provider-native conversation resume](05-daemon.md#provider-native-conversation-resume) とする。
 
-Claude と AGY の structured capture は revision 5 から 6 へ同じ会話を引き継げる。
+Claude と AGY の structured capture は revision 5・6 から 7 へ、Codex は 5 から 6 へ同じ会話を引き継げる。
 target の revision は保存済み source と一致させたまま、検証後の新規 launch にだけ現行 revision の設定を適用する。
 旧 DaemonIssued capture や互換性を確認していない組み合わせにはこの移行を適用しない。
 

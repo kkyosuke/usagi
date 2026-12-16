@@ -3319,6 +3319,7 @@ mod tests {
         let inventory = AgentInventory {
             workspace_id: workspace,
             runtimes: vec![AgentRuntimeInventoryItem {
+                reported_phase: None,
                 operation_id: None,
                 agent_id: None,
                 launch_provenance: None,
@@ -3389,6 +3390,7 @@ mod tests {
         let inventory = AgentInventory {
             workspace_id: workspace,
             runtimes: vec![AgentRuntimeInventoryItem {
+                reported_phase: None,
                 operation_id: None,
                 agent_id: None,
                 launch_provenance: None,

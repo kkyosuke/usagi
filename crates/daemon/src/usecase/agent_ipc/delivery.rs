@@ -40,6 +40,18 @@ impl AgentRuntime {
         phase: AgentPhase,
         native_session_id: Option<ProviderSessionId>,
     ) -> Result<(), ProtocolError> {
+        self.report_hook_phase(credential, phase, native_session_id, None)
+    }
+
+    /// # Errors
+    /// Returns the same identity, lifecycle and persistence errors as other phase reports.
+    pub fn report_hook_phase(
+        &mut self,
+        credential: &str,
+        phase: AgentPhase,
+        native_session_id: Option<ProviderSessionId>,
+        turn: Option<usagi_core::domain::session_lifecycle::HookTurn>,
+    ) -> Result<(), ProtocolError> {
         if !phase.is_reportable() {
             return Err(ProtocolError::new(
                 ErrorCode::InvalidArgument,
@@ -57,6 +69,16 @@ impl AgentRuntime {
                 ErrorCode::OwnershipUnknown,
                 "agent runtime credential is not live",
             ));
+        }
+        let runtime_id = caller.runtime.agent_runtime_id;
+        if let (Some(current), Some(report)) = (self.submitted_turns.get(&runtime_id), turn)
+            && (report.started_us < current.started_us
+                || (phase.turn_stopped()
+                    && matches!((current.fingerprint, report.fingerprint),
+                    (Some(a),Some(b)) if a != b)))
+        {
+            // The next user turn has already been submitted by the time this hook attached.
+            return Ok(());
         }
         let durable = durable_provider_phase(phase);
         let captured = if let Some(native_session_id) = native_session_id {
@@ -96,6 +118,15 @@ impl AgentRuntime {
             self.coordinator
                 .record_provider_phase(&caller.runtime, durable, &mut *self.store)
                 .map_err(map_runtime_error)?;
+        }
+        if phase == AgentPhase::Ready {
+            self.submitted_turns.remove(&runtime_id);
+        } else if phase == AgentPhase::Running
+            && let Some(submitted) = turn
+        {
+            self.submitted_turns.insert(runtime_id, submitted);
+        } else if phase.turn_stopped() {
+            self.unreported_end_reminded.remove(&caller.operation);
         }
         self.reported_phases
             .insert(caller.runtime.agent_runtime_id, phase);
