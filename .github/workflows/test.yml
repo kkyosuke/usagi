@@ -192,17 +192,18 @@ jobs:
     - name: Test RustSec exception checker
       run: bash scripts/tests/security-audit-exceptions.sh
 
-    # audit-check installs the newest cargo-audit dependency graph without
-    # `--locked`. Preinstall the reviewed release from its lockfile so a broken
-    # transitive crate release cannot take the repository policy gate down.
-    - name: Install locked cargo-audit
-      run: cargo install cargo-audit --version 0.22.2 --locked
+    - name: Test RustSec audit runner
+      run: bash scripts/tests/run-cargo-audit.sh
+
+    - name: Install cargo-audit
+      uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      with:
+        tool: cargo-audit
 
     - name: Audit Cargo.lock against RustSec
-      uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-      with:
-        token: ${{ secrets.GITHUB_TOKEN }}
-        ignore: ${{ steps.security-exceptions.outputs.ignore }}
+      env:
+        SECURITY_AUDIT_IGNORE: ${{ steps.security-exceptions.outputs.ignore }}
+      run: bash scripts/ci/run-cargo-audit.sh Cargo.lock
 
   test:
     name: test
