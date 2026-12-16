@@ -28,9 +28,32 @@ pub enum PromptScope {
     Session,
 }
 
-const ROOT_SCOPE: &str = "<context>\nあなたは usagi が管理するワークスペースの root ディレクトリ（統括環境）で起動されています。root は read-only の統括環境であり、コード編集やブランチ操作は直接行いません。\n</context>\n<instructions>\n受け取った指示をもとに、調査・実装・レビューなどの作業を隔離されたセッション（worktree）へ作成・委譲し、進捗や報告を確認・統合して利用者へ返してください。\n</instructions>";
+// Keep the platform rule inside both immutable instruction blocks, even for
+// launches without a role or MCP. The public scope prompt stays a static string.
+macro_rules! scope_text {
+    ($body:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!(
+                $body,
+                "\nmacOS で画面検証・スクリーンショット・PDF 出力などのために Chrome / Chromium を自動起動するときは、直接実行でもスクリプトやライブラリ経由でも、ブラウザの起動引数に --use-mock-keychain を含めてください。検証専用の新しい一時プロファイルを使い（直接起動時は --user-data-dir で指定）、普段のプロファイルや実際の認証情報は使わず、ユーザーのキーチェーン設定を変更しないでください。",
+                "\n</instructions>"
+            )
+        } else {
+            concat!($body, "\n</instructions>")
+        }
+    };
+}
 
-const SESSION_SCOPE: &str = r#"<context>
+const ROOT_SCOPE: &str = scope_text!(
+    r#"<context>
+あなたは usagi が管理するワークスペースの root ディレクトリ（統括環境）で起動されています。root は read-only の統括環境であり、コード編集やブランチ操作は直接行いません。
+</context>
+<instructions>
+受け取った指示をもとに、調査・実装・レビューなどの作業を隔離されたセッション（worktree）へ作成・委譲し、進捗や報告を確認・統合して利用者へ返してください。"#
+);
+
+const SESSION_SCOPE: &str = scope_text!(
+    r#"<context>
 あなたは usagi が管理するセッション専用の worktree 内で起動されています。このディレクトリは既に独立した作業環境のため、新たに git worktree を作成する必要はありません。
 </context>
 <constraints>
@@ -44,8 +67,8 @@ const SESSION_SCOPE: &str = r#"<context>
 仕様の確認には spec.md、変更のレビューには対象範囲と実際の差分を diff コードブロックに載せた changes.md など、目的が伝わる名前と形式を選んでください。仕様やコードの正本はリポジトリで管理してください。
 調査用の .ss、生ログ、途中経過、補助スクリプト、一時設定、キャッシュは生成時から worktree 内の .work/ に置いてください。公開に必要な素材は .work/ の本文の隣にある assets/ などへまとめ、手動登録の場合は artifacts/assets/ に置いてください。新規セッションには Git 対象外の両ディレクトリと空の一覧が用意されています。
 外部ツールで生成した成果物も .work/ に用意し、公開ツールが利用できる場合は確認点と必要な素材を指定して公開してください。手動登録の場合は実ファイルを artifacts/ に保存し、artifacts/.index.json の JSON 配列にユーザーが直接開く項目だけを artifacts/ 基準の相対パスで追加し（例: ["spec.md", "changes.md"]）、既存の提示対象を保持してください。
-成果物を報告する前に提示ファイルと index を読み直し、実在・可読性・登録を確認してください。報告には確認済みのファイルへのリンクと確認してほしい点を添えてください。
-</instructions>"#;
+成果物を報告する前に提示ファイルと index を読み直し、実在・可読性・登録を確認してください。報告には確認済みのファイルへのリンクと確認してほしい点を添えてください。"#
+);
 
 const TOOLS_OPEN: &str = "<tools>\ntool 名と引数は tools/list のスキーマが正本です。";
 const TOOLS_CLOSE: &str = "</tools>";
@@ -142,16 +165,17 @@ mod tests {
 
     #[test]
     fn the_session_boundary_matches_its_stable_contract_and_names_no_tool() {
-        assert_eq!(
-            scope_prompt(PromptScope::Root).as_bytes(),
-            ROOT_SCOPE_CONTRACT.as_bytes()
-        );
-        assert_eq!(
-            scope_prompt(PromptScope::Session).as_bytes(),
-            SESSION_SCOPE_CONTRACT.as_bytes()
-        );
-        for scope in [PromptScope::Root, PromptScope::Session] {
+        for (scope, contract) in [
+            (PromptScope::Root, ROOT_SCOPE_CONTRACT),
+            (PromptScope::Session, SESSION_SCOPE_CONTRACT),
+        ] {
             let boundary = scope_prompt(scope);
+            #[cfg(target_os = "macos")]
+            let contract = contract.replace(
+                "</instructions>",
+                "macOS で画面検証・スクリーンショット・PDF 出力などのために Chrome / Chromium を自動起動するときは、直接実行でもスクリプトやライブラリ経由でも、ブラウザの起動引数に --use-mock-keychain を含めてください。検証専用の新しい一時プロファイルを使い（直接起動時は --user-data-dir で指定）、普段のプロファイルや実際の認証情報は使わず、ユーザーのキーチェーン設定を変更しないでください。\n</instructions>",
+            );
+            assert_eq!(boundary, contract);
             for tool in [
                 "memory",
                 "tools/list",
@@ -218,13 +242,13 @@ mod tests {
             Some((&id, "Review correctness.")),
         );
 
-        assert!(prompt.starts_with(SESSION_SCOPE_CONTRACT));
+        assert!(prompt.starts_with(scope_prompt(PromptScope::Session)));
         assert!(prompt.ends_with("<role id=\"reviewer\">\nReview correctness.\n</role>"));
         assert_eq!(prompt.matches("<tools>").count(), 1);
         assert_eq!(prompt.matches("</tools>").count(), 1);
         assert_eq!(prompt.matches("<role id=").count(), 1);
 
-        let boundary = prompt.find(SESSION_SCOPE_CONTRACT).unwrap();
+        let boundary = prompt.find(scope_prompt(PromptScope::Session)).unwrap();
         let tools = prompt.find("<tools>").unwrap();
         let role = prompt.find("<role id=").unwrap();
         assert!(boundary < tools && tools < role);
