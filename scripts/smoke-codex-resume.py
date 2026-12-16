@@ -64,7 +64,9 @@ wire_api = "responses"
                 "--json", "--sandbox", "read-only"]
         # The second turn inherits both. On the third, specifying effort
         # alone would reset the model to gpt-5.4 on Codex 0.178.
-        if prompt == PROMPTS[2]:
+        if prompt == PROMPTS[0]:
+            args[1:1] = ["-c", 'model_reasoning_effort="low"']
+        elif prompt == PROMPTS[2]:
             args[1:1] = ["-c", 'model_reasoning_effort="high"', "-m", "gpt-5.5"]
         args += ["resume", thread] if thread else ["-m", "gpt-5.5"]
         return subprocess.run(args + ["--", prompt], cwd=work, env=env,
@@ -86,10 +88,10 @@ wire_api = "responses"
         expected = [int(i <= index) for i in range(len(PROMPTS))]
         if mock.observations != [("gpt-5.5", expected)]:
             raise RuntimeError(f"Model or prompt history mismatch on turn {index + 1}")
-        if index == 2 and mock.effort != "high":
-            raise RuntimeError("Codex did not apply the requested reasoning effort")
+        if mock.effort != ("high" if index == 2 else "low"):
+            raise RuntimeError(f"Reasoning effort mismatch on turn {index + 1}")
         mock.observations.clear()
-    print("Codex exact resume preserved thread, model and one copy of each prompt")
+    print("Codex exact resume preserved thread, model, effort and one copy of each prompt")
 
 
 if __name__ == "__main__":
