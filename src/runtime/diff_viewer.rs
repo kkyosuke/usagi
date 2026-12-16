@@ -60,9 +60,25 @@ impl DiffViewerError {
 
 /// Load a bounded Git unified diff for `root` in `mode`.
 pub(crate) fn load_diff(root: &Path, mode: DiffMode) -> Result<DiffDocument, DiffViewerError> {
+    // Git walks up from -C, including when a session loses its .git file.
+    // Only an actual worktree root has an empty prefix inside a worktree.
+    check_diff_root(run_git(
+        root,
+        &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
+    ))?;
     let mut git = run_git;
     let mut reader = super::file_preview::read_file;
     load_diff_with(root, mode, &mut git, &mut reader)
+}
+
+fn check_diff_root(result: ChildOutputObservation) -> Result<(), DiffViewerError> {
+    match result {
+        ChildOutputObservation::Success { stdout, .. } if stdout == b"true\n\n" => Ok(()),
+        ChildOutputObservation::Success { .. } | ChildOutputObservation::ExitFailure => {
+            Err(DiffViewerError::NotGitRepository)
+        }
+        _ => Err(DiffViewerError::Unavailable),
+    }
 }
 
 fn run_git(root: &Path, arguments: &[&str]) -> ChildOutputObservation {
@@ -77,6 +93,7 @@ type UntrackedReader<'a> = &'a mut dyn FnMut(&Path, &str) -> Result<Vec<String>,
 
 const DIFF_BASE_ARGS: &[&str] = &[
     "diff",
+    "--relative",
     "--no-ext-diff",
     "--no-textconv",
     "--no-color",
@@ -86,10 +103,11 @@ const DIFF_BASE_ARGS: &[&str] = &[
 ];
 
 fn run_git_diff(root: &Path, extra: &[&str], run: GitRunner<'_>) -> ChildOutputObservation {
-    let mut args = Vec::with_capacity(DIFF_BASE_ARGS.len() + extra.len() + 1);
+    let mut args = Vec::with_capacity(DIFF_BASE_ARGS.len() + extra.len() + 2);
     args.extend_from_slice(DIFF_BASE_ARGS);
     args.extend_from_slice(extra);
-    args.push("--");
+    // Scope the patch even if repository discovery changes after the probe.
+    args.extend(["--", "."]);
     run(root, &args)
 }
 
@@ -669,6 +687,20 @@ diff --git \"a/esc.txt\" \"b/dir\\\\quote\\\"\\n\\r\\t\\x.txt\"
     }
 
     #[test]
+    fn diff_refuses_non_worktrees_and_unavailable_probes() {
+        for result in [ok_stdout("false\n\n"), ChildOutputObservation::ExitFailure] {
+            assert_eq!(
+                check_diff_root(result),
+                Err(DiffViewerError::NotGitRepository)
+            );
+        }
+        assert_eq!(
+            check_diff_root(ChildOutputObservation::TimedOut),
+            Err(DiffViewerError::Unavailable)
+        );
+    }
+
+    #[test]
     fn real_git_repository_loads_working_tree_and_vs_base_diffs() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -713,6 +745,14 @@ diff --git \"a/esc.txt\" \"b/dir\\\\quote\\\"\\n\\r\\t\\x.txt\"
         fs::write(root.join("tracked.txt"), "one\nchanged\nworking\n").unwrap();
         fs::write(root.join("日本語 file.txt"), "初回\n変更\n").unwrap();
         fs::write(root.join("notes.txt"), "fresh line\n").unwrap();
+        let nested = root.join("project");
+        fs::create_dir(&nested).unwrap();
+        for mode in [DiffMode::WorkingTree, DiffMode::VsBase] {
+            assert_eq!(
+                load_diff(&nested, mode),
+                Err(DiffViewerError::NotGitRepository)
+            );
+        }
         let dirty_wt = load_diff(root, DiffMode::WorkingTree).unwrap();
         assert_eq!(dirty_wt.files.len(), 3);
         let paths = dirty_wt
