@@ -241,6 +241,30 @@ mod tests {
         }
     }
 
+    fn spawn_err_past_busy(reaper: &PlatformChildReaper, command: &mut Command) -> std::io::Error {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let error = reaper.spawn(command).unwrap_err();
+            if error.kind() == std::io::ErrorKind::WouldBlock
+                && error.to_string() == "platform child reaper is busy"
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "reaper remained busy past deadline"
+                );
+                std::thread::yield_now();
+            } else {
+                return error;
+            }
+        }
+    }
+
+    fn shutdown(reaper: PlatformChildReaper) {
+        let state = reaper.state.clone();
+        drop(reaper);
+        wait_until(Duration::from_secs(5), || state.upgrade().is_none());
+    }
+
     #[test]
     fn platform_child_reaper_reaps_short_helpers_around_a_long_lived_child() {
         let temporary = tempfile::tempdir().unwrap();
@@ -259,6 +283,7 @@ mod tests {
         wait_until(Duration::from_secs(5), || reaper.tracked() == Some(1));
         std::fs::remove_file(blocker).unwrap();
         wait_until(Duration::from_secs(5), || reaper.tracked() == Some(0));
+        shutdown(reaper);
     }
 
     #[test]
@@ -283,20 +308,14 @@ mod tests {
         });
 
         let mut overflow = helper(&format!("touch '{}'", overflow_marker.display()));
-        let overflow_error = loop {
-            let error = reaper.spawn(&mut overflow).unwrap_err();
-            if error.to_string() == "platform child reaper is busy" {
-                std::thread::yield_now();
-            } else {
-                break error;
-            }
-        };
+        let overflow_error = spawn_err_past_busy(&reaper, &mut overflow);
         assert_eq!(overflow_error.kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(overflow_error.to_string(), "too many platform helpers");
         assert!(!overflow_marker.exists());
 
         std::fs::remove_file(blocker).unwrap();
         wait_until(Duration::from_secs(5), || reaper.tracked() == Some(0));
+        shutdown(reaper);
     }
 
     #[test]
@@ -305,8 +324,11 @@ mod tests {
         let marker = temporary.path().join("marker");
         let reaper = PlatformChildReaper::default();
         let mut missing = Command::new(temporary.path().join("missing-helper"));
+        // The reaper thread acquires `queue` briefly at startup before parking
+        // on `wake`; retry past that transient contention so this checks the
+        // spawn failure path rather than startup scheduling.
         assert_eq!(
-            reaper.spawn(&mut missing).unwrap_err().kind(),
+            spawn_err_past_busy(&reaper, &mut missing).kind(),
             std::io::ErrorKind::NotFound
         );
         // `tracked` reads through a `try_lock`, so it answers `None` while the
@@ -333,15 +355,14 @@ mod tests {
         );
         assert!(!marker.exists());
         drop(guard);
+        drop(state);
+        shutdown(reaper);
     }
 
     #[test]
     fn platform_child_reaper_finishes_reaping_after_admission_closes() {
         let reaper = PlatformChildReaper::default();
-        let state = reaper.state.clone();
         spawn(&reaper, &mut helper("exit 0"));
-        drop(reaper);
-
-        wait_until(Duration::from_secs(5), || state.upgrade().is_none());
+        shutdown(reaper);
     }
 }
