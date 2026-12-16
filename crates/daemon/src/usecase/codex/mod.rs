@@ -29,6 +29,9 @@ mod fixture;
 /// Revision 6 reports interrupted turns on supported clients.
 pub const PROFILE_REVISION: u32 = 6;
 
+/// Root non-interactive approval setting, shared with the CLI compatibility probe.
+pub const ROOT_HEADLESS_POLICY: &str = r#"approval_policy="never""#;
+
 /// The non-secret outcome that the renderer may use to build a durable plan.
 pub struct CodexProvision {
     pub working_directory: PathBuf,
@@ -262,7 +265,7 @@ fn render_plan(
         ],
         (LaunchMode::Headless, true) => vec![
             "-c".into(),
-            "approval_policy=\"never\"".into(),
+            ROOT_HEADLESS_POLICY.into(),
             "exec".into(),
             "--sandbox".into(),
             codex_sandbox.into(),

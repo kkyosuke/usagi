@@ -714,12 +714,18 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
         ErrorCode::OwnershipUnknown
     );
     runtime.mcp_callers.remove("ambiguous-runtime");
+    let workspace = runtime.mcp_callers[&credential]
+        .runtime
+        .terminal
+        .workspace_id;
+    assert_eq!(runtime.integration_counts(workspace).mcp, 0);
     assert_eq!(
         runtime
             .claim_mcp_child(9001, "start-a", 4321, 4321, first_connection, &|_, _| true)
             .unwrap(),
         credential
     );
+    assert_eq!(runtime.integration_counts(workspace).mcp, 1);
     assert!(runtime.authenticate_mcp_child_connection(
         &credential,
         9001,

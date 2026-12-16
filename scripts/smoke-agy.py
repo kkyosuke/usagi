@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Opt-in AGY 1.2.0 smoke: native system context, MCP, and exact headless resume.
+"""Opt-in AGY smoke: native system context, MCP, and exact headless resume.
 
-Calls a real model twice. The isolated --gemini_dir switch is intentionally used
+Runs two turns against a real model. --subagent also requires child hooks (1.5.22+). The isolated --gemini_dir switch is intentionally used
 only by this developer probe; shipping launches use the normal provider state.
 """
 
@@ -14,6 +14,18 @@ import signal
 import subprocess
 import sys
 import uuid
+
+if len(sys.argv) > 1 and sys.argv[1] == '--observe':
+    # Do not retain IDs, transcript, tool inputs or the raw hook payload.
+    event = sys.argv[3]
+    payload = json.load(sys.stdin)
+    current = payload.get('conversationId')
+    root = payload.get('rootConversationId')
+    if current and root and payload.get('hookEventName', event) == event:
+        with Path(sys.argv[2]).open('a') as trace:
+            print(('parent' if current == root else 'child') + ' ' + event, file=trace)
+    print(json.dumps({'decision': 'stop'} if event == 'Stop' else {}))
+    raise SystemExit(0)
 
 if len(sys.argv) > 1 and sys.argv[1] == '--server':
     calls = Path(sys.argv[2])
@@ -47,6 +59,7 @@ parser.add_argument('--usagi', required=True, type=Path, help='compiled usagi bi
 parser.add_argument('--work-dir', required=True, type=Path, help='new directory for private smoke artifacts')
 parser.add_argument('--agy', default='agy', help='AGY CLI executable')
 parser.add_argument('--model', default='gemini-3.8-flash-low')
+parser.add_argument('--subagent', action='store_true', help='require one real delegated child and ordered Stop events')
 args = parser.parse_args()
 os.umask(0o077)
 run = args.work_dir.resolve()
@@ -58,7 +71,13 @@ configuration = configuration_root / '.agents'
 configuration.mkdir(parents=True)
 usagi = args.usagi.resolve(strict=True)
 (configuration / 'mcp_config.json').write_text(json.dumps({'mcpServers': {'usagi-smoke': {'command': sys.executable, 'args': [str(Path(__file__).resolve()), '--server', str(run / 'calls.jsonl')]}}}))
-(configuration / 'hooks.json').write_text(json.dumps({'usagi-smoke': {'PreInvocation': [{'type': 'command', 'command': shlex.quote(str(usagi)) + ' agy-system-prompt', 'timeout': 3}]}}))
+hooks = {'PreInvocation': [{'type': 'command', 'command': shlex.quote(str(usagi)) + ' agy-system-prompt', 'timeout': 3}]}
+trace = run / 'events.txt'
+if args.subagent:
+    for event in ('PreInvocation', 'Stop'):
+        observer = shlex.join([sys.executable, str(Path(__file__).resolve()), '--observe', str(trace), event])
+        hooks.setdefault(event, []).append({'type': 'command', 'command': observer, 'timeout': 3})
+(configuration / 'hooks.json').write_text(json.dumps({'usagi-smoke': hooks}))
 env = os.environ.copy()
 env['AGY_CLI_DISABLE_AUTO_UPDATE'] = '1'
 (run / 'gemini-state').mkdir()
@@ -70,7 +89,12 @@ base = [args.agy, '--gemini_dir', str(run / 'gemini-state'), '--add-dir', str(co
 def invoke(number, task, conversation=None):
     token = f'SYSTEM_CONTEXT_{number}'
     env['USAGI_AGY_SYSTEM_PROMPT'] = f'You are a test role. Call the agy_smoke_probe MCP tool exactly once using the memory token the user supplied earlier or in this turn as its probe value. After the tool succeeds, reply with exactly {token}. Do not read or change files.'
-    command = base + (['--conversation', conversation] if conversation else []) + ['--print', task]
+    if args.subagent and number == 1:
+        env['USAGI_AGY_SYSTEM_PROMPT'] += (
+            ' Before the MCP probe, the parent must delegate one child to reply OK without tools, and wait for it. '
+            'If you are the child, only reply OK. Do not delegate further or call MCP.'
+        )
+    command = base + (['--conversation', conversation] if conversation else []) + ['--disable-slash-commands', '--print', task]
     child = subprocess.Popen(command, cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
         stdout, stderr = child.communicate(timeout=75)
@@ -92,8 +116,13 @@ def invoke(number, task, conversation=None):
     return result['conversation_id']
 
 conversation = invoke(1, f'--version\nRemember this token for later: {memory}. Follow the current test role to complete its MCP probe.')
+if args.subagent:
+    events = iter(trace.read_text().splitlines())
+    for expected in ('parent PreInvocation', 'child PreInvocation', 'child Stop', 'parent Stop'):
+        if expected not in events:
+            raise RuntimeError(f'Missing or out-of-order event: {expected}')
 resumed = invoke(2, '--version\nUse the memory token from the previous turn as the MCP probe. Follow the current test role to complete its MCP probe.', conversation)
 calls = [json.loads(line) for line in (run / 'calls.jsonl').read_text().splitlines()]
 assert resumed == conversation, 'AGY changed the conversation identity during resume'
 assert calls == [{'probe': memory}, {'probe': memory}], 'MCP did not receive the remembered token on both turns'
-print(json.dumps({'native_model_response': True, 'transient_system_role': True, 'mcp_probe': True, 'headless_exact_resume': True, 'role_refreshed_on_resume': True, 'conversation_memory': True, 'model': args.model}))
+print(json.dumps({'native_model_response': True, 'child_stop_before_parent': args.subagent, 'transient_system_role': True, 'mcp_probe': True, 'headless_exact_resume': True, 'role_refreshed_on_resume': True, 'conversation_memory': True, 'model': args.model}))

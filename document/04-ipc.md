@@ -685,6 +685,10 @@ durable な写像は [Agent phase の投影](05-daemon.md#agent-phase-の投影)
 `AgentInventory` として返す。live runtime item は完全な `AgentRuntimeRef`、
 `AgentContinuationRef`、runtime state、optional source relation を持つ。live runtime の hook 報告を観測したときは、その runtime の
 `reported_phase` も [報告用 phase](#agent-phase-report-request) の値で返す。旧 daemon・報告前・終了後は省略する。
+予約中・稼働中の任意フィールド `integration` は `hook_observed`、`mcp_observed` と
+`resume`（`unobserved` / `captured` / `ready`）を返す。
+tenant inventory の `agent_integrations` は同じ証跡を workspace 単位で集計する。
+古い daemon の省略は未確認扱いにし、ID 本体や hook payload は返さない。
 resumable item は runtime ごとに
 `available` と provider ID を含まない closed enum の safe reason を持ち、現 schema の record には
 `AgentResumeTarget` を載せる。加えて client が interrupted history を provider 単位で表示するための

@@ -537,10 +537,40 @@ pub enum AgentRuntimeInventoryState {
     Unavailable,
 }
 
+/// Evidence from one live runtime. Absence before a first hook or MCP claim
+/// means unobserved, never a provider failure. No native IDs cross IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentIntegration {
+    pub hook_observed: bool,
+    pub mcp_observed: bool,
+    pub resume: ResumeEvidence,
+}
+
+/// A captured reference alone may still fail the managed restart fences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeEvidence {
+    Unobserved,
+    Captured,
+    Ready,
+}
+
+/// Aggregates only the running and reserved Agents in one workspace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentIntegrationCounts {
+    pub live: usize,
+    pub hooks: usize,
+    pub mcp: usize,
+    pub captured: usize,
+    pub ready: usize,
+}
+
 /// Public Agent runtime projection. It contains complete resource fences but no
 /// provider-native identity or process provision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRuntimeInventoryItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<AgentIntegration>,
     /// Last live lifecycle report for this exact runtime. Absent for older
     /// daemons, unobserved hooks and processes which are no longer live.
     #[serde(default, skip_serializing_if = "Option::is_none")]

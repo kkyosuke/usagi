@@ -5383,10 +5383,77 @@ fn check_doctor_settings_health(data_dir: Option<&Path>) -> Result<String, Strin
         .map_err(|error| error.to_string())
 }
 
+fn check_agent_options(executable: &str, version: &str, help: &[u8]) -> Result<String, String> {
+    let required: &[&str] = match executable {
+        "claude" => &[
+            "--resume",
+            "--settings",
+            "--append-system-prompt",
+            "--system-prompt-snapshot",
+        ],
+        "codex" => &[
+            "--config",
+            "--sandbox",
+            "--ask-for-approval",
+            "exec",
+            "resume",
+        ],
+        "agy" => &["--conversation", "--print", "--disable-slash-commands"],
+        _ => return Ok(version.to_owned()),
+    };
+    let help = String::from_utf8_lossy(help);
+    for option in required {
+        if !help.split_ascii_whitespace().any(|word| word == *option) {
+            return Err(format!("{version} · launch option unconfirmed ({option})"));
+        }
+    }
+    Ok(format!("{version} · launch options advertised"))
+}
+
+fn doctor_agent_detail(inventory: usagi_core::infrastructure::ipc::TenantInventory) -> String {
+    let mut total = usagi_core::domain::agent::AgentIntegrationCounts::default();
+    for tenant in inventory.tenants {
+        let Some(counts) = tenant.agent_integrations else {
+            return "daemon is reachable · Agent evidence unavailable".to_owned();
+        };
+        total.live += counts.live;
+        total.hooks += counts.hooks;
+        total.mcp += counts.mcp;
+        total.captured += counts.captured;
+        total.ready += counts.ready;
+    }
+    format!(
+        "daemon is reachable · {} live · observed hooks {} MCP {} IDs {} · resume ready {}/{}",
+        total.live, total.hooks, total.mcp, total.captured, total.ready, total.live
+    )
+}
+
 impl DoctorPort for RuntimeDoctorPort {
     #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=doctor_reports_real_diagnostics
     fn tool_version(&mut self, executable: &str) -> Result<String, String> {
-        version_detail(probe_version(executable))
+        use usagi_core::infrastructure::bounded_process::{
+            ChildOutputObservation, observe_command_output,
+        };
+        let version = version_detail(probe_version(executable))?;
+        if executable == "git" {
+            return Ok(version);
+        }
+        let mut command = Command::new(executable);
+        command.arg("--help");
+        let ChildOutputObservation::Success { stdout, stderr } = observe_command_output(
+            command,
+            ChildPolicy {
+                output_limit: 128 * 1024,
+                ..VERSION_PROBE_POLICY
+            },
+        ) else {
+            return Err(format!("{version} · launch options unconfirmed"));
+        };
+        check_agent_options(
+            executable,
+            &version,
+            if stdout.is_empty() { &stderr } else { &stdout },
+        )
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=doctor_reports_real_diagnostics
@@ -5396,9 +5463,18 @@ impl DoctorPort for RuntimeDoctorPort {
 
     #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=doctor_reports_real_diagnostics
     fn daemon_health(&mut self) -> Result<String, String> {
-        crate::runtime::daemon::diagnostic_client(ClientPolicy::cli(), true)
-            .map(|_| "daemon is reachable".to_owned())
-            .map_err(|error| error.to_string())
+        use usagi_core::infrastructure::ipc::{DaemonRequest, TenantAction};
+        let mut client = crate::runtime::daemon::diagnostic_client(ClientPolicy::cli(), true)
+            .map_err(|error| error.to_string())?;
+        if let Ok(DaemonReply::Ok(body)) = client.request(DaemonRequest::Tenant {
+            action: TenantAction::Inventory,
+            root: None,
+            force: false,
+        }) && let Ok(inventory) = serde_json::from_value(body)
+        {
+            return Ok(doctor_agent_detail(inventory));
+        }
+        Ok("daemon is reachable · Agent evidence unavailable".to_owned())
     }
 
     fn repair(&mut self) {
@@ -5937,6 +6013,40 @@ mod tests {
         assert_eq!(
             lock_pr_sessions(&sessions).as_slice(),
             [known, requested].as_slice()
+        );
+    }
+
+    #[test]
+    fn doctor_distinguishes_advertised_flags_from_observed_live_integrations() {
+        for (tool, help) in [
+            ("git", ""),
+            (
+                "claude",
+                "--resume --settings --append-system-prompt --system-prompt-snapshot",
+            ),
+            ("codex", "--config --sandbox --ask-for-approval exec resume"),
+            ("agy", "--print --conversation --disable-slash-commands"),
+        ] {
+            assert!(super::check_agent_options(tool, "v1", help.as_bytes()).is_ok());
+        }
+        assert_eq!(
+            super::check_agent_options("agy", "v1", b"--conversation --print-extra sensitive")
+                .unwrap_err(),
+            "v1 · launch option unconfirmed (--print)"
+        );
+        let tenant = serde_json::json!({"root": "private", "sessions": 1, "live_runtimes": 1});
+        let detail = |tenants: serde_json::Value| {
+            super::doctor_agent_detail(
+                serde_json::from_value(serde_json::json!({"tenants": tenants})).unwrap(),
+            )
+        };
+        assert!(detail(serde_json::json!([tenant])).contains("unavailable"));
+        let mut current = tenant;
+        current["agent_integrations"] =
+            serde_json::json!({"live":2,"hooks":2,"mcp":1,"captured":1,"ready":1});
+        assert_eq!(
+            detail(serde_json::json!([current, current])),
+            "daemon is reachable · 4 live · observed hooks 4 MCP 2 IDs 2 · resume ready 2/4"
         );
     }
 

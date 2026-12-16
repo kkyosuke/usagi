@@ -1091,6 +1091,7 @@ mod tests {
                     agents: AgentInventory {
                         workspace_id: workspace,
                         runtimes: vec![AgentRuntimeInventoryItem {
+                            integration: None,
                             reported_phase: None,
                             operation_id: None,
                             agent_id: None,
@@ -1143,6 +1144,7 @@ mod tests {
                     agents: AgentInventory {
                         workspace_id: workspace,
                         runtimes: vec![AgentRuntimeInventoryItem {
+                            integration: None,
                             reported_phase: None,
                             operation_id: None,
                             agent_id: None,
