@@ -24,6 +24,7 @@ class Responses(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         inputs = json.dumps(payload["input"])
         self.server.observations.append((payload["model"], [inputs.count(p) for p in PROMPTS]))
+        self.server.effort = payload.get("reasoning", {}).get("effort")
         item = dict(type="message", role="assistant", id="m1", status="completed",
                     content=[dict(type="output_text", text="OK", annotations=[])])
         events = [
@@ -61,6 +62,10 @@ wire_api = "responses"
     def turn(thread, prompt):
         args = ["codex", "-c", 'approval_policy="never"', "exec", "--skip-git-repo-check",
                 "--json", "--sandbox", "read-only"]
+        # The second turn inherits both. On the third, specifying effort
+        # alone would reset the model to gpt-5.4 on Codex 0.178.
+        if prompt == PROMPTS[2]:
+            args[1:1] = ["-c", 'model_reasoning_effort="high"', "-m", "gpt-5.5"]
         args += ["resume", thread] if thread else ["-m", "gpt-5.5"]
         return subprocess.run(args + ["--", prompt], cwd=work, env=env,
                               capture_output=True, input=b"", timeout=40)
@@ -81,6 +86,8 @@ wire_api = "responses"
         expected = [int(i <= index) for i in range(len(PROMPTS))]
         if mock.observations != [("gpt-5.5", expected)]:
             raise RuntimeError(f"Model or prompt history mismatch on turn {index + 1}")
+        if index == 2 and mock.effort != "high":
+            raise RuntimeError("Codex did not apply the requested reasoning effort")
         mock.observations.clear()
     print("Codex exact resume preserved thread, model and one copy of each prompt")
 

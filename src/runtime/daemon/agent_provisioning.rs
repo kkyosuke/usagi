@@ -86,7 +86,19 @@ pub(super) fn role_effort_arguments(
     };
     match provider {
         DefaultModel::Claude | DefaultModel::Agy => vec!["--effort".into(), level.into()],
-        DefaultModel::OpenAi => vec!["-c".into(), format!(r#"model_reasoning_effort="{level}""#)],
+        DefaultModel::OpenAi => {
+            let mut args = vec!["-c".into(), format!(r#"model_reasoning_effort="{level}""#)];
+            // Codex 0.178 treats an effort override on exec resume as an
+            // override of the model as well. With no original selector we
+            // cannot reconstruct the pair, so inherit both from the thread.
+            if context.resume && context.mode == usagi_core::domain::agent::LaunchMode::Headless {
+                let Some(model) = model else {
+                    return Vec::new();
+                };
+                args.extend(["-m".into(), model.to_owned()]);
+            }
+            args
+        }
     }
 }
 

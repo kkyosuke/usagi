@@ -79,9 +79,9 @@ def verify(root, server, overrides):
                               env=env, timeout=40, capture_output=True)
 
     for tool, options in {
-        "claude": ["--resume", "--settings", "--append-system-prompt", "--system-prompt-snapshot"],
+        "claude": ["--resume", "--settings", "--append-system-prompt", "--system-prompt-snapshot", "--effort"],
         "codex": ["--config", "--sandbox", "exec", "resume"],
-        "agy": ["--print", "--conversation", "--disable-slash-commands"],
+        "agy": ["--print", "--conversation", "--disable-slash-commands", "--effort"],
     }.items():
         version = run(tool, "--version")
         version.check_returncode()

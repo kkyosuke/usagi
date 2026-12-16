@@ -6817,6 +6817,29 @@ fn codex_cli_compatibility_fixture() {
 }
 
 #[test]
+fn codex_headless_role_effort_keeps_the_saved_model_or_inherits_both() {
+    use agent_provisioning::role_effort_arguments;
+    use usagi_core::domain::agent::{LaunchMode, ModelSelector};
+    let mut context = provision_context(None);
+    context.mode = LaunchMode::Headless;
+    context.resume = true;
+    let role = (
+        usagi_core::domain::role::RoleId::new("reviewer").unwrap(),
+        String::new(),
+        toml::from_str("codex = 'high'").unwrap(),
+    );
+    assert_eq!(
+        role_effort_arguments(DefaultModel::OpenAi, Some(&role), &context),
+        [] as [String; 0]
+    );
+    context.model = Some(ModelSelector::new("gpt-5.5").unwrap());
+    assert_eq!(
+        role_effort_arguments(DefaultModel::OpenAi, Some(&role), &context),
+        ["-c", r#"model_reasoning_effort="high""#, "-m", "gpt-5.5"]
+    );
+}
+
+#[test]
 fn role_effort_refreshes_on_resume_and_leaves_unconfigured_models_unchanged() {
     use agent_provisioning::{resolve_effective_role_from_catalog, role_effort_arguments};
     use usagi_core::domain::role::RoleScope;
@@ -7838,6 +7861,7 @@ fn orphan_cleanup_keeps_a_branch_another_workspace_of_the_repository_registers()
 
 fn provision_context(session: Option<SessionId>) -> ProvisionContext {
     ProvisionContext {
+        mode: usagi_core::domain::agent::LaunchMode::Interactive,
         model: None,
         resume: false,
         scope: usagi_core::domain::agent::LaunchScope {

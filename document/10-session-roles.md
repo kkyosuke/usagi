@@ -7,6 +7,7 @@ filesystem sandbox、MCP authorization、session lifecycle の権限ではない
 
 ## 目次
 
+- [この文書の読み方](#この文書の読み方)
 - [モデル](#モデル)
 - [catalog](#catalog)
   - [`roles.toml` の設定例](#rolestoml-の設定例)
@@ -18,6 +19,12 @@ filesystem sandbox、MCP authorization、session lifecycle の権限ではない
   - [`<tools>` fragment](#tools-fragment)
 - [safe projection と非永続データ](#safe-projection-と非永続データ)
 - [互換性](#互換性)
+
+## この文書の読み方
+
+- 初めてロールを作るときは [設定例](#rolestoml-の設定例) と [割り当てと入口](#割り当てと入口) を参照する。
+- 既存ロールの動作を変えるときは [思考量](#ロールごとの思考量) と [委譲の制限](#委譲の制限) を確認する。
+- 再開後に期待した指示が届かないときは [daemon 検証](#daemon-検証) と [prompt 合成](#prompt-合成) を順に確認する。
 
 ## モデル
 
@@ -127,6 +134,8 @@ Codex はモデルの指定がないときに `medium`、`gpt-5.5` を選んだ�
 モデル別の表は起動時の model selector と完全一致で照合する。表にないモデルや未指定の CLI は
 上書きせず、CLI の既定値や再開する会話の保存値に従う。実行中のタブには影響しない。
 明示再開時は元のモデル指定と最新のロール定義を使用する。
+Codex の非対話再開では思考量だけを上書きすると CLI の既定モデルに戻ることがある。
+元のモデル指定がある場合は思考量と併せて渡し、指定がなかった場合は両方とも保存された会話から継承する。
 
 | 設定対象 | 指定できる値 |
 |---|---|
