@@ -379,7 +379,10 @@ mod tests {
     fn session_overview_rejects_partial_or_ambiguous_comparisons() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        assert!(observe(&root, &snapshot(&[])).sessions.is_empty());
+        assert_eq!(
+            observe(&root, &snapshot(&[])).sessions,
+            Vec::<SessionOverviewRow>::new()
+        );
         assert_eq!(
             observe(&root, &snapshot(&["one"])).sessions[0].changed_files,
             None
@@ -388,7 +391,13 @@ mod tests {
         let one = checkout(&root, "one", "");
         let deadline = Instant::now() + SCAN_TIMEOUT;
         let repos = repositories(&root, deadline).unwrap();
-        assert!(identity(&root, Instant::now() - Duration::from_secs(1)).is_none());
+        assert!(
+            identity(
+                &root,
+                Instant::now().checked_sub(Duration::from_secs(1)).unwrap()
+            )
+            .is_none()
+        );
         fs::write(one.join("tracked"), "changed").unwrap();
         assert!(changes(&root, &repos, "one", deadline, 1).is_none());
         fs::write(one.join("unsafe\nname"), "control").unwrap();
