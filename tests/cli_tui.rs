@@ -2392,6 +2392,10 @@ fn doctor_reports_real_diagnostics() {
     assert!(out.contains("Antigravity CLI:"));
     assert!(out.contains("[ok] Settings: settings storage is readable"));
     assert!(out.contains("[ok] Daemon: daemon is reachable"));
+    assert!(
+        out.contains("observed hooks 0 MCP 0 IDs 0 · resume ready 0/0"),
+        "{out}"
+    );
     assert!(out.contains("result: healthy"));
     assert_eq!(output.stderr, [] as [u8; 0]);
     stop_daemon(&home);

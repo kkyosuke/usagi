@@ -1328,6 +1328,7 @@ impl HomeProjection {
                         },
                     );
                     daemon_modal::AgentRuntimeRow {
+                        integration: item.integration,
                         scope,
                         runtime_id: short_id(&item.runtime.agent_runtime_id.to_string()),
                         state: item.state,
@@ -4766,6 +4767,7 @@ mod tests {
                 at: now(),
             };
             AgentRuntimeInventoryItem {
+                integration: None,
                 reported_phase: None,
                 runtime,
                 operation_id: None,
@@ -5178,6 +5180,7 @@ mod tests {
             workspace_id: workspace,
             runtimes: vec![
                 AgentRuntimeInventoryItem {
+                    integration: None,
                     reported_phase: None,
                     operation_id: None,
                     agent_id: None,
@@ -5188,6 +5191,7 @@ mod tests {
                     resumed_from: None,
                 },
                 AgentRuntimeInventoryItem {
+                    integration: None,
                     reported_phase: None,
                     operation_id: None,
                     agent_id: None,
@@ -5237,6 +5241,7 @@ mod tests {
         let inventory = AgentInventory {
             workspace_id: workspace,
             runtimes: vec![AgentRuntimeInventoryItem {
+                integration: None,
                 reported_phase: None,
                 operation_id: None,
                 agent_id: None,
@@ -5293,6 +5298,7 @@ mod tests {
             runtimes: [live.clone(), history.clone(), dismissed, superseded.clone()]
                 .into_iter()
                 .map(|runtime| AgentRuntimeInventoryItem {
+                    integration: None,
                     reported_phase: None,
                     operation_id: None,
                     agent_id: None,
@@ -7071,6 +7077,7 @@ mod tests {
         let root = AgentRuntimeRef::new(AgentRuntimeId::new(), root_terminal, None)
             .expect("a root runtime owns a root terminal");
         let item = |runtime, state| AgentRuntimeInventoryItem {
+            integration: None,
             reported_phase: None,
             operation_id: None,
             agent_id: None,
@@ -7192,6 +7199,7 @@ mod tests {
             workspace_id: workspace,
             runtimes: vec![
                 AgentRuntimeInventoryItem {
+                    integration: None,
                     reported_phase: None,
                     operation_id: None,
                     agent_id: None,
@@ -7202,6 +7210,7 @@ mod tests {
                     resumed_from: None,
                 },
                 AgentRuntimeInventoryItem {
+                    integration: None,
                     reported_phase: None,
                     operation_id: None,
                     agent_id: None,
@@ -7258,6 +7267,7 @@ mod tests {
         let inventory = AgentInventory {
             workspace_id: workspace,
             runtimes: vec![AgentRuntimeInventoryItem {
+                integration: None,
                 reported_phase: None,
                 operation_id: None,
                 agent_id: None,
@@ -7739,6 +7749,7 @@ mod tests {
             (
                 runtime_id,
                 AgentRuntimeInventoryItem {
+                    integration: None,
                     reported_phase: None,
                     operation_id: None,
                     agent_id: None,

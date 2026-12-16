@@ -241,6 +241,8 @@ pub enum TenantAction {
 /// Safe, bounded status data for one workspace currently held by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_integrations: Option<crate::domain::agent::AgentIntegrationCounts>,
     pub root: String,
     pub sessions: usize,
     /// Runtime records which may still name a live process. Ownership-unknown

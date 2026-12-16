@@ -3263,6 +3263,7 @@ fn closing_an_inventory_only_history_tab_persists_its_removal_without_resuming()
     let inventory = AgentInventory {
         workspace_id: workspace,
         runtimes: vec![AgentRuntimeInventoryItem {
+            integration: None,
             reported_phase: None,
             operation_id: None,
             agent_id: None,

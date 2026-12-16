@@ -6,7 +6,7 @@
 
 use crate::usecase::application::daemon_health::{DaemonHealth, HealthReason};
 use usagi_core::domain::agent::{
-    AgentLaunchProvenance, AgentLaunchSource, AgentRuntimeInventoryState,
+    AgentLaunchProvenance, AgentLaunchSource, AgentRuntimeInventoryState, ResumeEvidence,
 };
 use usagi_core::infrastructure::ipc::{BuildIdentity, DaemonMetrics};
 use usagi_core::usecase::session_state::SessionStateCounts;
@@ -22,6 +22,7 @@ const MEBIBYTE: u64 = 1_048_576;
 /// Presentation-safe row derived from the daemon-authoritative Agent inventory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentRuntimeRow {
+    pub(crate) integration: Option<usagi_core::domain::agent::AgentIntegration>,
     pub(crate) scope: String,
     pub(crate) runtime_id: String,
     pub(crate) state: AgentRuntimeInventoryState,
@@ -120,9 +121,13 @@ fn body(projection: DaemonProjection<'_>, body_height: usize) -> Vec<String> {
         lines.push(agent_capacity_line(metrics));
     }
     if lines.len() + 2 < content_budget {
-        lines.push(String::new());
-        lines.push(modal::caption("Agent runtimes"));
-        let runtime_budget = content_budget.saturating_sub(lines.len() + 1);
+        // Preserve a tab and the overflow count on a short screen. The
+        // content budget already excludes the footer.
+        if lines.len() + 3 < content_budget {
+            lines.push(String::new());
+        }
+        lines.push(modal::caption(&runtime_heading(runtimes)));
+        let runtime_budget = content_budget.saturating_sub(lines.len());
         lines.extend(runtime_lines(runtimes, runtime_budget));
     }
     lines.truncate(content_budget);
@@ -173,6 +178,21 @@ fn action_result_line(control: &DaemonControlState) -> String {
     }
 }
 
+fn runtime_heading(runtimes: Option<&[AgentRuntimeRow]>) -> String {
+    let mut live = 0;
+    let mut ready = 0;
+    for row in runtimes.unwrap_or_default() {
+        if let Some(status) = row.integration {
+            live += 1;
+            ready += usize::from(status.resume == ResumeEvidence::Ready);
+        }
+    }
+    if live == 0 {
+        return "Agent runtimes".to_owned();
+    }
+    format!("Agent runtimes · resume ready {ready}/{live} · ? unseen")
+}
+
 fn runtime_lines(runtimes: Option<&[AgentRuntimeRow]>, capacity: usize) -> Vec<String> {
     if capacity == 0 {
         return Vec::new();
@@ -189,8 +209,14 @@ fn runtime_lines(runtimes: Option<&[AgentRuntimeRow]>, capacity: usize) -> Vec<S
     } else {
         runtimes.len()
     };
-    let mut lines = runtimes
-        .iter()
+    // Keep tabs lacking resume metadata visible even with a short viewport.
+    let mut rows = runtimes.iter().collect::<Vec<_>>();
+    rows.sort_by_key(|row| {
+        row.integration
+            .map_or(2, |status| u8::from(status.resume == ResumeEvidence::Ready))
+    });
+    let mut lines = rows
+        .into_iter()
         .take(visible)
         .map(runtime_line)
         .collect::<Vec<_>>();
@@ -210,6 +236,26 @@ fn runtime_line(runtime: &AgentRuntimeRow) -> String {
         AgentRuntimeInventoryState::Reclaimed => "reclaimed",
         AgentRuntimeInventoryState::Unavailable => "unavailable",
     };
+    if let Some(status) = runtime.integration {
+        let mark = |seen| if seen { "+" } else { "?" };
+        return modal::content_line(
+            &format!(
+                "#{} hook{} MCP{} ID{} {} {state} [{}] {}",
+                runtime.runtime_id,
+                mark(status.hook_observed),
+                mark(status.mcp_observed),
+                mark(status.resume != ResumeEvidence::Unobserved),
+                if status.resume == ResumeEvidence::Ready {
+                    "ready"
+                } else {
+                    "check"
+                },
+                runtime.origin,
+                runtime.scope,
+            ),
+            INNER_WIDTH,
+        );
+    }
     modal::content_line(
         &format!(
             "{}  [{}]  {state}  #{}",
@@ -254,6 +300,7 @@ mod origin_tests {
             assert_eq!(origin_label(Some(&provenance)), "Unknown");
         }
         let row = AgentRuntimeRow {
+            integration: None,
             scope: "worker".into(),
             runtime_id: "abc12345".into(),
             state: AgentRuntimeInventoryState::Live,
@@ -544,16 +591,64 @@ mod tests {
     }
 
     #[test]
+    fn missing_resume_metadata_is_visible_before_other_live_tabs() {
+        let row = |id: &str, ready| AgentRuntimeRow {
+            integration: Some(usagi_core::domain::agent::AgentIntegration {
+                hook_observed: ready,
+                mcp_observed: ready,
+                resume: if ready {
+                    super::ResumeEvidence::Ready
+                } else {
+                    super::ResumeEvidence::Unobserved
+                },
+            }),
+            scope: "root".into(),
+            runtime_id: id.into(),
+            state: AgentRuntimeInventoryState::Live,
+            origin: "Manual",
+        };
+        let rows = [row("first", true), row("second", false)];
+        assert!(super::runtime_heading(Some(&rows)).contains("1/2"));
+        let lines = runtime_lines(Some(&rows), 2);
+        assert!(lines[0].contains("#second hook? MCP? ID? check"));
+        assert!(lines[1].contains("#first hook+ MCP+ ID+ ready"));
+
+        let crowded = [row("first", true), row("second", false), row("third", true)];
+        let frame = strip(
+            &render_over(
+                22,
+                80,
+                &vec![" ".repeat(80); 22],
+                projection(
+                    Some(&metrics(3)),
+                    DaemonHealth::Ok,
+                    SessionStateCounts::default(),
+                    3,
+                    Some(&crowded),
+                    &DaemonControlState::default(),
+                ),
+            )
+            .join("\n"),
+        );
+        assert!(frame.contains("resume ready 2/3"), "{frame}");
+        assert!(frame.contains("#second hook? MCP? ID? check"), "{frame}");
+        assert!(frame.contains("↓ 2 more"), "{frame}");
+        assert!(frame.contains("Esc: close"), "{frame}");
+    }
+
+    #[test]
     fn saturated_daemon_lists_authoritative_agent_runtimes() {
         let base = vec!["background".to_owned(); 24];
         let runtimes = vec![
             AgentRuntimeRow {
+                integration: None,
                 origin: "Unknown",
                 scope: "root".to_owned(),
                 runtime_id: "12345678".to_owned(),
                 state: AgentRuntimeInventoryState::Live,
             },
             AgentRuntimeRow {
+                integration: None,
                 origin: "Unknown",
                 scope: "review-fix".to_owned(),
                 runtime_id: "abcdef01".to_owned(),
@@ -703,6 +798,7 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(index, (state, _))| AgentRuntimeRow {
+            integration: None,
             origin: "Unknown",
             scope: format!("scope-{index}"),
             runtime_id: format!("runtime-{index}"),

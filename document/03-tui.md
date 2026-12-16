@@ -1361,6 +1361,9 @@ running / waiting / failed 件数、Agent concurrency の使用中 / 上限、wo
 `daemon v<version>`、version を持たない build は `daemon unknown build`）で、metrics の `build` を正本にする。この TUI の build と異なれば warning 色で `≠ client v<version> (<commit>)` を続け、更新後に旧 daemon が
 残っていることを示す。build を報告しない daemon と metrics 未取得のときは `daemon build —` と表示する
 （比較規則は [5. daemon](05-daemon.md#行頭の-version-は-client-の-build-である)）。runtime は root または stable `SessionId` で結合した session label、状態、表示専用の短縮 runtime ID を持つ。
+対応版の daemon では、稼働中の Agent のうち再開情報の検証を通った件数を `resume ready` に示す。
+再開情報が足りないタブを先頭にし、`hook`、`MCP`、`ID` の観測済みを `+`、未確認を `?`、
+再開のためのメタデータ検証結果を `ready` または `check` で表示する。タブは短縮 runtime ID と session 名で識別できる。
 modal を開くたびに既存の coalesced restore lane へ新しい coherent inventory を要求し、取得までは待機表示にする。
 一覧が表示域を超える場合は収まる先頭行と残件数を表示する。値は診断専用であり、
 launch admission や ownership の判断には使わない。metrics 未取得と Agent concurrency 未報告はそれぞれ

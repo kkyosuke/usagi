@@ -1,0 +1,58 @@
+name: Agent CLI compatibility
+
+on:
+  schedule:
+    - cron: "35 20 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - codex: "0.175.0"
+            claude: "2.1.335"
+            agy: "1.5.31"
+          - codex: latest
+            claude: latest
+            agy: latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
+      - name: Render production overrides with fixture values
+        run: cargo test -p usagi --bin usagi codex_cli_compatibility_fixture -- --show-output > "$RUNNER_TEMP/config.txt"
+      - name: Install isolated CLI builds
+        env:
+          CODEX: ${{ matrix.codex }}
+          CLAUDE: ${{ matrix.claude }}
+          AGY: ${{ matrix.agy }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          npm install --prefix tools "@openai/codex@$CODEX" "@anthropic-ai/claude-code@$CLAUDE"
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+          if [[ "$AGY" == latest ]]; then
+            curl -fsSL https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json -o manifest.json
+            url=$(jq -er .url manifest.json)
+            hash=$(jq -er .sha512 manifest.json)
+          else
+            url=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-6688508300099584/linux-x64/cli_linux_x64.tar.gz
+            hash=b9ac5518d117a83a2e785a9d8e82f923a3b90fc2babf412fce90d374d82627a1b40e3b54896420e70b2cb2ecbdd92ba83f14b1400ca543d377da1ade3437bb9b
+          fi
+          [[ "$url" == https://storage.googleapis.com/antigravity-public/* && "$hash" =~ ^[0-9a-f]{128}$ ]]
+          curl -fsSL "$url" -o agy.tar.gz
+          echo "$hash  agy.tar.gz" | sha512sum --check -
+          tar -xzf agy.tar.gz antigravity
+          install -m 755 antigravity tools/node_modules/.bin/agy
+      - name: Check launch options and local mock requests
+        run: python3 scripts/smoke-agent-cli.py "$RUNNER_TEMP/config.txt"

@@ -1123,6 +1123,20 @@ daemon、client、MCP child で同じ設定を使う。managed Agent の MCP 環
 `daemon install-service` は設定時の値を systemd / launchd 定義へ保存する。
 workspace の env binding から検査境界を上書きすることはできない。
 
+### CLI と再開準備の診断
+
+`usagi doctor` は任意 CLI の version と `--help` にある起動オプションを時間・出力量制限付きで確認する。
+未対応や確認失敗は警告にする。既存 daemon から予約中・稼働中の Agent 数、hook を受信した数、MCP 子プロセスの
+claim が成功した数、再開用 ID を得た数、再起動計画と同じメタデータ検証を通った数を取得する。
+初回入力前の AGY など証跡のないタブは未確認。認証成功、接続の継続、再起動の許可を保証する値ではない。
+不足するタブは [daemon 画面](03-tui.md) で確認する。
+
+[定期検査](../.github/workflows/agent-cli.yml) は週次と手動で固定版と最新版の CLI を検査する。
+Rust の `codex_cli_compatibility_fixture` が出力する合成データの設定を実 Codex に渡し、
+Claude の再開後の指示をローカル模擬 API で照合する。利用者の既存設定や認証情報を引き継がない。
+実モデルを使う [AGY 検査](../scripts/smoke-agy.py) は別途明示実行する。
+`--subagent` は子の開始・終了と親の終了順も検査するため、対応版で子を呼び出せる環境が必要になる。
+
 ### doctor --fix の修復範囲
 
 `usagi doctor --fix` は daemon / Agent の起動・停止・入替を行わず、data directory の次の項目だけを修復する。

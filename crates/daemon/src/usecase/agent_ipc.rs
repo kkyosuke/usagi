@@ -36,7 +36,8 @@ use usagi_core::{
             DispatchBinding, DispatchRun, InboxKind, InboxMessage, LaunchMode, LaunchRequest,
             LaunchScope, ModelSelector, OutdatedAgentRuntime, ProviderCaptureProvenance,
             ProviderKind, ProviderResumePhase, ProviderResumeReason, ProviderResumeRef,
-            ProviderResumeStatus, ProviderSessionId, RunStatus, WorkerRef, dominant_agent_status,
+            ProviderResumeStatus, ProviderSessionId, ResumeEvidence, RunStatus, WorkerRef,
+            dominant_agent_status,
         },
         id::{
             AgentContinuationRef, AgentId, AgentRuntimeId, AgentRuntimeRef, CompletionFence,
@@ -1870,6 +1871,57 @@ impl AgentRuntime {
         records
     }
 
+    fn live_integration(
+        &self,
+        record: &super::runtime::DurableRuntimeRecord,
+        records: &[&super::runtime::DurableRuntimeRecord],
+    ) -> Option<usagi_core::domain::agent::AgentIntegration> {
+        use super::runtime::RuntimeState;
+        if !matches!(record.state, RuntimeState::Reserved | RuntimeState::Running)
+            || record.superseded_by.is_some()
+        {
+            return None;
+        }
+        Some(usagi_core::domain::agent::AgentIntegration {
+            hook_observed: self
+                .reported_phases
+                .contains_key(&record.runtime.agent_runtime_id),
+            mcp_observed: self
+                .mcp_callers
+                .values()
+                .any(|caller| caller.runtime == record.runtime && caller.child.is_some()),
+            resume: match (
+                record.provider_resume.is_some(),
+                Self::resume_source_metadata_availability(record, records).0
+                    && resume_target(record).is_some(),
+            ) {
+                (true, true) => ResumeEvidence::Ready,
+                (true, false) => ResumeEvidence::Captured,
+                (false, _) => ResumeEvidence::Unobserved,
+            },
+        })
+    }
+
+    /// Snapshot the same metadata guard used before a managed restart.
+    #[must_use]
+    pub fn integration_counts(
+        &self,
+        workspace: WorkspaceId,
+    ) -> usagi_core::domain::agent::AgentIntegrationCounts {
+        let records = self.workspace_records(workspace);
+        let mut counts = usagi_core::domain::agent::AgentIntegrationCounts::default();
+        for record in &records {
+            if let Some(status) = self.live_integration(record, &records) {
+                counts.live += 1;
+                counts.hooks += usize::from(status.hook_observed);
+                counts.mcp += usize::from(status.mcp_observed);
+                counts.captured += usize::from(status.resume != ResumeEvidence::Unobserved);
+                counts.ready += usize::from(status.resume == ResumeEvidence::Ready);
+            }
+        }
+        counts
+    }
+
     /// Returns one deterministic, secret-free inventory for workspace-root and
     /// managed-session Agent runtimes.
     #[must_use]
@@ -1882,6 +1934,7 @@ impl AgentRuntime {
                 record
                     .continuation
                     .map(|continuation| AgentRuntimeInventoryItem {
+                        integration: self.live_integration(record, &records),
                         reported_phase: if record.state == super::runtime::RuntimeState::Running {
                             self.reported_phases
                                 .get(&record.runtime.agent_runtime_id)
