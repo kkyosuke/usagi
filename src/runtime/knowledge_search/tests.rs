@@ -1041,7 +1041,7 @@ fn knowledge_search_refuses_unavailable_delete_targets() {
     let mut port = KnowledgeSearch::new(root.path());
     memory(root.path(), "large.md", "large", &"x".repeat(512 * 1024));
     let results = port.search("large", Arc::default());
-    assert!(results.documents.is_empty());
+    assert_eq!(results.documents, Vec::new());
     assert_eq!(results.errors.len(), 1);
     memory(root.path(), "silent.md", "silent", "null\0byte");
     assert!(port.read(".usagi/memory/silent.md").is_err());
