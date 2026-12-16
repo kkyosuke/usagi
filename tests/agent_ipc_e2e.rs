@@ -2702,10 +2702,13 @@ fn exercise_agy_exact_resume(headless_prompt: Option<&str>) {
     }));
     let context: serde_json::Value =
         serde_json::from_slice(&fs::read(argv.with_extension("context")).unwrap()).unwrap();
-    assert!(
-        context["injectSteps"][0]["ephemeralMessage"]
-            .as_str()
-            .is_some_and(|prompt| !prompt.is_empty())
+    let system_prompt = context["injectSteps"][0]["ephemeralMessage"]
+        .as_str()
+        .unwrap();
+    assert_ne!(system_prompt, "");
+    assert_eq!(
+        system_prompt.matches("--use-mock-keychain").count(),
+        usize::from(cfg!(target_os = "macos")),
     );
     if let Some(prompt) = headless_prompt {
         assert!(

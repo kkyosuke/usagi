@@ -90,6 +90,7 @@ Closeup の `agent -m <cli>` や Director の新規起動では `.usagi/config.t
 [Antigravity CLI の互換範囲](document/02-architecture.md#antigravity-cli-の互換範囲)を参照してください。
 macOS では daemon が [ユーザー用の service context](document/05-daemon.md#macos-の-service-context) を使い、
 logout 後も端末の OS ユーザー情報・DNS の参照先を保持します。
+macOS の「Keychain Not Found」ダイアログを避けるため、画面検証用に Chrome や Chromium を自動起動する Agent には、[一時プロファイルとテスト用キーチェーンを使うよう指示します](document/10-session-roles.md#prompt-合成)。
 よく使う session は [Switch モード](document/03-tui.md#home-と-target) でお気に入りに登録でき、表示名も変更できます。
 お気に入りは保存中も操作でき、登録・解除の結果は session 一覧のお気に入りマーカーへ反映されます。
 Agent 同士は [handoff・message](document/07-mcp.md#同じ-session-の-agent-間通信) でやり取りします。
