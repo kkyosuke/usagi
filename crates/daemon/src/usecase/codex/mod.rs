@@ -28,7 +28,8 @@ mod fixture;
 /// atomically through the common `SessionStart` hook.
 /// Revision 6 reports interrupted turns on supported clients.
 /// Revision 7 supports one exact, non-interactive follow-up.
-pub const PROFILE_REVISION: u32 = 7;
+/// Revision 8 supports role-specific reasoning effort.
+pub const PROFILE_REVISION: u32 = 8;
 
 /// Root non-interactive approval setting, shared with the CLI compatibility probe.
 pub const ROOT_HEADLESS_POLICY: &str = r#"approval_policy="never""#;

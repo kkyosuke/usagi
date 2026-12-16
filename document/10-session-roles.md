@@ -7,15 +7,24 @@ filesystem sandbox、MCP authorization、session lifecycle の権限ではない
 
 ## 目次
 
+- [この文書の読み方](#この文書の読み方)
 - [モデル](#モデル)
 - [catalog](#catalog)
   - [`roles.toml` の設定例](#rolestoml-の設定例)
+  - [ロールごとの思考量](#ロールごとの思考量)
+  - [委譲の制限](#委譲の制限)
 - [割り当てと入口](#割り当てと入口)
 - [daemon 検証](#daemon-検証)
 - [prompt 合成](#prompt-合成)
   - [`<tools>` fragment](#tools-fragment)
 - [safe projection と非永続データ](#safe-projection-と非永続データ)
 - [互換性](#互換性)
+
+## この文書の読み方
+
+- 初めてロールを作るときは [設定例](#rolestoml-の設定例) と [割り当てと入口](#割り当てと入口) を参照する。
+- 既存ロールの動作を変えるときは [思考量](#ロールごとの思考量) と [委譲の制限](#委譲の制限) を確認する。
+- 再開後に期待した指示が届かないときは [daemon 検証](#daemon-検証) と [prompt 合成](#prompt-合成) を順に確認する。
 
 ## モデル
 
@@ -101,6 +110,11 @@ instructions = "依頼された作業を実行し、結果と検証内容をcall
 
 [roles.worker.delegation]
 enabled = false
+
+[roles.worker.effort]
+claude = "high"
+codex = { default = "medium", "gpt-5.5" = "xhigh" }
+agy = "low"
 ```
 
 `defaults.root` / `defaults.session` は省略できる。各 role の `summary`、`scopes`、`instructions` は必須で、
@@ -112,6 +126,30 @@ block 内で省略した場合は `enabled = false`、`child_roles = []`、`max_
 未知field、空の`scopes`、未知scope、NUL、対応scopeを持たないdefaultは保存時または次のlaunch admissionで拒否する。
 workspace layerで同じrole IDを定義するとglobalまたはbuilt-inの定義全体を置換するため、必要なfieldをすべて書く。
 組み込みの `hierarchical` / `flat` チームが有効で `[roles.director]` を明示上書きしていない場合は、global / workspace の `roles.toml` で追加した `session` scope を持つ独自 role を組み込み `director.delegation.child_roles` へ自動的に含める。`pipeline` チームの厳格な段階制限と、明示的に上書きされた `[roles.director]` の `child_roles` はそのまま維持する。
+
+### ロールごとの思考量
+
+`effort` は任意。上の例では Claude は `high`、Antigravity は `low`、
+Codex はモデルの指定がないときに `medium`、`gpt-5.5` を選んだときに `xhigh` を渡す。
+モデル別の表は起動時の model selector と完全一致で照合する。表にないモデルや未指定の CLI は
+上書きせず、CLI の既定値や再開する会話の保存値に従う。実行中のタブには影響しない。
+明示再開時は元のモデル指定と最新のロール定義を使用する。
+Codex の非対話再開では思考量だけを上書きすると CLI の既定モデルに戻ることがある。
+元のモデル指定がある場合は思考量と併せて渡し、指定がなかった場合は両方とも保存された会話から継承する。
+
+| 設定対象 | 指定できる値 |
+|---|---|
+| すべての CLI の共通値、`default`、下記以外のモデル | `low`、`medium`、`high` |
+| Claude の `claude-opus-4-6`、`claude-sonnet-4-6` | 共通値と `max` |
+| Claude の Opus 4.7、4.8、5、5.5、Sonnet 5、5.5、Haiku 5.5、Fable 5、5.2 の完全なモデル名（例 `claude-opus-4-7`） | 共通値と `xhigh`、`max` |
+| Codex の `gpt-5.4`、`gpt-5.5` | 共通値と `xhigh` |
+
+未対応の値や未知の CLI 名はカタログ検証で拒否する。実際に使える思考量は CLI、モデル、組織設定に依存する。
+特に AGY はサーバーが公開する選択肢がモデルによって異なる。共通値も含めた最終的な適用は各 CLI が判断する。
+Claude と AGY には `--effort`、Codex には `-c model_reasoning_effort` で渡す。
+利用者のグローバル設定やプロンプトを変更せず、指定値を再開用の保存データに複製しない。
+
+### 委譲の制限
 
 role は組織上の責務を prompt として与える。階層型チームで Director が小さいタスクを Worker へ直接 dispatch
 する場合は 2 層、大きいタスクを Manager へ dispatch し、その Manager が Worker session を作る場合は

@@ -288,6 +288,8 @@ pub struct SpawnProvision {
 /// validated request asked for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvisionContext {
+    pub mode: usagi_core::domain::agent::LaunchMode,
+    pub model: Option<usagi_core::domain::agent::ModelSelector>,
     pub resume: bool,
     pub scope: usagi_core::domain::agent::LaunchScope,
     pub inject_mcp: bool,
@@ -297,6 +299,8 @@ impl ProvisionContext {
     #[must_use]
     pub fn from_request(request: &LaunchRequest) -> Self {
         Self {
+            mode: request.mode,
+            model: request.model.clone(),
             resume: request.resume,
             scope: request.scope.clone(),
             inject_mcp: request

@@ -21,6 +21,7 @@ use usagi_core::infrastructure::git::{join_repository, workspace_checkouts};
 
 mod agy;
 mod prompt_args;
+mod role;
 mod session_git;
 pub(super) use agy::RootAgyProvisioner;
 #[cfg(test)]
@@ -34,6 +35,8 @@ pub(super) use prompt_args::{codex_developer_instructions_arguments, toml_basic_
 pub(super) use prompt_args::{
     codex_system_prompt_arguments, insert_root_git_environment, shell_quote,
 };
+use role::LaunchRole;
+pub(super) use role::{resolve_effective_role_from_catalog, role_effort_arguments};
 pub(super) use session_git::{SessionGitPolicy, session_git_policy};
 
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_role_prompt_contract_reaches_every_shipping_agent_argv
@@ -65,43 +68,6 @@ fn working_directories(
     Ok((working_directory, workspace_root))
 }
 
-/// Loads the effective role catalog and resolves the launch role for `scope`,
-/// logging actionable diagnostics on catalog or resolution errors.
-pub(super) fn resolve_effective_role_from_catalog(
-    data_home: &Path,
-    workspace_root: &Path,
-    assigned: Option<&usagi_core::domain::role::RoleId>,
-    scope: usagi_core::domain::role::RoleScope,
-) -> Result<Option<(usagi_core::domain::role::RoleId, String)>, ()> {
-    use usagi_core::domain::role::RoleScope;
-    let catalog =
-        usagi_core::infrastructure::role_catalog::load_effective(data_home, workspace_root)
-            .map_err(|error| {
-                let summary = error.safe_log_summary();
-                ErrorLog::record_in(
-                    data_home,
-                    &format!("agent role catalog unavailable during pre-spawn setup: {summary}"),
-                );
-            })?;
-    // Legacy managed sessions stay generic; root launches resolve the current root default.
-    let selected = if scope == RoleScope::Session && assigned.is_none() {
-        None
-    } else {
-        catalog.resolve(assigned, scope).map_err(|error| {
-            ErrorLog::record_in(
-                data_home,
-                &format!("agent role resolution failed for scope {scope:?}: {error}"),
-            );
-        })?
-    };
-    Ok(selected.and_then(|id| {
-        catalog
-            .roles
-            .get(&id)
-            .map(|def| (id, def.instructions.clone()))
-    }))
-}
-
 /// Resolves safe role identity under the session lock, then reads instructions
 /// from the workspace catalog without persisting them to snapshots or logs.
 pub(super) fn effective_role_instruction(
@@ -109,7 +75,7 @@ pub(super) fn effective_role_instruction(
     data_home: &paths::DataHome,
     workspace_root: &Path,
     context: &ProvisionContext,
-) -> Result<Option<(usagi_core::domain::role::RoleId, String)>, ()> {
+) -> Result<Option<LaunchRole>, ()> {
     use usagi_core::domain::role::RoleScope;
     let (assigned, scope) = match context.scope.session_id {
         Some(session_id) => {
@@ -209,11 +175,16 @@ impl CodexProvisioner for RootCodexProvisioner {
             .transpose()
             .map_err(|()| CodexProvisionFailure::MaterializationFailed)?
             .unwrap_or_default();
+        arguments.extend(role_effort_arguments(
+            DefaultModel::OpenAi,
+            role.as_ref(),
+            context,
+        ));
         arguments.extend(codex_system_prompt_arguments(
             mode,
             tools.as_ref().map(|tools| tools.families),
             role.as_ref()
-                .map(|(id, instructions)| (id, instructions.as_str())),
+                .map(|(id, instructions, _)| (id, instructions.as_str())),
         ));
         let user = configured_environment(self.environment.as_ref(), &workspace_root)
             .map_err(|_| CodexProvisionFailure::MaterializationFailed)?;
@@ -609,11 +580,16 @@ impl ClaudeProvisioner for RootClaudeProvisioner {
             context.resume,
             version,
         ));
+        arguments.extend(role_effort_arguments(
+            DefaultModel::Claude,
+            role.as_ref(),
+            context,
+        ));
         arguments.extend(claude_system_prompt_arguments(
             mode,
             tools.as_ref().map(|tools| tools.families),
             role.as_ref()
-                .map(|(id, instructions)| (id, instructions.as_str())),
+                .map(|(id, instructions, _)| (id, instructions.as_str())),
         ));
         let user = configured_environment(self.environment.as_ref(), &workspace_root)
             .map_err(|_| ClaudeProvisionFailure::MaterializationFailed)?;

@@ -550,7 +550,7 @@ Rust が `Debug` で印字するため、丁寧に書いた message が
 | PTY 所有・IPC socket サーバ・daemon 永続化（daemon 専用の外部接続） | `crates/daemon/` の `infrastructure/` |
 | セッション監視ティック・autostart queue consumer・通知調停（daemon 専用ロジック） | `crates/daemon/` の `usecase/` |
 | IPC リクエストの dispatch・応答整形（daemon サーバ入口） | `crates/daemon/` の `presentation/`。terminal の JSON decode、action/payload 照合、negotiated snapshot の応答整形を担い、`usecase::terminal_owner` の typed application port を呼ぶ |
-| Antigravity / Codex / Claude の Agent 起動 materialization | 合成ルートの `src/runtime/daemon/agent_provisioning.rs`。session の Git grant は子モジュール `agent_provisioning/session_git.rs`、Antigravity 固有の workspace configuration materialization は子モジュール `agent_provisioning/agy.rs` に閉じ、provider argv、sandbox policy、role/launch contract、workspace 別 environment と MCP tool family の注入だけを束ねる。socket admission、runtime ownership、background worker lifecycle は `src/runtime/daemon.rs` に残す |
+| Antigravity / Codex / Claude の Agent 起動 materialization | 合成ルートの `src/runtime/daemon/agent_provisioning.rs`。session の Git grant は子モジュール `agent_provisioning/session_git.rs`、ロール定義の解決と CLI ごとの思考量指定は `agent_provisioning/role.rs`、Antigravity 固有の workspace configuration materialization は子モジュール `agent_provisioning/agy.rs` に閉じ、provider argv、sandbox policy、role/launch contract、workspace 別 environment と MCP tool family の注入だけを束ねる。socket admission、runtime ownership、background worker lifecycle は `src/runtime/daemon.rs` に残す |
 | admitted daemon request と concrete owner / store の接続 | 合成ルートの `src/runtime/daemon/dispatch.rs`。request family ごとの decode・authorization・response shaping を、注入済みの daemon runtime / store へ接続する composition adapter とする。session family の action table と delegation は子モジュール `dispatch/session.rs`、session scratchpad（note / todo / decision log）の読み書きは `dispatch/scratchpad.rs` に閉じる。Unix socket accept、signal、process lifecycle、background worker ownership は `src/runtime/daemon.rs` に残し、daemon の business rule は `crates/daemon/src/usecase/`、transport-independent な server loop は `crates/daemon/src/presentation/ipc.rs` に残す |
 | live tenant の inventory / explicit retire を registry・session・Agent・generic terminal owner へ結合する unbound control | 合成ルートの `src/runtime/daemon/tenant_control.rs`。socket accept / lifecycle 全体は `src/runtime/daemon.rs` に残し、tenant policy を同じ巨大 module へ戻さない |
 | 各画面の描画（view） | `crates/tui/` の `presentation/views/` |
@@ -647,7 +647,7 @@ AGY 1.2.0 の `agy --help`（workspace の並び順は AGY 1.5.5 で確認）と
 | 認証状態 | 専用 auth status command がないため `agy models` を preflight とする。budget は [readiness preflight](05-daemon.md#agent-cli-の-readiness-preflight) を参照する |
 
 AGY の MCP 委譲 selector の設定は [MCP の runtime/model 選択](07-mcp.md#runtimemodel-選択) を参照する。
-AGY integration revision は 7。旧 integration の live Agent の更新は
+AGY integration revision は 8。旧 integration の live Agent の更新は
 [daemon restart による Agent integration 更新](05-daemon.md#daemon-restart-による-agent-integration-更新) に従う。
 
 実 CLI の検証には [scripts/smoke-agy.py](../scripts/smoke-agy.py) を使う。ビルド後、

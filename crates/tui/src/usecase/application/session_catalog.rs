@@ -111,6 +111,7 @@ mod tests {
                 (
                     session.clone(),
                     RoleDefinition {
+                        effort: usagi_core::domain::role::RoleEffort::default(),
                         summary: "Code".into(),
                         scopes: BTreeSet::from([RoleScope::Session]),
                         instructions: "code".into(),
@@ -120,6 +121,7 @@ mod tests {
                 (
                     root,
                     RoleDefinition {
+                        effort: usagi_core::domain::role::RoleEffort::default(),
                         summary: "Direct".into(),
                         scopes: BTreeSet::from([RoleScope::Root]),
                         instructions: "direct".into(),

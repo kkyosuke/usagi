@@ -5,6 +5,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+mod effort;
+pub use effort::RoleEffort;
+
 /// Maximum UTF-8 byte length of one role instruction.
 pub const MAX_ROLE_INSTRUCTIONS_BYTES: usize = 16 * 1024;
 
@@ -88,6 +91,9 @@ pub struct RoleDefinition {
     pub summary: String,
     pub scopes: BTreeSet<RoleScope>,
     pub instructions: String,
+    /// Optional launch overrides, independent of delegation authority.
+    #[serde(default)]
+    pub effort: RoleEffort,
     /// Optional daemon-enforced delegation authority. Absence preserves the
     /// catalog's established permissive behavior; once present every limit is
     /// enforced before a session or worker is created.
@@ -240,6 +246,7 @@ mod tests {
         catalog.roles.insert(
             coder.clone(),
             RoleDefinition {
+                effort: crate::domain::role::RoleEffort::default(),
                 summary: "code".into(),
                 scopes: BTreeSet::from([RoleScope::Session]),
                 instructions: "implement".into(),

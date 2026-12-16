@@ -396,6 +396,7 @@ fn built_in_role(
     (
         role_id(id),
         RoleDefinition {
+            effort: crate::domain::role::RoleEffort::default(),
             summary: summary.to_owned(),
             scopes: BTreeSet::from([scope]),
             instructions: instructions.to_owned(),
