@@ -1,8 +1,7 @@
 //! session に属する Agent 群の表示語彙（並び順・glyph・色・短縮ラベル・要約）。
 //!
-//! 同じ事実（1 session の Agent 群と各 phase）を Home sidebar の agent 行と
-//! [`super::garden`] の plot が別々の言葉で描くと、同じ画面の 2 か所が食い違う。
-//! ここを単一情報源にして、両者は同じ順序・同じ記号・同じ数え方だけを使う。
+//! Home sidebar と [`super::garden`] の右一覧は、注目順・記号・数え方を共有する。
+//! 庭では状態が変わってもうさぎが隣と入れ替わらないよう、区画を runtime ID 順に割り当てる。
 //!
 //! 実 IO を持たない純粋関数で、色は [`crate::presentation::theme`] の役割語彙から取る。
 

@@ -9,25 +9,14 @@ use usagi_tui::presentation::widgets::garden::{GardenAgent, GardenSession};
 fn main() {
     let _appearance = push_appearance(resolve_from_env(usagi_core::domain::settings::Theme::Dark));
     let sessions = sample_sessions();
+    let animate = std::env::args().any(|arg| arg == "--animation");
     if let Some(time) =
         std::env::args().find_map(|arg| arg.strip_prefix("--at=").map(str::to_owned))
     {
-        let frame = render_at(
-            39,
-            165,
-            "2 open projects",
-            &reference_sessions(&sessions),
-            ViewOptions {
-                tick: 11,
-                ..Default::default()
-            },
-            chrono::NaiveTime::parse_from_str(&time, "%H:%M").expect("--at=HH:MM"),
-        )
-        .expect("reference viewport");
-        println!("{}", frame.rows.join("\n"));
+        timed_scene(&sessions, &time, animate);
         return;
     }
-    if std::env::args().any(|arg| arg == "--animation") {
+    if animate {
         animation_scene(&sessions);
         return;
     }
@@ -105,6 +94,31 @@ fn main() {
         1,
         false,
     );
+}
+
+fn timed_scene(sessions: &[GardenSession], time: &str, animate: bool) {
+    let reference = reference_sessions(sessions);
+    let time = chrono::NaiveTime::parse_from_str(time, "%H:%M").expect("--at=HH:MM");
+    // Each pair of ticks has the same pose in the lakeside view.
+    let ticks = if animate { 1..300 } else { 11..12 };
+    for tick in ticks.step_by(2) {
+        let frame = render_at(
+            39,
+            165,
+            "2 open projects",
+            &reference,
+            ViewOptions {
+                tick,
+                ..Default::default()
+            },
+            time,
+        )
+        .expect("reference viewport");
+        if animate {
+            println!("--- frame {tick} ---");
+        }
+        println!("{}", frame.rows.join("\n"));
+    }
 }
 
 fn reference_sessions(sessions: &[GardenSession]) -> Vec<GardenSession> {

@@ -653,6 +653,7 @@ fn garden_list_keys_and_wheel_scroll_without_waking_the_terminal() {
 
 #[test]
 fn garden_list_scroll_survives_the_shell_gate_and_redraws_before_the_next_input() {
+    let divider = crate::presentation::widgets::garden::sidebar::scene_width(120);
     let mut term = FakeTerminal::with_keys(&[
         Key::Management {
             action: AppKey::OpenGarden,
@@ -680,7 +681,7 @@ fn garden_list_scroll_survives_the_shell_gate_and_redraws_before_the_next_input(
             row: 24,
         },
         Key::Click {
-            column: 85,
+            column: u16::try_from(divider + 2).unwrap(),
             row: 24,
         },
         Key::Quit,

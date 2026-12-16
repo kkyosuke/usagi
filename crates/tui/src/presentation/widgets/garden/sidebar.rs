@@ -9,7 +9,7 @@ use usagi_core::domain::{id::WorkspaceId, session_lifecycle::SessionLifecycle};
 use super::world::pixels;
 use super::{GardenFrame, GardenHitbox, GardenSession, agent_status};
 use crate::presentation::theme::{GardenTone, Role, Style};
-use crate::presentation::widgets::pad_to_width;
+use crate::presentation::widgets::{clip_to_width, pad_to_width};
 
 const MIN_PANEL_WIDTH: usize = 34;
 const MAX_PANEL_WIDTH: usize = 48;
@@ -63,7 +63,10 @@ pub fn scene_width(width: usize) -> usize {
     if width < super::MIN_WIDTH + MIN_PANEL_WIDTH + 1 {
         return width;
     }
-    let panel = (width / 10 * 3).clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
+    // Divide the usable columns only. A one-column resize can now give the
+    // list at most one extra column, never taking space back from the meadow.
+    let usable = width - 1 - 2 * super::SIDE_PADDING;
+    let panel = (usable.saturating_mul(3) / 10).clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
     width - panel - 1
 }
 
@@ -100,8 +103,8 @@ pub fn render_at(
             options.tick,
             options.reduced_motion,
         )?
-    } else if pixels::fits(height, left_width, sessions) {
-        pixels::render(height, left_width, sessions, options, local_time)
+    } else if let Some(size) = pixels::size(height, left_width, sessions) {
+        pixels::render(height, left_width, sessions, options, local_time, size)
     } else {
         super::render_without_session_homes(
             height,
@@ -144,10 +147,13 @@ pub fn render_at(
     let divider = Style::new().dim().paint("│");
     // One header spans both panes. The list starts beneath it.
     frame.rows[0] = super::header_line(width, scope, sessions);
+    let heading = hovered
+        .and_then(|rabbit| offscreen_heading(rabbit, &content, sessions, viewport))
+        .unwrap_or_else(|| " Sessions".into());
     frame.rows[1] = format!(
         "{}{divider}{}",
         frame.rows[1],
-        pad_to_width(&Style::new().bold().paint(" Sessions"), panel_width),
+        pad_to_width(&Style::new().bold().paint(&heading), panel_width),
     );
     for row in CONTENT_TOP..height - 1 {
         let item = content.get(scroll + row - CONTENT_TOP);
@@ -203,7 +209,7 @@ pub fn canonical_tick(
     let left_width = scene_width(width);
     if left_width == width {
         super::canonical_tick(height, left_width, sessions, tick, reduced_motion)
-    } else if pixels::fits(height, left_width, sessions) {
+    } else if pixels::size(height, left_width, sessions).is_some() {
         Some(pixels::canonical_tick(tick, reduced_motion))
     } else {
         super::canonical_tick_without_session_homes(
@@ -220,6 +226,29 @@ struct ListRow {
     emphasize_on_hover: bool,
     text: String,
     target: Option<GardenHitbox>,
+}
+
+/// Identify a rabbit outside the visible page without moving the user's scroll
+/// position. Keep the runtime suffix even when the name is long or wide.
+fn offscreen_heading(
+    rabbit: GardenHitbox,
+    content: &[ListRow],
+    sessions: &[GardenSession],
+    viewport: SidebarViewport,
+) -> Option<String> {
+    let id = rabbit.agent?;
+    let row = content.iter().position(|item| {
+        item.target.is_some_and(|target| {
+            target.session_id == rabbit.session_id && target.agent == Some(id)
+        })
+    })?;
+    if (viewport.scroll..viewport.scroll + viewport.page_size).contains(&row) {
+        return None;
+    }
+    let direction = if row < viewport.scroll { '↑' } else { '↓' };
+    let session = sessions.iter().find(|s| s.id == rabbit.session_id)?;
+    let name = clip_to_width(session_name(session), viewport.width - 14);
+    Some(format!(" {direction} {name} · {}", &id.as_str()[..8]))
 }
 
 fn hovered_row_text(
@@ -302,6 +331,14 @@ fn content_rows(sessions: &[GardenSession], scope: &str, width: usize) -> Vec<Li
     rows
 }
 
+fn session_name(session: &GardenSession) -> &str {
+    if session.sidebar.name.is_empty() {
+        &session.label
+    } else {
+        &session.sidebar.name
+    }
+}
+
 fn session_rows(rows: &mut Vec<ListRow>, session: &GardenSession) {
     let target = GardenHitbox {
         session_id: session.id,
@@ -312,11 +349,7 @@ fn session_rows(rows: &mut Vec<ListRow>, session: &GardenSession) {
         height: 0,
     };
     let agents = agent_status::ordered(&session.agents);
-    let name = if session.sidebar.name.is_empty() {
-        &session.label
-    } else {
-        &session.sidebar.name
-    };
+    let name = session_name(session);
     let (style, glyph) = if super::needs_attention(session) {
         (Role::Warning.style(), "◆")
     } else if let Some(agent) = agents.first() {
