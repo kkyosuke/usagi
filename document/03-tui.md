@@ -2017,6 +2017,9 @@ workspace 直下の `artifacts/`、`.usagi/sessions/<name>/artifacts/` と `.usa
 | `Working tree` | `HEAD` に対する作業ツリー・staged の変更（初回 commit 前は index の staged 変更）と untracked 非無視ファイル |
 | `vs <base>` | integration base（`refs/remotes/origin/HEAD` / `refs/heads/main` / `refs/heads/master`、なければ `HEAD`）との merge-base 差分と untracked 非無視ファイル |
 
+削除をステージした後、同じパスに未追跡のファイルを作り直すと、削除した内容（`D`）と現在の内容（`?`）を別々の行で確認できる。表示件数の上限には 2 件として数える。
+再読込や比較モードの切替では、同じパスに複数の行があれば選択中の状態と一致する行を優先する。
+
 広幅端末では左にファイル一覧（状態バッジ `A`/`M`/`D`/`R`/`?` と `+A/-D`）、右に unified diff 本文（追加・削除・hunk ヘッダの配色付き）を並べる。狭幅端末では focus 中のペインを全幅表示する。Git の実行は専用背景 worker で `-c core.quotePath=false --no-ext-diff --no-textconv --no-color --unified=3 --src-prefix=a/ --dst-prefix=b/` に制約し、2 秒 timeout・2 MiB 出力上限・最大 200 ファイル・1 ファイル 2,000 行上限で打ち切り、`PreviewAuthority` と request ID で古い応答や削除済み session の結果を拒否する。untracked ファイルは File Preview と同じ安全読込境界を通り、バイナリや 512 KiB 超のファイルは省略通知として一覧に残す。
 
 ## Sidebar mascot

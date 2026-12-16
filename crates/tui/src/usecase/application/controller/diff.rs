@@ -335,10 +335,20 @@ pub(super) fn apply_diff_loaded(
     {
         return;
     }
-    let previous_path = overlay.selected_file().map(|file| file.path.clone());
-    let preserved = previous_path
-        .as_deref()
-        .and_then(|path| document.files.iter().position(|file| file.path == path));
+    // A deletion and an untracked replacement can share a path. Prefer the
+    // selected patch, falling back to the path when its status has changed.
+    let preserved = overlay.selected_file().and_then(|previous| {
+        document
+            .files
+            .iter()
+            .position(|file| file.path == previous.path && file.status == previous.status)
+            .or_else(|| {
+                document
+                    .files
+                    .iter()
+                    .position(|file| file.path == previous.path)
+            })
+    });
     overlay.mode = document.mode;
     overlay.loading = false;
     overlay.error = None;
@@ -755,6 +765,35 @@ mod tests {
                 },
             }),
         );
+    }
+
+    #[test]
+    fn diff_overlay_preserves_untracked_selection_after_staged_deletion() {
+        let workspace = WorkspaceId::new();
+        let mut state = AppState::home(workspace, Vec::new());
+        let _ = update(&mut state, AppEvent::Key(AppKey::OpenDiff));
+        let mut doc = sample_doc(DiffMode::WorkingTree);
+        let target = Target::Root(workspace);
+        let id = state.diff_overlay().unwrap().request_id();
+        apply_diff_loaded(&mut state, target, id, doc.clone());
+        let _ = update(&mut state, AppEvent::Key(AppKey::Down));
+
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('r')));
+        let id = state.diff_overlay().unwrap().request_id();
+        let mut deleted = doc.files[1].clone();
+        deleted.status = DiffFileStatus::Deleted;
+        doc.files.insert(1, deleted);
+        apply_diff_loaded(&mut state, target, id, doc.clone());
+        assert_eq!(state.diff_overlay().unwrap().selected_file_index(), 2);
+
+        // After staging the replacement it has only one tracked row.
+        let _ = update(&mut state, AppEvent::Key(AppKey::Char('r')));
+        let id = state.diff_overlay().unwrap().request_id();
+        doc.files.remove(1);
+        doc.files[1].status = DiffFileStatus::Modified;
+        doc.files.swap(0, 1);
+        apply_diff_loaded(&mut state, target, id, doc);
+        assert_eq!(state.diff_overlay().unwrap().selected_file_index(), 0);
     }
 
     #[test]
