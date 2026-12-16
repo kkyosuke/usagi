@@ -31,7 +31,7 @@ fn current_adapter_reprovisions_compatible_structured_captures_only() {
         let record = &mut snapshot.records[0];
         record.launch.plan.profile_revision = 5;
         record.provider_resume.as_mut().unwrap().adapter_revision = 5;
-        let current = if provider == "codex" { 6 } else { 7 };
+        let current = 7;
         assert_eq!(agent.compatible_resume_revision(record), current);
         record.provider_resume.as_mut().unwrap().provenance =
             ProviderCaptureProvenance::DaemonIssued;
@@ -58,6 +58,29 @@ fn current_adapter_reprovisions_compatible_structured_captures_only() {
             "previous-conversation"
         );
     }
+}
+
+fn assert_headless_rejects_live_input(agent: &mut AgentRuntime, turn: &AgentAdmission) {
+    let operation = OperationId::parse(&turn.operation_id).unwrap();
+    assert_eq!(
+        agent
+            .prompt(
+                turn.terminal.workspace_id,
+                turn.terminal.session_id,
+                "late follow-up",
+                PromptMode::Live,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        agent
+            .prompt_run_without_activity(operation, "reminder")
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
 }
 
 #[test]
@@ -114,6 +137,7 @@ fn agy_headless_resume_fences_the_new_turn_and_preserves_capture() {
             context(),
         )
         .unwrap();
+    assert_headless_rejects_live_input(&mut runtime, &resumed);
     let snapshot = runtime.coordinator.snapshot();
     let record = snapshot
         .records
@@ -232,6 +256,103 @@ fn agy_headless_resume_fences_the_new_turn_and_preserves_capture() {
                 .as_ref()
                 .is_some_and(|target| target.runtime_id == resumed.runtime.agent_runtime_id)
     }));
+}
+
+#[test]
+fn codex_headless_resume_fences_the_id_and_can_resume_the_same_thread_again() {
+    const ID: &str = "019a34d2-874a-73d3-a80e-1bea518dc64e";
+    let mut agent = codex_runtime();
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(fixture.path().join("codex"), "fixture").unwrap();
+    agent.locator = Box::new(FixtureLocator(fixture.path().to_path_buf()));
+    let launch = intent(Some("codex"));
+    let scope = FakeScope(Ok(scope()));
+    let initial = agent
+        .launch(&OperationId::new().to_string(), &launch, &scope)
+        .unwrap();
+    let credential = agent.mcp_callers.keys().next().unwrap().clone();
+    agent
+        .report_agent_phase_with_session(
+            &credential,
+            AgentPhase::Ready,
+            Some(ProviderSessionId::new(ID).unwrap()),
+        )
+        .unwrap();
+    agent.exit(&initial.terminal, 0).unwrap();
+    let target = agent
+        .inventory(launch.workspace)
+        .resumable
+        .into_iter()
+        .find_map(|item| item.target)
+        .unwrap();
+    let op = OperationId::new().to_string();
+    assert_eq!(
+        agent
+            .prepare_headless_resume_readiness(&op, &target, "-")
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    let prompt = "--literal prompt";
+    let ticket = agent
+        .prepare_headless_resume_readiness(&op, &target, prompt)
+        .unwrap();
+    let resumed = agent
+        .resume_headless_from_after_readiness(
+            &op,
+            &target,
+            prompt,
+            &scope,
+            ticket.as_ref(),
+            AgentLaunchContext::new(AgentLaunchSource::Manual, AgentLaunchEntry::SessionResume),
+        )
+        .unwrap();
+    assert_headless_rejects_live_input(&mut agent, &resumed);
+    let credential = agent.mcp_callers.keys().next().unwrap().clone();
+    assert_eq!(
+        agent
+            .report_agent_phase_with_session(
+                &credential,
+                AgentPhase::Ready,
+                Some(ProviderSessionId::new("other").unwrap())
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::StaleTarget
+    );
+    agent
+        .report_agent_phase_with_session(
+            &credential,
+            AgentPhase::Ready,
+            Some(ProviderSessionId::new(ID).unwrap()),
+        )
+        .unwrap();
+    agent.exit(&resumed.terminal, 0).unwrap();
+    let inventory = agent.inventory(launch.workspace);
+    assert!(!serde_json::to_string(&inventory).unwrap().contains(ID));
+    let target = inventory
+        .resumable
+        .into_iter()
+        .find(|i| i.available)
+        .unwrap()
+        .target
+        .unwrap();
+    assert_eq!(target.runtime_id, resumed.runtime.agent_runtime_id);
+    let again = agent
+        .resume_exact(&OperationId::new().to_string(), &target, &scope)
+        .unwrap();
+    assert_eq!(again.continuation, initial.continuation);
+    let record = agent.coordinator.record_for(&again.runtime).unwrap();
+    assert_eq!(
+        record
+            .provider_resume
+            .as_ref()
+            .unwrap()
+            .native_session_id
+            .expose_sensitive(),
+        ID
+    );
+    assert!(record.launch.request.initial_prompt.is_none());
 }
 
 #[test]

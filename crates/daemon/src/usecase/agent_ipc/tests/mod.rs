@@ -239,6 +239,7 @@ impl CodexProvisioner for FakeAgentCodexProvisioner {
         _context: &ProvisionContext,
     ) -> Result<CodexProvision, CodexProvisionFailure> {
         Ok(CodexProvision {
+            cli_version: Some([0, 178, 0]),
             working_directory: PathBuf::from("/worktree"),
             environment_allowlist: BTreeSet::new(),
             spawn: SpawnProvision::new([], Vec::new()),

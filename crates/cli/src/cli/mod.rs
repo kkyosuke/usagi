@@ -515,8 +515,8 @@ pub enum SessionCommand {
     ResumeExact {
         /// Secret-free exact-target JSON object from `resume-inventory`.
         target: String,
-        /// Execute one new AGY turn non-interactively in the exact conversation.
-        #[arg(long)]
+        /// Run one turn in the exact conversation using AGY or Codex 0.178.0+.
+        #[arg(long, allow_hyphen_values = true)]
         headless_prompt: Option<String>,
     },
     /// List root and managed-session Agent resume targets.
@@ -1418,28 +1418,34 @@ mod tests {
             } if actual == target
         ));
         let target_json = serde_json::to_string(&target).unwrap();
-        let parsed = Cli::try_parse_from([
-            "usagi",
-            "session",
-            "resume-exact",
-            &target_json,
-            "--headless-prompt",
+        for literal in [
             "next AGY turn",
-        ])
-        .unwrap()
-        .command
-        .unwrap();
-        let (headless, _) = super::execute(parsed);
-        assert!(matches!(
-            headless,
-            RunOutcome::DaemonRequest {
-                request: usagi_core::infrastructure::ipc::DaemonRequest::ResumeAgentHeadless {
-                    prompt,
-                    ..
-                },
-                format: DaemonOutputFormat::Human,
-            } if prompt == "next AGY turn"
-        ));
+            "--version",
+            "--version\ncontinue the same thread",
+        ] {
+            let parsed = Cli::try_parse_from([
+                "usagi",
+                "session",
+                "resume-exact",
+                &target_json,
+                "--headless-prompt",
+                literal,
+            ])
+            .unwrap()
+            .command
+            .unwrap();
+            let (headless, _) = super::execute(parsed);
+            assert!(matches!(
+                headless,
+                RunOutcome::DaemonRequest {
+                    request: usagi_core::infrastructure::ipc::DaemonRequest::ResumeAgentHeadless {
+                        prompt,
+                        ..
+                    },
+                    format: DaemonOutputFormat::Human,
+                } if prompt == literal
+            ));
+        }
         let (inventory, _) = super::execute(Command::Session {
             json: false,
             command: SessionCommand::ResumeInventory {

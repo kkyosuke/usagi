@@ -56,3 +56,6 @@ jobs:
           install -m 755 antigravity tools/node_modules/.bin/agy
       - name: Check launch options and local mock requests
         run: python3 scripts/smoke-agent-cli.py "$RUNNER_TEMP/config.txt"
+      - name: Check exact Codex exec resume with a local model stub
+        if: matrix.codex == 'latest'
+        run: python3 scripts/smoke-codex-resume.py

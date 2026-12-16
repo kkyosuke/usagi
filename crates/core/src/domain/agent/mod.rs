@@ -419,6 +419,12 @@ impl ProviderSessionId {
         }
     }
 
+    /// A name is not sufficient for CLIs which also accept thread names.
+    #[must_use]
+    pub fn is_canonical_uuid(&self) -> bool {
+        uuid::Uuid::parse_str(&self.0).is_ok_and(|id| id.hyphenated().to_string() == self.0)
+    }
+
     /// Returns the opaque provider value. Callers must treat it as sensitive
     /// metadata and avoid logs or user-facing diagnostics.
     #[must_use]
@@ -948,6 +954,21 @@ mod tests {
 
         assert_eq!(diagnosis.workspace_id, workspace);
         assert_eq!(diagnosis.provisioned_mcp_callers, None);
+    }
+
+    #[test]
+    fn only_canonical_provider_uuids_are_distinct_from_thread_names() {
+        for (value, canonical) in [
+            ("019a34d2-874a-73d3-a80e-1bea518dc64e", true),
+            ("019A34D2-874A-73D3-A80E-1BEA518DC64E", false),
+            ("019a34d2874a73d3a80e1bea518dc64e", false),
+            ("thread-name", false),
+        ] {
+            assert_eq!(
+                ProviderSessionId::new(value).unwrap().is_canonical_uuid(),
+                canonical,
+            );
+        }
     }
 
     #[test]
