@@ -378,7 +378,7 @@ unset USAGI_SYNC_LOG USAGI_SYNC_WAIT_FOR
 [ "$(wc -l < "$CASE_DIR/sync.log" | tr -d ' ')" -eq 2 ]
 
 prepare_case signal-cleanup-and-retry
-python3 "$ROOT/scripts/tests/install-signals.py" "$INSTALLER" "$HOME_DIR" "$FIXTURE_DIR" "$FAKE_BIN" "$CWD_DIR"
+ruby "$ROOT/scripts/tests/install-signals.rb" "$INSTALLER" "$HOME_DIR" "$FIXTURE_DIR" "$FAKE_BIN" "$CWD_DIR"
 
 prepare_case unsupported-linux-arm64
 cat > "$FAKE_BIN/uname" <<'SH'
@@ -410,190 +410,20 @@ prepare_case interactive-selector
 make_binary "$HOME_DIR/.usagi/bin/usagi" 3.0.0 installed-newer
 FAKE_CURL_LOG="$CASE_DIR/curl.log"
 export FAKE_CURL_LOG
-python3 - "$INSTALLER" "$HOME_DIR" "$FIXTURE_DIR" "$FAKE_BIN" "$CWD_DIR" > "$CASE_DIR/selector.out" <<'PY'
-import os
-import pty
-import select
-import sys
-import time
-
-installer, home, fixture, fake_bin, cwd = sys.argv[1:]
-env = os.environ.copy()
-env.update(
-    HOME=home,
-    USAGI_HOME=os.path.join(home, ".usagi"),
-    FIXTURE_DIR=fixture,
-    PATH=f"{fake_bin}:{env['PATH']}",
-)
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(cwd)
-    os.execvpe("bash", ["bash", installer, "--select-version"], env)
-
-captured = bytearray()
-deadline = time.time() + 10
-selection_sent = False
-confirmation_sent = False
-status = None
-while time.time() < deadline:
-    ready, _, _ = select.select([fd], [], [], 0.1)
-    if ready:
-        try:
-            chunk = os.read(fd, 4096)
-        except OSError:
-            chunk = b""
-        if not chunk:
-            pass
-        else:
-            captured.extend(chunk)
-            if not selection_sent and b"usagi update" in captured and captured.count(b"\n") >= 12:
-                os.write(fd, b"\x1b[A" + b"\x1b[B" * 5 + b"\r")
-                selection_sent = True
-            if selection_sent and not confirmation_sent and b"[y/N]" in captured:
-                os.write(fd, b"y")
-                confirmation_sent = True
-    done, status = os.waitpid(pid, os.WNOHANG)
-    if done:
-        if os.waitstatus_to_exitcode(status) != 0:
-            sys.stderr.buffer.write(captured)
-            raise SystemExit(os.waitstatus_to_exitcode(status))
-        break
-else:
-    os.kill(pid, 9)
-    raise SystemExit("interactive selector timed out")
-
-if status is None:
-    raise SystemExit("interactive selector did not exit")
-
-sys.stdout.buffer.write(captured)
-PY
+ruby "$ROOT/scripts/tests/install-selector.rb" select "$INSTALLER" "$HOME_DIR" "$FIXTURE_DIR" "$FAKE_BIN" "$CWD_DIR" > "$CASE_DIR/selector.out"
 unset FAKE_CURL_LOG
 grep -q 'releases/download/v2.0.0/' "$CASE_DIR/curl.log"
 [ "$("$HOME_DIR/.usagi/bin/usagi" --version)" = "usagi 2.0.0" ]
 [ ! -e "$USAGI_HOME" ]
-python3 - "$CASE_DIR/selector.out" <<'PY'
-import re
-import sys
-import unicodedata
-
-
-def display_width(value):
-    return sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in value)
-
-text = open(sys.argv[1], "rb").read().decode(errors="replace")
-plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
-assert "バージョンを選択" in plain
-assert "↑/↓ 移動 • Enter 決定 • q キャンセル" in plain
-assert "現在: v3.0.0" in plain
-assert "操作: ダウングレード v2.0.0" in plain
-assert "v3.0.0 から v2.0.0 へダウングレードする？" in plain
-assert text.count("\x1b[14A") == 6
-first_frame = plain.split("╰", 1)[0]
-rows = [line for line in first_frame.splitlines() if line.startswith("│")]
-release_rows = rows[4:9]
-assert len(release_rows) == 5, release_rows
-assert sum("v" in row for row in release_rows) == 5, release_rows
-assert all(display_width(row) == 45 for row in rows), [
-    (display_width(row), row) for row in rows
-]
-PY
 
 prepare_case downgrade-cancel
 make_binary "$HOME_DIR/.usagi/bin/usagi" 3.0.0 installed-newer
-python3 - "$INSTALLER" "$HOME_DIR" "$FIXTURE_DIR" "$FAKE_BIN" "$CWD_DIR" > "$CASE_DIR/cancel.out" <<'PY'
-import os
-import pty
-import select
-import sys
-import time
-
-installer, home, fixture, fake_bin, cwd = sys.argv[1:]
-env = os.environ.copy()
-env.update(HOME=home, FIXTURE_DIR=fixture, PATH=f"{fake_bin}:{env['PATH']}")
-env.pop("USAGI_HOME", None)
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(cwd)
-    os.execvpe("bash", ["bash", installer, "--select-version"], env)
-
-captured = bytearray()
-deadline = time.time() + 10
-selection_sent = False
-confirmation_sent = False
-status = None
-while time.time() < deadline:
-    ready, _, _ = select.select([fd], [], [], 0.1)
-    if ready:
-        try:
-            chunk = os.read(fd, 4096)
-        except OSError:
-            chunk = b""
-        captured.extend(chunk)
-        if not selection_sent and b"usagi update" in captured and captured.count(b"\n") >= 12:
-            os.write(fd, b"\x1b[B" * 5 + b"\r")
-            selection_sent = True
-        if selection_sent and not confirmation_sent and b"[y/N]" in captured:
-            os.write(fd, b"n")
-            confirmation_sent = True
-    done, status = os.waitpid(pid, os.WNOHANG)
-    if done:
-        break
-else:
-    os.kill(pid, 9)
-    raise SystemExit("downgrade cancellation timed out")
-
-if status is None or os.waitstatus_to_exitcode(status) != 0:
-    sys.stderr.buffer.write(captured)
-    raise SystemExit("downgrade cancellation was not successful")
-sys.stdout.buffer.write(captured)
-PY
+ruby "$ROOT/scripts/tests/install-selector.rb" decline "$INSTALLER" "$HOME_DIR" "$FIXTURE_DIR" "$FAKE_BIN" "$CWD_DIR" > "$CASE_DIR/cancel.out"
 grep -q 'ダウングレードをキャンセルしたよ' "$CASE_DIR/cancel.out"
 [ "$("$HOME_DIR/.usagi/bin/usagi" --version)" = "usagi 3.0.0" ]
 
 prepare_case interactive-cancel
-python3 - "$INSTALLER" "$HOME_DIR" "$FIXTURE_DIR" "$FAKE_BIN" "$CWD_DIR" > "$CASE_DIR/cancel.out" <<'PY'
-import os
-import pty
-import select
-import sys
-import time
-
-installer, home, fixture, fake_bin, cwd = sys.argv[1:]
-env = os.environ.copy()
-env.update(HOME=home, FIXTURE_DIR=fixture, PATH=f"{fake_bin}:{env['PATH']}")
-env.pop("USAGI_HOME", None)
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(cwd)
-    os.execvpe("bash", ["bash", installer, "--select-version"], env)
-
-captured = bytearray()
-deadline = time.time() + 10
-sent = False
-status = None
-while time.time() < deadline:
-    ready, _, _ = select.select([fd], [], [], 0.1)
-    if ready:
-        try:
-            chunk = os.read(fd, 4096)
-        except OSError:
-            chunk = b""
-        captured.extend(chunk)
-        if not sent and b"usagi update" in captured and captured.count(b"\n") >= 12:
-            os.write(fd, b"q")
-            sent = True
-    done, status = os.waitpid(pid, os.WNOHANG)
-    if done:
-        break
-else:
-    os.kill(pid, 9)
-    raise SystemExit("interactive cancellation timed out")
-
-if status is None or os.waitstatus_to_exitcode(status) != 0:
-    sys.stderr.buffer.write(captured)
-    raise SystemExit("release selection cancellation was not successful")
-sys.stdout.buffer.write(captured)
-PY
+ruby "$ROOT/scripts/tests/install-selector.rb" cancel "$INSTALLER" "$HOME_DIR" "$FIXTURE_DIR" "$FAKE_BIN" "$CWD_DIR" > "$CASE_DIR/cancel.out"
 grep -q 'リリース選択をキャンセルしたよ' "$CASE_DIR/cancel.out"
 [ "$("$HOME_DIR/.usagi/bin/usagi" --version)" = "usagi 1.0.0" ]
 
@@ -708,6 +538,6 @@ printf '00\n' > "$HOME_DIR/.usagi/update.lock/pid"
 run_installer >/dev/null
 [ "$("$HOME_DIR/.usagi/bin/usagi" --version)" = "usagi 2.0.0" ]
 
-python3 "$ROOT/scripts/tests/install-lock.py" "$INSTALLER" "$TEST_ROOT"
+ruby "$ROOT/scripts/tests/install-lock.rb" "$INSTALLER" "$TEST_ROOT"
 
 echo "install.sh regression tests passed"
