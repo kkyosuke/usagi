@@ -131,6 +131,34 @@ mod tests {
     }
 
     #[test]
+    fn usage_rejects_private_exports_without_echoing_or_printing_partial_results() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("private-export.jsonl");
+        let input = format!("p/s/a={}", file.display());
+        for export in [
+            "private-token",
+            r#"{"payload":"private-token"}"#,
+            r#"{"type":"user","message":"private-token"}"#,
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"payload":"private-token"}}}"#,
+            r#"{"type":"session_meta","payload":{"id":"private-token"}}
+{"type":"session_meta","payload":{"id":"other"}}"#,
+            r#"{"type":"assistant","sessionId":"s","timestamp":"private-token","message":{"id":"a","model":"m","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            &"private-token".repeat(1_300_000),
+        ] {
+            std::fs::write(&file, export).unwrap();
+            let command = ["usagi", "usage", "--input", CODEX, "--input", &input]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let error = run(command, "1", &mut out, &mut err).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "invalid or incomplete usage export");
+            assert!(out.is_empty() && err.is_empty());
+        }
+    }
+
+    #[test]
     fn usage_rejects_invalid_or_duplicate_inputs() {
         for args in [
             vec!["--input", "bad"],
