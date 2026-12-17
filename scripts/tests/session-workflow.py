@@ -83,6 +83,18 @@ class Workflow(unittest.TestCase):
         log = self.root / "calls"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    def test_abbreviated_apply_never_sends_or_creates_ledger(self):
+        for flag in ("--a", "--appl"):
+            self.invoke(flag, ok=False)
+        self.assertFalse(self.calls())
+        self.assertFalse((self.root / ".usagi-workflows").exists())
+
+    def test_live_agent_with_interrupted_peer_is_ambiguous(self):
+        rows = self.agents["runtimes"]
+        rows.append(dict(rows[0], agent_id=str(uuid4()), state="interrupted"))
+        self.invoke("--apply", ok=False)
+        self.assertFalse(self.calls())
+
     def test_fan_out_after_explicit_completion_only(self):
         self.assertIn("blocked check", self.invoke())
         self.assertFalse((self.root / ".usagi-workflows").exists())
@@ -99,11 +111,17 @@ class Workflow(unittest.TestCase):
         self.invoke("--apply", "--complete", "dev=" + self.plan["base"], ok=False)
         self.invoke(*complete)
         self.assertEqual(len(self.calls()), 1)
+        # A local replacement would otherwise hide the entire approved diff.
+        self.git("replace", self.head, self.plan["base"])
+        self.assertFalse(self.git("diff", self.plan["base"], self.head, "--"))
         self.invoke("--apply")
         self.invoke("--apply")
         calls = dict(self.calls())
         self.assertEqual(len(self.calls()), 3)
-        self.assertIn(self.plan["base"] + " " + self.head + " --", calls["check"])
+        review = ["--no-replace-objects", "--no-pager", "diff", "--no-ext-diff", "--no-textconv",
+                  self.plan["base"], self.head, "--"]
+        self.assertIn("git " + " ".join(review), calls["check"])
+        self.assertIn("file.txt", self.git(*review))
         self.assertIn("dev=" + self.head, calls["docs"])
         self.agents["runtimes"][2]["reported_phase"] = "ended"
         self.invoke("--apply", "--complete", "check=" + self.plan["base"], ok=False)

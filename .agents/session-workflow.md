@@ -18,6 +18,7 @@ Python 3.9 以降の Unix 環境で、信頼できる `git` と `usagi` を PATH
 ワークスペースのルートで `usagi session --json agents` を実行し、各セッションの
 `session_name`、`runtime.session_id`、`agent_id` と共通の `workspace_id` を確認する。
 依頼先には、起動直後の `live` かつ `reported_phase: ready` の Agent を 1 人ずつ用意する。
+同じセッションに `interrupted` の記録がある場合も、他の Agent の稼働状態を確定できないため停止する。
 CLI が名前で配送するため、照合から配送までの間にセッションや Agent を入れ替えない。
 ID を指定した原子的な配送はできない。
 
@@ -62,7 +63,8 @@ dev への依頼 → 人が成果を確認して承認 → 次の --apply ┬→
 ```
 
 リポジトリのルートで順に実行する。既定は計画の循環・依存先と台帳だけを検査する dry-run で、
-Git や daemon を呼ばない。`eligible` は依存関係を満たした候補を示す。
+Git や daemon を呼ばない。`eligible` は依存関係を満たした候補を示す。送信や記録には `--apply` を省略せず指定する。
+`--a` などのオプションの短縮形は受け付けない。
 
 ```bash
 python3 -I scripts/session-workflow.py ~/plan.json
@@ -81,7 +83,7 @@ python3 -I scripts/session-workflow.py ~/plan.json --apply
 承認には同一 Agent の `ended` 報告と人の確認が必要である。通常の作業では
 `usagi/<name>` の HEAD が依頼時点から進み、起点との間に変更があることも確認する。
 後続の Agent には承認済み SHA を渡す。マージや cherry-pick は行わない。
-レビューでは `base` と承認済み SHA の間の差分を、外部 diff と textconv を無効にして確認するよう依頼する。
+レビューでは `base` と承認済み SHA の間の差分を、Git の置換オブジェクト、外部 diff、textconv を無効にして確認するよう依頼する。
 レビュー結果に問題がなければ同じ SHA を使って `--apply --complete "check=$head"` を指定する。
 
 ## 停止時の確認
