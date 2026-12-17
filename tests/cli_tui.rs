@@ -3233,6 +3233,7 @@ fn memory_history_purge_never_falls_back_to_a_parent_workspace() {
     use usagi_core::domain::{id::WorkspaceId, session_lifecycle::WorkspaceLifecycleState};
     use usagi_core::infrastructure::{store::lifecycle::DaemonLifecycleStore, workspace_state};
 
+    let _guard = daemon_fixture::heavy_e2e_lock();
     let home = short_home();
     let daemon = home.data_dir().join("daemon");
     let parent = home.workspace().canonicalize().unwrap();
