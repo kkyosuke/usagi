@@ -118,7 +118,7 @@ Welcome の Config は、`Global` 見出しに全体へ適用する Theme・Icon
 `↑↓` で行を、`←→` で値を切り替える。
 Team 行では `Enter` で [4種類のテンプレート](10-session-roles.md#catalog) の選択画面を開く。
 `←→` で Hierarchical・Flat・Pipeline・Reviewed のカードを切り替え、`↑↓` でカード行と独立した `Use no template` action の間を移動する。
-Reviewed を選ぶと、専任の Reviewer がコード変更を毎回確認することをヘッダで案内する。`Enter` は選択を draft へ適用し、
+Reviewed を選ぶと、AI が役割とレビューの要否を判断することをヘッダで案内する。`Enter` は選択を draft へ適用し、
 `Esc` は変更せずConfigへ戻る。80列未満では同じ選択肢を縦リストへ縮退し、`↑`/`k`・`↓`/`j` で縦に並んだ全項目を順に移動できる。未保存の値には `●` が付く。Theme 設定（`system` / `dark` / `light`）はダーク／ライトパレットを切り替え、`system` は `COLORFGBG`、`NO_COLOR` は無彩色装飾へ従う（[09-env.md](09-env.md#tui-表示が参照する環境変数)）。また高さ 24 行未満の短い端末では Config や各 overlay modal がリスト・テキスト領域を縮退させ、`[ Save ]` ボタン・エラー・フッタヒントを画面内に保つ。
 
 ![Team template picker](assets/team-template-picker.svg)

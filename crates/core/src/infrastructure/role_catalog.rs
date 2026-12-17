@@ -147,7 +147,7 @@ impl RoleCatalogError {
 ///
 /// # Panics
 ///
-/// Never panics in practice: the built-in hierarchical and flat team
+/// Never panics in practice: the built-in hierarchical, reviewed and flat team
 /// templates always define a `director` role with delegation, and the
 /// custom-role merge is skipped whenever `roles.toml` overrides `director`.
 pub fn load_effective(
@@ -194,7 +194,11 @@ pub fn load_effective(
             effective.roles.insert(id, role);
         }
     }
-    if matches!(template, TeamTemplate::Hierarchical | TeamTemplate::Flat) && !director_overridden {
+    if matches!(
+        template,
+        TeamTemplate::Hierarchical | TeamTemplate::Reviewed | TeamTemplate::Flat
+    ) && !director_overridden
+    {
         let custom_session_roles = custom_role_ids
             .into_iter()
             .filter(|id| {
@@ -208,7 +212,7 @@ pub fn load_effective(
             .roles
             .get_mut(&role_id("director"))
             .and_then(|director| director.delegation.as_mut())
-            .expect("built-in hierarchical and flat templates define director delegation")
+            .expect("templates extending custom roles define director delegation")
             .child_roles
             .extend(custom_session_roles);
     }
@@ -328,32 +332,35 @@ fn reviewed_catalog() -> EffectiveRoleCatalog {
         [
             built_in_role(
                 "director",
-                "目的ごとのチーム編成とレビュー結果の確認",
+                "依頼に応じたチーム編成とレビューの判断",
                 RoleScope::Root,
                 concat!(
-                    "利用者は reviewed を選択し、コード変更ごとに別 Agent によるレビューを明示的に依頼している。\n",
-                    "手元で答えられる質問には直接回答する。小さな修正も含め、作業は独立した目的ごとに Manager へ委譲する。",
-                    "目的・制約・完了条件とレビュー要件を渡し、独立した依頼は並行して進める。",
-                    "追加指示は既存の Manager に伝え、二重に委譲しない。\n",
-                    "各 Manager の成果・検証結果・未解決事項を確認し、目的ごとに利用者へ返す。",
-                    "コード変更は最新の base_sha と head_sha に対する専任 Reviewer の承認を確認するまで完了としない。",
+                    "利用者の明示指示を優先する。reviewed では必要に応じて別 Agent にレビューを任せられる。",
+                    "手元で答えられる質問には直接回答する。小さな単発作業は Worker に直接委譲できる。\n",
+                    "難易度・リスク・作業の独立性を踏まえて Manager の要否、担当人数、専任 Reviewer の要否を判断する。",
+                    "認証の変更や複数の変更を伴う依頼では、目的ごとの Manager と独立レビューを積極的に活用する。",
+                    "目的・制約・完了条件を伝え、追加指示は既存の担当へ送る。\n",
+                    "レビューを直接依頼するときは Reviewer に完全な base_sha と head_sha を渡す。",
+                    "指摘は担当へ差し戻し、修正後は再テストと再レビューを依頼する。最新の両 SHA に対する approved だけを承認とする。",
+                    "失敗・未報告を成功扱いにしない。各担当の成果・検証結果・未解決事項を確認し、目的ごとに利用者へ返す。",
                 ),
-                &["manager"],
+                &["manager", "worker", "reviewer"],
                 2,
             ),
             built_in_role(
                 "manager",
-                "作業の分担・統合と独立レビューの手配",
+                "作業の分担・統合とレビューの判断",
                 RoleScope::Session,
                 concat!(
-                    "利用者は reviewed を選択し、コード変更ごとに別 Agent によるレビューを明示的に依頼している。\n",
+                    "利用者の明示指示を優先する。reviewed では必要に応じて別 Agent にレビューを任せられる。",
+                    "難易度・リスク・作業の独立性から担当人数と専任 Reviewer の要否を判断し、認証や複数箇所の変更では独立レビューを積極的に活用する。\n",
                     "作業開始時の基点を記録する。Worker ごとに担当範囲と完了条件を伝え、追加指示は既存の担当に送る。",
-                    "独立した作業は複数の Worker に並列で任せる。変更箇所が重なる作業や依存する作業は順に進め、検証済みの成果を引き継ぐ。\n",
-                    "各成果を確認し、自分の作業ブランチに統合してテストする。コード変更には自分のチーム専任の Reviewer を別セッションで起動する。",
+                    "独立した作業は並列で任せられる。変更箇所が重なる作業や依存する作業は順に進め、検証済みの成果を引き継ぐ。\n",
+                    "各成果を確認し、変更を自分の作業ブランチに統合してテストする。独立レビューを行う場合は専任の Reviewer を別セッションで起動し、",
                     "基点の base_sha と統合後の head_sha を完全な SHA で渡し、変更全体のレビューを依頼する。\n",
                     "指摘は担当へ差し戻す。修正後は再統合・再テストし、SHA が変われば再レビューを依頼する。",
-                    "失敗・未報告や、最新の両 SHA に対する approved がないコード変更は成功扱いにしない。\n",
-                    "成果・テスト結果・レビュー対象の両 SHA と判定・未解決事項を直近の依頼元へ報告する。手動起動で依頼元がない場合は利用者へ報告する。",
+                    "最新の両 SHA に対する approved だけを承認とする。失敗・未報告を成功扱いにしない。\n",
+                    "成果・テスト結果・未解決事項と、レビューした場合は対象の両 SHA と判定を直近の依頼元へ報告する。手動起動で依頼元がない場合は利用者へ報告する。",
                 ),
                 &["worker", "reviewer"],
                 2,
@@ -362,17 +369,17 @@ fn reviewed_catalog() -> EffectiveRoleCatalog {
                 "worker",
                 "担当作業の実行と検証",
                 RoleScope::Session,
-                "担当範囲で作業し、完了条件を検証する。成果・変更したコミットの完全な SHA・検証結果・未解決事項を Manager へ報告する。統合とレビューの手配は Manager に任せる。",
+                "担当範囲で作業し、完了条件を検証する。成果・変更したコミットの完全な SHA・検証結果・未解決事項を直近の依頼元へ報告する。",
                 &[],
                 2,
             ),
             built_in_role(
                 "reviewer",
-                "統合した変更の独立レビュー",
+                "対象の変更の独立レビュー",
                 RoleScope::Session,
                 concat!(
                     "コードを変更せず、指定の base_sha と head_sha を確認して両者の差分全体を正しさ・回帰・テスト・規約の観点で検証する。",
-                    "両 SHA と判定（approved または changes_requested）・根拠・指摘を Manager に報告する。",
+                    "両 SHA と判定（approved または changes_requested）・根拠・指摘を直近の依頼元へ報告する。",
                     "指定の差分を確認できない場合は承認せず、失敗を報告する。",
                 ),
                 &[],
@@ -1010,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_teams_route_even_small_changes_through_a_manager_and_separate_reviewer() {
+    fn reviewed_teams_can_delegate_directly_or_use_a_manager_and_choose_review_as_needed() {
         let team = builtin_catalog(TeamTemplate::Reviewed);
         assert_eq!(
             team.resolve(None, RoleScope::Root).unwrap(),
@@ -1022,7 +1029,7 @@ mod tests {
         );
         assert_eq!(team.roles.len(), 4);
         for (id, children) in [
-            ("director", &["manager"][..]),
+            ("director", &["manager", "worker", "reviewer"][..]),
             ("manager", &["worker", "reviewer"][..]),
             ("worker", &[][..]),
             ("reviewer", &[][..]),
@@ -1038,20 +1045,25 @@ mod tests {
             assert_eq!(policy.max_concurrency, 4);
             if policy.enabled {
                 assert!(role.instructions.contains("直下の同時実行上限は 4 件"));
+                assert!(role.instructions.contains("利用者の明示指示を優先"));
                 assert!(
                     role.instructions
-                        .contains("別 Agent によるレビューを明示的に依頼")
+                        .contains("必要に応じて別 Agent にレビュー")
                 );
+                assert!(role.instructions.contains("専任 Reviewer の要否を判断"));
+                assert!(role.instructions.contains("最新の両 SHA に対する approved"));
+            } else {
+                assert!(role.instructions.contains("直近の依頼元へ報告"));
             }
         }
         let director = &team.roles[&role_id("director")].instructions;
-        assert!(director.contains("小さな修正も含め"));
+        assert!(director.contains("Worker に直接委譲"));
+        assert!(director.contains("Manager の要否"));
         assert!(director.contains("質問には直接回答"));
         let manager = &team.roles[&role_id("manager")].instructions;
         assert!(manager.contains("自分の作業ブランチに統合してテスト"));
         assert!(manager.contains("専任の Reviewer を別セッション"));
         assert!(manager.contains("SHA が変われば再レビュー"));
-        assert!(manager.contains("最新の両 SHA に対する approved"));
         let reviewer = &team.roles[&role_id("reviewer")].instructions;
         assert!(reviewer.contains("コードを変更せず"));
         assert!(reviewer.contains("base_sha と head_sha"));
@@ -1345,7 +1357,7 @@ instructions = "review"
     }
 
     #[test]
-    fn builtin_hierarchical_and_flat_extend_director_child_roles_for_custom_session_roles() {
+    fn flexible_teams_extend_builtin_director_child_roles_for_custom_session_roles() {
         let root = tempdir().unwrap();
         let home = root.path().join("home");
         fs::create_dir_all(&home).unwrap();
@@ -1371,8 +1383,7 @@ instructions = "review"
                 .collect::<Vec<_>>()
         };
 
-        // Hierarchical + global/workspace custom session roles (with demoted overridden to root-only).
-        save_template(TeamTemplate::Hierarchical);
+        // Global/workspace custom session roles, with demoted overridden to root-only.
         write(
             &home.join("roles.toml"),
             concat!(
@@ -1390,10 +1401,13 @@ instructions = "review"
                 "[roles.demoted]\nsummary = \"Now root only\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
             ),
         );
-        assert_eq!(
-            director_children(),
-            vec!["global-qa", "manager", "qa-lead", "reviewer", "worker"]
-        );
+        for template in [TeamTemplate::Hierarchical, TeamTemplate::Reviewed] {
+            save_template(template);
+            assert_eq!(
+                director_children(),
+                vec!["global-qa", "manager", "qa-lead", "reviewer", "worker"]
+            );
+        }
 
         // Flat also allows custom session-scoped roles; Pipeline stays strict (`planner` only).
         save_template(TeamTemplate::Flat);
@@ -1403,8 +1417,6 @@ instructions = "review"
         );
         save_template(TeamTemplate::Pipeline);
         assert_eq!(director_children(), vec!["planner"]);
-        save_template(TeamTemplate::Reviewed);
-        assert_eq!(director_children(), vec!["manager"]);
 
         // Explicit `[roles.director]` override in workspace or global keeps exact child_roles verbatim.
         save_template(TeamTemplate::Hierarchical);

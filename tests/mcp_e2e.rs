@@ -3634,7 +3634,7 @@ fn assert_delegated_role(
 }
 
 #[test]
-fn production_reviewed_director_receives_only_its_managers_aggregate_reports() {
+fn production_reviewed_director_can_delegate_a_small_task_directly_to_a_worker() {
     let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = director_with_reporting_leaves(TeamTemplate::Reviewed);
     let tools = mcp.tools();
@@ -3644,23 +3644,37 @@ fn production_reviewed_director_receives_only_its_managers_aggregate_reports() {
         .unwrap();
     assert_eq!(
         delegate["inputSchema"]["properties"]["role"]["enum"],
-        json!(["manager"])
+        json!(["manager", "reviewer", "worker"])
     );
-    for role in ["worker", "reviewer"] {
-        let denied = mcp.tool(
-            "session_delegate_brief",
-            &json!({
-                "name": format!("direct-{role}"), "role": role, "brief": "bypass manager",
-                "agent": {"runtime":"codex","model":"fixture-codex"}
-            }),
-        );
-        assert!(
-            denied["error"]["message"]
-                .as_str()
-                .is_some_and(|msg| msg.contains("caller role may not delegate to role")),
-            "{denied}"
-        );
-    }
+    let worker = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "quick-check", "role": "worker", "brief": "check a link",
+            "agent": {"runtime":"codex","model":"fixture-codex"}
+        }),
+    ));
+    wait_until(|| {
+        let page = tool_text(&mcp.tool("agent_inbox", &json!({})));
+        !page["messages"].as_array().unwrap().is_empty()
+    });
+    let page = tool_text(&mcp.tool("agent_inbox", &json!({})));
+    let report = &page["messages"][0];
+    assert_eq!(report["run_id"], worker["run_id"]);
+    assert_eq!(report["kind"], "completed");
+    assert_eq!(report["summary"], "done-quick-check");
+    assert_delegated_role(
+        &mcp.fixture_argv(),
+        TeamTemplate::Reviewed,
+        "codex",
+        "worker",
+        "check a link",
+    );
+}
+
+#[test]
+fn production_reviewed_director_receives_only_its_managers_aggregate_reports() {
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = director_with_reporting_leaves(TeamTemplate::Reviewed);
 
     // Two Managers run the same script in separate checkouts. Each waits for
     // its own Worker's report before asking a fresh Reviewer for verification.

@@ -51,9 +51,10 @@ Config の `Team` は次の組み込み catalog を選ぶ。global の値は wor
 | hierarchical | `hierarchical` | Director | Manager | Director → Manager / Worker / Reviewer、Manager → Worker / Reviewer | 2 |
 | flat | `flat` | Director | Worker | Director → Worker / Reviewer | 1 |
 | pipeline | `pipeline` | Director | Planner | Director → Planner → Implementer → Tester | 3 |
-| reviewed | `reviewed` | Director | Manager | Director → Manager、Manager → Worker / Reviewer | 2 |
+| reviewed | `reviewed` | Director | Manager | Director → Manager / Worker / Reviewer、Manager → Worker / Reviewer | 2 |
 
-`none` は既定値であり、組み込み catalog を注入しない。未知の `team_template` token、および読み取れないworkspace設定も
+`none` は既定値であり、組み込み catalog を注入しない。テンプレートがなくても Director は目的に応じて分担を決め、依頼文で担当範囲を伝えられる。
+未知の `team_template` token、および読み取れないworkspace設定も
 委譲権限を暗黙に増やさないよう `none` へ縮退する。
 各テンプレートの委譲上限 `max_concurrency` は 4 である。`hierarchical`、`flat`、`reviewed` はコードレビュー専用 role の `reviewer`（`scopes = ["session"]`、`delegation.enabled = false`）を標準で含み、実装とは独立した session でレビューを委譲できる。パイプライン型は role と委譲経路によって工程順を制約し、
 各 Agent が role instruction に従って次工程へ dispatch する。
@@ -126,7 +127,7 @@ block 内で省略した場合は `enabled = false`、`child_roles = []`、`max_
 1ファイルは最大1 MiB、role IDは1–64 byteの小文字ASCII kebab-case、roleごとの`instructions`は最大16 KiBである。
 未知field、空の`scopes`、未知scope、NUL、対応scopeを持たないdefaultは保存時または次のlaunch admissionで拒否する。
 workspace layerで同じrole IDを定義するとglobalまたはbuilt-inの定義全体を置換するため、必要なfieldをすべて書く。
-組み込みの `hierarchical` / `flat` チームが有効で `[roles.director]` を明示上書きしていない場合は、global / workspace の `roles.toml` で追加した `session` scope を持つ独自 role を組み込み `director.delegation.child_roles` へ自動的に含める。`pipeline` / `reviewed` の組み込み Director と、明示的に上書きされた `[roles.director]` の `child_roles` はそのまま維持する。
+組み込みの `hierarchical` / `flat` / `reviewed` チームが有効で `[roles.director]` を明示上書きしていない場合は、global / workspace の `roles.toml` で追加した `session` scope を持つ独自 role を組み込み `director.delegation.child_roles` へ自動的に含める。`pipeline` チームの厳格な段階制限と、明示的に上書きされた `[roles.director]` の `child_roles` はそのまま維持する。
 
 ### ロールごとの思考量
 
@@ -157,10 +158,10 @@ Claude と AGY には `--effort`、Codex には `-c model_reasoning_effort` で�
 小さな単発作業は Director が Worker に直接任せられる。別 Agent へのレビュー依頼は利用者が明示した場合に限る。
 具体的な手順は [MCP ガイド](../crates/cli/src/mcp/guides/orchestration.md#階層的に委譲する) を参照する。
 
-組み込みの Reviewed（`reviewed`）の選択は、コード変更ごとに各 Manager が専任の Reviewer へ別 session でレビューを依頼する指定である。
-小さな修正でも Director の委譲先は Manager に限る。Manager は Worker の変更を統合してテストし、指摘があれば修正を依頼する。
-最新の基点と統合結果に対する承認を得るまで成功扱いしないよう role の prompt で指示する。
-委譲先は daemon が検査し、レビューの実施と判定の確認は Agent が担う。
+Reviewed（`reviewed`）は別 session でのレビューの要否も AI に任せるテンプレートである。
+利用者が明示した指示を優先し、難易度、リスク、作業の独立性から Manager の要否、Worker の人数、Reviewer を置くかを判断する。
+Director は Worker や Reviewer に直接委譲できる。レビューを依頼した場合は、最新の基点と変更結果に対する判定を確認する。
+委譲先は daemon が検査し、編成とレビューの判断は Agent が担う。
 手順とチーム構成例は [専任レビュー付きの委譲](../crates/cli/src/mcp/guides/orchestration.md#専任レビュー付きの委譲) を参照する。
 
 session の親は作成時の authenticated caller session として lifecycle state に固定し、既存 session

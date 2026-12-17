@@ -1300,9 +1300,9 @@ fn render_team_picker_over(
 ) -> Vec<String> {
     let inner_width = modal::modal_inner_width(width, TEAM_PICKER_INNER_WIDTH);
     let caption = if picker.selected() == TeamTemplate::Reviewed {
-        "A separate Agent reviews every code change"
+        "AI chooses roles and when to seek review"
     } else {
-        "Choose how Agents coordinate work"
+        "Choose a team template"
     };
     let mut lines = vec![modal::caption(caption), String::new()];
     if inner_width >= TEAM_PICKER_INNER_WIDTH {
@@ -1332,7 +1332,7 @@ fn render_team_picker_over(
             team_picker_row(
                 TeamTemplate::Reviewed,
                 picker.selected(),
-                "Manager → Workers, Reviewer",
+                "e.g. Workers + Reviewer",
             ),
         ]);
     }
@@ -1358,7 +1358,7 @@ fn team_card(card: TeamCard, selected: TeamTemplate) -> Vec<String> {
         TeamCard::Hierarchical => ("Hierarchical", 16),
         TeamCard::Flat => ("Flat", 13),
         TeamCard::Pipeline => ("Pipeline", 13),
-        TeamCard::Reviewed => ("Reviewed", 14),
+        TeamCard::Reviewed => ("Reviewed", 15),
     };
     let marker = if card.template() == selected {
         "› "
@@ -1400,7 +1400,7 @@ fn team_card(card: TeamCard, selected: TeamTemplate) -> Vec<String> {
             "└ ◆ Manager",
             "  ├ ● Workers",
             "  └ ◇ Reviewer",
-            "auto review",
+            "optional review",
         ],
     };
     modal::compact_boxed(&title, width, &body.map(str::to_owned))
@@ -3334,7 +3334,7 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_team_picker_explains_the_opt_in_and_saves_only_on_apply() {
+    fn reviewed_team_picker_shows_optional_roles_and_saves_only_on_apply() {
         let mut port = FakeSettingsPort::default();
         let mut config =
             Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
@@ -3347,9 +3347,10 @@ mod tests {
         assert!(frame.iter().all(|line| display_width(line) <= 80));
         let cards = strip_ansi(&frame.join("\n"));
         assert!(cards.contains("› Reviewed"));
+        assert!(cards.contains("optional review"));
         assert!(cards.contains("  ├ ● Workers"));
         assert!(cards.contains("  └ ◇ Reviewer"));
-        assert!(cards.contains("A separate Agent reviews every code change"));
+        assert!(cards.contains("AI chooses roles and when to seek review"));
         config.cycle_team_card(true);
         assert_eq!(
             config.team_picker.unwrap().selected(),
@@ -3364,8 +3365,8 @@ mod tests {
         config.move_team_picker_vertical(false);
         let narrow = strip_ansi(&render(18, 48, &config).join("\n"));
         assert!(narrow.contains("› reviewed"));
-        assert!(narrow.contains("Manager → Workers, Reviewer"));
-        assert!(narrow.contains("A separate Agent reviews every code change"));
+        assert!(narrow.contains("e.g. Workers + Reviewer"));
+        assert!(narrow.contains("AI chooses roles and when to seek review"));
         config.apply_team_picker();
         assert_eq!(config.settings().team_template, TeamTemplate::Reviewed);
         assert_eq!(port.workspace.team_template, TeamTemplate::None);

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="500" viewBox="0 0 960 500" role="img" aria-labelledby="title desc">
   <title id="title">usagi Team template picker</title>
-  <desc id="desc">Four team templates with Reviewed selected. A Manager delegates work to Workers and code review to a separate Reviewer.</desc>
+  <desc id="desc">Four team templates with Reviewed selected. The diagram shows one possible team. AI chooses the roles and decides whether to ask a separate Agent for review.</desc>
   <rect width="960" height="500" fill="#f4eefe"/>
   <circle cx="80" cy="60" r="125" fill="#f7c8ff" opacity="0.42"/>
   <circle cx="890" cy="455" r="180" fill="#bdefff" opacity="0.45"/>
@@ -16,7 +16,7 @@
     <rect x="76" y="106" width="784" height="314" rx="8" fill="none" stroke="#ed73ff" stroke-width="2"/>
     <rect x="98" y="95" width="176" height="24" fill="#17131f"/>
     <text x="106" y="114" fill="#ed73ff" font-size="17" font-weight="700">Select a team</text>
-    <text x="108" y="148" fill="#c6b9d8" font-size="14">A separate Agent reviews every code change</text>
+    <text x="108" y="148" fill="#c6b9d8" font-size="14">AI chooses roles and when to seek review</text>
     <g font-size="15">
       <rect x="98" y="168" width="184" height="164" rx="5" fill="#211a2b" stroke="#51475f" stroke-width="1.5"/>
       <rect x="108" y="157" width="122" height="23" fill="#17131f"/>
@@ -49,7 +49,7 @@
       <text x="666" y="229" fill="#ffffff">└ ◆ Manager</text>
       <text x="684" y="253" fill="#ffffff">├ ● Workers</text>
       <text x="684" y="277" fill="#ffffff">└ ◇ Reviewer</text>
-      <text x="666" y="310" fill="#b5a8c7">auto review</text>
+      <text x="666" y="310" fill="#b5a8c7">optional review</text>
     </g>
     <text x="108" y="360" fill="#82788f" font-size="15">  [ Use no template ]</text>
     <line x1="76" y1="382" x2="860" y2="382" stroke="#51475f" stroke-width="1"/>

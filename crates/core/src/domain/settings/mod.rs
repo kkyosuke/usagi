@@ -330,7 +330,7 @@ pub enum TeamTemplate {
     Flat,
     /// Planner → Implementer → Tester staged delivery.
     Pipeline,
-    /// Director → Manager → Workers and a separate Reviewer for each change.
+    /// Agents choose team size and independent review according to the task.
     Reviewed,
     /// Do not inject a built-in role catalog. The default, and the state an
     /// unrecognised stored token degrades to.
