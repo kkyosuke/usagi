@@ -121,6 +121,9 @@ TUI の cleanup と自動回収は [3. TUI](03-tui.md) を参照する。
 履歴は workspace ごとに**既定で無効**である。削除した内容や秘密情報も平文で残るため、保存してよい
 workspace だけで明示的に有効にする。対象の workspace またはその配下の session で実行する。
 未登録なら先に `usagi open` で登録する。
+親子の workspace が登録されている場合、履歴操作と手動の `usagi mcp` は現在地に最も近い登録を使う。
+その登録の `root.json` や `sessions.json` が欠落・破損している場合や、両者が別の workspace を指す場合は
+処理を中止し、親の Memory にはアクセスしない。
 
 | コマンド | 動作 |
 |---|---|

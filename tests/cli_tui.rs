@@ -3229,6 +3229,49 @@ fn cli_session_keep_alive_sleep_all_and_cache_status_round_trip() {
 }
 
 #[test]
+fn memory_history_purge_never_falls_back_to_a_parent_workspace() {
+    use usagi_core::domain::{id::WorkspaceId, session_lifecycle::WorkspaceLifecycleState};
+    use usagi_core::infrastructure::{store::lifecycle::DaemonLifecycleStore, workspace_state};
+
+    let home = short_home();
+    let daemon = home.data_dir().join("daemon");
+    let parent = home.workspace().canonicalize().unwrap();
+    let child = parent.join("nested");
+    std::fs::create_dir(&child).unwrap();
+    let outer = workspace_state::resolve(&daemon, &parent).unwrap();
+    let inner = workspace_state::resolve(&daemon, &child).unwrap();
+    let state = WorkspaceLifecycleState::new(WorkspaceId::new(), chrono::Utc::now());
+    DaemonLifecycleStore::new(outer.dir())
+        .initialize(&state, &parent)
+        .unwrap();
+    let history = OsStr::new("memory-history");
+    assert!(home.run(&[history, OsStr::new("enable")]).status.success());
+    let archive = home
+        .data_dir()
+        .join("agent-memory")
+        .join(state.workspace_id.to_string())
+        .join(".usagi/memory/.history.json");
+    let before = std::fs::read(&archive).unwrap();
+    let refuse_purge = |reason: &str| {
+        let output = home.run_at(
+            &child,
+            &[history, OsStr::new("disable"), OsStr::new("--purge")],
+        );
+        assert!(!output.status.success());
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains(reason), "{err}");
+        assert_eq!(std::fs::read(&archive).unwrap(), before);
+    };
+    refuse_purge("sessions.json");
+    DaemonLifecycleStore::new(inner.dir())
+        .initialize(&state, &parent)
+        .unwrap();
+    refuse_purge("mismatch");
+    std::fs::write(inner.dir().join("root.json"), "invalid").unwrap();
+    refuse_purge("root.json");
+}
+
+#[test]
 fn memory_history_controls_adopted_mcp_snapshots_without_overwriting() {
     let _guard = daemon_fixture::heavy_e2e_lock();
     let home = short_home();
