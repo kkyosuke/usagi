@@ -87,8 +87,28 @@ fn write_list(out: &mut dyn Write, entries: &[Revision]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{Cli, Command};
+    use crate::cli::{Cli, run};
     use clap::Parser as _;
+
+    #[test]
+    fn memory_history_lists_one_sanitized_row_per_revision() {
+        let id = OperationId::new();
+        let saved_at = chrono::Utc::now();
+        let entry = Revision {
+            id,
+            name: "old\tnote\n".to_owned(),
+            saved_at,
+        };
+        let mut output = Vec::new();
+        write_list(&mut output, &[entry]).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "REVISION\tSAVED_AT\tNAME\n{id}\t{}\told note\u{fffd}\n",
+                saved_at.to_rfc3339()
+            )
+        );
+    }
 
     #[test]
     fn memory_history_reports_a_write_failure_after_the_list_header() {
@@ -105,21 +125,49 @@ mod tests {
     }
 
     #[test]
-    fn memory_history_rejects_malformed_ids_and_routes_aliases() {
+    fn memory_history_rejects_malformed_ids_and_unconfirmed_purges() {
         assert!(Cli::try_parse_from(["usagi", "memory-history", "restore", "bad"]).is_err());
         assert!(Cli::try_parse_from(["usagi", "memory-history", "disable"]).is_err());
+    }
+
+    #[test]
+    fn memory_history_routes_each_action_to_the_workspace_resolver() {
+        let dispatch = |args: &[&str]| {
+            let argv = ["usagi", "memory-history"]
+                .iter()
+                .chain(args)
+                .map(std::ffi::OsString::from)
+                .collect();
+            let mut output = Vec::new();
+            let mut errors = Vec::new();
+            let outcome = run(argv, "test", &mut output, &mut errors).unwrap();
+            assert_eq!(output, b"");
+            assert_eq!(errors, b"");
+            outcome
+        };
+        assert_eq!(
+            dispatch(&["enable"]),
+            RunOutcome::MemoryHistory(MemoryHistory::Enable)
+        );
+        assert_eq!(
+            dispatch(&["list"]),
+            RunOutcome::MemoryHistory(MemoryHistory::List)
+        );
+        assert_eq!(
+            dispatch(&["disable", "--purge"]),
+            RunOutcome::MemoryHistory(MemoryHistory::Disable { purge: true })
+        );
         let id = OperationId::new();
-        let command = Cli::try_parse_from([
-            "usagi",
-            "memory-history",
-            "restore",
-            &id.as_str(),
-            "--as",
-            "copy",
-        ])
-        .unwrap();
-        assert!(
-            matches!(command.command, Some(Command::MemoryHistory { action: MemoryHistory::Restore { id: parsed, alias: Some(name) } }) if parsed == id && name == "copy")
+        assert_eq!(
+            dispatch(&["restore", &id.as_str()]),
+            RunOutcome::MemoryHistory(MemoryHistory::Restore { id, alias: None })
+        );
+        assert_eq!(
+            dispatch(&["restore", &id.as_str(), "--as", "copy"]),
+            RunOutcome::MemoryHistory(MemoryHistory::Restore {
+                id,
+                alias: Some("copy".to_owned())
+            })
         );
     }
 }
