@@ -52,7 +52,9 @@ gh run view RUN_ID --repo owner/project --json jobs
 | `agent_id` / `continuation` | 同じ行の Agent と会話の ID。`resume-inventory` の `resumable` に同じ会話の利用可能な target が 1 件必要 |
 
 再開先には [非対話再開](../document/04-ipc.md#provider-conversation-resume-request) に対応する Codex 0.178.0 以降または AGY を使う。
-セッション内に稼働中・予約中・状態不明の Agent がいれば依頼を止める。既存の Agent を自動停止しない。
+対象セッションの全行が `sleeping`、`exited`、`reclaimed` のいずれかであることを確認する。
+`interrupted` はプロセスの所有者を特定できない場合も含むため、同じセッションの別の Agent であっても依頼を止める。
+待機中の再開可能な Agent は `usagi session sleep dev` で明示的に停止できる。スクリプトは既存の Agent を自動停止しない。
 
 ## 確認と依頼
 
@@ -69,7 +71,8 @@ CLI が daemon を起動する場合がある。依頼の送信と台帳への�
 2. この head と PR に対応する指定 workflow の最新 `pull_request` run が完了して失敗したとき、
    最新 attempt の許可済みジョブから失敗した 1 件を選ぶ。run や job の一覧が 100 件を超え、全件を取得できない場合は停止する。
 3. `eligible` に続くコミット、run ID、job ID を確認する。`--apply` は CI・PR・作業ツリーを再照合し、
-   daemon が発行した target をそのまま `resume-exact --headless-prompt` に渡す。
+   予約直前に Agent の停止状態と再開先が引き続き条件を満たすことを確認する。
+   daemon が発行した同じ target をそのまま `resume-exact --headless-prompt` に渡す。
 4. `accepted` は依頼の受理を表す。修正内容・テスト結果を確認してから、[追加修正の手順](workflow.md#追加修正既存-pr-に変更を重ねるとき) に従う。
 
 プロンプトは固定文と検証済みのコミット・数値 ID だけで構成する。PR 本文やジョブ名、ログ、認証情報は転記しない。

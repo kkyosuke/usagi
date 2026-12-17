@@ -39,6 +39,12 @@ else:
         reply = data["agents"]
     elif args[2:] == ["resume-inventory"]:
         reply = data["inventory"]
+        if Path("inventory-read").exists():
+            if data.get("late_peer"):
+                reply["runtimes"].append(data["late_peer"])
+            if data.get("changed_source"):
+                reply["resumable"][0]["target"]["source"] = data["changed_source"]
+        Path("inventory-read").touch()
     else:
         assert args[2] == "resume-exact" and args[4] == "--headless-prompt"
         with open("sent", "a") as output:
@@ -89,7 +95,7 @@ class Followup(unittest.TestCase):
         self.data = dict(pr=self.pr, runs=dict(total_count=1, workflow_runs=[self.run_data]),
                          jobs=dict(total_count=1, jobs=[self.job]),
                          agents=dict(workspace_id=workspace, runtimes=[self.agent]),
-                         inventory=dict(workspace_id=workspace, resumable=[self.item]),
+                         inventory=dict(workspace_id=workspace, runtimes=[self.agent], resumable=[self.item]),
                          reply=dict(continuation=continuation, resume_relation=dict(source=self.target["source"])))
 
     def git(self, *args):
@@ -167,6 +173,29 @@ class Followup(unittest.TestCase):
         self.invoke("--apply", ok=False)
         self.assertEqual(self.calls(), [])
 
+    def test_interrupt_blocks_both_source_and_peer(self):
+        self.agent["state"] = "interrupted"
+        self.invoke("--apply", ok=False)
+        self.agent["state"] = "sleeping"
+        self.data["agents"]["runtimes"].append(dict(self.agent, state="interrupted", runtime={
+            "session_id": self.plan["session_id"], "agent_runtime_id": str(uuid4())}))
+        self.invoke("--apply", ok=False)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.root / ".usagi-ci-followup").exists())
+
+    def test_recheck_refuses_late_peer_in_resume_inventory(self):
+        self.data["late_peer"] = dict(self.agent, state="live", runtime={
+            "session_id": self.plan["session_id"], "agent_runtime_id": str(uuid4())})
+        self.invoke("--apply", ok=False)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.root / ".usagi-ci-followup").exists())
+
+    def test_recheck_refuses_replacement_source(self):
+        self.data["changed_source"] = str(uuid4())
+        self.invoke("--apply", ok=False)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.root / ".usagi-ci-followup").exists())
+
     def test_wrong_job_or_workflow_identity(self):
         self.job["head_sha"] = "0" * 40
         self.invoke("--apply", ok=False)
@@ -196,6 +225,7 @@ class Followup(unittest.TestCase):
         self.plan["max_attempts"] = 4
         self.invoke("--apply", ok=False)
         self.plan["max_attempts"] = 1
+        self.invoke("--a", ok=False)
         self.invoke("--app", ok=False)
         change = self.worktree / "untracked"
         change.write_text("edit")
