@@ -330,6 +330,8 @@ pub enum TeamTemplate {
     Flat,
     /// Planner → Implementer → Tester staged delivery.
     Pipeline,
+    /// Agents choose team size and independent review according to the task.
+    Reviewed,
     /// Do not inject a built-in role catalog. The default, and the state an
     /// unrecognised stored token degrades to.
     #[default]
@@ -339,7 +341,13 @@ pub enum TeamTemplate {
 
 impl TeamTemplate {
     /// Every selectable Config value in display order.
-    pub const ALL: [Self; 4] = [Self::None, Self::Hierarchical, Self::Flat, Self::Pipeline];
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::Hierarchical,
+        Self::Flat,
+        Self::Pipeline,
+        Self::Reviewed,
+    ];
 
     /// Select the adjacent value, wrapping at either edge.
     #[must_use]
@@ -887,6 +895,7 @@ where
         Some("hierarchical") => Some(TeamTemplate::Hierarchical),
         Some("flat") => Some(TeamTemplate::Flat),
         Some("pipeline") => Some(TeamTemplate::Pipeline),
+        Some("reviewed") => Some(TeamTemplate::Reviewed),
         // `none` and unknown future values both disable delegation instead of
         // inheriting a potentially more permissive global template.
         Some(_) => Some(TeamTemplate::None),

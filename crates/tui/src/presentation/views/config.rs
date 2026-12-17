@@ -28,31 +28,29 @@ const ENVIRONMENT_TEXTAREA_WIDTH: usize = ENVIRONMENT_INNER_WIDTH - 4;
 const TEAM_PICKER_INNER_WIDTH: usize = 76;
 const TEAM_PICKER_FOOTER: &str = "←→: card   ↑↓: template/none   Enter: apply   Esc: cancel";
 const TEAM_PICKER_COMPACT_FOOTER: &str = "↑↓: select  Enter: apply  Esc: cancel";
-const TEAM_CARD_INNER_WIDTH: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TeamCard {
     Hierarchical,
     Flat,
     Pipeline,
+    Reviewed,
 }
 
 impl TeamCard {
-    const ALL: [Self; 3] = [Self::Hierarchical, Self::Flat, Self::Pipeline];
+    const ALL: [Self; 4] = [
+        Self::Hierarchical,
+        Self::Flat,
+        Self::Pipeline,
+        Self::Reviewed,
+    ];
 
     const fn template(self) -> TeamTemplate {
         match self {
             Self::Hierarchical => TeamTemplate::Hierarchical,
             Self::Flat => TeamTemplate::Flat,
             Self::Pipeline => TeamTemplate::Pipeline,
-        }
-    }
-
-    const fn cycle(self, forward: bool) -> Self {
-        match (self, forward) {
-            (Self::Hierarchical, true) | (Self::Flat, false) => Self::Flat,
-            (Self::Flat, true) | (Self::Pipeline, false) => Self::Pipeline,
-            (Self::Pipeline, true) | (Self::Hierarchical, false) => Self::Hierarchical,
+            Self::Reviewed => TeamTemplate::Reviewed,
         }
     }
 }
@@ -80,6 +78,10 @@ impl TeamPicker {
             },
             TeamTemplate::Pipeline => Self {
                 card: TeamCard::Pipeline,
+                none_focused: false,
+            },
+            TeamTemplate::Reviewed => Self {
+                card: TeamCard::Reviewed,
                 none_focused: false,
             },
         }
@@ -545,18 +547,22 @@ impl Config {
                 < TEAM_PICKER_INNER_WIDTH;
     }
 
-    /// Move focus horizontally across the three cards.
+    /// Move focus horizontally across the cards, skipping the separate None action.
     pub fn cycle_team_card(&mut self, forward: bool) {
         let Some(picker) = self.team_picker.as_mut() else {
             return;
         };
         if !picker.none_focused {
-            picker.card = picker.card.cycle(forward);
+            let mut next = picker.selected().cycle(forward);
+            if next == TeamTemplate::None {
+                next = next.cycle(forward);
+            }
+            *picker = TeamPicker::new(next);
         }
     }
 
     /// Move vertically between the card row and the no-template action, or step
-    /// sequentially across all four stacked rows when the narrow list layout is active.
+    /// sequentially across all stacked rows when the narrow list layout is active.
     pub fn move_team_picker_vertical(&mut self, down: bool) {
         let Some(picker) = self.team_picker.as_mut() else {
             return;
@@ -565,24 +571,7 @@ impl Config {
             picker.none_focused = down;
             return;
         }
-        match (picker.none_focused, picker.card, down) {
-            (false, TeamCard::Hierarchical, true) | (false, TeamCard::Pipeline, false) => {
-                picker.card = TeamCard::Flat;
-            }
-            (false, TeamCard::Flat, true) => picker.card = TeamCard::Pipeline,
-            (false, TeamCard::Pipeline, true) | (false, TeamCard::Hierarchical, false) => {
-                picker.none_focused = true;
-            }
-            (true, _, true) => {
-                picker.none_focused = false;
-                picker.card = TeamCard::Hierarchical;
-            }
-            (true, _, false) => {
-                picker.none_focused = false;
-                picker.card = TeamCard::Pipeline;
-            }
-            (false, TeamCard::Flat, false) => picker.card = TeamCard::Hierarchical,
-        }
+        *picker = TeamPicker::new(picker.selected().cycle(down));
     }
 
     /// Apply the focused Team choice to the Config draft and close the picker.
@@ -1310,10 +1299,12 @@ fn render_team_picker_over(
     picker: TeamPicker,
 ) -> Vec<String> {
     let inner_width = modal::modal_inner_width(width, TEAM_PICKER_INNER_WIDTH);
-    let mut lines = vec![
-        modal::caption("Choose how Agents coordinate work"),
-        String::new(),
-    ];
+    let caption = if picker.selected() == TeamTemplate::Reviewed {
+        "AI chooses roles and when to seek review"
+    } else {
+        "Choose a team template"
+    };
+    let mut lines = vec![modal::caption(caption), String::new()];
     if inner_width >= TEAM_PICKER_INNER_WIDTH {
         let cards = TeamCard::ALL.map(|card| team_card(card, picker.selected()));
         for row in 0..cards[0].len() {
@@ -1338,6 +1329,11 @@ fn render_team_picker_over(
                 picker.selected(),
                 "Planner → Implementer → Tester",
             ),
+            team_picker_row(
+                TeamTemplate::Reviewed,
+                picker.selected(),
+                "e.g. Workers + Reviewer",
+            ),
         ]);
     }
     lines.push(String::new());
@@ -1357,10 +1353,12 @@ fn render_team_picker_over(
 }
 
 fn team_card(card: TeamCard, selected: TeamTemplate) -> Vec<String> {
-    let title = match card {
-        TeamCard::Hierarchical => "Hierarchical",
-        TeamCard::Flat => "Flat",
-        TeamCard::Pipeline => "Pipeline",
+    // At 80 columns the four cards share 76 cells, including borders and gaps.
+    let (title, width) = match card {
+        TeamCard::Hierarchical => ("Hierarchical", 16),
+        TeamCard::Flat => ("Flat", 13),
+        TeamCard::Pipeline => ("Pipeline", 13),
+        TeamCard::Reviewed => ("Reviewed", 15),
     };
     let marker = if card.template() == selected {
         "› "
@@ -1381,7 +1379,7 @@ fn team_card(card: TeamCard, selected: TeamTemplate) -> Vec<String> {
             "└ ◆ Manager",
             "  ├ ● Worker",
             "  └ ● Worker",
-            "Brief the Director",
+            "Ask the Director",
         ],
         TeamCard::Flat => [
             "♛ Director",
@@ -1391,14 +1389,21 @@ fn team_card(card: TeamCard, selected: TeamTemplate) -> Vec<String> {
             "parallel work",
         ],
         TeamCard::Pipeline => [
-            "Director → Planner",
-            "          ↓",
-            "     Implementer",
-            "          ↓",
-            "        Tester",
+            "♛ Director",
+            "↓ Planner",
+            "↓ Implementer",
+            "↓ Tester",
+            "staged work",
+        ],
+        TeamCard::Reviewed => [
+            "♛ Director",
+            "└ ◆ Manager",
+            "  ├ ● Workers",
+            "  └ ◇ Reviewer",
+            "optional review",
         ],
     };
-    modal::compact_boxed(&title, TEAM_CARD_INNER_WIDTH, &body.map(str::to_owned))
+    modal::compact_boxed(&title, width, &body.map(str::to_owned))
 }
 
 fn team_picker_row(template: TeamTemplate, selected: TeamTemplate, description: &str) -> String {
@@ -1910,6 +1915,7 @@ fn team_template_name(template: TeamTemplate) -> &'static str {
         TeamTemplate::Hierarchical => "hierarchical",
         TeamTemplate::Flat => "flat",
         TeamTemplate::Pipeline => "pipeline",
+        TeamTemplate::Reviewed => "reviewed",
     }
 }
 
@@ -3255,7 +3261,7 @@ mod tests {
         assert!(cards.contains("└ ◆ Manager"));
         assert!(cards.contains("  ├ ● Worker"));
         assert!(cards.contains("  └ ● Worker"));
-        assert!(cards.contains("Brief the Director"));
+        assert!(cards.contains("Ask the Director"));
         assert!(cards.contains("› [ Use no template ]"));
         assert!(cards.contains(TEAM_PICKER_FOOTER));
         let base = vec!["home background".to_owned(); 24];
@@ -3325,6 +3331,58 @@ mod tests {
             assert!(restored.open_team_picker());
             assert!(strip_ansi(&render(24, 80, &restored).join("\n")).contains(marker));
         }
+    }
+
+    #[test]
+    fn reviewed_team_picker_shows_optional_roles_and_saves_only_on_apply() {
+        let mut port = FakeSettingsPort::default();
+        let mut config =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        move_to_field(&mut config, Field::TeamTemplate);
+        config.set_viewport_width(80);
+        assert!(config.open_team_picker());
+        config.move_team_picker_vertical(false);
+        config.cycle_team_card(false);
+        let frame = render(24, 80, &config);
+        assert!(frame.iter().all(|line| display_width(line) <= 80));
+        let cards = strip_ansi(&frame.join("\n"));
+        assert!(cards.contains("› Reviewed"));
+        assert!(cards.contains("optional review"));
+        assert!(cards.contains("  ├ ● Workers"));
+        assert!(cards.contains("  └ ◇ Reviewer"));
+        assert!(cards.contains("AI chooses roles and when to seek review"));
+        config.cycle_team_card(true);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Hierarchical
+        );
+        config.cycle_team_card(false);
+        config.cancel_team_picker();
+        assert_eq!(config.settings().team_template, TeamTemplate::None);
+
+        config.set_viewport_width(48);
+        assert!(config.open_team_picker());
+        config.move_team_picker_vertical(false);
+        let narrow = strip_ansi(&render(18, 48, &config).join("\n"));
+        assert!(narrow.contains("› reviewed"));
+        assert!(narrow.contains("e.g. Workers + Reviewer"));
+        assert!(narrow.contains("AI chooses roles and when to seek review"));
+        config.apply_team_picker();
+        assert_eq!(config.settings().team_template, TeamTemplate::Reviewed);
+        assert_eq!(port.workspace.team_template, TeamTemplate::None);
+        move_to_field(&mut config, Field::Save);
+        assert!(config.begin_save());
+        assert!(config.commit_save(&mut port));
+        assert_eq!(port.workspace.team_template, TeamTemplate::Reviewed);
+
+        let mut restored =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        move_to_field(&mut restored, Field::TeamTemplate);
+        assert!(restored.open_team_picker());
+        assert_eq!(
+            restored.team_picker.unwrap().selected(),
+            TeamTemplate::Reviewed
+        );
     }
 
     /// Drive the Save row to the dirty state used by the phase tests.
@@ -3471,7 +3529,7 @@ mod tests {
         assert!(config.open_team_picker());
         assert_eq!(config.team_picker.unwrap().selected(), TeamTemplate::None);
 
-        // Down steps sequentially through None -> Hierarchical -> Flat -> Pipeline -> None.
+        // Down steps sequentially through all four templates and then None.
         config.move_team_picker_vertical(true);
         assert_eq!(
             config.team_picker.unwrap().selected(),
@@ -3485,6 +3543,11 @@ mod tests {
             TeamTemplate::Pipeline
         );
         config.move_team_picker_vertical(true);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Reviewed
+        );
+        config.move_team_picker_vertical(true);
         assert!(config.team_picker.unwrap().none_focused);
         config.move_team_picker_vertical(true);
         assert!(!config.team_picker.unwrap().none_focused);
@@ -3493,9 +3556,14 @@ mod tests {
             TeamTemplate::Hierarchical
         );
 
-        // Up steps backward: Hierarchical -> None -> Pipeline -> Flat -> Hierarchical.
+        // Up steps backward through the same rows.
         config.move_team_picker_vertical(false);
         assert!(config.team_picker.unwrap().none_focused);
+        config.move_team_picker_vertical(false);
+        assert_eq!(
+            config.team_picker.unwrap().selected(),
+            TeamTemplate::Reviewed
+        );
         config.move_team_picker_vertical(false);
         assert_eq!(
             config.team_picker.unwrap().selected(),

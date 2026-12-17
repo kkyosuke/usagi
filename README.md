@@ -76,9 +76,12 @@ session 削除の `--force` は、保管に失敗した成果物も破棄しま�
 
 受信箱の `Since last check` で前回から増えた質問・停止・成果物を確認できます。完了報告で指定されたレポートや PR はその場から開けます。
 
-複数の作業をまとめて任せるには、Workspace Config の [Team](document/10-session-roles.md#catalog) で `hierarchical` を選んで保存します。
-`Ctrl-O n` で新しい会話を開き、CLI を選んで Director に「検索を高速化して、ログの保存期間も設定できるようにして」のように目的を伝えます。
-担当の割り振りは Director と Manager に任せ、進捗は `Ctrl-O b` で [Organization](document/03-tui.md#指示モードdirector-mode) に戻って確認できます。
+`Ctrl-O n` で新しい会話を開き、CLI を選んで Director に「認証機能を追加して、検索を高速化し、保存時のバグも直して」のように目的を伝えます。
+チーム設定は任意です。初期設定のままでも AI に担当や作業の分け方を任せられます。
+`Ctrl-O b` で [Organization](document/03-tui.md#指示モードdirector-mode) に戻ると、各担当の進捗を確認できます。
+
+別セッションでのコードレビューが必要かどうかも AI に任せる場合は、Workspace Config の [Team](document/10-session-roles.md#catalog) で **Reviewed** を選んで保存します。
+例えば、認証機能は Manager が実装とレビューを取りまとめ、軽微な修正は Director が Worker に直接任せられます。
 
 複数の workspace の対応待ちは、右上の黄色い `Action needed` から確認し、質問への回答・停止したタスクへの対応へ進めます。
 対象は usagi 内で操作が必要な項目で、GitHub の PR・CI 状態は受信箱に含めません。
@@ -207,7 +210,7 @@ Agent は起動前に CLI の認証状態を確認し、確認失敗の理由を
 | session | ひとつの作業と、その worktree・Agent・terminal・差分・PR を束ねる単位 |
 | daemon | session と process の状態を所有し、TUI を閉じた後も作業を継続する process |
 | Director | 会話ごとの委譲先 session を確認し、root Agent と作業を進める画面。親 session の削除後も所属を保持し、長い組織図はスクロールでき、初期化失敗や削除中の状態も確認できます（[操作方法](document/03-tui.md#指示モードdirector-mode)） |
-| [Team](document/10-session-roles.md#catalog) | `none`（なし）/ `hierarchical`（階層型）/ `flat`（フラット）/ `pipeline`（パイプライン）から Agent の委譲構造を選ぶ設定 |
+| [Team](document/10-session-roles.md#catalog) | `none`（なし）/ `hierarchical`（階層型）/ `flat`（フラット）/ `pipeline`（パイプライン）/ `reviewed`（必要に応じてレビュー）からチーム編成のテンプレートを選ぶ設定 |
 
 Agent は組み込みの MCP server を通じて session の作成・観測・委譲、memory などを扱えます。
 `initialize` 応答の [`instructions`](document/07-mcp.md#server-instructions) で接続状態に合わせた使い方・権限境界・詳細ガイドへの導線を返すため、外部の MCP クライアントからもそのまま利用できます。

@@ -523,7 +523,18 @@ fn team_templates_round_trip_and_cycle_in_both_directions() {
         TeamTemplate::None
     );
     assert_eq!(TeamTemplate::None.cycle(true), TeamTemplate::Hierarchical);
-    assert_eq!(TeamTemplate::None.cycle(false), TeamTemplate::Pipeline);
+    assert_eq!(TeamTemplate::None.cycle(false), TeamTemplate::Reviewed);
+    assert_eq!(TeamTemplate::Reviewed.cycle(true), TeamTemplate::None);
+    assert_eq!(TeamTemplate::Pipeline.cycle(true), TeamTemplate::Reviewed);
+    assert_eq!(TeamTemplate::Reviewed.cycle(false), TeamTemplate::Pipeline);
+    assert_eq!(
+        serde_json::to_string(&TeamTemplate::Reviewed).unwrap(),
+        "\"reviewed\""
+    );
+    assert_eq!(
+        serde_json::from_str::<TeamTemplate>("\"reviewed\"").unwrap(),
+        TeamTemplate::Reviewed
+    );
     assert_eq!(TeamTemplate::Flat.cycle(true), TeamTemplate::Pipeline);
     assert_eq!(TeamTemplate::Flat.cycle(false), TeamTemplate::Hierarchical);
 }
@@ -713,6 +724,7 @@ fn local_team_templates_preserve_explicit_overrides_and_absence() {
         Some(TeamTemplate::Hierarchical),
         Some(TeamTemplate::Flat),
         Some(TeamTemplate::Pipeline),
+        Some(TeamTemplate::Reviewed),
     ] {
         let local = LocalSettings {
             team_template: template,

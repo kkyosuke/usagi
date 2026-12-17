@@ -116,8 +116,9 @@ Welcome の Config は、`Global` 見出しに全体へ適用する Theme・Icon
 新規 workspace の初期値となる Agent・Team・Memory を表示する。開いている workspace の Overview で `config` を
 実行した場合は、Home 上の overlay modal に Agent・Environment・Base branch・Session setup・Cache cleanup・Team・Memory を表示し、scope 表示は行わない。overlay の背景は project tab bar を含む通常の workspace frame と同じ行配置を保つ。どちらも
 `↑↓` で行を、`←→` で値を切り替える。
-Team 行だけは `Enter` で3枚のテンプレートカードを持つ選択modalを開き、
-`←→` で階層型・フラット・パイプライン型のカードを切り替え、`↑↓` でカード行と独立した `Use no template` actionの間を移動する。`Enter` は選択をdraftへ適用し、
+Team 行では `Enter` で [4種類のテンプレート](10-session-roles.md#catalog) の選択画面を開く。
+`←→` で Hierarchical・Flat・Pipeline・Reviewed のカードを切り替え、`↑↓` でカード行と独立した `Use no template` action の間を移動する。
+Reviewed を選ぶと、AI が役割とレビューの要否を判断することをヘッダで案内する。`Enter` は選択を draft へ適用し、
 `Esc` は変更せずConfigへ戻る。80列未満では同じ選択肢を縦リストへ縮退し、`↑`/`k`・`↓`/`j` で縦に並んだ全項目を順に移動できる。未保存の値には `●` が付く。Theme 設定（`system` / `dark` / `light`）はダーク／ライトパレットを切り替え、`system` は `COLORFGBG`、`NO_COLOR` は無彩色装飾へ従う（[09-env.md](09-env.md#tui-表示が参照する環境変数)）。また高さ 24 行未満の短い端末では Config や各 overlay modal がリスト・テキスト領域を縮退させ、`[ Save ]` ボタン・エラー・フッタヒントを画面内に保つ。
 
 ![Team template picker](assets/team-template-picker.svg)
@@ -967,6 +968,7 @@ managed-session Closeup の right pane viewport とは別の pure geometry と�
 Organization は、root scope（`session_id: None`）の live / pending / interrupted Conversation 一覧と、
 選択 Conversation の Agent / Session tree を表示する。Conversation が未選択なら tree を表示せず選択を促す。
 tree は選択 Conversation が作成した session とその子孫だけを含む。
+同じ親の子を `├─` と末尾の `└─` で区別し、上の階層に次の兄弟が続く位置には `│` を表示する。
 作成者との対応が不明な session を別の Conversation に割り当てない（[所属情報の正本](10-session-roles.md#safe-projection-と非永続データ)）。
 Conversation 一覧は選択行に追従する viewport を持ち、長い一覧でも選択行と Console を開く操作を表示する。
 Agent / Session tree は `Ctrl-O ↑` / `Ctrl-O ↓` またはマウスホイールでスクロールし、`Ctrl-O End` で末尾へ移る。現在カーソル行には `› ` と強調色を表示し、子 session 行をクリックすると drawer を閉じて対象 session の Closeup を開く。
