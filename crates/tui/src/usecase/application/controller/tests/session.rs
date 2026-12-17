@@ -343,6 +343,38 @@ fn create_session_form_edits_the_name_only_and_defaults_profile_and_model() {
 }
 
 #[test]
+fn manual_role_picker_can_return_to_unassigned_only_without_a_default() {
+    let mut roles = SessionRoleCatalog {
+        default: None,
+        roles: ["implementer", "worker"]
+            .map(|id| RoleChoice {
+                id: RoleId::new(id).unwrap(),
+                summary: id.into(),
+            })
+            .to_vec(),
+    };
+    let branches = SessionBranchCatalog::default();
+    let mut form = CreateSessionForm::with_catalogs(Vec::new(), &roles, &branches);
+    form.paste("manual");
+    assert!(form.selected_role().is_none());
+    form.move_role(false);
+    assert_eq!(form.selected_role(), roles.roles.first());
+    form.move_role(true);
+    assert!(form.selected_role().is_none());
+    form.move_role(true);
+    assert_eq!(form.selected_role(), roles.roles.last());
+    form.move_role(false);
+    assert!(form.request().unwrap().role_id.is_none());
+
+    roles.default = Some(roles.roles[0].id.clone());
+    let mut form = CreateSessionForm::with_catalogs(Vec::new(), &roles, &branches);
+    form.move_role(true);
+    assert_eq!(form.selected_role(), roles.roles.last());
+    form.move_role(false);
+    assert_eq!(form.selected_role(), roles.roles.first());
+}
+
+#[test]
 fn role_catalog_defaults_picker_and_create_intent_to_role_id_only() {
     let (workspace, _, _) = ids();
     let mut state = AppState::home(workspace, Vec::new());

@@ -299,7 +299,8 @@ legacy `SessionRecord` や `state.json` へコピーしない。sidebar は role
 attach / remove などの lifecycle capability 判定には使わない。
 
 Create Session の inline form は effective catalog の session scope 候補を read-only に表示し、
-`defaults.session` を初期選択する。既定値がなければ role 無しで開始する。↑↓ / Tab で候補を切り替え、submit は role ID だけを daemon へ送る。
+`defaults.session` を初期選択する。既定値がなければ role 無しで開始し、候補を一周すると role 無しに戻る。
+Tab / Shift-Tab で role を切り替え、submit は role ID だけを daemon へ送る。
 catalog が不正な場合は picker を空に縮退させ、既存 session の lifecycle 操作を継続する。
 
 Overview の `roles [workspace|global]` は対象 layer の versioned `roles.toml` を source のまま編集する。
