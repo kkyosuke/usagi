@@ -222,6 +222,66 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CODEX: &str = r#"{"type":"session_meta","payload":{"id":"private"}}
+{"type":"turn_context","payload":{"model":"first"}}
+{"type":"event_msg","timestamp":"2025-12-31T23:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":8000,"cached_input_tokens":2000,"output_tokens":500}}}}
+{"type":"turn_context","payload":{"model":"second"}}
+{"type":"event_msg","timestamp":"2026-01-05T00:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":8000,"cached_input_tokens":2000,"output_tokens":500}}}}
+{"type":"event_msg","timestamp":"2026-01-05T00:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":8020,"cached_input_tokens":2005,"output_tokens":510}}}}"#;
+
+    #[test]
+    fn usage_attributes_deltas_to_the_current_model_and_checks_exact_budget() {
+        let rates = BTreeMap::from([("codex/first".to_owned(), [100, 25, 0, 700])]);
+        for (group, period, first_key, first_period) in [
+            ("project", "day", "p", "2025-12-31"),
+            ("session", "week", "p/s", "2026-W01"),
+            ("agent", "month", "a", "2025-12"),
+            ("model", "all", "codex/first", "all"),
+            ("detail", "all", "p/s/a/codex/first", "all"),
+        ] {
+            let mut usage = Usage::default();
+            usage
+                .ingest("p/s/a", &mut CODEX.as_bytes(), group, period, &rates)
+                .unwrap();
+            let rows = usage.report(Some(1));
+            assert_eq!(rows.as_array().unwrap().len(), 2);
+            assert_eq!(rows[0]["group"], first_key);
+            assert_eq!(rows[0]["period"], first_period);
+            assert_eq!(rows[0]["estimated_usd"], "0.01000000");
+            assert_eq!(rows[0]["budget_reached"], true);
+            assert_eq!(rows[1]["input_tokens"], 15);
+            assert_eq!(rows[1]["cache_read_tokens"], 5);
+            assert_eq!(rows[1]["output_tokens"], 10);
+            assert!(rows[1]["estimated_usd"].is_null());
+            assert!(rows[1]["budget_reached"].is_null());
+        }
+    }
+
+    #[test]
+    fn usage_rejects_bad_scope_and_duplicate_conversation_without_changing_totals() {
+        let input = r#"{"type":"assistant","sessionId":"s","timestamp":"2026-01-05T00:00:00Z","message":{"id":"a","model":"m","usage":{"input_tokens":2,"cache_creation_input_tokens":3,"output_tokens":1}}}"#;
+        let mut usage = Usage::default();
+        let rates = BTreeMap::new();
+        for scope in ["p/s", "p//a", "p/s/a\n"] {
+            let err = usage
+                .ingest(scope, &mut input.as_bytes(), "agent", "all", &rates)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        usage
+            .ingest("p/s/a", &mut input.as_bytes(), "agent", "all", &rates)
+            .unwrap();
+        let err = usage
+            .ingest("p/s/b", &mut input.as_bytes(), "agent", "all", &rates)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let rows = usage.report(None);
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["group"], "a");
+        assert_eq!(rows[0]["cache_write_tokens"], 3);
+    }
+
     #[test]
     fn usage_rejects_ambiguous_or_invalid_data_without_echoing_payload() {
         for input in [
