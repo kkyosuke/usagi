@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::fs::{DirBuilder, File, OpenOptions};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::Command;
@@ -28,10 +29,34 @@ pub(super) fn run(command: &mut Command, timeout_secs: u64) -> Result<Vec<u8>> {
     }
 }
 
+pub(super) struct LockedDirectory(File);
+
+impl std::ops::Deref for LockedDirectory {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl AsFd for LockedDirectory {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl Drop for LockedDirectory {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec. Release now
+        // rather than relying on the last close of the file description.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 /// Lock the directory itself, interoperating with the original flock-based scripts.
 // Express Unix group/other permissions with their standard octal mask.
 #[allow(clippy::verbose_bit_mask)]
-pub(super) fn lock_private(path: &Path) -> Result<File> {
+pub(super) fn lock_private(path: &Path) -> Result<LockedDirectory> {
     if let Err(error) = DirBuilder::new().mode(0o700).create(path) {
         ensure!(
             error.kind() == std::io::ErrorKind::AlreadyExists,
@@ -49,7 +74,21 @@ pub(super) fn lock_private(path: &Path) -> Result<File> {
         "expected private directory"
     );
     fs2::FileExt::try_lock_exclusive(&directory)?;
-    Ok(directory)
+    Ok(LockedDirectory(directory))
+}
+
+/// Accept printable text, including decomposed accents and variation selectors.
+/// Rust also escapes printable grapheme extensions. Retain those extensions,
+/// except format controls (joiners and Unicode tag characters).
+pub(super) fn printable(text: &str) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.chars().all(|c| {
+        if c.is_ascii() {
+            return !c.is_control();
+        }
+        !matches!(c, '\u{200c}' | '\u{200d}' | '\u{e0020}'..='\u{e007f}')
+            && (c.escape_debug().next() == Some(c) || format!("x{c}").graphemes(true).count() == 1)
+    })
 }
 
 // serde_json::Value normally keeps the last occurrence of each key. Reject
@@ -125,6 +164,16 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
+    fn printable_preserves_combining_marks() {
+        assert!(printable("か\u{3099}e\u{301}日本語'\\\""));
+        assert!(!printable("a\u{202e}"));
+        assert!(printable("☑️"));
+        for s in ["\n", "\u{200d}", "\u{3000}", "\u{ad}", "\u{e0065}"] {
+            assert!(!printable(s));
+        }
+    }
+
+    #[test]
     fn unambiguous_json_only() {
         let valid = br#"{"x":[true,null,-1,2,1.5,"ok"]}"#;
         assert_eq!(
@@ -156,6 +205,7 @@ mod tests {
         let path = root.path().join("private");
         let held = lock_private(&path).unwrap();
         assert!(lock_private(&path).is_err());
+        let _duplicate = held.as_fd().try_clone_to_owned().unwrap();
         drop(held);
         assert!(lock_private(&path).is_ok());
         let link = root.path().join("alias");

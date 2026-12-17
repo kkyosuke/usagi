@@ -2,7 +2,7 @@
 
 > [作業手順の目次](README.md) ｜ [開発ワークフロー](workflow.md)
 
-[session-workflow.py](../scripts/session-workflow.py) は、既存の [session CLI](../document/01-overview.md#session-command) を使い、
+`usagi session-workflow` は、既存の [session CLI](../document/01-overview.md#session-command) を使い、
 人が承認した成果に依存する依頼をまとめて送る。別セッションへのレビュー依頼は利用者が明示した場合に限る。
 [PR 作成後のレビュー手順](workflow.md#実装依頼の完了条件) は別途実施する。
 
@@ -14,7 +14,7 @@
 
 ## 計画を作る
 
-Python 3.9 以降の Unix 環境で、信頼できる `git` と `usagi` を PATH に置く。
+Unix 環境で信頼できる `git` と `usagi` を PATH に置く。Agent の確認と配送には実行中と同じ `usagi` バイナリを使う。
 ワークスペースのルートで `usagi session --json agents` を実行し、各セッションの
 `session_name`、`runtime.session_id`、`agent_id` と共通の `workspace_id` を確認する。
 依頼先には、起動直後の `live` かつ `reported_phase: ready` の Agent を 1 人ずつ用意する。
@@ -51,9 +51,10 @@ ID を指定した原子的な配送はできない。
 }
 ```
 
-`needs` の全件が承認されると依頼対象になる。`review` には依存先のうち `brief` を持つ 1 件を指定する。
+`needs` の全件が承認されると依頼対象になる。依存関係が同じ深さならセッション名の昇順で処理する。
+`review` には依存先のうち `brief` を持つ 1 件を指定する。
 計画は人が内容を確認する。`brief` は Agent への指示で、プロセスの引数にも現れるため秘密を含めない。
-スクリプトは設定からシェルコマンドを実行せず、差分本文も送らない。Agent は従来の権限で指示を実行する。
+CLI は設定からシェルコマンドを実行せず、差分本文も送らない。Agent は従来の権限で指示を実行する。
 
 ## 依頼と完了承認
 
@@ -67,8 +68,8 @@ Git や daemon を呼ばない。`eligible` は依存関係を満たした候補
 `--a` などのオプションの短縮形は受け付けない。
 
 ```bash
-python3 -I scripts/session-workflow.py ~/plan.json
-python3 -I scripts/session-workflow.py ~/plan.json --apply
+usagi session-workflow ~/plan.json
+usagi session-workflow ~/plan.json --apply
 ```
 
 `dev` の回答、テスト結果、差分を確認する。意図した成果が完成している場合だけ次を実行する。
@@ -76,8 +77,8 @@ python3 -I scripts/session-workflow.py ~/plan.json --apply
 
 ```bash
 head=$(git rev-parse refs/heads/usagi/dev)
-python3 -I scripts/session-workflow.py ~/plan.json --apply --complete "dev=$head"
-python3 -I scripts/session-workflow.py ~/plan.json --apply
+usagi session-workflow ~/plan.json --apply --complete "dev=$head"
+usagi session-workflow ~/plan.json --apply
 ```
 
 承認には同一 Agent の `ended` 報告と人の確認が必要である。通常の作業では
@@ -88,7 +89,8 @@ python3 -I scripts/session-workflow.py ~/plan.json --apply
 
 ## 停止時の確認
 
-台帳は `~/.usagi-workflows/<flow>.json` に保存する。ユーザー・マシン・計画を固定して再実行する。
+台帳は `~/.usagi-workflows/<flow>.json` に保存する。旧 Python 版の計画と台帳もそのまま引き継げる。
+ユーザー・マシン・計画を固定して再実行する。
 送信前に予約を保存し、正しい live 配送応答が得られた場合だけ送信済みにする。
 途中で処理が止まっても既に送った依頼は取り消されない。別マシンや台帳消失後の重複は防げない。
 
@@ -98,4 +100,4 @@ python3 -I scripts/session-workflow.py ~/plan.json --apply
 | 配送結果が不明 | dry-run で対象を確認する。対象の会話に `[workflow api-change-1/dev]` が届いたことを確認した場合だけ、例では `--apply --confirm-delivered dev` を付けて配送だけを記録する。未達・不明なら止めたまま個別に対応する |
 | 成果 SHA が変化、レビューで問題を検出 | 承認を止め、変更を確認する。承認済みの成果を差し替える場合は既存の依頼を整理した上で新しい計画を作る |
 
-動作検証には `python3 -I scripts/tests/session-workflow.py` を使う。テストは一時 Git リポジトリと専用の疑似 CLI を使う。
+動作検証には `cargo test -p usagi-cli --lib workflow` を使う。テストは一時 Git リポジトリと専用の疑似 CLI を使う。
