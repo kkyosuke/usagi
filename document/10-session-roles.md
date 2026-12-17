@@ -151,9 +151,12 @@ Claude と AGY には `--effort`、Codex には `-c model_reasoning_effort` で�
 
 ### 委譲の制限
 
-role は組織上の責務を prompt として与える。階層型チームで Director が小さいタスクを Worker へ直接 dispatch
-する場合は 2 層、大きいタスクを Manager へ dispatch し、その Manager が Worker session を作る場合は
-3 層になる。session の親は作成時の authenticated caller session として lifecycle state に固定し、既存 session
+組み込みの `hierarchical` では、利用者が Director に目的を伝えると、独立した目的ごとに Manager を立てるよう role の prompt で指示する。
+各 Manager は Worker に担当範囲を割り振り、独立した作業を並行して進め、検証結果をまとめる。
+小さな単発作業は Director が Worker に直接任せられる。別 Agent へのレビュー依頼は利用者が明示した場合に限る。
+具体的な手順は [MCP ガイド](../crates/cli/src/mcp/guides/orchestration.md#階層的に委譲する) を参照する。
+
+session の親は作成時の authenticated caller session として lifecycle state に固定し、既存 session
 への dispatch では変更しない。dispatch binding は実行ごとの immediate caller を保持するため、完了報告は
 Worker → Manager → Director と一段ずつ返る。`delegation` block を定義した role は daemon admission（`session_create`・`session_dispatch`・`session_delegate_brief`）で
 `enabled`、`child_roles`、`max_depth`、`max_concurrency`（`session_create` は concurrency 予約を除く policy 検査）を検証し、prompt の自己申告には依存しない。既存 session への再 dispatch で `role` を省略した場合は、session に保存済みの role を `child_roles` に対して照合する。一方、同一 session 内の peer 協調である `agent_handoff` は新しい子 session を作らないため、cross-session の delegation policy ではなく同一 session の allowlist / 実行数上限で制御する。block を

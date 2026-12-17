@@ -126,6 +126,30 @@ mod tests {
     }
 
     #[test]
+    fn hierarchical_guide_delegates_to_manager_then_worker_with_valid_arguments() {
+        let value = read_result(super::ORCHESTRATION_GUIDE_URI).unwrap();
+        let text = value["contents"][0]["text"].as_str().unwrap();
+        let (_, section) = text.split_once("## 階層的に委譲する").unwrap();
+        let section = section.split("\n## ").next().unwrap();
+        let delegate = crate::mcp::tools::registry()
+            .into_iter()
+            .find(|tool| tool.descriptor.name() == "session_delegate_brief")
+            .unwrap();
+        let mut examples = section.split("```json\n").skip(1);
+        for role in ["manager", "worker"] {
+            let (example, _) = examples.next().unwrap().split_once("```").unwrap();
+            let params: serde_json::Value = serde_json::from_str(example).unwrap();
+            assert_eq!(params["name"], delegate.descriptor.name());
+            let arguments = &params["arguments"];
+            assert_eq!(arguments["role"], role);
+            delegate
+                .descriptor
+                .validate(arguments, &delegate.schema)
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn read_result_is_none_for_an_unknown_uri() {
         assert!(read_result("usagi://guides/does-not-exist").is_none());
     }

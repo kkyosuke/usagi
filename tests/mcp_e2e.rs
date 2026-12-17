@@ -3522,6 +3522,100 @@ printf '%s\n%s\n%s\n' \
 }
 
 #[test]
+fn production_hierarchical_manager_collects_two_workers_before_reporting_to_director() {
+    use usagi_core::domain::settings::{Settings, TeamTemplate};
+    use usagi_core::infrastructure::role_catalog::builtin_catalog;
+    use usagi_core::infrastructure::store::workspace::Storage;
+
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = McpHarness::start();
+    Storage::new(mcp.data_dir())
+        .save_settings(&Settings {
+            team_template: TeamTemplate::Hierarchical,
+            ..Settings::default()
+        })
+        .unwrap();
+    let director = mcp.launch_root_caller();
+    mcp.restart_with_credential(&director);
+
+    // Each Worker reports a distinct result from its own isolated checkout.
+    mcp.replace_fixture_agent(
+        "codex",
+        r#"#!/bin/sh
+if [ "$1" = login ] || [ "$1" = models ]; then exit 0; fi
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"worker","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"done-'"${PWD##*/}"'"}}}' \
+  | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
+"#,
+    );
+    // Keep one authenticated MCP connection for the whole Manager run. Only
+    // the Manager's own inbox responses can satisfy the two completion checks.
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+{
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"manager","version":"1"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_delegate_brief","arguments":{"role":"worker","name":"team-api","brief":"implement API","agent":{"runtime":"codex","model":"fixture-codex"}}}}' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_delegate_brief","arguments":{"role":"worker","name":"team-ui","brief":"implement UI","agent":{"runtime":"codex","model":"fixture-codex"}}}}'
+  id=4
+  until grep -q 'done-team-api' manager.log && grep -q 'done-team-ui' manager.log; do
+    [ "$id" -lt 150 ] || exit 9
+    printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"agent_inbox","arguments":{"unread_only":true}}}\n' "$id"
+    id=$((id+1))
+    sleep 0.1
+  done
+  printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"API and UI ready"}}}\n' "$id"
+} | "$USAGI_E2E_USAGI" mcp > manager.log
+"#,
+    );
+
+    let manager = tool_text(&mcp.tool(
+        "session_delegate_brief",
+        &json!({
+            "name": "team-feature",
+            "brief": "implement the feature",
+            "agent": {"runtime": "claude", "model": "fixture-claude"}
+        }),
+    ));
+    wait_until(|| {
+        let page = tool_text(&mcp.tool("agent_inbox", &json!({})));
+        !page["messages"].as_array().unwrap().is_empty()
+    });
+    let page = tool_text(&mcp.tool("agent_inbox", &json!({})));
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["run_id"], manager["run_id"]);
+    assert_eq!(messages[0]["kind"], "completed");
+    assert_eq!(messages[0]["summary"], "API and UI ready");
+    let listed = tool_text(&mcp.tool("session_list", &json!({})));
+    let visible = listed["sessions"].as_array().unwrap();
+    assert_eq!(visible.len(), 1, "only the direct report is visible");
+    assert_eq!(visible[0]["role_id"], "manager");
+
+    let catalog = builtin_catalog(TeamTemplate::Hierarchical);
+    let captures = mcp.fixture_argv();
+    for (runtime, role, brief) in [
+        ("claude", "manager", "implement the feature"),
+        ("codex", "worker", "implement API"),
+        ("codex", "worker", "implement UI"),
+    ] {
+        let policy = &catalog.roles[&RoleId::new(role).unwrap()].instructions;
+        let argv = captures
+            .iter()
+            .find(|argv| {
+                argv.runtime == runtime && argv.arguments.iter().any(|arg| arg.ends_with(brief))
+            })
+            .expect("the delegated brief reached the intended runtime");
+        assert_shipping_role_argv(argv, role, policy, None);
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)] // End-to-end Director lifecycle scenario verifies create, implement, review, handoff, policy, sleep, and redispatch in one real daemon.
 fn production_root_director_end_to_end_session_create_impl_review_and_sleep_redispatch() {
     use usagi_core::domain::settings::{Settings, TeamTemplate};

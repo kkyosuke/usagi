@@ -74,7 +74,11 @@ Agent は成果物の保存・一覧登録を確認してから、実ファイ�
 session 削除の `--force` は、保管に失敗した成果物も破棄します。
 詳細は [削除前の成果物保管](document/05-daemon.md#session-artifacts-と削除前の保管) を参照してください。
 
-受信箱の `Since last check` で前回から増えた質問・停止・成果物を確認できます。完了報告で指定されたレポートや PR はその場から開けます。別件を任せるときは `Ctrl-O g` で Director Console を開き、「別セッションでこのエラーを調査して」のように依頼します。
+受信箱の `Since last check` で前回から増えた質問・停止・成果物を確認できます。完了報告で指定されたレポートや PR はその場から開けます。
+
+複数の作業をまとめて任せるには、Workspace Config の [Team](document/10-session-roles.md#catalog) で `hierarchical` を選んで保存します。
+`Ctrl-O n` で新しい会話を開き、CLI を選んで Director に「検索を高速化して、ログの保存期間も設定できるようにして」のように目的を伝えます。
+担当の割り振りは Director と Manager に任せ、進捗は `Ctrl-O b` で [Organization](document/03-tui.md#指示モードdirector-mode) に戻って確認できます。
 
 複数の workspace の対応待ちは、右上の黄色い `Action needed` から確認し、質問への回答・停止したタスクへの対応へ進めます。
 対象は usagi 内で操作が必要な項目で、GitHub の PR・CI 状態は受信箱に含めません。

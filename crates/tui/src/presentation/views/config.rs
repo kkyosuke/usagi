@@ -1330,7 +1330,7 @@ fn render_team_picker_over(
             team_picker_row(
                 TeamTemplate::Hierarchical,
                 picker.selected(),
-                "Director → Manager → Worker",
+                "Director → Manager → Workers",
             ),
             team_picker_row(TeamTemplate::Flat, picker.selected(), "Director → Workers"),
             team_picker_row(
@@ -1378,10 +1378,10 @@ fn team_card(card: TeamCard, selected: TeamTemplate) -> Vec<String> {
     let body = match card {
         TeamCard::Hierarchical => [
             "♛ Director",
-            "├ ◆ Manager",
-            "│ └ ● Worker",
-            "└ ◇ Reviewer",
-            "large / mixed work",
+            "└ ◆ Manager",
+            "  ├ ● Worker",
+            "  └ ● Worker",
+            "Brief the Director",
         ],
         TeamCard::Flat => [
             "♛ Director",
@@ -3252,6 +3252,10 @@ mod tests {
         assert!(cards.contains("Flat"));
         assert!(cards.contains("Pipeline"));
         assert!(cards.contains("♛ Director"));
+        assert!(cards.contains("└ ◆ Manager"));
+        assert!(cards.contains("  ├ ● Worker"));
+        assert!(cards.contains("  └ ● Worker"));
+        assert!(cards.contains("Brief the Director"));
         assert!(cards.contains("› [ Use no template ]"));
         assert!(cards.contains(TEAM_PICKER_FOOTER));
         let base = vec!["home background".to_owned(); 24];

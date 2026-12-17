@@ -42,8 +42,8 @@ session lifecycle 利用手順である。tool の名前・引数は `tools/list
 
 Director は workspace root で動作する read-only の統括者である。コード変更・テスト実行・レビューの隔離作業は session へ委譲し、自身は `agent_inbox` の結果確認・統合・利用者への報告を担う（root 自身は `agent_complete` を呼ばない）。
 
-- **実装を新規委譲する**: `session_delegate_brief` に `brief`・`agent`・必要なら `name` / `role`（`hierarchical` / `flat` では `"worker"` 等）・`issue` / `base_ref` を渡す。1 回の呼び出しで worktree 作成と worker 起動が完了する。
-- **PR・差分を独立レビューさせる**: `session_delegate_brief` に `pr`（PR 番号または URL）と `role: "reviewer"`（`hierarchical` / `flat` の組み込み role、または独自 role）、レビュー観点の `brief` を渡す。PR head を基点にした隔離 worktree で reviewer が検証し、`agent_complete` で結果を返す。
+- **実装を新規委譲する**: 組み込みの `hierarchical` では「階層的に委譲する」に従って担当を決める。`session_delegate_brief` に `brief`・`agent`・必要なら `name` / `role`・`issue` / `base_ref` を渡す。1 回の呼び出しで worktree 作成と worker 起動が完了する。
+- **利用者が別 Agent によるレビューを明示した場合**: `session_delegate_brief` に `pr`（PR 番号または URL）と `role: "reviewer"`（`hierarchical` / `flat` の組み込み role、または独自 role）、レビュー観点の `brief` を渡す。PR head を基点にした隔離 worktree で reviewer が検証し、`agent_complete` で結果を返す。
 - **session だけ先に作る**: `session_create` に `name` または `pr` / `issue` を渡す。応答には受理 operation と作成した `created_session` / `session_id` / `source` が含まれる。
 - **完了した live worker へ新しい run として追指示する**: 実行中 run への追指示には `session_prompt {"name":"...","prompt":"..."}`（`mode: "live"`）を使う。既に `agent_complete` / `agent_fail` / `NoReport` で完了した live worker への認証済み `live` prompt は新しい完了報告を発火できないため daemon が拒否する。新しい `run_id` と `agent_complete` 報告サイクルを回すには、先に `session_sleep {"name":"..."}` で対象 session の live Agent を休止してから `session_dispatch` で再投入する。
 
@@ -142,21 +142,54 @@ global/workspace `roles.toml` に存在し、session scopeを許可する必要�
 
 ## 階層的に委譲する
 
-dispatch された worker も authenticated caller なので、さらに `session_delegate_brief`、`session_create`、
-または `session_dispatch` を呼び出せる。組み込みの hierarchical Team では、これにより
-Director → Manager → Worker の階層を同じ仕組みで作る。
+組み込みの `hierarchical` では、利用者が目的だけを伝えた場合も Director → Manager → Worker の順に担当を決める。
+独自の role 指示や委譲制限があればそれに従う。例として「検索を高速化して、ログの保存期間も設定できるようにして」を扱う。
+
+```text
+Director
+├─ Manager  検索の高速化
+│  ├─ Worker  検索処理の改善
+│  └─ Worker  性能測定用のケース作成
+└─ Manager  ログ保存期間の設定
+   ├─ Worker  設定の読み込み
+   └─ Worker  期限切れログの削除
+```
+
+1. **Director** は `session_list` / `session_status` で既存の担当を確認し、進行中の依頼への追加指示はその担当に送る。
+   新しい独立した目的ごとに `session_delegate_brief` で `role: "manager"` を明示し、目的・制約・完了条件を渡す。
+   利用者が別 Agent によるレビューを明示した場合は、その対象・条件を Manager の `brief` に含め、Manager も関係する Worker に伝える。
+   小さな単発作業は `role: "worker"` へ直接委譲できる。
+2. **Manager** は担当範囲と検証方法を決め、作業ごとに `role: "worker"` を明示する。
+   独立した作業は同時実行枠内で並行して進める。同じ箇所を変更する作業や先行成果に依存する作業は順番に進め、
+   先行作業の検証済みコミットを指すブランチの完全な参照名（例: `refs/heads/usagi/search-bench`）を後続の `base_ref` に指定する。
+   コミット SHA は `brief` に記載し、後続の Worker に開始時の HEAD と照合させる。別 worktree の未コミット変更は共有されない。
+3. **各親** は依頼と応答の `name`・`run_id` を対応付け、`agent_inbox` の報告を照合して処理後に `agent_inbox_ack` する。
+   先に届いた一件だけで全体を完了にしない。失敗・`no_report` は原因を確認し、未解決ならその範囲を報告する。
+4. **Manager** は各 Worker のコミットと差分を確認する。変更は Manager の worktree に自動では反映されない。
+   統合が依頼の範囲に含まれる場合は、自分の作業ブランチに必要なコミットを依存順に取り込み（例: `git cherry-pick`）、
+   統合後の状態でテストする。上の検索の例では、改善前後を同じ測定ケースで比較する。
+   統合やテストができなければ未確認の範囲を報告する。許可のない push や PR のマージは行わない。
+5. **Director** は各 Manager の成果・検証結果・残件を目的ごとにまとめて利用者に返す。
+
+以下は順に Director と検索担当 Manager がそれぞれ送る `tools/call` の `params` 例である。
+`agent` は各接続の `tools/list` から選ぶ。
+
+```json
+{"name":"session_delegate_brief","arguments":{"name":"search","role":"manager",
+ "brief":"検索結果を変えずに高速化し、改善前後の計測結果を報告する。",
+ "agent":{"runtime":"codex","model":"gpt-5"}}}
+```
+
+```json
+{"name":"session_delegate_brief","arguments":{"name":"search-bench","role":"worker",
+ "brief":"検索の性能測定ケースを追加し、実行手順と基準値を報告する。検索処理本体は変更しない。",
+ "agent":{"runtime":"codex","model":"gpt-5"}}}
+```
+
 session の親は、その session を新規作成した authenticated caller の session として lifecycle state に一度だけ
 保存し、作成した exact Agent identity も creator として固定する。子を管理できるのはその caller だけで、同じ親
 session にいる別 Agent へ authority は移らない。既存 session への `session_dispatch` は所属を変更しない。完了報告の immediate caller は実行ごとに
 daemon が保存する `DispatchBinding` を権威にする。
-
-```text
-Director
-├─ Worker                           小さいタスク
-└─ Manager                          大きいタスク
-   ├─ Worker
-   └─ Worker
-```
 
 下向きの指示は各 caller が子 worker を dispatch し、上向きの報告は子が `agent_complete` / `agent_fail`
 （互換の `session_complete` でも成功報告のみ可）を呼ぶ。報告先は常に immediate caller である。
