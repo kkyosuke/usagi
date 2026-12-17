@@ -30,7 +30,12 @@ def label(name):
 
 
 def run(cwd, *args, data=b"", index=None):
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_LITERAL_PATHSPECS="1")
+    # Verify the actual environment passed to both git and usagi before adding
+    # our own per-command index. Never inherit repository selectors from a hook.
+    env = os.environ.copy()
+    overrides = {key for key in env if key.startswith("GIT_")}
+    require(overrides <= {"GIT_PAGER", "GIT_TERMINAL_PROMPT"}, "unset Git environment overrides")
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_LITERAL_PATHSPECS="1")
     if index:
         env["GIT_INDEX_FILE"] = str(index)
     return subprocess.run(args, cwd=cwd, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -206,19 +211,17 @@ def restore(args, snapshot, record):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
-    create = commands.add_parser("save")
+    create = commands.add_parser("save", allow_abbrev=False)
     create.add_argument("session")
     create.add_argument("name")
     create.add_argument("--include", action="append", default=[], metavar="UNTRACKED_FILE")
-    commands.add_parser("list")
-    recover = commands.add_parser("restore")
+    commands.add_parser("list", allow_abbrev=False)
+    recover = commands.add_parser("restore", allow_abbrev=False)
     recover.add_argument("name")
     recover.add_argument("--into", required=True, metavar="NEW_SESSION")
     args = parser.parse_args()
-    overrides = {key for key in os.environ if key.startswith("GIT_")}
-    require(overrides <= {"GIT_PAGER", "GIT_TERMINAL_PROMPT"}, "unset Git environment overrides")
     require(value(Path.cwd(), "rev-parse", "--show-toplevel") == str(Path.cwd()), "run at workspace root")
     snapshot = session("list")
     workspace = str(UUID(snapshot["workspace_id"]))

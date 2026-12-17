@@ -72,12 +72,43 @@ class Checkpoint(unittest.TestCase):
     def git(self, *args, cwd=None):
         return subprocess.check_output(["git", *args], cwd=cwd or self.repo, env=self.env)
 
-    def invoke(self, *args, ok=True):
+    def invoke(self, *args, ok=True, error=None):
         result = subprocess.run([sys.executable, "-I", SCRIPT, *args], cwd=self.repo, env=self.env,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         self.assertNotIn("private content", result.stdout + result.stderr)
+        if error:
+            self.assertIn(error, result.stderr)
         return result.stdout
+
+    def test_reject_inherited_git_environment_before_creating_session(self):
+        (self.source / "a").write_text("staged")
+        self.git("add", "a", cwd=self.source)
+        self.invoke("save", "dev", "point")
+        index = self.repo / ".git/index"
+        before = index.read_bytes()
+        for variable, value in [
+            ("GIT_INDEX_FILE", index),
+            ("GIT_DIR", self.repo / ".git"),
+            ("GIT_WORK_TREE", self.source),
+            ("GIT_COMMON_DIR", self.repo / ".git"),
+            ("GIT_CONFIG_COUNT", "0"),
+        ]:
+            with self.subTest(variable=variable):
+                self.env[variable] = str(value)
+                self.invoke("restore", "point", "--into", "other", ok=False,
+                            error="unset Git environment overrides")
+                self.assertEqual(index.read_bytes(), before)
+                self.assertFalse((self.sessions / "other").exists())
+                del self.env[variable]
+
+    def test_require_explicit_include_and_into_flags(self):
+        (self.source / "private").write_text("private content")
+        self.invoke("save", "dev", "short", "--inc", "private", ok=False, error="--inc")
+        self.assertFalse(self.storage.exists())
+        self.invoke("save", "dev", "point")
+        self.invoke("restore", "point", "--int", "other", ok=False, error="--into")
+        self.assertFalse((self.sessions / "other").exists())
 
     def test_roundtrip_mixed_staging_and_binary(self):
         source = self.source
