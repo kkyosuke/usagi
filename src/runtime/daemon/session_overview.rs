@@ -299,14 +299,21 @@ mod tests {
         let root = workspace.path();
         let source = snapshot(&[]);
         let enabled = serde_json::json!({"change_summary": true});
+        let checks = std::cell::Cell::new(0);
+        let revision = || {
+            checks.set(checks.get() + 1);
+            Ok(source.revision)
+        };
         for (action, args) in [
             (SessionAction::Overview, serde_json::json!({})),
             (SessionAction::List, enabled.clone()),
         ] {
-            let body = reply(action, &args, root, &source, || panic!("unexpected scan")).unwrap();
+            let body = reply(action, &args, root, &source, revision).unwrap();
             assert_eq!(body, serde_json::json!(source));
+            assert_eq!(checks.get(), 0);
         }
-        let current = reply(SessionAction::Overview, &enabled, root, &source, || Ok(7)).unwrap();
+        let current = reply(SessionAction::Overview, &enabled, root, &source, revision).unwrap();
+        assert_eq!(checks.get(), 1);
         assert_eq!(current["overlaps"], serde_json::json!({}));
         assert!(matches!(
             reply(SessionAction::Overview, &enabled, root, &source, || Ok(8)),

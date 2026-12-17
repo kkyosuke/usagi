@@ -1532,20 +1532,17 @@ mod tests {
         ] {
             let args = ["usagi", "session", "overview"].into_iter().chain(flag);
             let (request, _) = super::execute(Cli::try_parse_from(args).unwrap().command.unwrap());
-            let RunOutcome::DaemonRequest {
-                request:
-                    usagi_core::infrastructure::ipc::DaemonRequest::Session {
+            assert!(matches!(
+                request,
+                RunOutcome::DaemonRequest {
+                    request: usagi_core::infrastructure::ipc::DaemonRequest::Session {
                         action: usagi_core::infrastructure::ipc::SessionAction::Overview,
                         payload,
                         ..
                     },
-                format,
-            } = request
-            else {
-                panic!("expected an overview request")
-            };
-            assert_eq!(format, expected);
-            assert_eq!(payload, serde_json::json!({"change_summary":true}));
+                    format,
+                } if format == expected && payload == serde_json::json!({"change_summary":true})
+            ));
         }
     }
 
