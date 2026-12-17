@@ -7,6 +7,8 @@ historical design を置くディレクトリ。
 | ファイル | 内容 |
 |---|---|
 | [workflow.md](./workflow.md) | 開発ワークフロー（新規作業 / 追加修正の手順） |
+| [session-workflow.md](./session-workflow.md) | 依存関係に沿った依頼と別セッションでの差分レビュー |
+| [ci-followup.md](./ci-followup.md) | CI の結果に応じたフォローアップ |
 | [designs/258-controller-runtime-migration.md](./designs/258-controller-runtime-migration.md) | #258 の controller runtime 移行設計（履歴） |
 | [designs/372-modal-component-refactor.md](./designs/372-modal-component-refactor.md) | #372–#374 の modal component 設計（履歴） |
 
