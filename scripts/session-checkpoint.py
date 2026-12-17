@@ -80,6 +80,14 @@ def managed(name, expected, *, empty=False):
     return path
 
 
+def check_index(path, index=None):
+    # Git status can report a clean checkout after setup hides tracked edits
+    # with assume-unchanged (lowercase tag) or skip-worktree (S).
+    entries = git(path, "ls-files", "-v", "--stage", "-z", index=index).split(b"\0")
+    require(all(entry.startswith(b"H ") and not entry.startswith(b"H 160000 ")
+                for entry in entries if entry), "unsupported index flags, conflict or submodule")
+
+
 def capture(path, extra):
     head = value(path, "rev-parse", "--verify", "HEAD^{commit}")
     original = Path(value(path, "rev-parse", "--path-format=absolute", "--git-path", "index"))
@@ -89,9 +97,7 @@ def capture(path, extra):
         # Even diff and intent-to-add only see a disposable copy of the index.
         index = Path(temp) / "index"
         shutil.copyfile(original, index)
-        entries = git(path, "ls-files", "-v", "--stage", "-z", index=index).split(b"\0")
-        require(all(entry.startswith(b"H ") and not entry.startswith(b"H 160000 ")
-                    for entry in entries if entry), "unsupported index flags, conflict or submodule")
+        check_index(path, index)
         staged = git(path, *options, "--cached", "--ita-visible-in-index", head, "--", index=index)
         require(staged == git(path, *options, "--cached", "--ita-invisible-in-index", head, "--",
                               index=index), "intent-to-add is unsupported")
@@ -117,6 +123,7 @@ SEEDS = {
 
 
 def clean_target(target):
+    check_index(target)
     status = git(target, "status", "--porcelain=v1", "-z", "--no-renames",
                  "--untracked-files=all", "--ignored")
     for entry in status.split(b"\0"):

@@ -52,6 +52,8 @@ git -C .usagi/sessions/retry diff
 
 既存のセッション、同名ブランチ、既存の復元先パスには適用しない。
 作成後に ID、リポジトリ、ブランチ、HEAD、Agent の不在と変更の有無を照合する。
+保存元と復元先の両方でインデックスを検査し、`assume-unchanged` や `skip-worktree` により
+`git status` が変更を見落とす可能性のあるファイルがある場合は処理を止める。
 daemon が初期化した無視対象の `.work/.gitignore`、`artifacts/.gitignore`、`artifacts/.index.json` は初期内容を照合して保持する。
 その他の無視対象やセットアップによる変更が残る場合、またはパッチが `.work`・`artifacts` 配下を変更する場合は停止する。
 両パッチを事前検査してから適用するが、途中で I/O エラーなどが起きると、作成したセッションに

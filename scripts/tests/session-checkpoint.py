@@ -30,6 +30,9 @@ if sys.argv[3] == "create":
     (target / ".work/.gitignore").write_bytes(b"*\\n")
     (target / "artifacts/.gitignore").write_bytes(b"# Generated artifacts are retained separately from Git.\\n*\\n")
     (target / "artifacts/.index.json").write_bytes(b"[]\\n")
+    if os.environ.get("SETUP") in ("assume-unchanged", "skip-worktree"):
+        subprocess.run(["git", "update-index", "--" + os.environ["SETUP"], "a"], cwd=target, check=True)
+        (target / "a").write_text("hidden setup edit")
     if os.environ.get("SETUP") == "ignored":
         (target / "artifacts/extra").write_text("user data")
     if os.environ.get("SETUP") == "modified":
@@ -173,6 +176,21 @@ class Checkpoint(unittest.TestCase):
         self.assertEqual((self.sessions / "dirty/a").read_text(), "setup change")
         self.assertEqual((self.sessions / "mismatch/a").read_text(), "old\n")
         self.assertFalse(self.git("branch", "--list", "checkpoint-*"))
+
+    def test_hidden_setup_edits_stop_restore_before_applying_either_patch(self):
+        (self.source / "b").write_text("staged")
+        self.git("add", "b", cwd=self.source)
+        (self.source / "b").write_text("working")
+        self.invoke("save", "dev", "point")
+        for mode in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(mode=mode):
+                self.env["SETUP"] = mode
+                self.invoke("restore", "point", "--into", mode, ok=False, error="unsupported index flags")
+                target = self.sessions / mode
+                self.assertFalse(self.git("status", "--porcelain", cwd=target))
+                self.assertEqual((target / "a").read_text(), "hidden setup edit")
+                self.assertEqual(self.git("show", ":b", cwd=target), b"old\n")
+                self.assertEqual((target / "b").read_bytes(), b"old\n")
 
     def test_reject_unrepresented_index_and_replaced_repository(self):
         (self.source / "intent").write_text("private content")
