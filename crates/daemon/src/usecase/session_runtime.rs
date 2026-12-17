@@ -60,6 +60,7 @@ pub struct SessionReply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionRuntimeError {
     InvalidRequest,
+    InvalidSessionConfig,
     InvalidOperation,
     DuplicateOperation,
     IdempotencyConflict,
@@ -190,6 +191,9 @@ impl SessionRuntimeError {
     pub fn safe_message(&self) -> String {
         match self {
             Self::InvalidRequest => "invalid session request".into(),
+            Self::InvalidSessionConfig => {
+                "Cannot create session. Check read access to .usagi/config.toml and fix invalid settings, including session.setup_commands and session.cache_cleanup, then retry.".into()
+            }
             Self::InvalidOperation => "invalid operation identity".into(),
             Self::DuplicateOperation => {
                 "operation identity conflicts with an existing request".into()
@@ -2025,7 +2029,6 @@ impl SessionRuntime {
         }
         let role_id = resolve_create_role(&catalog, existing_session, requested_role.as_ref())?;
         let base_ref = session_base_ref(payload)?;
-        let setup_commands = resolve_setup_commands(&self.repo_root, payload);
         let github_source_key = payload.get("github_source_key").and_then(Value::as_str);
         let request_key = |continuation| {
             let key = create_semantic_key(
@@ -2080,6 +2083,9 @@ impl SessionRuntime {
         if self.io.path_occupied(&path) {
             return Err(self.adopt_orphan_conflict(&name, pre_orphan)?);
         }
+        // Replays and existing sessions keep their admitted setup. For a new
+        // session, reject configuration errors before reserving the name.
+        let setup_commands = resolve_setup_commands(&self.repo_root, payload)?;
         let operation = journal(operation_id, self.generation, semantic_key);
         let reserved = self
             .store
@@ -2276,7 +2282,7 @@ impl SessionRuntime {
             }
             Err(index) => {
                 let summary = format!(
-                    "cannot initialize session \"{name}\": setup command {} failed",
+                    "cannot initialize session \"{name}\": setup command {} failed. Check session.setup_commands in .usagi/config.toml before creating another session.",
                     index + 1
                 );
                 let failure = SessionRuntimeError::DurableFailure(summary.clone());
@@ -3190,18 +3196,21 @@ fn session_base_ref(payload: &Value) -> Result<Option<String>, SessionRuntimeErr
     Ok(Some(refname.to_owned()))
 }
 
-fn resolve_setup_commands(repo_root: &Path, payload: &Value) -> Vec<String> {
+fn resolve_setup_commands(
+    repo_root: &Path,
+    payload: &Value,
+) -> Result<Vec<String>, SessionRuntimeError> {
     if payload
         .get("skip_setup_commands")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        Vec::new()
-    } else {
-        WorkspaceSessionConfig::read(repo_root)
-            .setup_commands()
-            .to_vec()
+        return Ok(Vec::new());
     }
+    // TOML parser errors can include the command text and secrets.
+    let config = WorkspaceSessionConfig::load(repo_root)
+        .map_err(|_| SessionRuntimeError::InvalidSessionConfig)?;
+    Ok(config.setup_commands().to_vec())
 }
 
 fn validate_teardown_target(
