@@ -43,6 +43,7 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 | 困りごと | `usagi` での扱い |
 |---|---|
 | 複数の作業が同じ checkout で衝突する | session ごとに独立した worktree を作る |
+| 並列作業で同じファイルを変更していないか確認したい | [`usagi session overview`](document/04-ipc.md#managed-session-request) で各 session の進捗と重複する変更パスを確認する |
 | Agent と terminal が散らばり、状態を追いにくい | workspace をまたいで TUI から一覧・操作する |
 | project ごとの session 数をひと目で把握したい | [上部の project tab](document/03-tui.md#project-tab-と-workspace-deck) で件数を確認する |
 | 増えた機能や検索対象をまとめて探したい | [統合検索](document/03-tui.md#統合検索)。`Tab` で All / Terminal / Artifact / Current session を切り替える |
@@ -219,6 +220,7 @@ Agent は組み込みの MCP server を通じて session の作成・観測・�
 | Agent 連携、委譲 | [MCP サーバ](document/07-mcp.md) / [session role](document/10-session-roles.md) |
 | 環境変数、secret | [環境変数設定](document/09-env.md) |
 | コード構成、依存関係 | [アーキテクチャ](document/02-architecture.md) |
+| Agent・セッション別の利用量と推定料金 | [利用量レポート](document/01-overview.md#利用量レポート) |
 | branch、commit、PR、品質基準 | [開発規約](document/06-conventions.md) |
 
 すべての仕様文書は [ドキュメント目次](document/README.md) から参照できます。

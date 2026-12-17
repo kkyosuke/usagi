@@ -19,6 +19,7 @@ mod secure_path;
 #[cfg(any(target_os = "macos", test))]
 mod service_context;
 mod session_cache;
+mod session_overview;
 mod standby;
 mod tenant_control;
 mod terminal_search;

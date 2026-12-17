@@ -524,7 +524,21 @@ snapshot を読み直す。slow subscriber は bounded queue で coalesce/drop �
 
 ## managed session request
 
-`session` kind の `create`、`remove`、`sleep`、`keep_alive`、`cache`、`list`、`overview` は daemon が所有する durable lifecycle / Agent runtime に届く。create / remove は producer-issued `OperationId` を accepted response に返し、list / overview は同じ revision 付き workspace snapshot を返す。`sleep` は単一指定時は canonical session name を stable `SessionId` へ解決してその session の eligible Agent を停止し、`all: true` 指定時は keep-alive 保護中を除く全 available session の eligible idle Agent を停止した後の snapshot と `slept` 件数を返す。`keep_alive` は canonical session name と `keep_alive: bool` を受け取り、対象 available session の durable keep-alive flag を更新して最新 snapshot を返す（Agent の MCP credential からは受理しない）。provider conversation の再開は name-based session action ではなく、[exact target の `ResumeAgent`](#provider-conversation-resume-request) request だけが受け付ける。create / remove の accepted response は snapshot とともに safe final hook を返す。hook は `kind`（`session.created` または `session.removed`）、`operation_id`、`revision` を持ち、TUI は create skeleton を同じ operation の `session.created` hook でだけ終了する。remove の hook は受理を意味し、worktree 撤去の完了ではない（下表）。`OperationId` の再送は action と canonical intent が一致するときだけ同じ operation を返し、異なれば `idempotency_conflict` で拒否する。create intent は canonical session target と role、remove intent は canonical session target、request origin（client request / compensating teardown）、effective `force` を含む。
+`session` kind の `create`、`remove`、`sleep`、`keep_alive`、`cache`、`list`、`overview` は daemon が所有する durable lifecycle / Agent runtime に届く。create / remove は producer-issued `OperationId` を accepted response に返し、list / 既定の overview は同じ revision 付き workspace snapshot を返す。`sleep` は単一指定時は canonical session name を stable `SessionId` へ解決してその session の eligible Agent を停止し、`all: true` 指定時は keep-alive 保護中を除く全 available session の eligible idle Agent を停止した後の snapshot と `slept` 件数を返す。`keep_alive` は canonical session name と `keep_alive: bool` を受け取り、対象 available session の durable keep-alive flag を更新して最新 snapshot を返す（Agent の MCP credential からは受理しない）。provider conversation の再開は name-based session action ではなく、[exact target の `ResumeAgent`](#provider-conversation-resume-request) request だけが受け付ける。create / remove の accepted response は snapshot とともに safe final hook を返す。hook は `kind`（`session.created` または `session.removed`）、`operation_id`、`revision` を持ち、TUI は create skeleton を同じ operation の `session.created` hook でだけ終了する。remove の hook は受理を意味し、worktree 撤去の完了ではない（下表）。`OperationId` の再送は action と canonical intent が一致するときだけ同じ operation を返し、異なれば `idempotency_conflict` で拒否する。create intent は canonical session target と role、remove intent は canonical session target、request origin（client request / compensating teardown）、effective `force` を含む。
+
+`usagi session overview` は `overview` に `change_summary: true` を指定する。呼び出し元に見える session だけを対象に、
+`workspace_id`、`revision`、`sessions`（`name`、`lifecycle`、`agent_phase`、`changed_files`）、
+`overlaps`（複数の session が変更した workspace 相対パスから session 名一覧への対応）を返す。
+既定の `overview` と `list` はこの Git 検査を実行しない。
+
+各 repository で workspace の HEAD と session の HEAD の merge-base から作業ツリーまでの変更と、
+無視対象外の未追跡ファイルを集計する。改名は旧パスと新パスを別々に数える。
+重複は調整の目安であり、同じ行を編集したか、マージ時に衝突するかは判定しない。
+走査中に lifecycle revision が変わった場合は結果を破棄する。編集中のファイルは順次観測する。
+
+`available` 以外、対応する linked worktree を確認できない場合、Git 失敗、表示できないパス、
+上限超過はその session の変更数を `unavailable`（JSON では `null`）とし、重複の集計から除く。
+Git の制限は 1 回 1 秒・256 KiB、全体の Git 観測は 6 秒、保持するパスと session 名の予算は計 256 KiB である。
 
 `sleep` は削除操作ではない。単一 session への `sleep` は、対象 session の live Agent がすべて `ready` / `ended` かつ exact resume metadata を持つことを停止前に検証し、busy または再開不能な Agent があれば effect なしで拒否する（単一指定時は keep-alive 設定の有無にかかわらず明示操作として実行する）。`all: true` の一括 sleep は keep-alive 保護中を除く各 available session を session 単位で評価し、対象 session の live Agent がすべて eligible な idle のときだけ停止して、busy または再開不能な Agent を含む session は動かしたままスキップする。成功時は Agent process と PTY ownership だけを解放し、session lifecycle、worktree、provider resume metadata を保持する。snapshot の `agent_phase` は `sleeping`、inventory state は `sleeping` となり、後続の exact `ResumeAgent` は保持した source から新しい runtime を起動する。daemon が自発的に行う [idle Agent の自動 sleep](05-daemon.md#idle-agent-の自動-sleep) は request を持たず、keep-alive 保護中の session を除外して同じ `sleeping` の snapshot / inventory として観測される。
 

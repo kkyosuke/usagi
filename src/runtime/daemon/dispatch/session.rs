@@ -264,14 +264,26 @@ pub(super) fn dispatch_session_action(
                             item
                         })
                         .collect();
-                    serde_json::to_value(SessionListSnapshot {
+                    let snapshot = SessionListSnapshot {
                         workspace_id: snapshot.workspace_id,
                         root_worktree_id: snapshot.root_worktree_id,
                         revision: snapshot.revision,
                         sessions,
                         root_agent_phase,
-                    })
-                    .map_err(|_| SessionRuntimeError::Storage)?
+                    };
+                    super::super::session_overview::reply(
+                        action,
+                        payload,
+                        bound.tenant.root(),
+                        &snapshot,
+                        &|| {
+                            bound
+                                .sessions()
+                                .lock()
+                                .or(Err(SessionRuntimeError::Storage))?
+                                .revision()
+                        },
+                    )?
                 }
                 SessionAction::Status => {
                     use usagi_core::infrastructure::session_snapshot::SessionStatusSnapshot;

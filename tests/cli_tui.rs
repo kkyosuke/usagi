@@ -3073,6 +3073,43 @@ fn wait_for_ready_lines(ready_log: &Path, expected: usize) {
 }
 
 #[test]
+fn cli_session_overview_reports_shared_paths_without_exposing_contents() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-b", "main"]);
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["commit", "--allow-empty", "-m", "initial"]);
+
+    let home = short_home();
+    let run = |args: &[&str]| {
+        let args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
+        let output = home
+            .command_at(Channel::Local, root, &args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for name in ["alpha", "beta"] {
+        run(&["session", "create", name]);
+        let shared = root.join(".usagi/sessions").join(name).join("shared.txt");
+        std::fs::write(shared, "private content").unwrap();
+    }
+    let json = run(&["session", "overview", "--json"]);
+    let body: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        body["overlaps"]["shared.txt"],
+        serde_json::json!(["alpha", "beta"])
+    );
+    assert!(!json.contains("private content"));
+    assert!(!json.contains(root.to_str().unwrap()));
+    assert!(run(&["session", "overview"]).contains("shared.txt\talpha, beta"));
+    assert!(!run(&["session", "list", "--json"]).contains("overlaps"));
+}
+
+#[test]
 fn cli_session_keep_alive_sleep_all_and_cache_status_round_trip() {
     let _guard = daemon_fixture::heavy_e2e_lock();
     let roots = tempfile::tempdir().unwrap();

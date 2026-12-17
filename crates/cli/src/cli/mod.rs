@@ -182,6 +182,8 @@ pub enum DaemonOutputFormat {
     Human,
     /// Human-readable managed session table (`usagi session list`).
     SessionList,
+    /// Session activity and overlapping paths in the current workspace.
+    SessionOverview,
     /// Machine-readable raw JSON (`--json`).
     Json,
 }
@@ -269,6 +271,11 @@ pub enum Command {
     Completion {
         /// Target shell for completion generation
         shell: Shell,
+    },
+    /// Summarize explicit Codex or Claude JSONL exports as JSON
+    Usage {
+        #[command(flatten)]
+        options: commands::Usage,
     },
     /// Print the installed usagi version
     Version,
@@ -453,6 +460,8 @@ pub enum DaemonCommand {
 pub enum SessionCommand {
     /// List managed sessions in the current workspace.
     List,
+    /// Summarize session activity and show changed paths shared by worktrees.
+    Overview,
     /// Inspect Agent creation and launch origins in the current workspace.
     Agents,
     /// Create a managed session worktree.
@@ -545,6 +554,7 @@ impl Command {
     pub fn into_handler(self, version: &str) -> Box<dyn Run> {
         use commands as h;
         match self {
+            Command::Usage { options } => Box::new(options),
             Command::Hop => Box::new(h::Hop),
             Command::Open { path } => Box::new(h::Open { path }),
             Command::Config => Box::new(h::Config),
@@ -801,6 +811,15 @@ impl Run for Session {
                     DaemonOutputFormat::Json
                 } else {
                     DaemonOutputFormat::SessionList
+                },
+            ),
+            SessionCommand::Overview => (
+                SessionAction::Overview,
+                serde_json::json!({"change_summary": true}),
+                if self.json {
+                    DaemonOutputFormat::Json
+                } else {
+                    DaemonOutputFormat::SessionOverview
                 },
             ),
             SessionCommand::Agents => {
@@ -1502,6 +1521,28 @@ mod tests {
                 .kind(),
                 std::io::ErrorKind::InvalidInput
             );
+        }
+    }
+
+    #[test]
+    fn session_overview_requests_changes_in_both_formats() {
+        for (flag, expected) in [
+            (None, DaemonOutputFormat::SessionOverview),
+            (Some("--json"), DaemonOutputFormat::Json),
+        ] {
+            let args = ["usagi", "session", "overview"].into_iter().chain(flag);
+            let (request, _) = super::execute(Cli::try_parse_from(args).unwrap().command.unwrap());
+            assert!(matches!(
+                request,
+                RunOutcome::DaemonRequest {
+                    request: usagi_core::infrastructure::ipc::DaemonRequest::Session {
+                        action: usagi_core::infrastructure::ipc::SessionAction::Overview,
+                        payload,
+                        ..
+                    },
+                    format,
+                } if format == expected && payload == serde_json::json!({"change_summary":true})
+            ));
         }
     }
 

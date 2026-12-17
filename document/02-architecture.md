@@ -805,7 +805,7 @@ phase hook の認証と反映は `AgentRuntime` が所有し、daemon が観測�
 `crates/cli` の `cli/` は、process 全体の top-level clap command tree と、通常 CLI コマンド面の
 骨格（枠）を持つ。tree は引数なし・通常 CLI・daemon・MCP の完全な argv を解析し、各実行面を表す
 typed `RunOutcome` route を返す。通常 CLI の handler としてここに置くのは、**ターミナルから
-`usagi <cmd>` で叩く人間向けコマンド**（`open` / `config` / `doctor` / `update` / `completion` /
+`usagi <cmd>` で叩く人間向けコマンド**（`open` / `config` / `doctor` / `usage` / `update` / `completion` /
 `version` と clap 自動の `help`）である。エージェント向けの memory 操作は MCP 面
 （`crates/cli/mcp/`）が受け持ち、daemon / MCP route の effect はそれぞれの実行面が担う。
 どんなコマンド・オプションがあるかは単一の clap command tree から `usagi --help` と型の両方に
