@@ -72,6 +72,8 @@ CLI が daemon を起動する場合がある。依頼の送信と台帳への�
 
 1. `.usagi/sessions/<session>` が同じリポジトリの clean な作業ツリーで、
    `usagi/<session>` と PR head のブランチ名・コミットが一致することを確認する。
+   `git status` に変更が表示されなくても、追跡ファイルに `assume-unchanged` または
+   `skip-worktree` が設定されている場合や、競合が未解決の場合は操作を中止する。
 2. この head と PR に対応する指定 workflow の最新 `pull_request` run が完了して失敗したとき、
    最新 attempt の許可済みジョブから失敗した 1 件を選ぶ。run や job の一覧が 100 件を超え、全件を取得できない場合は停止する。
 3. `eligible` に続くコミット、run ID、job ID を確認する。`--apply` は CI・PR・作業ツリーを再照合し、

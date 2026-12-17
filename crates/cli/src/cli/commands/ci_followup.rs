@@ -117,13 +117,16 @@ impl Plan {
     }
 
     fn checkout(&self, root: &Path) -> Result<String> {
-        fn git(path: &Path, args: &[&str]) -> Result<String> {
+        fn git_bytes(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
             let mut command = confined_git_command(path);
             for name in usagi_core::infrastructure::git::environment::INHERITED_GIT_VARIABLES {
                 command.env_remove(name);
             }
             command.arg("--no-replace-objects").args(args);
-            let bytes = run(command, 30)?;
+            run(command, 30)
+        }
+        fn git(path: &Path, args: &[&str]) -> Result<String> {
+            let bytes = git_bytes(path, args)?;
             Ok(String::from_utf8(bytes)?.trim_end_matches('\n').to_owned())
         }
         let top = ["rev-parse", "--show-toplevel"];
@@ -147,6 +150,13 @@ impl Plan {
             && git(&path, &["symbolic-ref", "HEAD"])?
                 == format!("refs/heads/usagi/{}", self.session);
         check(correct, "wrong session worktree")?;
+        // Status can hide edits behind assume-unchanged (lowercase tags) or
+        // skip-worktree (S). Inspect NUL-delimited records without decoding paths.
+        let index = git_bytes(&path, &["ls-files", "-v", "--stage", "-z"])?;
+        let visible = index
+            .split(|byte| *byte == 0)
+            .all(|entry| entry.is_empty() || entry.starts_with(b"H "));
+        check(visible, "unsupported session index flags or conflicts")?;
         let status = git(
             &path,
             &["status", "--porcelain", "--untracked-files=normal"],

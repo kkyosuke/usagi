@@ -29,6 +29,10 @@ else
     *) exit 1 ;;
   esac
 fi
+if test "$name" = pr && test -f pr.read && test -f hide-on-recheck; then
+  git -C .usagi/sessions/dev update-index --skip-worktree tracked
+  echo hidden > .usagi/sessions/dev/tracked
+fi
 if test -f "$name.read" && test -f "$name.changed"; then
   cat "$name.changed"
 else
@@ -76,7 +80,9 @@ impl Fixture {
                 "https://github.com/owner/project.git",
             ],
         );
-        git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+        fs::write(root.join("tracked"), "base\n").unwrap();
+        git(&root, &["add", "tracked"]);
+        git(&root, &["commit", "-qm", "base"]);
         let session = root.join(".usagi/sessions/dev");
         git(
             &root,
@@ -320,6 +326,32 @@ fn legacy_ledger_name_privacy_and_locking_are_preserved() {
     assert_eq!(meta.len(), 0);
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     assert!(!reserve(true).unwrap());
+}
+
+#[test]
+fn index_flags_cannot_hide_edits_from_ci_followup() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let f = Fixture::new();
+        git(&f.session, &["update-index", flag, "tracked"]);
+        fs::write(f.session.join("tracked"), "hidden edit\n").unwrap();
+        assert_eq!(git(&f.session, &["status", "--porcelain"]), "");
+        for apply in [false, true] {
+            let error = f.invoke(apply).unwrap_err();
+            assert!(error.to_string().contains("index flags"), "{flag}: {error}");
+        }
+        f.unsent();
+        assert!(!f.file("pr.read").exists());
+    }
+}
+
+#[test]
+fn index_flags_are_rechecked_before_reserving_an_attempt() {
+    let f = Fixture::new();
+    fs::write(f.file("hide-on-recheck"), "").unwrap();
+    let error = f.invoke(true).unwrap_err();
+    assert!(error.to_string().contains("index flags"), "{error}");
+    assert!(f.file("inventory.read").exists());
+    f.unsent();
 }
 
 #[test]
