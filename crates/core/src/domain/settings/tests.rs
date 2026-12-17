@@ -1,7 +1,7 @@
 use super::{
     AgentIdleSleepHours, AgentReadinessCommand, AvailableModels, DefaultModel, EnvBindings,
-    IconMode, LocalSettings, ModalSelectionMode, PrAutoOpen, Settings, TeamTemplate,
-    TerminalConcurrencyLimit, TerminalIdleCloseHours, Theme,
+    IconMode, LocalSettings, ModalSelectionMode, PrAutoOpen, Settings, TerminalConcurrencyLimit,
+    TerminalIdleCloseHours, Theme,
 };
 use std::time::Duration;
 
@@ -111,7 +111,6 @@ fn settings_round_trip_through_json() {
         default_model: DefaultModel::Claude,
         default_branch: Some("refs/heads/main".to_owned()),
         memory_enabled: false,
-        team_template: TeamTemplate::Pipeline,
         env: bindings(&[("GH_TOKEN", "op://Private/GitHub/token")]),
     };
     let json = serde_json::to_string(&settings).unwrap();
@@ -508,38 +507,6 @@ fn pr_auto_open_defaults_to_switch_only_and_unknown_values_disable_it() {
 }
 
 #[test]
-fn team_templates_round_trip_and_cycle_in_both_directions() {
-    assert_eq!(TeamTemplate::default(), TeamTemplate::None);
-    assert_eq!(
-        serde_json::from_str::<TeamTemplate>("\"hierarchical\"").unwrap(),
-        TeamTemplate::Hierarchical
-    );
-    assert_eq!(
-        serde_json::to_string(&TeamTemplate::Pipeline).unwrap(),
-        "\"pipeline\""
-    );
-    assert_eq!(
-        serde_json::from_str::<TeamTemplate>("\"future-template\"").unwrap(),
-        TeamTemplate::None
-    );
-    assert_eq!(TeamTemplate::None.cycle(true), TeamTemplate::Hierarchical);
-    assert_eq!(TeamTemplate::None.cycle(false), TeamTemplate::Reviewed);
-    assert_eq!(TeamTemplate::Reviewed.cycle(true), TeamTemplate::None);
-    assert_eq!(TeamTemplate::Pipeline.cycle(true), TeamTemplate::Reviewed);
-    assert_eq!(TeamTemplate::Reviewed.cycle(false), TeamTemplate::Pipeline);
-    assert_eq!(
-        serde_json::to_string(&TeamTemplate::Reviewed).unwrap(),
-        "\"reviewed\""
-    );
-    assert_eq!(
-        serde_json::from_str::<TeamTemplate>("\"reviewed\"").unwrap(),
-        TeamTemplate::Reviewed
-    );
-    assert_eq!(TeamTemplate::Flat.cycle(true), TeamTemplate::Pipeline);
-    assert_eq!(TeamTemplate::Flat.cycle(false), TeamTemplate::Hierarchical);
-}
-
-#[test]
 fn local_settings_overlay_only_workspace_owned_fields() {
     let global = Settings {
         theme: Theme::Dark,
@@ -552,13 +519,11 @@ fn local_settings_overlay_only_workspace_owned_fields() {
         default_model: DefaultModel::Claude,
         default_branch: None,
         memory_enabled: false,
-        team_template: TeamTemplate::Hierarchical,
         env: EnvBindings::new(),
     };
     let local = LocalSettings {
         default_model: Some(DefaultModel::OpenAi),
         default_branch: Some("refs/remotes/origin/main".to_owned()),
-        team_template: Some(TeamTemplate::Flat),
         ..LocalSettings::default()
     };
 
@@ -578,7 +543,6 @@ fn local_settings_overlay_only_workspace_owned_fields() {
             default_model: DefaultModel::OpenAi,
             default_branch: Some("refs/remotes/origin/main".to_owned()),
             memory_enabled: false,
-            team_template: TeamTemplate::Flat,
             env: EnvBindings::new(),
         }
     );
@@ -676,13 +640,7 @@ fn local_settings_ignore_global_only_and_unknown_workspace_values() {
         r#"{"theme":"future","modal_selection_mode":"future","default_model":"future","team_template":"future"}"#,
     )
     .unwrap();
-    assert_eq!(
-        local,
-        LocalSettings {
-            team_template: Some(TeamTemplate::None),
-            ..LocalSettings::default()
-        }
-    );
+    assert_eq!(local, LocalSettings::default());
     assert_eq!(
         serde_json::from_str::<LocalSettings>("{}").unwrap(),
         LocalSettings::default()
@@ -717,35 +675,6 @@ fn local_default_models_preserve_explicit_overrides_and_absence() {
 }
 
 #[test]
-fn local_team_templates_preserve_explicit_overrides_and_absence() {
-    for template in [
-        None,
-        Some(TeamTemplate::None),
-        Some(TeamTemplate::Hierarchical),
-        Some(TeamTemplate::Flat),
-        Some(TeamTemplate::Pipeline),
-        Some(TeamTemplate::Reviewed),
-    ] {
-        let local = LocalSettings {
-            team_template: template,
-            ..LocalSettings::default()
-        };
-        let json = serde_json::to_string(&local).unwrap();
-        let decoded: LocalSettings = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, local);
-        let global = Settings {
-            team_template: TeamTemplate::Hierarchical,
-            ..Settings::default()
-        };
-        assert_eq!(
-            global.with_local(&decoded).team_template,
-            template.unwrap_or(TeamTemplate::Hierarchical),
-            "only an absent override inherits the global template"
-        );
-    }
-}
-
-#[test]
 fn full_settings_convert_to_workspace_owned_values_only() {
     let settings = Settings {
         theme: Theme::Light,
@@ -758,7 +687,6 @@ fn full_settings_convert_to_workspace_owned_values_only() {
         default_model: DefaultModel::Claude,
         default_branch: Some("refs/heads/main".to_owned()),
         memory_enabled: true,
-        team_template: TeamTemplate::Pipeline,
         env: EnvBindings::new(),
     };
     let local = LocalSettings::from(&settings);
@@ -775,7 +703,6 @@ fn full_settings_convert_to_workspace_owned_values_only() {
             default_model: DefaultModel::Claude,
             default_branch: Some("refs/heads/main".to_owned()),
             memory_enabled: true,
-            team_template: TeamTemplate::Pipeline,
             env: EnvBindings::new(),
         }
     );

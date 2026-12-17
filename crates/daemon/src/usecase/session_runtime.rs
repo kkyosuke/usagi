@@ -16,7 +16,7 @@ use usagi_core::domain::id::{
     AgentContinuationRef, AgentId, CompletionFence, DaemonGeneration, OperationId, SessionId,
     WorkspaceId, WorktreeId,
 };
-use usagi_core::domain::role::{EffectiveRoleCatalog, RoleId, RoleScope};
+use usagi_core::domain::role::{EffectiveRoleCatalog, RoleId, SessionRoleTarget};
 use usagi_core::domain::session_lifecycle::{
     AgentPhase, DeletePlan, Failure, FailureStage, LifecycleEvent, ManagedSession,
     OperationJournal, OperationStatus, SessionBranchScope, SetupPlan, WorkspaceLifecycleState,
@@ -2008,13 +2008,7 @@ impl SessionRuntime {
         let creator_continuation = creator_continuation(payload, creator_agent_id)?;
         // Re-read both catalog layers at the daemon admission boundary; the
         // registered repository root is authoritative for workspace policy.
-        let catalog = usagi_core::infrastructure::role_catalog::load_effective(
-            &self.data_home,
-            &self.repo_root,
-        )
-        .map_err(|_| {
-            SessionRuntimeError::InvalidRole("effective role catalog is invalid".into())
-        })?;
+        let catalog = self.effective_role_catalog()?;
         let operation_id =
             OperationId::parse(operation_id).map_err(|_| SessionRuntimeError::InvalidOperation)?;
         let before = self.state()?;
@@ -2027,7 +2021,14 @@ impl SessionRuntime {
         if let Some(summary) = orphan_failure_summary(existing_session) {
             return Err(SessionRuntimeError::OrphanRecoveryBlocked(summary));
         }
-        let role_id = resolve_create_role(&catalog, existing_session, requested_role.as_ref())?;
+        let role_target = match existing_session {
+            Some(session) => SessionRoleTarget::Existing(session.role_id.as_ref()),
+            None if creator_agent_id.is_some() => SessionRoleTarget::Delegated,
+            None => SessionRoleTarget::Manual,
+        };
+        let role_id = catalog
+            .resolve_session(requested_role.as_ref(), role_target)
+            .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))?;
         let base_ref = session_base_ref(payload)?;
         let github_source_key = payload.get("github_source_key").and_then(Value::as_str);
         let request_key = |continuation| {
@@ -3119,27 +3120,6 @@ fn authorize_existing_create_record(
         return Err(SessionRuntimeError::PermissionDenied);
     }
     Ok(())
-}
-
-fn resolve_create_role(
-    catalog: &EffectiveRoleCatalog,
-    existing: Option<&usagi_core::domain::session_lifecycle::ManagedSession>,
-    requested: Option<&RoleId>,
-) -> Result<Option<RoleId>, SessionRuntimeError> {
-    if let Some(existing) = existing {
-        let selected = requested.or(existing.role_id.as_ref());
-        return selected
-            .map(|role| {
-                catalog
-                    .resolve(Some(role), RoleScope::Session)
-                    .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))
-            })
-            .transpose()
-            .map(Option::flatten);
-    }
-    catalog
-        .resolve(requested, RoleScope::Session)
-        .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))
 }
 
 fn authorize_existing_remove_record(

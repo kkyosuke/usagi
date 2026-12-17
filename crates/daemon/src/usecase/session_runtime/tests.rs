@@ -2242,6 +2242,44 @@ fn creator_authorization_reports_unreadable_state() {
 }
 
 #[test]
+fn delegated_role_defaults_apply_only_to_new_sessions_and_respect_user_policy() {
+    let (tmp, mut runtime) = runtime(FakeSessionGit::ok());
+    let caller = AgentId::new();
+    let manual = json!({"name":"manual"});
+    let delegated = json!({"name":"leaf", "creator_agent_id":caller});
+    let mut create = |payload: &Value| {
+        runtime
+            .handle(SessionAction::Create, &operation(), payload)
+            .unwrap();
+        let id = runtime
+            .session_id(payload["name"].as_str().unwrap())
+            .unwrap();
+        runtime.session_role(id).unwrap()
+    };
+    assert_eq!(create(&manual), None);
+    assert_eq!(create(&delegated).unwrap().as_str(), "worker");
+    std::fs::write(
+        tmp.path().join(".usagi/roles.toml"),
+        "version = 1\n[defaults]\nsession = \"reviewer\"\n",
+    )
+    .unwrap();
+    assert_eq!(create(&manual), None);
+    assert_eq!(create(&delegated).unwrap().as_str(), "worker");
+    assert_eq!(
+        create(&json!({"name":"check","creator_agent_id":caller}))
+            .unwrap()
+            .as_str(),
+        "reviewer"
+    );
+    assert_eq!(
+        create(&json!({"name":"team","creator_agent_id":caller,"role":"manager"}))
+            .unwrap()
+            .as_str(),
+        "manager"
+    );
+}
+
+#[test]
 fn catalog_default_assignment_is_stable_and_conflicting_role_is_rejected() {
     let (tmp, mut runtime) = runtime(FakeSessionGit::ok());
     std::fs::write(

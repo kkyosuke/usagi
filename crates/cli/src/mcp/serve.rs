@@ -692,7 +692,7 @@ fn initialize_result(
 }
 
 /// Enriches the advertised `role` field on `tools/list` with the live effective
-/// session role catalog (or omission guidance when no catalog is configured).
+/// session role catalog (or omission guidance when no roles are advertised).
 ///
 /// Validation on `tools/call` keeps the static string schema so edits to
 /// `roles.toml` take effect immediately on daemon calls without requiring an
@@ -712,7 +712,7 @@ fn apply_session_role_schema(schema: &mut Value, route: ToolRoute, session_roles
         role_schema.insert(
             "description".to_owned(),
             json!(
-                "Optional session role ID. No session roles are currently configured in the role catalog; omit this field unless a role is added."
+                "Optional session role ID. No session roles are currently advertised. Omit this field and respect delegation restrictions."
             ),
         );
     } else {
@@ -720,7 +720,7 @@ fn apply_session_role_schema(schema: &mut Value, route: ToolRoute, session_roles
         role_schema.insert(
             "description".to_owned(),
             json!(format!(
-                "Optional session role ID from the active role catalog ({}). Omit to use the default session role.",
+                "Optional session role ID from the active role catalog ({}). Omit to keep an existing role or use the caller's default on creation.",
                 session_roles.join(", ")
             )),
         );
@@ -3057,43 +3057,47 @@ mod tests {
         assert!(spoofed.get("_caller_credential").is_none());
     }
 
-    #[test]
-    fn load_session_roles_reads_effective_session_roles_and_degrades_on_malformed_catalog() {
-        use usagi_core::domain::settings::{Settings, TeamTemplate};
+    const BUILTIN_SESSION_ROLES: [&str; 6] = [
+        "implementer",
+        "manager",
+        "planner",
+        "reviewer",
+        "tester",
+        "worker",
+    ];
 
+    #[test]
+    fn load_session_roles_advertises_all_builtins_and_applies_explicit_root_restrictions() {
         let root = tempdir().unwrap();
         let data_home = root.path().join("data");
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&data_home).unwrap();
         std::fs::create_dir_all(workspace.join(".usagi")).unwrap();
-        let save_template = |team_template| {
-            usagi_core::infrastructure::store::workspace::Storage::new(&data_home)
-                .save_settings(&Settings {
-                    team_template,
-                    ..Default::default()
-                })
-                .unwrap();
-        };
-
         let empty: [&str; 0] = [];
-        // Default TeamTemplate::None -> empty list.
         assert_eq!(
             super::load_session_roles(&data_home, &workspace, false),
-            empty
+            BUILTIN_SESSION_ROLES
         );
         assert_eq!(
             super::load_session_roles(&data_home, &workspace, true),
-            empty
+            BUILTIN_SESSION_ROLES
         );
 
-        // Hierarchical template + custom session role -> both manual/session and root callers see custom role.
-        save_template(TeamTemplate::Hierarchical);
+        // Both manual/session and root callers also see custom session roles.
         std::fs::write(
             workspace.join(".usagi/roles.toml"),
             "version = 1\n[roles.qa-lead]\nsummary = \"QA\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
         )
         .unwrap();
-        let expected = ["manager", "qa-lead", "reviewer", "worker"];
+        let expected = [
+            "implementer",
+            "manager",
+            "planner",
+            "qa-lead",
+            "reviewer",
+            "tester",
+            "worker",
+        ];
         assert_eq!(
             super::load_session_roles(&data_home, &workspace, false),
             expected
@@ -3101,24 +3105,10 @@ mod tests {
         assert_eq!(
             super::load_session_roles(&data_home, &workspace, true),
             expected
-        );
-
-        // Pipeline template -> root caller is narrowed to director's child_roles (`planner`),
-        // while non-root callers still list all session-scoped roles.
-        std::fs::remove_file(workspace.join(".usagi/roles.toml")).unwrap();
-        save_template(TeamTemplate::Pipeline);
-        assert_eq!(
-            super::load_session_roles(&data_home, &workspace, true),
-            ["planner"]
-        );
-        assert_eq!(
-            super::load_session_roles(&data_home, &workspace, false),
-            ["implementer", "planner", "tester"]
         );
 
         // Root policy with `child_roles` listing both a session role and a root-only role
         // advertises only the session-scoped role.
-        save_template(TeamTemplate::None);
         std::fs::write(
             workspace.join(".usagi/roles.toml"),
             concat!(
@@ -3133,6 +3123,18 @@ mod tests {
         assert_eq!(
             super::load_session_roles(&data_home, &workspace, true),
             ["worker"]
+        );
+        assert_eq!(
+            super::load_session_roles(&data_home, &workspace, false),
+            [
+                "implementer",
+                "manager",
+                "other",
+                "planner",
+                "reviewer",
+                "tester",
+                "worker"
+            ]
         );
 
         // Root policy with `delegation.enabled = false` advertises no session roles to root caller.
@@ -3189,7 +3191,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             super::load_session_roles(&data_home, &workspace, true),
-            ["worker"]
+            BUILTIN_SESSION_ROLES
         );
 
         // Malformed workspace roles.toml -> degrades to empty and logs a safe diagnostic under `data_home/logs` without leaking instructions.
@@ -3311,7 +3313,7 @@ mod tests {
                 role_schema["description"]
                     .as_str()
                     .unwrap()
-                    .contains("No session roles are currently configured"),
+                    .contains("No session roles are currently advertised"),
                 "{name}"
             );
         }

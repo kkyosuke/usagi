@@ -113,15 +113,10 @@ worker 内の `git clone` 自体は強制終了しないため、処理が完了
 既存 directory は削除せず、clone が途中まで作った destination も自動削除しない。`Ctrl+C` / `Ctrl+Q` は TUI を終了する。
 
 Welcome の Config は、`Global` 見出しに全体へ適用する Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・Terminal idle close・PR auto-open・Environment、`Workspace init` 見出しに
-新規 workspace の初期値となる Agent・Team・Memory を表示する。開いている workspace の Overview で `config` を
-実行した場合は、Home 上の overlay modal に Agent・Environment・Base branch・Session setup・Cache cleanup・Team・Memory を表示し、scope 表示は行わない。overlay の背景は project tab bar を含む通常の workspace frame と同じ行配置を保つ。どちらも
+新規 workspace の初期値となる Agent・Memory を表示する。開いている workspace の Overview で `config` を
+実行した場合は、Home 上の overlay modal に Agent・Environment・Base branch・Session setup・Cache cleanup・Memory を表示し、scope 表示は行わない。overlay の背景は project tab bar を含む通常の workspace frame と同じ行配置を保つ。どちらも
 `↑↓` で行を、`←→` で値を切り替える。
-Team 行では `Enter` で [4種類のテンプレート](10-session-roles.md#catalog) の選択画面を開く。
-`←→` で Hierarchical・Flat・Pipeline・Reviewed のカードを切り替え、`↑↓` でカード行と独立した `Use no template` action の間を移動する。
-Reviewed を選ぶと、AI が役割とレビューの要否を判断することをヘッダで案内する。`Enter` は選択を draft へ適用し、
-`Esc` は変更せずConfigへ戻る。80列未満では同じ選択肢を縦リストへ縮退し、`↑`/`k`・`↓`/`j` で縦に並んだ全項目を順に移動できる。未保存の値には `●` が付く。Theme 設定（`system` / `dark` / `light`）はダーク／ライトパレットを切り替え、`system` は `COLORFGBG`、`NO_COLOR` は無彩色装飾へ従う（[09-env.md](09-env.md#tui-表示が参照する環境変数)）。また高さ 24 行未満の短い端末では Config や各 overlay modal がリスト・テキスト領域を縮退させ、`[ Save ]` ボタン・エラー・フッタヒントを画面内に保つ。
-
-![Team template picker](assets/team-template-picker.svg)
+未保存の値には `●` が付く。Theme 設定（`system` / `dark` / `light`）はダーク／ライトパレットを切り替え、`system` は `COLORFGBG`、`NO_COLOR` は無彩色装飾へ従う（[09-env.md](09-env.md#tui-表示が参照する環境変数)）。また高さ 24 行未満の短い端末では Config や各 overlay modal がリスト・テキスト領域を縮退させ、`[ Save ]` ボタン・エラー・フッタヒントを画面内に保つ。
 
 dirty な Save 行で `Enter` を押すと保存フローが始まり、実際の settings / Environment / Session setup / Cache cleanup の永続化を背景 worker へ渡す。
 描画スレッドはその完了を待つ間も spinner と **`Saving settings…` / `Saving environment…` / `Saving session setup…` / `Saving cache cleanup…`** を更新する。
@@ -465,19 +460,19 @@ TUI settings の保存先と解決順序は次のとおりである。この節�
 
 | 設定 | 保存先 | 読み取り・反映 |
 |---|---|---|
-| Global | build channel ごとの user data directory にある `settings.json` | Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・Terminal idle close・PR auto-open・Environment はすべての workspace に適用する。Agent・Team・Memory は新規 workspace の初期値として使う。ファイルが無ければ core `Settings` の既定値、欠損 field と未知 enum token も field ごとの既定値へ縮退する |
-| Workspace | 対象 repository の `.usagi/settings.json`（development mode は `.usagi/dev/settings.json`、local mode は `.usagi/local/settings.json`） | Agent・Base branch・Team・Memory を保持する。workspace 登録時に Global の初期値を一度コピーし、以後の Global 変更は反映しない。欠損 field は Global を継承する |
+| Global | build channel ごとの user data directory にある `settings.json` | Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・Terminal idle close・PR auto-open・Environment はすべての workspace に適用する。Agent・Memory は新規 workspace の初期値として使う。ファイルが無ければ core `Settings` の既定値、欠損 field と未知 enum token も field ごとの既定値へ縮退する |
+| Workspace | 対象 repository の `.usagi/settings.json`（development mode は `.usagi/dev/settings.json`、local mode は `.usagi/local/settings.json`） | Agent・Base branch・Memory を保持する。workspace 登録時に Global の初期値を一度コピーし、以後の Global 変更は反映しない。欠損 field は Global を継承する |
 | Workspace session setup | 対象 repository の `.usagi/config.toml` | session worktree 作成直後に順番に実行する command 列と `[session.cache_cleanup]` ポリシーを保持する。Global scope はなく、新規 session の admission 時や cache 掃除時に読み取る |
 
 Config の保存は対象 scope の cross-process lock 内で最新 settings を読み直し、画面が所有する field だけを draft から
-merge して atomic write する。Global Config は Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・Terminal idle close・PR auto-open・Agent・Team・Memory を所有し、Environment 行の
+merge して atomic write する。Global Config は Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・Terminal idle close・PR auto-open・Agent・Memory を所有し、Environment 行の
 editor は global `env` だけを同じ scope lock 下で保存する。通常の Config 保存は `env` を保持する。
-Workspace Config は Agent・Base branch・Team・Memory、workspace `env`、session setup command、cache cleanup policy を所有する。workspace の Environment editor は
+Workspace Config は Agent・Base branch・Memory、workspace `env`、session setup command、cache cleanup policy を所有する。workspace の Environment editor は
 workspace scope だけを読み書きし、global `env` を表示・変更しない。
 Session setup editor は `.usagi/config.toml` の `[session].setup_commands` だけを、Cache cleanup editor は `[session.cache_cleanup]` だけを atomic に置換し、コメントと `[agents]` を含む他の TOML 設定を保持する。
 同じ owned field を複数の Config が並行して変更した場合は、lock を取得して最後に保存を完了した draft を採用する。
 
-Icons は global-only の `icon_mode`、Terminal PTYs は global-only の `terminal_max_concurrent`、Agent idle sleep は global-only の `agent_idle_sleep_hours`、Agent は `default_model`、Base branch は fully-qualified Git ref の `default_branch`、Team は `team_template`、Memory は `memory_enabled` として保存する。Terminal PTYs は次の daemon generation の起動時に反映され、値域と resource policy は [daemon の capacity pool](05-daemon.md#capacity-pool) を正本とする。Agent idle sleep は daemon を再起動せずに反映され、条件と値域は [idle Agent の自動 sleep](05-daemon.md#idle-agent-の自動-sleep) を正本とする。Terminal idle close は global-only の `terminal_idle_close_hours` として保存し、同じく daemon を再起動せずに反映される。条件と値域は [idle Terminal の自動 close](05-daemon.md#idle-terminal-の自動-close) を正本とする。
+Icons は global-only の `icon_mode`、Terminal PTYs は global-only の `terminal_max_concurrent`、Agent idle sleep は global-only の `agent_idle_sleep_hours`、Agent は `default_model`、Base branch は fully-qualified Git ref の `default_branch`、Memory は `memory_enabled` として保存する。Terminal PTYs は次の daemon generation の起動時に反映され、値域と resource policy は [daemon の capacity pool](05-daemon.md#capacity-pool) を正本とする。Agent idle sleep は daemon を再起動せずに反映され、条件と値域は [idle Agent の自動 sleep](05-daemon.md#idle-agent-の自動-sleep) を正本とする。Terminal idle close は global-only の `terminal_idle_close_hours` として保存し、同じく daemon を再起動せずに反映される。条件と値域は [idle Terminal の自動 close](05-daemon.md#idle-terminal-の自動-close) を正本とする。
 `icon_mode` は `nerd_font`（既定）または `text` である。端末から利用者が設定した font の glyph coverage を
 確実には判定できないため自動検出は行わず、patched font がない場合は Global Config の Icons 行で `text` を選ぶ。
 Home の対応は次のとおりで、Nerd Font glyph は Private Use Area の codepoint を使う。
@@ -497,7 +492,7 @@ Base branch の `current checkout` は `default_branch` を空にし、session �
 Agent 行と Closeup の [`agent -m`](#closeup-の-agent-cli-選択) が同じ語彙を共有する。`agy` は Antigravity CLI を表す。
 Memory の Global 初期値は `true` である。Workspace ファイルに残る旧 Theme / Modal mode field は読み飛ばし、
 全体設定を上書きしない。Global ファイルに残る旧 `local_llm` field と、どちらのファイルにも残りうる旧 `issue_enabled` field も読み飛ばし、次の保存時に除去する。
-Workspace の Agent・Team・Memory は個別値を持つ。Team の選択肢と catalog 合成は [session role](10-session-roles.md#catalog) を正本とする。
+Global と Workspace に残る旧 `team_template` も読み飛ばし、各 settings ファイルを次に保存するときに除去する。役割と委譲先の設定は [session role](10-session-roles.md#catalog) を参照する。
 MCP server は起動時に解決した Memory の実効値を tool 公開・実行へ適用する。
 無効時の tool 範囲と server lifetime の契約は [MCP サーバ](07-mcp.md#tool-面) を正本とする。
 
@@ -1339,7 +1334,7 @@ Overview palette の Tab は選択中のトップレベル command を補完す�
 Config の `Modal mode` は Overview と Closeup の command surface に共通して適用される。`Action` は
 入力欄を command filter として使い、`↑`/`↓` で候補を選択して Enter で実行する。`→` は選択した
 command の subcommand picker を開き、`←` は閉じる。Closeup の候補は選択位置に追従してスクロールし、footer を残す。`Prompt` は入力した command line を Enter で解釈・実行する。
-`config` は引数を取らず、現在開いている workspace の Config を Agent / Environment / Base branch / Session setup / Cache cleanup / Team / Memory の overlay modal で開く。
+`config` は引数を取らず、現在開いている workspace の Config を Agent / Environment / Base branch / Session setup / Cache cleanup / Memory の overlay modal で開く。
 `artifact` は [workspace と全 session の生成物一覧](#artifacts)を開く。
 `garden` は引数を取らず、[session garden](#session-garden) を手動で開く。Garden を描けない
 64 桁未満または 14 行未満の端末では Home を覆わず、必要な最小サイズを notice で示す。

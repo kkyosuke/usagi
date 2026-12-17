@@ -1148,7 +1148,6 @@ fn run_workspace_config(
             help = Some(key_help::State::new(config_help_context(&form)));
             continue;
         }
-        form.set_viewport_width(width);
         match step_workspace_config(&mut form, key, settings) {
             WorkspaceConfigStep::Stay => {}
             WorkspaceConfigStep::Back => return Ok(()),
@@ -1169,9 +1168,7 @@ fn run_workspace_config(
 }
 
 fn config_help_context(config: &Config) -> KeyHelpContext {
-    if config.is_selecting_team() {
-        KeyHelpContext::TeamPicker
-    } else if config.is_editing_setup_commands() {
+    if config.is_editing_setup_commands() {
         KeyHelpContext::SessionSetupEditor
     } else if config.is_editing_cache_cleanup() {
         KeyHelpContext::CacheCleanupEditor

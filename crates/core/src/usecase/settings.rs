@@ -10,7 +10,7 @@ pub enum SettingsScope {
     /// Per-user Theme and modal settings plus defaults copied into new
     /// workspaces for Agent and Memory.
     Global,
-    /// Agent, Base branch, Team, and Memory settings local to the current workspace.
+    /// Agent, Base branch, and Memory settings local to the current workspace.
     Workspace,
 }
 
@@ -123,7 +123,7 @@ pub trait SettingsPort: Send {
 
 /// Resolve settings for a Home entry without allowing a damaged preference
 /// file to prevent the workspace from opening. Workspace Agent, Base branch,
-/// Team, and Memory values are applied over global Theme and modal settings; failures
+/// and Memory values are applied over global Theme and modal settings. Failures
 /// fall back to the readable global value, then to domain defaults.
 pub fn read_for_workspace_entry(port: &mut dyn SettingsPort) -> Settings {
     port.read(SettingsScope::Workspace)

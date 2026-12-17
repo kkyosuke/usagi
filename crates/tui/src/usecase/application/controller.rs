@@ -146,6 +146,7 @@ pub struct CreateSessionForm {
     existing: Vec<String>,
     roles: Vec<RoleChoice>,
     selected_role: Option<usize>,
+    allow_unassigned_role: bool,
     branches: Vec<BranchChoice>,
     selected_branch: Option<usize>,
 }
@@ -222,6 +223,7 @@ impl CreateSessionForm {
             existing,
             roles: roles.roles.clone(),
             selected_role,
+            allow_unassigned_role: roles.default.is_none(),
             branches: branches.branches.clone(),
             selected_branch,
             ..Self::default()
@@ -271,12 +273,16 @@ impl CreateSessionForm {
             self.selected_role = None;
             return;
         }
-        let current = self.selected_role.unwrap_or(0);
-        self.selected_role = Some(if backwards {
-            (current + self.roles.len() - 1) % self.roles.len()
+        // Without a default, the initial unassigned choice follows the last
+        // role. A configured default is used on omission, so it has no such choice.
+        let count = self.roles.len() + usize::from(self.allow_unassigned_role);
+        let current = self.selected_role.unwrap_or(self.roles.len());
+        let next = if backwards {
+            (current + count - 1) % count
         } else {
-            (current + 1) % self.roles.len()
-        });
+            (current + 1) % count
+        };
+        self.selected_role = (next < self.roles.len()).then_some(next);
     }
 
     fn push(&mut self, character: char) {

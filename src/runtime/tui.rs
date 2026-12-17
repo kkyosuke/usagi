@@ -9617,17 +9617,33 @@ mod tests {
         let data_home = temporary.path().join("home");
         let workspace = temporary.path().join("workspace");
         std::fs::create_dir_all(&data_home).unwrap();
+        let port = ProductionSessionCatalogPort { data_home };
+        let builtins = port.roles(&workspace);
+        assert!(builtins.default.is_none());
+        assert_eq!(
+            builtins
+                .roles
+                .iter()
+                .map(|role| role.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "implementer",
+                "manager",
+                "planner",
+                "reviewer",
+                "tester",
+                "worker"
+            ]
+        );
         std::fs::write(
-            data_home.join("roles.toml"),
+            port.data_home.join("roles.toml"),
             "version = 1\n[defaults]\nsession = \"coder\"\n[roles.coder]\nsummary = \"Code\"\nscopes = [\"session\"]\ninstructions = \"code\"\n[roles.director]\nsummary = \"Direct\"\nscopes = [\"root\"]\ninstructions = \"direct\"\n",
         )
         .unwrap();
-        let port = ProductionSessionCatalogPort { data_home };
-
         let catalog = port.roles(&workspace);
         assert_eq!(catalog.default.unwrap().as_str(), "coder");
-        assert_eq!(catalog.roles.len(), 1);
         assert_eq!(catalog.roles[0].id.as_str(), "coder");
+        assert_eq!(catalog.roles[1..], builtins.roles);
 
         std::fs::write(port.data_home.join("roles.toml"), "version = 99\n").unwrap();
         assert_eq!(port.roles(&workspace), SessionRoleCatalog::default());
@@ -10126,7 +10142,7 @@ mod tests {
             AppEvent::Backend(BackendEvent::SessionRoleCatalog(SessionRoleCatalog {
                 roles,
                 default: Some(default),
-            })) if roles.len() == 1 && default.as_str() == "coder"
+            })) if default.as_str() == "coder" && roles.iter().any(|role| role.id == default)
         ));
         assert_eq!(
             std::fs::read_to_string(workspace.path().join(".usagi/roles.toml")).unwrap(),
@@ -10655,7 +10671,6 @@ mod tests {
             default_model: usagi_core::domain::settings::DefaultModel::Claude,
             default_branch: Some("refs/heads/main".to_owned()),
             memory_enabled: false,
-            team_template: usagi_core::domain::settings::TeamTemplate::Hierarchical,
             env: usagi_core::domain::settings::EnvBindings::new(),
         };
         let storage = Storage::new(&global_dir);

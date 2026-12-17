@@ -42,12 +42,23 @@ session lifecycle 利用手順である。tool の名前・引数は `tools/list
 
 Director は workspace root で動作する read-only の統括者である。コード変更・テスト実行・レビューの隔離作業は session へ委譲し、自身は `agent_inbox` の結果確認・統合・利用者への報告を担う（root 自身は `agent_complete` を呼ばない）。
 
-Team の設定は任意である。利用者の指示と委譲制限に従い、目的だけが示されたときは AI が担当と分担を決める。
-手元で答えられる質問にはそのまま答える。小さな作業は一人に任せられ、独立した作業は必要に応じて並行して進められる。
-既定の `none` で role 定義がない場合は `role` を省略し、担当範囲や完了条件を `brief` に書く。
-この場合、別 Agent にレビューを依頼するのは利用者が明示したときに限る。
+利用者の指示を優先し、目的・制約・完了条件から必要な担当だけを選ぶ。担当者の指定や設定変更を待たずに進める。
+作業の規模、リスク、依存関係を見積もり、途中で状況が変わったら計画と分担を見直す。
+進行中の作業を重複して依頼しない。独自の role 指示や委譲先・深さ・同時実行数の制限に従う。
 
-- **実装を新規委譲する**: 組み込みの `hierarchical` では「階層的に委譲する」、`reviewed` では「専任レビュー付きの委譲」に従って担当を決める。`session_delegate_brief` に `brief`・`agent`・必要なら `name` / `role`・`issue` / `base_ref` を渡す。1 回の呼び出しで worktree 作成と worker 起動が完了する。
+| 状況 | 進め方の例 |
+|---|---|
+| 手元の情報で答えられる質問 | Director が直接答える |
+| 小さな修正や調査 | Worker 一人に任せる |
+| 独立した複数の作業 | 必要な数の Worker に並行して依頼する |
+| 担当間の調整や成果の統合が必要 | 「階層的に委譲する」の例に沿って Manager を置く |
+| 仕様の整理・実装・検証を分担したい | Planner、Implementer、Tester から必要な担当を選ぶ |
+| 独立した差分確認が有用 | 「専任レビュー付きの委譲」の手順で別 session の Reviewer に依頼する |
+
+Planner は必要なら Implementer に、Implementer は必要なら Tester に依頼できる。
+深さの上限に達する場合は、委譲できる親が後続作業を引き受けて担当を割り振る。
+
+- **実装を新規委譲する**: `session_delegate_brief` に `brief`・`agent`・必要なら `name` / `role`・`issue` / `base_ref` を渡す。1 回の呼び出しで worktree 作成と worker 起動が完了する。
 - **利用者が別 Agent による PR レビューを明示した場合**: `session_delegate_brief` に `pr`（PR 番号または URL）とレビュー観点の `brief` を渡す。`reviewer` が定義され委譲できる場合は `role: "reviewer"` を指定する。PR head を基点にした隔離 worktree で reviewer が検証し、`agent_complete` で結果を返す。
 - **session だけ先に作る**: `session_create` に `name` または `pr` / `issue` を渡す。応答には受理 operation と作成した `created_session` / `session_id` / `source` が含まれる。
 - **完了した live worker へ新しい run として追指示する**: 実行中 run への追指示には `session_prompt {"name":"...","prompt":"..."}`（`mode: "live"`）を使う。既に `agent_complete` / `agent_fail` / `NoReport` で完了した live worker への認証済み `live` prompt は新しい完了報告を発火できないため daemon が拒否する。新しい `run_id` と `agent_complete` 報告サイクルを回すには、先に `session_sleep {"name":"..."}` で対象 session の live Agent を休止してから `session_dispatch` で再投入する。
@@ -57,7 +68,7 @@ Team の設定は任意である。利用者の指示と委譲制限に従い、
 ### 同じ session の Agent にレビューを依頼する場合
 
 この手順は、利用者が usagi 上の別 Agent とのレビュー分担を明示した場合に使う。
-Team の `reviewed` を選んだだけでは同じ session の peer を起動しない。
+独立したレビューが必要と自分で判断した場合は、別 session に委譲する。自分の判断だけで同じ session に peer を起動しない。
 実装・commit・PR 作成の完了や、リポジトリの「サブエージェントレビュー必須」という規約だけを理由に
 `agent_handoff` / `session_dispatch` でレビュー用 Agent を起動しない。通常のサブエージェントレビューには
 実行中の coding agent の組み込み機能を使う。このガイドを読んだこと自体は Agent 起動の指示ではない。
@@ -135,8 +146,10 @@ credential を必要とする。手動で
 `session_dispatch` は session 名と worker selector、prompt を受け取る。session は存在すれば再利用し、
 無ければ作成する。ただし再利用できるのは caller 自身が作成した session だけで、別 creator が保持する同名 session は
 effect を起こす前に拒否される。新規 worker の runtime/model は `tools/list` の schema に列挙された組だけを使う。
-`session.role` は任意で、省略時はeffective catalogのsession defaultを使う。明示するIDは選択中のTeamまたは
-global/workspace `roles.toml` に存在し、session scopeを許可する必要がある。未知IDやscope不一致はdaemonが拒否する。
+`session_dispatch` の `session.role` と `session_delegate_brief` の `role` は任意である。
+新規委譲で省略すると `roles.toml` の `defaults.session`、未設定なら `worker` を使う。既存 session では保存済みの role を維持する。
+組み込みの Director が自身の旧 session を再利用するときは、未割り当ての role を `worker` で補わず省略する。
+明示する ID は組み込みまたは独自の role のうち、session scope とその親からの委譲が許可されたものに限る。
 
 ```json
 {"name":"session_dispatch","arguments":{"session":{"name":"fix-cache","role":"worker"},
@@ -148,8 +161,8 @@ global/workspace `roles.toml` に存在し、session scopeを許可する必要�
 
 ## 階層的に委譲する
 
-組み込みの `hierarchical` では、利用者が目的だけを伝えた場合も Director → Manager → Worker の順に担当を決める。
-独自の role 指示や委譲制限があればそれに従う。例として「検索を高速化して、ログの保存期間も設定できるようにして」を扱う。
+複数の変更を目的ごとにまとめる場合は Director → Manager → Worker の順に委譲できる。
+「検索を高速化して、ログの保存期間も設定できるようにして」を二つの Manager に任せる例を示す。
 
 ```text
 Director
@@ -205,7 +218,7 @@ worker は宛先 ID や `:root` を指定しない。親から dispatch され�
 
 ## 専任レビュー付きの委譲
 
-組み込みの `reviewed` では別 session でのコードレビューの要否も AI が判断する。利用者の明示した指示を優先する。
+利用者の明示した指示を優先し、指定がない場合は対象リポジトリの規約に従って別 session でのコードレビューの要否も AI が判断する。
 認証やデータ保護に関わる変更、影響範囲の広い変更には積極的に Reviewer を置く。単純な修正は Worker 一人に任せられる。
 Director が Worker や Reviewer に直接委譲してもよい。複数の作業の調整が必要なら Manager を置く。
 次の図は三つの依頼すべてで独立したレビューが有用な場合の編成例である。難易度・リスク・作業の独立性に応じて担当と人数を選ぶ。

@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 make_fixture() {
   local destination=$1
-  mkdir -p "$destination/crates/cli/src/cli" "$destination/crates/cli/src/mcp/tools" "$destination/crates/cli/src/mcp/guides" "$destination/crates/core/src/domain/settings" "$destination/crates/core/src/infrastructure" "$destination/crates/core/src/usecase" "$destination/crates/daemon/src" "$destination/crates/tui/src/usecase"
+  mkdir -p "$destination/crates/cli/src/cli" "$destination/crates/cli/src/mcp/tools" "$destination/crates/cli/src/mcp/guides" "$destination/crates/core/src/infrastructure" "$destination/crates/core/src/usecase" "$destination/crates/daemon/src" "$destination/crates/tui/src/usecase"
   cp "$repo/Cargo.toml" "$destination/Cargo.toml"
   cp -R "$repo/document" "$destination/document"
   cp -R "$repo/.agents" "$destination/.agents"
@@ -16,7 +16,6 @@ make_fixture() {
   cp "$repo/crates/cli/src/cli/mod.rs" "$destination/crates/cli/src/cli/mod.rs"
   cp "$repo/crates/cli/src/mcp/tools/session.rs" "$destination/crates/cli/src/mcp/tools/session.rs"
   cp "$repo/crates/cli/src/mcp/guides/orchestration.md" "$destination/crates/cli/src/mcp/guides/orchestration.md"
-  cp "$repo/crates/core/src/domain/settings/mod.rs" "$destination/crates/core/src/domain/settings/mod.rs"
   cp "$repo/crates/core/src/infrastructure/role_catalog.rs" "$destination/crates/core/src/infrastructure/role_catalog.rs"
   cp "$repo/crates/daemon/src/lib.rs" "$destination/crates/daemon/src/lib.rs"
   cp "$repo/crates/tui/src/usecase/terminal_input.rs" "$destination/crates/tui/src/usecase/terminal_input.rs"
@@ -83,21 +82,38 @@ make_fixture "$tmp/duplicate-shortcut"
 printf '\n| `Ctrl-O g` | Director |\n' >> "$tmp/duplicate-shortcut/README.md"
 expect_fail "$tmp/duplicate-shortcut" 'README.md duplicates the leader shortcut table owned by document/11-keybindings.md'
 
-make_fixture "$tmp/team-template"
-sed -i.bak '/| pipeline | `pipeline` |/d' "$tmp/team-template/document/10-session-roles.md"
-expect_fail "$tmp/team-template" 'document/10-session-roles.md is missing implemented Team template pipeline'
+make_fixture "$tmp/missing-role"
+sed -i.bak '/^| planner | session |/d' "$tmp/missing-role/document/10-session-roles.md"
+expect_fail "$tmp/missing-role" 'document/10-session-roles.md is missing built-in role planner'
 
-make_fixture "$tmp/team-readme"
-sed -i.bak 's/`pipeline`（パイプライン）/パイプライン/' "$tmp/team-readme/README.md"
-expect_fail "$tmp/team-readme" 'README.md is missing implemented Team template pipeline'
+make_fixture "$tmp/stale-role"
+sed -i.bak '/^| tester | session |/a\
+| retired | session | Retired | — |' "$tmp/stale-role/document/10-session-roles.md"
+expect_fail "$tmp/stale-role" 'document/10-session-roles.md documents stale built-in role retired'
 
-make_fixture "$tmp/team-depth"
-sed -i.bak 's/Director → Planner → Implementer → Tester | 3 |/Director → Planner → Implementer → Tester | 4 |/' "$tmp/team-depth/document/10-session-roles.md"
-expect_fail "$tmp/team-depth" 'document/10-session-roles.md does not reflect built-in pipeline roles and depth'
+make_fixture "$tmp/role-readme"
+sed -i.bak 's/Planner/Executor/g' "$tmp/role-readme/README.md"
+expect_fail "$tmp/role-readme" 'README.md is missing built-in role planner'
 
-make_fixture "$tmp/team-guide"
-sed -i.bak 's/Director → Manager → Worker/Director → Manager → Executor/' "$tmp/team-guide/crates/cli/src/mcp/guides/orchestration.md"
-expect_fail "$tmp/team-guide" 'orchestration guide does not use the hierarchical Team role vocabulary'
+make_fixture "$tmp/role-scope"
+sed -i.bak 's/^| director | root |/| director | session |/' "$tmp/role-scope/document/10-session-roles.md"
+expect_fail "$tmp/role-scope" 'incorrect scope or children for director'
+
+make_fixture "$tmp/role-children"
+sed -i.bak '/^| manager | session |/s|reviewer|manager|' "$tmp/role-children/document/10-session-roles.md"
+expect_fail "$tmp/role-children" 'incorrect scope or children for manager'
+
+make_fixture "$tmp/role-depth"
+sed -i.bak 's/`max_depth` は 3/`max_depth` は 30/' "$tmp/role-depth/document/10-session-roles.md"
+expect_fail "$tmp/role-depth" 'does not reflect built-in max_depth'
+
+make_fixture "$tmp/role-concurrency"
+sed -i.bak 's/`max_concurrency` は 4/`max_concurrency` は 40/' "$tmp/role-concurrency/document/10-session-roles.md"
+expect_fail "$tmp/role-concurrency" 'does not reflect built-in max_concurrency'
+
+make_fixture "$tmp/role-guide"
+sed -i.bak 's/Director → Manager → Worker/Director → Manager → Executor/g' "$tmp/role-guide/crates/cli/src/mcp/guides/orchestration.md"
+expect_fail "$tmp/role-guide" 'orchestration guide is missing the delegation path or Reviewer'
 
 make_fixture "$tmp/history-authority"
 printf '\n[古い提案](proposals/01-entry-surfaces.md) が正本である。\n' >> "$tmp/history-authority/document/09-env.md"
