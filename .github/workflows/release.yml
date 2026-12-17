@@ -26,12 +26,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
 jobs:
-  build-and-release:
-    name: Build and Release
+  build:
+    if: github.event.deleted != true
+    name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     strategy:
       matrix:
         include:
@@ -51,11 +57,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Verify release tag matches Cargo.toml version
         shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           case "$RELEASE_TAG" in
@@ -101,12 +108,10 @@ jobs:
           cache-on-failure: true
 
       - name: Build binary
-        run: cargo build --release --target ${{ matrix.target }} --features production
+        run: cargo build --locked --release --target ${{ matrix.target }} --features production
 
       - name: Prepare artifact
         shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -114,7 +119,7 @@ jobs:
           cd dist
           # installer は tar.gz の中に唯一の top-level entry `usagi` があることを検証する。
           ASSET_FILENAME="${{ matrix.asset_name }}.tar.gz"
-          tar -czvf "../$ASSET_FILENAME" "${{ matrix.artifact_name }}"
+          COPYFILE_DISABLE=1 tar -czvf "../$ASSET_FILENAME" "${{ matrix.artifact_name }}"
           cd ..
           if command -v sha256sum >/dev/null 2>&1; then
             SHA256="$(sha256sum "$ASSET_FILENAME" | awk '{print $1}')"
@@ -123,21 +128,47 @@ jobs:
           fi
           printf '%s  %s\n' "$SHA256" "$ASSET_FILENAME" > "$ASSET_FILENAME.sha256"
           printf '%s\n' "$RELEASE_TAG" > "$ASSET_FILENAME.version"
-          {
-            echo "ASSET_FILENAME=$ASSET_FILENAME"
-            echo "CHECKSUM_FILENAME=$ASSET_FILENAME.sha256"
-            echo "VERSION_FILENAME=$ASSET_FILENAME.version"
-          } >> "$GITHUB_ENV"
 
-      - name: Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+      - name: Stage release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          files: |
-            ${{ env.ASSET_FILENAME }}
-            ${{ env.CHECKSUM_FILENAME }}
-            ${{ env.VERSION_FILENAME }}
-          # GitHub 標準のリリースノート生成を使い、AI API に依存しない。
-          generate_release_notes: true
+          name: release-${{ matrix.asset_name }}
+          path: ${{ matrix.asset_name }}.tar.gz*
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  publish:
+    needs: build
+    outputs:
+      digests: ${{ steps.publish.outputs.digests }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-usagi-*
+          path: ${{ runner.temp }}/release-assets
+      - name: Validate all platforms and publish one verified draft
+        id: publish
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: ruby scripts/ci/release-assets.rb publish "$RUNNER_TEMP/release-assets"
+
+  verify:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download all public assets and install in a temporary home
+        env:
+          RELEASE_DIGESTS: ${{ needs.publish.outputs.digests }}
+        run: ruby scripts/ci/release-assets.rb verify

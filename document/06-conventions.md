@@ -422,7 +422,7 @@ pre-commit は、**リポジトリルートのチェックアウト（`.usagi/se
 | `.github/workflows/test-metrics.yml` | 毎週 / 手動 | nextest で full suite を retry なしで 3 回実行し、test ごとの JUnit、slow 上位、run-to-run variance を artifact 化（required gate ではない） |
 | `.github/workflows/agent-cli.yml` | 毎週 / 手動 | [CLI の互換性検査](05-daemon.md#cli-と再開準備の診断)を固定版と最新版で実行する（実モデルは呼び出さない） |
 | `.github/workflows/tui-e2e.yml` | `main` 向け PR / merge queue / 明示的手動実行 | 現行パッケージの実 PTY TUI E2E。PR / merge queue ではルート `Cargo.toml` の `[package].version` が base と異なる場合だけ実行する |
-| `.github/workflows/release-build-check.yml` | ルート `Cargo.toml` / `Cargo.lock`、またはリリース経路の workflow / `rust-toolchain.toml` を変更する PR | リリースと同じ 3 プラットフォーム・同じ `--features production` で `cargo build --release` し、リリースビルドが成功することをマージ前に検証する。host target では installer の version 出力契約も検証する。workflow 自身も trigger に含めるのは、リリース経路を変更する PR では version が動かず、version だけを trigger にすると経路の変更が無検証でマージされるためである |
+| `.github/workflows/release-build-check.yml` | ルート `Cargo.toml` / `Cargo.lock`、またはリリース経路の workflow / `scripts/ci/*release*` / `scripts/install.sh` / `rust-toolchain.toml` を変更する PR | リリースと同じ 3 プラットフォーム・同じ `--features production` で `cargo build --locked --release` し、リリースビルドが成功することをマージ前に検証する。host target では installer の version 出力契約も検証する。workflow 自身も trigger に含めるのは、リリース経路を変更する PR では version が動かず、version だけを trigger にすると経路の変更が無検証でマージされるためである |
 | `.github/workflows/coverage.yml` | `main` への push / PR | Rust gate 対象差分では `coverage(off)` registry lint、カバレッジ計測・未達レポート（PR ではコメント + Job Summary、push では Job Summary）・100% 未満で失敗し、全差分で `coverage` aggregate を報告 |
 | `.github/workflows/markdown-link-check.yml` | `main` への push / PR | Markdown 対象差分ではリンク切れ（相対リンク・アンカー・外部 URL）を [lychee](https://github.com/lycheeverse/lychee) で検証し、全差分で `markdown-link-check` aggregate を報告 |
 | `.github/workflows/security-audit.yml` | 毎週 / 手動 | `Cargo.lock` を RustSec advisory database と照合する。PR / `main` push では `test.yml` の policy check として同じ audit を実行し、required `test` aggregate が結果を伝播する |
@@ -486,13 +486,25 @@ pre-commit は、**リポジトリルートのチェックアウト（`.usagi/se
 ### 手順
 
 1. リリースしたい変更を `main` にマージする。
-2. `create-release-pr.yml` を手動実行して、ルート `Cargo.toml` の `version` を上げる PR を作成する。
+2. `main` で `create-release-pr.yml` を手動実行して、ルート `Cargo.toml` の `version` を上げる PR を作成する。
+   Job Summary と PR 本文には、main の first-parent 上で直近の `v<SemVer>` タグ以降のコミット数と推奨する次版が出る。
+   `type(scope)!:`・`type!:`・`BREAKING CHANGE:`・`BREAKING-CHANGE:` は major、次に `feat:`（scope 可）は minor、その他は patch を提案する。
+   初回は全履歴を対象にする。タグ以降にコミットがない場合は警告する。どの場合も指定した bump をそのまま使う。
    PR の CI は自動で開始され、required checks がすべて成功すると squash merge される。
 3. 以降は自動で進む:
    - `auto-release.yml` が `main` へのルート `Cargo.toml` 変更 push を検知し、version が前コミットから変わっていれば `v<version>` タグを対象にリリースを起動する。
-   - reusable な `release.yml` が呼ばれ、上表の要件で 3 プラットフォームのバイナリをビルドし、`v<version>` タグと GitHub Release を作成して成果物を添付する。
+   - `release.yml` は起動時のコミット SHA に固定し、読み取り権限で 3 プラットフォームをビルドする。
+   - 全ビルド成功後、単一の `publish` job が archive の内容・SHA-256・version と全 9 ファイルの構成を検査する。
+     この job だけが書き込み権限を持ち、対象 SHA のタグと draft を作成する。アップロード後に GitHub の 9 件の digest と
+     タグの参照先を再照合し、一括で公開する。
+   - 読み取り権限の `verify` job で公開 URL から 9 ファイルを取得して digest と内容を再検証する。
+     Linux amd64 では一時的な `HOME` / `USAGI_HOME` を用意し、`USAGI_VERSION` に対象タグを指定して
+     `scripts/install.sh` を実行し、インストール済みの `usagi --version` も照合する。
 
-> version が変わらない push、または同名タグが既に存在する場合はスキップされる。
+version が変わらない push はスキップする。同じタグの実行は直列化し、別の SHA を指すタグの付け替えや公開済み Release の変更は行わない。
+公開前に転送が中断されたときは元の run で失敗した job を再実行する。同じタグ・SHA の自動生成 draft で、転送済みのファイルが
+すべて元のビルドと一致する場合だけ不足分を追加する。異なる draft や不完全なファイルがある場合は停止するため、手動で内容を確認する。
+公開後の検証に失敗しても公開を取り消さない。配布 URL と検証ログを調査し、一時的な障害であれば失敗した job を再実行する。
 
 ### ワークフロー構成
 
@@ -500,10 +512,10 @@ pre-commit は、**リポジトリルートのチェックアウト（`.usagi/se
 |---|---|---|
 | `.github/workflows/create-release-pr.yml` | 手動（`workflow_dispatch`） | `major` / `minor` / `patch` から次版を算出してリリース PR を作り、PR の CI を開始して auto-merge を設定する |
 | `.github/workflows/auto-release.yml` | `main` へのルート `Cargo.toml` 変更 push | version 変更を検知し `release.yml` を呼び出す |
-| `.github/workflows/release.yml` | `v*` タグ push / `workflow_call` | リリースノート生成・v2 のビルド（`--features production`）・SHA-256 / version artifact 生成・GitHub Release 作成 |
+| `.github/workflows/release.yml` | `v*` タグ push / `workflow_call` | リリースノート生成・v2 のビルド（`--features production`）・SHA-256 / version artifact 生成・一括公開・公開後検証 |
 
 `release.yml` は `v*` タグの手動 push でも従来どおり動作する（`workflow_call` は追加のトリガー）。
-リリースノートは `action-gh-release` の `generate_release_notes: true` により GitHub 標準の自動生成を使う。
+リリースノートは draft 作成時の REST API の `generate_release_notes: true` により GitHub 標準の自動生成を使う。
 AI API は呼ばず、ノート生成専用 job と Models 権限も持たない。
 
 `create-release-pr.yml` は dispatch の choice input を `run:` へ式展開せず環境変数で渡し、

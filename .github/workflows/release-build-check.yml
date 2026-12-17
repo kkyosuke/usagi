@@ -24,6 +24,8 @@ on:
       - ".github/workflows/release.yml"
       - ".github/workflows/auto-release.yml"
       - ".github/workflows/release-build-check.yml"
+      - "scripts/ci/*release*"
+      - "scripts/install.sh"
       - "rust-toolchain.toml"
 
 permissions:
@@ -72,7 +74,7 @@ jobs:
       # 既定 runtime mode が変わるため、feature 付きのビルドが通ることを検証する
       # （正本は document/05-daemon.md#artifact-の既定-mode）。
       - name: Build binary
-        run: cargo build --release --target ${{ matrix.target }} --features production
+        run: cargo build --locked --release --target ${{ matrix.target }} --features production
 
       # installer（scripts/install.sh）は archive 内の唯一の top-level entry が
       # `usagi` であることと、`usagi --version` が `usagi <version>` を出すことを

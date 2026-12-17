@@ -18,6 +18,7 @@ permissions:
 
 jobs:
   create-release-pr:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Verify release automation token
@@ -31,6 +32,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       # ビルドは rust-toolchain.toml が pin した nightly で走るため、component も
       # そちらへ届く前提で入れる（正本は document/06-conventions.md）。
@@ -48,6 +51,7 @@ jobs:
           CURRENT_VERSION="$(grep -m1 '^version[[:space:]]*=' Cargo.toml \
             | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
           RELEASE_VERSION="$(scripts/ci/next-release-version.sh "$CURRENT_VERSION" "$RELEASE_BUMP")"
+          ruby scripts/ci/release-advice.rb "$CURRENT_VERSION" "$RELEASE_BUMP" >> "$GITHUB_OUTPUT"
           printf 'version=%s\n' "$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
 
           # リリース対象はルートの v2 パッケージなので、ルート Cargo.toml の最初の
@@ -68,6 +72,8 @@ jobs:
           title: "chore: release v${{ steps.version.outputs.version }}"
           body: |
             Bump version to `${{ steps.version.outputs.version }}` for the next release.
+
+            ${{ steps.version.outputs.advice }}
 
             > [!NOTE]
             > Merging this PR will trigger the `Auto Release on Version Bump` workflow to automatically create the release tag and publish the artifacts.
