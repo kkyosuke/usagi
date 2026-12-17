@@ -113,6 +113,24 @@ pub struct DelegationPolicy {
     pub max_depth: usize,
     #[serde(default = "default_max_delegation_concurrency")]
     pub max_concurrency: usize,
+    /// Only the built-in Director can reuse its own pre-role sessions.
+    /// A user-defined policy always requires an allowed child role.
+    #[serde(skip)]
+    pub(crate) reuse_unassigned: bool,
+}
+
+impl DelegationPolicy {
+    /// The caller's ownership must already have been verified for existing targets.
+    #[must_use]
+    pub fn allows_child(&self, target: SessionRoleTarget<'_>, role: Option<&RoleId>) -> bool {
+        self.enabled
+            && match role {
+                Some(id) => self.child_roles.contains(id),
+                None => {
+                    self.reuse_unassigned && matches!(target, SessionRoleTarget::Existing(None))
+                }
+            }
+    }
 }
 
 const fn default_max_delegation_depth() -> usize {
@@ -133,8 +151,16 @@ pub struct RoleDefaults {
     pub session: Option<RoleId>,
 }
 
-/// Fully merged role policy. `configured == false` preserves the legacy
-/// generic prompt behavior when neither catalog file exists.
+/// A new delegation can select an execution role implicitly. A session already
+/// in the lifecycle store retains its assignment, including a missing one.
+#[derive(Debug, Clone, Copy)]
+pub enum SessionRoleTarget<'a> {
+    Manual,
+    Delegated,
+    Existing(Option<&'a RoleId>),
+}
+
+/// Effective role policy after combining the built-ins and user definitions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffectiveRoleCatalog {
     pub configured: bool,
@@ -143,6 +169,29 @@ pub struct EffectiveRoleCatalog {
 }
 
 impl EffectiveRoleCatalog {
+    /// Match both delegation authorization and lifecycle admission to the same
+    /// role. An explicit selector is still checked for conflicts by the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoleResolutionError`] for an unknown or non-session role.
+    pub fn resolve_session(
+        &self,
+        requested: Option<&RoleId>,
+        target: SessionRoleTarget<'_>,
+    ) -> Result<Option<RoleId>, RoleResolutionError> {
+        match (requested, target) {
+            (None, SessionRoleTarget::Existing(None)) => Ok(None),
+            (None, SessionRoleTarget::Existing(Some(saved))) => {
+                self.resolve(Some(saved), RoleScope::Session)
+            }
+            (None, SessionRoleTarget::Delegated) if self.defaults.session.is_none() => {
+                self.resolve(Some(&RoleId("worker".into())), RoleScope::Session)
+            }
+            _ => self.resolve(requested, RoleScope::Session),
+        }
+    }
+
     #[must_use]
     pub fn default_for(&self, scope: RoleScope) -> Option<&RoleId> {
         match scope {

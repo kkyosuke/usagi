@@ -150,7 +150,7 @@ serve ループが応答するメソッドは次のとおり。1 行 = 1 メッ�
 | 手動 `usagi mcp`（caller credential なし） | workspace 全体の session 管理・明示再開を案内し、caller credential を要する Agent 固有操作は daemon 起動 Agent 内専用で拒否されることを明示する |
 | `memory_enabled = true` / `false` | 有効時のみ `memory_*` の使い分けを含める。無効時は存在しないことも含めて言及しない |
 | 実行可能な runtime/model の有無 | 認証済み Agent かつ 1 組以上ある場合だけ `session_delegate_brief` を案内し、0 件なら言及しない（`session_dispatch` は既存 `id` 再利用として案内する） |
-| 実効 session role カタログの有無 | session scope の role が定義されていれば有効な role ID 一覧を案内し、未設定時は `role` 引数を省略するよう案内する |
+| 実効 session role | 案内できる role ID の一覧と[省略時の扱い](10-session-roles.md#割り当てと入口)を示す。候補がない場合は `role` の省略を案内する |
 
 `instructions` は簡潔な地図と横断ルールにとどめ、末尾で詳細リファレンス `usagi://guides/orchestration` の
 `resources/read` へ誘導する。引数スキーマの正本は `tools/list`、checkout 安全境界と role policy の正本は daemon が
@@ -167,7 +167,7 @@ registry から導出し、本書へ転記しない。
 1 つの実行経路と caller policy を持つ。request ごとの引数検証・caller policy 適用は毎回行い、
 設定・runtime availability の変更は再接続時に反映する。また `tools/list` では `session_create` /
 `session_delegate_brief` の `role` と `session_dispatch` の `session.role` に接続時点の有効な session role 一覧を
-`enum` として付与する（認証済み root caller に明示的な `delegation` block がある場合は `delegation.child_roles` で絞り込み、`delegation.enabled = false` または `child_roles = []` なら空にする。未設定の場合は `enum` を付けず省略案内のみを載せ、壊れた `roles.toml` の場合はファイル本文や `instructions` を含まない安全な診断を `ErrorLog` へ記録した上で同じく省略案内へ縮退し、MCP 起動を止めずに
+`enum` として付与する（認証済み root caller に明示的な `delegation` block がある場合は `delegation.child_roles` で絞り込み、`delegation.enabled = false` または `child_roles = []` なら空にする。候補がない場合は `enum` を付けず省略案内のみを載せ、壊れた `roles.toml` の場合はファイル本文や `instructions` を含まない安全な診断を `ErrorLog` へ記録した上で同じく省略案内へ縮退し、MCP 起動を止めずに
 daemon 側の live fail-closed 検証を権威とする）。`tools/call` 側は文字列型のみを検査し、接続中の `roles.toml` 更新を
 再接続なしに daemon へ通す。`tools/call` の実挙動は次のとおりである。
 
@@ -559,7 +559,7 @@ payload に送信者や session を指定することはできない。session �
 配信する [orchestration ガイド](../crates/cli/src/mcp/guides/orchestration.md#同じ-session-の-agent-にレビューを依頼する場合) は、
 レビュー用 peer の起動を利用者がその分担を明示した場合の手順として扱う。これは Agent への利用指針であり、
 daemon の認可条件を追加するものではない。
-[Reviewed](10-session-roles.md#委譲の制限) では Director または Manager が必要に応じて別 session にレビューを委譲する。Reviewed の選択だけで同一 session の peer は起動しない。
+[Director または Manager](10-session-roles.md#委譲の制限) が必要に応じてレビューを委譲する場合は、別 session の Reviewer を使う。
 
 | tool | 用途 |
 |---|---|

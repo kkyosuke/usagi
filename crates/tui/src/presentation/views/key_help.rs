@@ -17,7 +17,6 @@ pub enum Context {
     OpenCleanup,
     New,
     Config,
-    TeamPicker,
     EnvironmentEditor,
     WorkspaceEnvironmentEditor,
     SessionSetupEditor,
@@ -72,7 +71,6 @@ impl Context {
             Self::OpenCleanup => "Cleanup registrations",
             Self::New => "New workspace",
             Self::Config => "Config",
-            Self::TeamPicker => "Team picker",
             Self::EnvironmentEditor | Self::WorkspaceEnvironmentEditor => "Environment editor",
             Self::SessionSetupEditor => "Session setup editor",
             Self::CacheCleanupEditor => "Cache cleanup editor",
@@ -127,7 +125,6 @@ impl Context {
                 | Self::OpenCleanup
                 | Self::New
                 | Self::Config
-                | Self::TeamPicker
                 | Self::EnvironmentEditor
                 | Self::MissingWorkspace
         )
@@ -177,13 +174,8 @@ impl Context {
             Self::Config => &[
                 ("↑/k  ↓/j", "select setting"),
                 ("←/h  →/l", "change value"),
-                ("Enter", "open editor, picker, or save"),
+                ("Enter", "open editor or save"),
                 ("Esc", "back"),
-            ],
-            Self::TeamPicker => &[
-                ("←/h  →/l", "select template card"),
-                ("↑/k  ↓/j", "template / no template (stacked rows <80 cols)"),
-                ("Enter / Esc", "apply / cancel"),
             ],
             Self::EnvironmentEditor | Self::WorkspaceEnvironmentEditor => &[
                 ("type / paste", "edit source"),
@@ -631,7 +623,6 @@ mod tests {
             Context::OpenCleanup,
             Context::New,
             Context::Config,
-            Context::TeamPicker,
             Context::EnvironmentEditor,
             Context::WorkspaceEnvironmentEditor,
             Context::SessionSetupEditor,

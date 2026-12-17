@@ -208,18 +208,6 @@ pub(super) fn step_config(
     if let Some(choice) = config.close_confirm() {
         return step_config_close_confirm(config, choice, &key, settings);
     }
-    if config.is_selecting_team() {
-        match key {
-            Key::Left | Key::Char('h') => config.cycle_team_card(false),
-            Key::Right | Key::Char('l') => config.cycle_team_card(true),
-            Key::Up | Key::Char('k') => config.move_team_picker_vertical(false),
-            Key::Down | Key::Char('j') => config.move_team_picker_vertical(true),
-            Key::Enter => config.apply_team_picker(),
-            Key::Escape => config.cancel_team_picker(),
-            _ => {}
-        }
-        return ConfigStep::Stay;
-    }
     if config.is_editing_environment() {
         match key {
             Key::Management {
@@ -278,7 +266,6 @@ pub(super) fn step_config(
         Key::Enter if config.open_environment(settings) => ConfigStep::Stay,
         Key::Enter if config.open_setup_commands(settings) => ConfigStep::Stay,
         Key::Enter if config.open_cache_cleanup(settings) => ConfigStep::Stay,
-        Key::Enter if config.open_team_picker() => ConfigStep::Stay,
         Key::Enter if config.begin_save() => ConfigStep::Save,
         Key::Escape => {
             if config.is_dirty() {

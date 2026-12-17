@@ -357,7 +357,6 @@ mod tests {
             default_model: crate::domain::settings::DefaultModel::Claude,
             default_branch: Some("refs/heads/main".to_owned()),
             memory_enabled: false,
-            team_template: crate::domain::settings::TeamTemplate::Hierarchical,
             env: [(
                 "GH_TOKEN".to_owned(),
                 "op://Private/GitHub/token".to_owned(),
@@ -372,12 +371,11 @@ mod tests {
     }
 
     #[test]
-    fn old_workflow_setting_preserves_global_defaults_and_is_not_saved() {
+    fn obsolete_workflow_and_team_settings_preserve_global_defaults_and_are_not_saved() {
         let (_dir, storage) = temp_storage();
         let expected = Settings {
             default_model: crate::domain::settings::DefaultModel::Claude,
             default_branch: Some("refs/heads/main".to_owned()),
-            team_template: crate::domain::settings::TeamTemplate::Flat,
             env: [("PROJECT".to_owned(), "usagi".to_owned())]
                 .into_iter()
                 .collect(),
@@ -385,6 +383,7 @@ mod tests {
         };
         let mut legacy = serde_json::to_value(&expected).unwrap();
         legacy["work_mode"] = serde_json::json!("goal-driven");
+        legacy["team_template"] = serde_json::json!("reviewed");
         fs::create_dir_all(storage.dir()).unwrap();
         fs::write(
             storage.dir().join(SETTINGS_FILE),
@@ -397,6 +396,7 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(storage.dir().join(SETTINGS_FILE)).unwrap()).unwrap();
         assert!(saved.get("work_mode").is_none());
+        assert!(saved.get("team_template").is_none());
         assert_eq!(storage.load_settings().unwrap(), expected);
     }
 

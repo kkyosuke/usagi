@@ -209,43 +209,52 @@ end
   end
 end
 
-team_settings = read.call("crates/core/src/domain/settings/mod.rs")
 role_catalog = read.call("crates/core/src/infrastructure/role_catalog.rs")
 role_spec = read.call("document/10-session-roles.md")
 orchestration_guide = read.call("crates/cli/src/mcp/guides/orchestration.md")
-team_enum = team_settings[/pub enum TeamTemplate \{(.*?)^\}/m, 1].to_s
-team_variants = team_enum.scan(/^\s{4}([A-Z][A-Za-z0-9]*),$/).flatten
-failures << "could not extract TeamTemplate variants from settings source" if team_variants.empty?
-team_variants.each do |variant|
-  token = variant.gsub(/([a-z0-9])([A-Z])/, '\\1_\\2').downcase
-  unless role_spec.include?("| #{token} | `#{token}` |")
-    failures << "document/10-session-roles.md is missing implemented Team template #{token}"
-  end
-  unless root_readme.match?(/\| \[?Team.*`#{Regexp.escape(token)}`/)
-    failures << "README.md is missing implemented Team template #{token}"
-  end
-  next if token == "none"
-
-  catalog_body = role_catalog[/fn #{Regexp.escape(token)}_catalog\(\).*?^\}/m].to_s
-  built_in_roles = catalog_body.scan(/built_in_role\(\s*"([^"]+)".*?&\[(.*?)\],\s*(\d+),\s*\)/m)
-  row = role_spec.lines.find { |line| line.start_with?("| #{token} |") }.to_s
-  roles_and_depth_match = !built_in_roles.empty? && built_in_roles.all? do |role, _children, depth|
-    row.downcase.include?(role) && row.match?(/\| #{Regexp.escape(depth)} \|\s*$/)
-  end
-  unless roles_and_depth_match
-    failures << "document/10-session-roles.md does not reflect built-in #{token} roles and depth"
-  end
+catalog_body = role_catalog[/^pub fn builtin_catalog\(\).*?^\}/m].to_s
+# Parse calls separately so a malformed entry cannot borrow the next role's policy.
+role_calls = catalog_body.split(/\bbuilt_in_role\(/).drop(1)
+builtins = role_calls.filter_map do |call|
+  call.match(/\A\s*"([^"]+)".*?RoleScope::(\w+),.*?&\[([^\]]*)\],\s*(\d+),\s*\)/m)&.captures
+end
+if builtins.empty? || builtins.size != role_calls.size
+  failures << "cannot extract built-in roles from builtin_catalog"
 end
 
-built_in_concurrency = role_catalog[/max_concurrency:\s*(\d+),/, 1]
-if built_in_concurrency && !role_spec.include?("`max_concurrency` は #{built_in_concurrency}")
-  failures << "document/10-session-roles.md does not reflect built-in Team concurrency"
+catalog_spec = role_spec[/^## catalog\n(.*?)(?=^##)/m, 1].to_s
+role_table = catalog_spec[/^\| role \| scope \|.*\n\|[-:| ]+\n((?:\|.*\n)+)/, 1].to_s
+documented_roles = {}
+role_table.each_line do |line|
+  role, scope, purpose, children = line.split("|").drop(1).map(&:strip)
+  failures << "document/10-session-roles.md duplicates role #{role}" if documented_roles.key?(role)
+  failures << "document/10-session-roles.md is missing purpose of #{role}" if purpose.to_s.empty?
+  documented_roles[role] = [scope, children == "—" ? [] : children&.split(/\s*\/\s*/)&.sort]
 end
-
-if role_catalog.include?("fn hierarchical_catalog()")
-  unless orchestration_guide.include?("Director → Manager → Worker")
-    failures << "orchestration guide does not use the hierarchical Team role vocabulary"
+role_summary = root_readme.lines.find { |line| line.start_with?("| [ロール](document/10-session-roles.md#catalog) |") }.to_s
+builtins.each do |role, scope, children, depth|
+  expected_children = children.scan(/"([^"]+)"/).flatten.sort
+  unless role_summary.match?(/\b#{Regexp.escape(role.capitalize)}\b/)
+    failures << "README.md is missing built-in role #{role}"
   end
+  if !documented_roles.key?(role)
+    failures << "document/10-session-roles.md is missing built-in role #{role}"
+  elsif documented_roles[role] != [scope.downcase, expected_children]
+    failures << "document/10-session-roles.md has incorrect scope or children for #{role}"
+  end
+  unless catalog_spec[/`max_depth` は (\d+)/, 1] == depth
+    failures << "document/10-session-roles.md does not reflect built-in max_depth for #{role}"
+  end
+end
+(documented_roles.keys - builtins.map(&:first)).each do |role|
+  failures << "document/10-session-roles.md documents stale built-in role #{role}"
+end
+built_in_concurrency = role_catalog[/^fn built_in_role\(.*?max_concurrency:\s*(\d+),/m, 1]
+unless built_in_concurrency && catalog_spec[/`max_concurrency` は (\d+)/, 1] == built_in_concurrency
+  failures << "document/10-session-roles.md does not reflect built-in max_concurrency"
+end
+unless orchestration_guide.include?("Director → Manager → Worker") && orchestration_guide.include?("Reviewer")
+  failures << "orchestration guide is missing the delegation path or Reviewer"
 end
 
 rust_sources = [

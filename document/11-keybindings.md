@@ -145,9 +145,6 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | Config | `←` / `h`、`→` / `l` | 値変更 |
 | Config | `Enter` | editor / picker / save |
 | Config | `Esc` | 戻る（未保存の変更があれば保存 / 破棄 / 編集継続を確認） |
-| Team picker | `←` / `h`、`→` / `l` | template card |
-| Team picker | `↑` / `k`、`↓` / `j` | template / no-template（80列未満の縦並び時は全項目を上下に移動） |
-| Team picker | `Enter` / `Esc` | apply / cancel |
 | Environment editor | `Enter` | textareaでは改行、Saveでは保存 |
 | Environment editor | `Tab` / `Shift-Tab` | textarea / Save移動 |
 | Environment editor | `Ctrl-S` | 保存 |

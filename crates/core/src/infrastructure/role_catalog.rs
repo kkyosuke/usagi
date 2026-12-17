@@ -13,9 +13,6 @@ use crate::domain::role::{
     DelegationPolicy, EffectiveRoleCatalog, MAX_ROLE_INSTRUCTIONS_BYTES, RoleDefaults,
     RoleDefinition, RoleId, RoleScope,
 };
-use crate::domain::settings::TeamTemplate;
-use crate::infrastructure::store::settings::WorkspaceSettingsStore;
-use crate::infrastructure::store::workspace::Storage;
 
 const CATALOG_VERSION: u16 = 1;
 const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
@@ -144,226 +141,103 @@ impl RoleCatalogError {
 /// Returns [`RoleCatalogError`] when either catalog cannot be read, exceeds
 /// the size limit, has an unsupported or malformed schema, or fails semantic
 /// role/default validation.
-///
-/// # Panics
-///
-/// Never panics in practice: the built-in hierarchical, reviewed and flat team
-/// templates always define a `director` role with delegation, and the
-/// custom-role merge is skipped whenever `roles.toml` overrides `director`.
 pub fn load_effective(
     data_home: &Path,
     workspace_root: &Path,
 ) -> Result<EffectiveRoleCatalog, RoleCatalogError> {
-    let global_path = data_home.join("roles.toml");
-    let workspace_path = workspace_root.join(".usagi").join("roles.toml");
-    let global = read_optional(&global_path)?;
-    let workspace = read_optional(&workspace_path)?;
-    let template = load_team_template(data_home, workspace_root);
-    let mut effective = builtin_catalog(template);
+    let global = read_optional(&data_home.join("roles.toml"))?;
+    let workspace = read_optional(&workspace_root.join(".usagi").join("roles.toml"))?;
+    merge_catalogs(global, workspace)
+}
+
+fn merge_catalogs(
+    global: Option<RoleCatalogFile>,
+    workspace: Option<RoleCatalogFile>,
+) -> Result<EffectiveRoleCatalog, RoleCatalogError> {
+    let mut effective = builtin_catalog();
+    let director_id = role_id("director");
     let mut director_overridden = false;
-    let mut custom_role_ids = BTreeSet::new();
-    effective.configured =
-        template != TeamTemplate::None || global.is_some() || workspace.is_some();
-    if let Some(global) = global {
-        if global.defaults.root.is_some() {
-            effective.defaults.root = global.defaults.root;
+    for layer in [global, workspace].into_iter().flatten() {
+        if layer.defaults.root.is_some() {
+            effective.defaults.root = layer.defaults.root;
         }
-        if global.defaults.session.is_some() {
-            effective.defaults.session = global.defaults.session;
+        if layer.defaults.session.is_some() {
+            effective.defaults.session = layer.defaults.session;
         }
-        for (id, role) in global.roles {
-            if id.as_str() == "director" {
-                director_overridden = true;
-            }
-            custom_role_ids.insert(id.clone());
-            effective.roles.insert(id, role);
-        }
+        director_overridden |= layer.roles.contains_key(&director_id);
+        effective.roles.extend(layer.roles);
     }
-    if let Some(workspace) = workspace {
-        if workspace.defaults.root.is_some() {
-            effective.defaults.root = workspace.defaults.root;
-        }
-        if workspace.defaults.session.is_some() {
-            effective.defaults.session = workspace.defaults.session;
-        }
-        for (id, role) in workspace.roles {
-            if id.as_str() == "director" {
-                director_overridden = true;
-            }
-            custom_role_ids.insert(id.clone());
-            effective.roles.insert(id, role);
-        }
-    }
-    if matches!(
-        template,
-        TeamTemplate::Hierarchical | TeamTemplate::Reviewed | TeamTemplate::Flat
-    ) && !director_overridden
-    {
-        let custom_session_roles = custom_role_ids
-            .into_iter()
-            .filter(|id| {
-                effective
-                    .roles
-                    .get(id)
-                    .is_some_and(|role| role.scopes.contains(&RoleScope::Session))
-            })
-            .collect::<Vec<_>>();
+    // Only the built-in Director may discover new session roles automatically.
+    // Derive its routes from the final layer so a role narrowed to root is excluded.
+    if !director_overridden {
+        let session_roles = effective
+            .roles
+            .iter()
+            .filter(|(_, role)| role.scopes.contains(&RoleScope::Session))
+            .map(|(id, _)| id.clone())
+            .collect();
         effective
             .roles
-            .get_mut(&role_id("director"))
+            .get_mut(&director_id)
             .and_then(|director| director.delegation.as_mut())
-            .expect("templates extending custom roles define director delegation")
-            .child_roles
-            .extend(custom_session_roles);
+            .expect("the built-in director has a delegation policy")
+            .child_roles = session_roles;
     }
     validate_default(&effective, RoleScope::Root)?;
     validate_default(&effective, RoleScope::Session)?;
     Ok(effective)
 }
 
-fn runtime_mode_for_data_home(data_home: &Path) -> crate::infrastructure::paths::RuntimeMode {
-    use crate::infrastructure::paths::{DEV_DIR, LOCAL_DIR, RuntimeMode, runtime_mode};
-
-    match data_home.file_name().and_then(|name| name.to_str()) {
-        Some(DEV_DIR) => RuntimeMode::Development,
-        Some(LOCAL_DIR) => RuntimeMode::Local,
-        Some(".usagi") => RuntimeMode::Production,
-        _ => runtime_mode(),
-    }
-}
-
-fn load_team_template(data_home: &Path, workspace_root: &Path) -> TeamTemplate {
-    let global = match Storage::new(data_home).load_settings() {
-        Ok(settings) => settings,
-        Err(error) => {
-            crate::infrastructure::error_log::ErrorLog::record(&format!(
-                "failed to load global settings for role catalog: {error:#}"
-            ));
-            return TeamTemplate::None;
-        }
-    };
-    let mode = runtime_mode_for_data_home(data_home);
-    let local = match WorkspaceSettingsStore::new_for_mode(workspace_root, mode).load() {
-        Ok(settings) => settings,
-        Err(error) => {
-            crate::infrastructure::error_log::ErrorLog::record(&format!(
-                "failed to load workspace settings for role catalog: {error:#}"
-            ));
-            return TeamTemplate::None;
-        }
-    };
-    global.with_local(&local).team_template
-}
-
-/// Construct one trusted built-in team catalog.
+/// Built-in roles available without any workspace or global configuration.
 #[must_use]
-pub fn builtin_catalog(template: TeamTemplate) -> EffectiveRoleCatalog {
-    match template {
-        TeamTemplate::None => EffectiveRoleCatalog::default(),
-        TeamTemplate::Hierarchical => hierarchical_catalog(),
-        TeamTemplate::Flat => flat_catalog(),
-        TeamTemplate::Pipeline => pipeline_catalog(),
-        TeamTemplate::Reviewed => reviewed_catalog(),
-    }
-}
-
-fn hierarchical_catalog() -> EffectiveRoleCatalog {
-    let mut team = catalog(
-        defaults("director", "manager"),
-        [
+pub fn builtin_catalog() -> EffectiveRoleCatalog {
+    let mut team = EffectiveRoleCatalog {
+        configured: true,
+        defaults: RoleDefaults {
+            root: Some(role_id("director")),
+            session: None,
+        },
+        roles: BTreeMap::from([
             built_in_role(
                 "director",
-                "全体方針と結果統合",
+                "依頼に応じたチーム編成と成果の確認",
                 RoleScope::Root,
                 concat!(
-                    "利用者の窓口として、目的からチームを編成し、担当者の指定を待たずに着手する。\n",
-                    "独立した依頼ごとに Manager を立て、目的・制約・完了条件を伝える。",
-                    "依存しない依頼は並行して進め、上限を超える分は空き次第着手する。",
-                    "小さな単発作業は Worker へ直接委譲できる。\n",
-                    "追加指示は既存の担当へ伝え、同じ作業を二重に委譲しない。",
-                    "別 Agent によるレビューは利用者が明示した場合だけ Reviewer に依頼する。\n",
-                    "各担当の報告を確認し、依頼ごとに進捗・成果・検証結果・未解決事項をまとめて利用者へ返す。",
+                    "利用者の明示指示を優先し、目的・制約・リスクに応じて必要最小限の体制を選ぶ。",
+                    "手元で答えられる質問には直接回答する。小さな単発作業は Worker に直接委譲する。\n",
+                    "独立した作業は並列に進める。複数人の調整や成果の統合が必要なら、目的ごとに Manager を立てる。",
+                    "必要に応じて計画は Planner、実装は Implementer、検証は Tester に直接依頼できる。",
+                    "受入条件を伝え、追加指示は既存の担当に送る。報告に応じて分担と計画を見直す。\n",
+                    "認証などリスクの高い変更では独立レビューを検討する。Reviewer には完全な base_sha と head_sha を渡し、",
+                    "修正後は再テストと再レビューを依頼する。最新の両 SHA に対する approved だけを承認とする。",
+                    "失敗・未報告を成功扱いにしない。成果・検証結果・未解決事項を確認し、目的ごとに利用者へ返す。",
                 ),
-                &["manager", "worker", "reviewer"],
-                2,
+                &[
+                    "manager",
+                    "worker",
+                    "reviewer",
+                    "planner",
+                    "implementer",
+                    "tester",
+                ],
+                3,
             ),
             built_in_role(
                 "manager",
-                "タスクの分解と統合",
+                "作業の分担・統合と検証",
                 RoleScope::Session,
                 concat!(
-                    "依頼を作業に分解し、Worker ごとに担当範囲と完了条件を伝える。\n",
-                    "独立した作業が複数あるときは上限内で複数の Worker に並列で任せる。",
-                    "単独で完結する作業は分割せず、変更箇所が重なる作業は順に進める。",
-                    "依存する作業には検証済みの先行成果を引き継ぐ。追加指示は既存の担当へ伝える。\n",
-                    "別 Agent によるレビューは利用者が明示した場合だけ Reviewer に依頼する。",
-                    "各担当の報告を確認し、不足があれば差し戻す。\n",
-                    "必要な成果を統合して完了条件を検証する。未報告や失敗を成功として扱わない。",
-                    "結果と未解決事項を直近の依頼元へ報告する。手動起動で依頼元がない場合は利用者へ報告する。",
+                    "利用者の明示指示を優先し、目的とリスクに合わせて担当と進め方を選ぶ。単独で完結する作業は分割しない。",
+                    "必要に応じて計画・実装・検証を任せ、担当範囲と完了条件を伝える。",
+                    "独立した作業は並列で進め、変更箇所が重なる作業や依存する作業は順に進める。",
+                    "追加指示は既存の担当へ送り、結果に応じて計画を見直す。\n",
+                    "各成果を検証し、変更を自分の作業ブランチに統合してテストする。",
+                    "リスクに応じて Reviewer に独立レビューを依頼する場合は、基点の base_sha と統合後の head_sha を完全な SHA で渡す。",
+                    "指摘は担当へ差し戻し、修正後は再統合・再テスト・再レビューを行う。最新の両 SHA に対する approved だけを承認とする。\n",
+                    "失敗・未報告を成功扱いにしない。成果・検証結果・未解決事項を直近の依頼元へ報告する。依頼元がない場合は利用者へ報告する。",
                 ),
-                &["worker", "reviewer"],
-                2,
-            ),
-            built_in_role(
-                "worker",
-                "実行と検証",
-                RoleScope::Session,
-                "割り当てられた範囲で作業し、完了条件を検証する。成果の参照先（変更時はコミット等）・検証結果・未解決事項を直近の依頼元へ報告する。",
-                &[],
-                2,
-            ),
-            built_in_role(
-                "reviewer",
-                "差分と品質のレビュー",
-                RoleScope::Session,
-                "対象のPRや差分を正しさ・回帰・テスト・規約の観点で検証し、コードを直接変更せず指摘と判定をcallerへ報告する。",
-                &[],
-                2,
-            ),
-        ],
-    );
-    add_delegation_hints(&mut team);
-    team
-}
-
-fn reviewed_catalog() -> EffectiveRoleCatalog {
-    let mut team = catalog(
-        defaults("director", "manager"),
-        [
-            built_in_role(
-                "director",
-                "依頼に応じたチーム編成とレビューの判断",
-                RoleScope::Root,
-                concat!(
-                    "利用者の明示指示を優先する。reviewed では必要に応じて別 Agent にレビューを任せられる。",
-                    "手元で答えられる質問には直接回答する。小さな単発作業は Worker に直接委譲できる。\n",
-                    "難易度・リスク・作業の独立性を踏まえて Manager の要否、担当人数、専任 Reviewer の要否を判断する。",
-                    "認証の変更や複数の変更を伴う依頼では、目的ごとの Manager と独立レビューを積極的に活用する。",
-                    "目的・制約・完了条件を伝え、追加指示は既存の担当へ送る。\n",
-                    "レビューを直接依頼するときは Reviewer に完全な base_sha と head_sha を渡す。",
-                    "指摘は担当へ差し戻し、修正後は再テストと再レビューを依頼する。最新の両 SHA に対する approved だけを承認とする。",
-                    "失敗・未報告を成功扱いにしない。各担当の成果・検証結果・未解決事項を確認し、目的ごとに利用者へ返す。",
-                ),
-                &["manager", "worker", "reviewer"],
-                2,
-            ),
-            built_in_role(
-                "manager",
-                "作業の分担・統合とレビューの判断",
-                RoleScope::Session,
-                concat!(
-                    "利用者の明示指示を優先する。reviewed では必要に応じて別 Agent にレビューを任せられる。",
-                    "難易度・リスク・作業の独立性から担当人数と専任 Reviewer の要否を判断し、認証や複数箇所の変更では独立レビューを積極的に活用する。\n",
-                    "作業開始時の基点を記録する。Worker ごとに担当範囲と完了条件を伝え、追加指示は既存の担当に送る。",
-                    "独立した作業は並列で任せられる。変更箇所が重なる作業や依存する作業は順に進め、検証済みの成果を引き継ぐ。\n",
-                    "各成果を確認し、変更を自分の作業ブランチに統合してテストする。独立レビューを行う場合は専任の Reviewer を別セッションで起動し、",
-                    "基点の base_sha と統合後の head_sha を完全な SHA で渡し、変更全体のレビューを依頼する。\n",
-                    "指摘は担当へ差し戻す。修正後は再統合・再テストし、SHA が変われば再レビューを依頼する。",
-                    "最新の両 SHA に対する approved だけを承認とする。失敗・未報告を成功扱いにしない。\n",
-                    "成果・テスト結果・未解決事項と、レビューした場合は対象の両 SHA と判定を直近の依頼元へ報告する。手動起動で依頼元がない場合は利用者へ報告する。",
-                ),
-                &["worker", "reviewer"],
-                2,
+                &["worker", "reviewer", "planner", "implementer", "tester"],
+                3,
             ),
             built_in_role(
                 "worker",
@@ -371,11 +245,11 @@ fn reviewed_catalog() -> EffectiveRoleCatalog {
                 RoleScope::Session,
                 "担当範囲で作業し、完了条件を検証する。成果・変更したコミットの完全な SHA・検証結果・未解決事項を直近の依頼元へ報告する。",
                 &[],
-                2,
+                3,
             ),
             built_in_role(
                 "reviewer",
-                "対象の変更の独立レビュー",
+                "変更の独立レビュー",
                 RoleScope::Session,
                 concat!(
                     "コードを変更せず、指定の base_sha と head_sha を確認して両者の差分全体を正しさ・回帰・テスト・規約の観点で検証する。",
@@ -383,10 +257,34 @@ fn reviewed_catalog() -> EffectiveRoleCatalog {
                     "指定の差分を確認できない場合は承認せず、失敗を報告する。",
                 ),
                 &[],
-                2,
+                3,
             ),
-        ],
-    );
+            built_in_role(
+                "planner",
+                "計画と受入条件の定義",
+                RoleScope::Session,
+                "要求から計画と受入条件を定める。実装まで依頼された場合は必要に応じて Implementer に任せ、結果を確認して直近の依頼元へ報告する。",
+                &["implementer"],
+                3,
+            ),
+            built_in_role(
+                "implementer",
+                "計画の実装",
+                RoleScope::Session,
+                "担当範囲を実装して検証する。必要に応じて Tester に検証を依頼し、成果・検証結果・未解決事項を直近の依頼元へ報告する。",
+                &["tester"],
+                3,
+            ),
+            built_in_role(
+                "tester",
+                "受入条件の検証",
+                RoleScope::Session,
+                "対象の成果物を受入条件に照らして検証し、対象・結果・未確認事項を直近の依頼元へ報告する。",
+                &[],
+                3,
+            ),
+        ]),
+    };
     add_delegation_hints(&mut team);
     team
 }
@@ -408,94 +306,11 @@ fn add_delegation_hints(team: &mut EffectiveRoleCatalog) {
                 .join(", ");
             write!(
                 role.instructions,
-                "\n新規の子セッションには role を明示する。委譲できる組み込み role ID は {children}。直下の同時実行上限は {} 件。",
+                "\n新規の子セッションで役割を指定する場合は role を明示する。委譲できる組み込み role ID は {children}。直下の同時実行上限は {} 件。",
                 policy.max_concurrency
             )
             .expect("writing to a String cannot fail");
         }
-    }
-}
-
-fn flat_catalog() -> EffectiveRoleCatalog {
-    catalog(
-        defaults("director", "worker"),
-        [
-            built_in_role(
-                "director",
-                "全体調整と結果統合",
-                RoleScope::Root,
-                "独立した作業をWorkerやReviewerへ直接委譲し、結果を統合する。",
-                &["worker", "reviewer"],
-                1,
-            ),
-            built_in_role(
-                "worker",
-                "実行と検証",
-                RoleScope::Session,
-                "依頼された作業を自律的に実行し、結果と検証内容をDirectorへ報告する。",
-                &[],
-                1,
-            ),
-            built_in_role(
-                "reviewer",
-                "差分と品質のレビュー",
-                RoleScope::Session,
-                "対象のPRや差分を正しさ・回帰・テスト・規約の観点で検証し、コードを直接変更せず指摘と判定をDirectorへ報告する。",
-                &[],
-                1,
-            ),
-        ],
-    )
-}
-
-fn pipeline_catalog() -> EffectiveRoleCatalog {
-    catalog(
-        defaults("director", "planner"),
-        [
-            built_in_role(
-                "director",
-                "パイプライン全体の統合",
-                RoleScope::Root,
-                "要求をPlannerへ渡し、完了した工程の結果を統合する。",
-                &["planner"],
-                3,
-            ),
-            built_in_role(
-                "planner",
-                "計画と受入条件の定義",
-                RoleScope::Session,
-                "要求を実行可能な計画と受入条件にしてImplementerへ委譲し、工程結果を確認してcallerへ報告する。",
-                &["implementer"],
-                3,
-            ),
-            built_in_role(
-                "implementer",
-                "計画の実装",
-                RoleScope::Session,
-                "計画を実装して成果物と受入条件をTesterへ委譲し、検証結果を反映してcallerへ報告する。",
-                &["tester"],
-                3,
-            ),
-            built_in_role(
-                "tester",
-                "受入条件の検証",
-                RoleScope::Session,
-                "成果物を受入条件に照らして検証し、結果をcallerへ報告する。",
-                &[],
-                3,
-            ),
-        ],
-    )
-}
-
-fn catalog<const N: usize>(
-    defaults: RoleDefaults,
-    roles: [(RoleId, RoleDefinition); N],
-) -> EffectiveRoleCatalog {
-    EffectiveRoleCatalog {
-        configured: true,
-        defaults,
-        roles: BTreeMap::from(roles),
     }
 }
 
@@ -516,6 +331,7 @@ fn built_in_role(
             instructions: instructions.to_owned(),
             delegation: Some(DelegationPolicy {
                 enabled: !children.is_empty(),
+                reuse_unassigned: id == "director",
                 child_roles: children.iter().map(|child| role_id(child)).collect(),
                 max_depth,
                 max_concurrency: 4,
@@ -526,13 +342,6 @@ fn built_in_role(
 
 fn role_id(value: &str) -> RoleId {
     RoleId::new(value).expect("built-in role IDs are valid")
-}
-
-fn defaults(root: &str, session: &str) -> RoleDefaults {
-    RoleDefaults {
-        root: Some(role_id(root)),
-        session: Some(role_id(session)),
-    }
 }
 
 fn read_bounded_source(path: &Path) -> Result<Option<String>, RoleCatalogError> {
@@ -694,28 +503,7 @@ pub fn write_layer_source(
     } else {
         read_optional(&workspace_path)?
     };
-    let mut effective = builtin_catalog(load_team_template(data_home, workspace_root));
-    effective.configured = true;
-    if let Some(global) = global {
-        if global.defaults.root.is_some() {
-            effective.defaults.root = global.defaults.root;
-        }
-        if global.defaults.session.is_some() {
-            effective.defaults.session = global.defaults.session;
-        }
-        effective.roles.extend(global.roles);
-    }
-    if let Some(workspace) = workspace {
-        if workspace.defaults.root.is_some() {
-            effective.defaults.root = workspace.defaults.root;
-        }
-        if workspace.defaults.session.is_some() {
-            effective.defaults.session = workspace.defaults.session;
-        }
-        effective.roles.extend(workspace.roles);
-    }
-    validate_default(&effective, RoleScope::Root)?;
-    validate_default(&effective, RoleScope::Session)?;
+    merge_catalogs(global, workspace)?;
     write_source(&target, source)
 }
 
@@ -743,6 +531,7 @@ fn validate_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::role::SessionRoleTarget;
     use std::fs;
     use tempfile::tempdir;
 
@@ -887,293 +676,165 @@ mod tests {
     }
 
     #[test]
-    fn missing_files_preserve_legacy_mode() {
+    fn director_is_ready_without_configuration_and_manual_sessions_are_unassigned() {
         let root = tempdir().unwrap();
-        let catalog =
-            load_effective(&root.path().join("home"), &root.path().join("workspace")).unwrap();
-        assert!(!catalog.configured);
-        assert!(catalog.roles.is_empty());
-    }
-
-    #[test]
-    fn built_in_templates_define_distinct_defaults_and_enforced_routes() {
-        let none = builtin_catalog(TeamTemplate::None);
-        assert!(none.roles.is_empty());
-
-        let hierarchical = builtin_catalog(TeamTemplate::Hierarchical);
-        assert_eq!(hierarchical.defaults.session.unwrap().as_str(), "manager");
-        assert_eq!(hierarchical.roles.len(), 4);
-        let director = &hierarchical.roles[&role_id("director")];
+        let home = root.path().join("home");
+        let workspace = root.path().join("workspace");
+        let catalog = load_effective(&home, &workspace).unwrap();
+        assert_eq!(catalog, builtin_catalog());
+        assert!(catalog.configured);
         assert_eq!(
-            director
-                .delegation
-                .as_ref()
-                .unwrap()
-                .child_roles
-                .iter()
-                .map(RoleId::as_str)
-                .collect::<Vec<_>>(),
-            ["manager", "reviewer", "worker"]
-        );
-        assert!(
-            hierarchical.roles[&role_id("manager")]
-                .delegation
-                .as_ref()
-                .unwrap()
-                .child_roles
-                .contains(&role_id("reviewer"))
-        );
-        assert!(
-            !hierarchical.roles[&role_id("reviewer")]
-                .delegation
-                .as_ref()
-                .unwrap()
-                .enabled
-        );
-
-        let flat = builtin_catalog(TeamTemplate::Flat);
-        assert_eq!(flat.defaults.session.unwrap().as_str(), "worker");
-        assert_eq!(flat.roles.len(), 3);
-        assert_eq!(
-            flat.roles[&role_id("director")]
-                .delegation
-                .as_ref()
-                .unwrap()
-                .max_depth,
-            1
-        );
-        assert!(
-            flat.roles[&role_id("director")]
-                .delegation
-                .as_ref()
-                .unwrap()
-                .child_roles
-                .contains(&role_id("reviewer"))
-        );
-        assert!(
-            !flat.roles[&role_id("reviewer")]
-                .delegation
-                .as_ref()
-                .unwrap()
-                .enabled
-        );
-
-        let pipeline = builtin_catalog(TeamTemplate::Pipeline);
-        assert_eq!(pipeline.defaults.session.unwrap().as_str(), "planner");
-        assert_eq!(pipeline.roles.len(), 4);
-        assert!(
-            pipeline.roles[&role_id("implementer")]
-                .delegation
-                .as_ref()
-                .unwrap()
-                .child_roles
-                .contains(&role_id("tester"))
-        );
-        assert!(
-            !pipeline.roles[&role_id("tester")]
-                .delegation
-                .as_ref()
-                .unwrap()
-                .enabled
-        );
-    }
-
-    #[test]
-    fn hierarchical_defaults_can_form_teams_and_split_work_without_role_overrides() {
-        let team = builtin_catalog(TeamTemplate::Hierarchical);
-        let director = team.resolve(None, RoleScope::Root).unwrap().unwrap();
-        let manager = team.resolve(None, RoleScope::Session).unwrap().unwrap();
-        let worker = role_id("worker");
-
-        for (parent, child, ids) in [
-            (&director, &manager, "manager, reviewer, worker"),
-            (&manager, &worker, "reviewer, worker"),
-        ] {
-            let role = &team.roles[parent];
-            let policy = role.delegation.as_ref().unwrap();
-            assert!(policy.enabled && policy.max_concurrency > 1);
-            assert!(policy.child_roles.contains(child));
-            assert!(role.instructions.contains(&format!(
-                "組み込み role ID は {ids}。直下の同時実行上限は {} 件。",
-                policy.max_concurrency
-            )));
-            assert!(
-                role.instructions
-                    .contains("利用者が明示した場合だけ Reviewer")
-            );
-        }
-        assert!(
-            team.roles[&director]
-                .instructions
-                .contains("独立した依頼ごとに")
-        );
-        let assignment = &team.roles[&manager].instructions;
-        assert!(assignment.contains("単独で完結する作業は分割せず"));
-        assert!(assignment.contains("依頼元がない場合は利用者へ報告"));
-        assert!(assignment.contains("検証済みの先行成果"));
-        assert!(assignment.contains("未報告や失敗を成功として扱わない"));
-        assert!(team.roles[&worker].instructions.contains("成果の参照先"));
-        assert!(!team.roles[&worker].instructions.contains("同時実行上限"));
-    }
-
-    #[test]
-    fn reviewed_teams_can_delegate_directly_or_use_a_manager_and_choose_review_as_needed() {
-        let team = builtin_catalog(TeamTemplate::Reviewed);
-        assert_eq!(
-            team.resolve(None, RoleScope::Root).unwrap(),
+            catalog.resolve(None, RoleScope::Root).unwrap(),
             Some(role_id("director"))
         );
         assert_eq!(
-            team.resolve(None, RoleScope::Session).unwrap(),
-            Some(role_id("manager"))
+            catalog
+                .resolve_session(None, SessionRoleTarget::Manual)
+                .unwrap(),
+            None
         );
-        assert_eq!(team.roles.len(), 4);
+        assert_eq!(
+            catalog
+                .resolve_session(None, SessionRoleTarget::Delegated)
+                .unwrap(),
+            Some(role_id("worker"))
+        );
+
+        // Older installations may still carry a saved selection. Role policy
+        // is determined by the built-ins and roles.toml alone.
+        write(
+            &home.join("settings.json"),
+            r#"{"team_template":"pipeline"}"#,
+        );
+        write(
+            &workspace.join(".usagi/settings.json"),
+            r#"{"team_template":"none"}"#,
+        );
+        assert_eq!(load_effective(&home, &workspace).unwrap(), catalog);
+    }
+
+    #[test]
+    fn only_the_builtin_director_may_reuse_an_owned_unassigned_session() {
+        use crate::domain::role::SessionRoleTarget;
+
+        let catalog = builtin_catalog();
+        let legacy = SessionRoleTarget::Existing(None);
+        let director = catalog.roles[&role_id("director")]
+            .delegation
+            .as_ref()
+            .unwrap();
+        let manager = catalog.roles[&role_id("manager")]
+            .delegation
+            .as_ref()
+            .unwrap();
+        let worker = role_id("worker");
+        assert!(director.allows_child(legacy, None));
+        assert!(!director.allows_child(SessionRoleTarget::Delegated, None));
+        assert!(!manager.allows_child(legacy, None));
+        assert!(director.allows_child(SessionRoleTarget::Delegated, Some(&worker)));
+
+        // Replacing the built-in policy must not inherit its legacy exception.
+        let custom: DelegationPolicy =
+            toml::from_str("enabled = true\nchild_roles = [\"worker\"]\n").unwrap();
+        assert!(custom.allows_child(SessionRoleTarget::Delegated, Some(&worker)));
+        assert!(!custom.allows_child(legacy, None));
+        assert!(!custom.allows_child(SessionRoleTarget::Delegated, Some(&role_id("manager"))));
+        assert!(toml::from_str::<DelegationPolicy>("reuse_unassigned = true").is_err());
+    }
+
+    #[test]
+    fn builtins_keep_saved_roles_resolvable_and_allow_direct_or_nested_work() {
+        let catalog = builtin_catalog();
+        let session_roles = [
+            "manager",
+            "worker",
+            "reviewer",
+            "planner",
+            "implementer",
+            "tester",
+        ];
+        assert_eq!(catalog.roles.len(), session_roles.len() + 1);
         for (id, children) in [
-            ("director", &["manager", "worker", "reviewer"][..]),
-            ("manager", &["worker", "reviewer"][..]),
+            ("director", session_roles.as_slice()),
+            ("manager", &session_roles[1..]),
+            ("planner", &["implementer"][..]),
+            ("implementer", &["tester"][..]),
             ("worker", &[][..]),
             ("reviewer", &[][..]),
+            ("tester", &[][..]),
         ] {
-            let role = &team.roles[&role_id(id)];
+            let id = role_id(id);
+            let role = &catalog.roles[&id];
             let policy = role.delegation.as_ref().unwrap();
             assert_eq!(
                 policy.child_roles,
                 children.iter().map(|id| role_id(id)).collect()
             );
             assert_eq!(policy.enabled, !children.is_empty());
-            assert_eq!(policy.max_depth, 2);
+            assert_eq!(policy.max_depth, 3);
             assert_eq!(policy.max_concurrency, 4);
-            if policy.enabled {
-                assert!(role.instructions.contains("直下の同時実行上限は 4 件"));
-                assert!(role.instructions.contains("利用者の明示指示を優先"));
-                assert!(
-                    role.instructions
-                        .contains("必要に応じて別 Agent にレビュー")
+            assert_eq!(
+                role.instructions.contains("直下の同時実行上限は 4 件"),
+                policy.enabled
+            );
+            if id.as_str() != "director" {
+                assert_eq!(
+                    catalog
+                        .resolve_session(None, SessionRoleTarget::Existing(Some(&id)))
+                        .unwrap(),
+                    Some(id)
                 );
-                assert!(role.instructions.contains("専任 Reviewer の要否を判断"));
-                assert!(role.instructions.contains("最新の両 SHA に対する approved"));
-            } else {
                 assert!(role.instructions.contains("直近の依頼元へ報告"));
             }
         }
-        let director = &team.roles[&role_id("director")].instructions;
-        assert!(director.contains("Worker に直接委譲"));
-        assert!(director.contains("Manager の要否"));
+    }
+
+    #[test]
+    fn coordination_uses_the_request_and_results_to_choose_roles_and_review() {
+        let catalog = builtin_catalog();
+        for id in ["director", "manager"] {
+            let instructions = &catalog.roles[&role_id(id)].instructions;
+            assert!(instructions.contains("利用者の明示指示を優先"));
+            assert!(instructions.contains("計画を見直す"));
+            assert!(instructions.contains("独立レビュー"));
+            assert!(instructions.contains("最新の両 SHA に対する approved"));
+            assert!(instructions.contains("失敗・未報告を成功扱いにしない"));
+        }
+        let director = &catalog.roles[&role_id("director")].instructions;
         assert!(director.contains("質問には直接回答"));
-        let manager = &team.roles[&role_id("manager")].instructions;
+        assert!(director.contains("Worker に直接委譲"));
+        assert!(director.contains("目的ごとに Manager"));
+        let manager = &catalog.roles[&role_id("manager")].instructions;
+        assert!(manager.contains("単独で完結する作業は分割しない"));
         assert!(manager.contains("自分の作業ブランチに統合してテスト"));
-        assert!(manager.contains("専任の Reviewer を別セッション"));
-        assert!(manager.contains("SHA が変われば再レビュー"));
-        let reviewer = &team.roles[&role_id("reviewer")].instructions;
+        let reviewer = &catalog.roles[&role_id("reviewer")].instructions;
         assert!(reviewer.contains("コードを変更せず"));
         assert!(reviewer.contains("base_sha と head_sha"));
         assert!(reviewer.contains("approved または changes_requested"));
     }
 
     #[test]
-    fn config_selects_a_template_and_workspace_settings_override_global() {
-        let _guard = crate::test_support::process_env_guard();
+    fn explicit_default_can_select_a_builtin_session_role_without_redefining_it() {
         let root = tempdir().unwrap();
         let home = root.path().join("home");
-        let workspace = root.path().join("workspace");
-        fs::create_dir_all(&workspace).unwrap();
-        Storage::new(&home)
-            .save_settings(&crate::domain::settings::Settings {
-                team_template: TeamTemplate::Hierarchical,
-                ..crate::domain::settings::Settings::default()
-            })
-            .unwrap();
-        write(
-            &home.join("roles.toml"),
-            "version = 1\n[roles.auditor]\nsummary = \"Custom audit\"\nscopes = [\"session\"]\ninstructions = \"audit\"\n",
+        write_layer_source(
+            &home,
+            root.path(),
+            CatalogLayer::Workspace,
+            "version = 1\n[defaults]\nsession = \"planner\"\n",
+        )
+        .unwrap();
+        let catalog = load_effective(&home, root.path()).unwrap();
+        for target in [SessionRoleTarget::Manual, SessionRoleTarget::Delegated] {
+            assert_eq!(
+                catalog.resolve_session(None, target).unwrap(),
+                Some(role_id("planner"))
+            );
+        }
+        assert_eq!(
+            catalog.resolve(None, RoleScope::Root).unwrap(),
+            Some(role_id("director"))
         );
-
-        let hierarchical = load_effective(&home, &workspace).unwrap();
-        assert!(hierarchical.configured);
-        assert_eq!(hierarchical.defaults.session.unwrap().as_str(), "manager");
-        assert!(hierarchical.roles.contains_key(&role_id("manager")));
-        assert!(hierarchical.roles.contains_key(&role_id("auditor")));
-
-        WorkspaceSettingsStore::new(&workspace)
-            .save(&crate::domain::settings::LocalSettings {
-                team_template: Some(TeamTemplate::Flat),
-                ..crate::domain::settings::LocalSettings::default()
-            })
-            .unwrap();
-        write(
-            &workspace.join(".usagi/roles.toml"),
-            "version = 1\n[roles.worker]\nsummary = \"Custom worker\"\nscopes = [\"session\"]\ninstructions = \"custom\"\n",
-        );
-        let flat = load_effective(&home, &workspace).unwrap();
-        assert_eq!(flat.defaults.session.unwrap().as_str(), "worker");
-        assert_eq!(flat.roles[&role_id("worker")].summary, "Custom worker");
-        assert!(!flat.roles.contains_key(&role_id("manager")));
-
-        for (dir_name, mode, template) in [
-            (
-                "dev",
-                crate::infrastructure::paths::RuntimeMode::Development,
-                TeamTemplate::Pipeline,
-            ),
-            (
-                "local",
-                crate::infrastructure::paths::RuntimeMode::Local,
-                TeamTemplate::Flat,
-            ),
-            (
-                ".usagi",
-                crate::infrastructure::paths::RuntimeMode::Production,
-                TeamTemplate::Hierarchical,
-            ),
-        ] {
-            let mode_home = root.path().join(dir_name);
-            Storage::new(&mode_home)
-                .save_settings(&crate::domain::settings::Settings {
-                    team_template: TeamTemplate::None,
-                    ..crate::domain::settings::Settings::default()
-                })
-                .unwrap();
-            WorkspaceSettingsStore::new_for_mode(&workspace, mode)
-                .save(&crate::domain::settings::LocalSettings {
-                    team_template: Some(template),
-                    ..crate::domain::settings::LocalSettings::default()
-                })
-                .unwrap();
-            let catalog = load_effective(&mode_home, &workspace).unwrap();
-            assert!(catalog.configured);
-        }
-    }
-
-    #[test]
-    fn damaged_settings_fail_closed_without_granting_template_roles() {
-        let _guard = crate::test_support::process_env_guard();
-        let root = tempdir().unwrap();
-        let home = root.path().join("home");
-        let workspace = root.path().join("workspace");
-        // SAFETY: guarded by `process_env_guard`.
-        unsafe {
-            std::env::set_var(crate::infrastructure::paths::DATA_DIR_ENV, &home);
-        }
-        fs::create_dir_all(&home).unwrap();
-        fs::write(home.join("settings.json"), "{ broken").unwrap();
-        assert!(load_effective(&home, &workspace).unwrap().roles.is_empty());
-
-        Storage::new(&home)
-            .save_settings(&crate::domain::settings::Settings {
-                team_template: TeamTemplate::Pipeline,
-                ..crate::domain::settings::Settings::default()
-            })
-            .unwrap();
-        let local = WorkspaceSettingsStore::new(&workspace);
-        fs::create_dir_all(local.path().parent().unwrap()).unwrap();
-        fs::write(local.path(), "{ broken").unwrap();
-        let catalog = load_effective(&home, &workspace).unwrap();
-        // SAFETY: guarded by `process_env_guard`.
-        unsafe {
-            std::env::remove_var(crate::infrastructure::paths::DATA_DIR_ENV);
-        }
-        assert!(!catalog.configured);
-        assert!(catalog.roles.is_empty());
     }
 
     #[test]
@@ -1357,20 +1018,9 @@ instructions = "review"
     }
 
     #[test]
-    fn flexible_teams_extend_builtin_director_child_roles_for_custom_session_roles() {
+    fn only_the_builtin_director_automatically_includes_custom_session_roles() {
         let root = tempdir().unwrap();
         let home = root.path().join("home");
-        fs::create_dir_all(&home).unwrap();
-
-        let save_template = |template: TeamTemplate| {
-            let settings = crate::domain::settings::Settings {
-                team_template: template,
-                ..Default::default()
-            };
-            crate::infrastructure::store::workspace::Storage::new(&home)
-                .save_settings(&settings)
-                .unwrap();
-        };
         let director_children = || {
             let catalog = load_effective(&home, root.path()).unwrap();
             catalog.roles[&role_id("director")]
@@ -1401,25 +1051,26 @@ instructions = "review"
                 "[roles.demoted]\nsummary = \"Now root only\"\nscopes = [\"root\"]\ninstructions = \"x\"\n",
             ),
         );
-        for template in [TeamTemplate::Hierarchical, TeamTemplate::Reviewed] {
-            save_template(template);
-            assert_eq!(
-                director_children(),
-                vec!["global-qa", "manager", "qa-lead", "reviewer", "worker"]
-            );
-        }
-
-        // Flat also allows custom session-scoped roles; Pipeline stays strict (`planner` only).
-        save_template(TeamTemplate::Flat);
         assert_eq!(
             director_children(),
-            vec!["global-qa", "qa-lead", "reviewer", "worker"]
+            vec![
+                "global-qa",
+                "implementer",
+                "manager",
+                "planner",
+                "qa-lead",
+                "reviewer",
+                "tester",
+                "worker"
+            ]
         );
-        save_template(TeamTemplate::Pipeline);
-        assert_eq!(director_children(), vec!["planner"]);
+        let catalog = load_effective(&home, root.path()).unwrap();
+        assert_eq!(
+            catalog.roles[&role_id("manager")],
+            builtin_catalog().roles[&role_id("manager")]
+        );
 
-        // Explicit `[roles.director]` override in workspace or global keeps exact child_roles verbatim.
-        save_template(TeamTemplate::Hierarchical);
+        // Explicit director policy is authoritative at either custom layer.
         write(
             &root.path().join(".usagi/roles.toml"),
             concat!(
@@ -1443,8 +1094,6 @@ instructions = "review"
                 "[roles.global-qa]\nsummary = \"Global QA\"\nscopes = [\"session\"]\ninstructions = \"x\"\n",
             ),
         );
-        assert_eq!(director_children(), vec!["worker"]);
-        save_template(TeamTemplate::Reviewed);
         assert_eq!(director_children(), vec!["worker"]);
         let custom = load_effective(&home, root.path()).unwrap();
         assert_eq!(custom.roles[&role_id("director")].instructions, "x");

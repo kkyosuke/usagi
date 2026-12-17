@@ -1239,16 +1239,6 @@ fn entry_help_resolves_every_entry_surface_and_config_submode() {
         HelpContext::OpenCleanup
     );
 
-    let mut team = Config::load(&mut settings);
-    for _ in 0..8 {
-        let _ = step_config(&mut team, Key::Down, &mut settings);
-    }
-    let _ = step_config(&mut team, Key::Enter, &mut settings);
-    assert_eq!(
-        crate::presentation::config_help_context(&team),
-        HelpContext::TeamPicker
-    );
-
     let mut environment = Config::load(&mut settings);
     for _ in 0..6 {
         let _ = step_config(&mut environment, Key::Down, &mut settings);
@@ -1372,41 +1362,6 @@ fn step_config_maps_back_quit_and_stay() {
 }
 
 #[test]
-fn step_config_opens_applies_and_cancels_the_team_picker() {
-    use crate::presentation::views::config::Field as ConfigField;
-    use usagi_core::domain::settings::TeamTemplate;
-
-    let mut settings = DefaultSettingsPort;
-    let mut config = Config::load(&mut settings);
-    for _ in 0..8 {
-        step_config(&mut config, Key::Down, &mut settings);
-    }
-    assert_eq!(config.field(), ConfigField::TeamTemplate);
-    step_config(&mut config, Key::Right, &mut settings);
-    assert_eq!(config.settings().team_template, TeamTemplate::None);
-
-    step_config(&mut config, Key::Enter, &mut settings);
-    assert!(config.is_selecting_team());
-    step_config(&mut config, Key::Other, &mut settings);
-    step_config(&mut config, Key::Right, &mut settings);
-    step_config(&mut config, Key::Up, &mut settings);
-    step_config(&mut config, Key::Right, &mut settings);
-    step_config(&mut config, Key::Enter, &mut settings);
-    assert!(!config.is_selecting_team());
-    assert_eq!(config.settings().team_template, TeamTemplate::Flat);
-
-    step_config(&mut config, Key::Enter, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Right, &mut settings);
-    step_config(&mut config, Key::Up, &mut settings);
-    step_config(&mut config, Key::Left, &mut settings);
-    step_config(&mut config, Key::Tab, &mut settings);
-    step_config(&mut config, Key::Escape, &mut settings);
-    assert!(!config.is_selecting_team());
-    assert_eq!(config.settings().team_template, TeamTemplate::Flat);
-}
-
-#[test]
 fn step_config_routes_input_to_the_global_environment_editor() {
     use crate::presentation::views::config::Field as ConfigField;
 
@@ -1489,17 +1444,9 @@ fn step_config_saves_only_from_the_dirty_save_row() {
         ConfigStep::Stay
     ));
     step_config(&mut config, Key::Right, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
-    step_config(&mut config, Key::Down, &mut settings);
+    for _ in 0..10 {
+        step_config(&mut config, Key::Down, &mut settings);
+    }
     // Enter on the dirty Save row begins the save flow (loading).
     assert!(matches!(
         step_config(&mut config, Key::Enter, &mut settings),
@@ -1518,7 +1465,6 @@ fn overview_config_saves_the_current_workspace_and_returns_to_home() {
     keys.extend("config".chars().map(Key::Char));
     keys.extend([
         Key::Enter,
-        Key::Down,
         Key::Down,
         Key::Down,
         Key::Down,
@@ -1641,7 +1587,7 @@ fn production_config_and_source_writes_use_the_responsive_worker_path() {
     };
     let mut config = Config::load(&mut settings);
     let _ = step_config(&mut config, Key::Right, &mut settings);
-    for _ in 0..11 {
+    for _ in 0..10 {
         let _ = step_config(&mut config, Key::Down, &mut settings);
     }
     assert!(matches!(

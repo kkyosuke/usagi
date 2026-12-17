@@ -21,7 +21,6 @@ use usagi_core::domain::{
         UserDecisionId, WorkspaceId, WorktreeId,
     },
     role::RoleId,
-    settings::TeamTemplate,
     user_decision::UserDecision,
 };
 use usagi_core::infrastructure::client::DaemonClient;
@@ -3525,18 +3524,31 @@ printf '%s\n%s\n%s\n' \
     assert!(!dispatch.contains("DISPATCH_ROLE_SECRET"));
 }
 
-fn director_with_reporting_leaves(team_template: TeamTemplate) -> McpHarness {
-    use usagi_core::domain::settings::Settings;
-    use usagi_core::infrastructure::store::workspace::Storage;
+const BUILTIN_SESSION_ROLES: [&str; 6] = [
+    "implementer",
+    "manager",
+    "planner",
+    "reviewer",
+    "tester",
+    "worker",
+];
 
+fn director_with_reporting_leaves() -> McpHarness {
     let mut mcp = McpHarness::start();
-    Storage::new(mcp.data_dir())
-        .save_settings(&Settings {
-            team_template,
-            ..Settings::default()
-        })
-        .unwrap();
     let director = mcp.launch_root_caller();
+    let capture = mcp
+        .fixture_argv()
+        .into_iter()
+        .find(|argv| argv.runtime == "codex")
+        .expect("Director argv");
+    let catalog = usagi_core::infrastructure::role_catalog::builtin_catalog();
+    let id = RoleId::new("director").unwrap();
+    let expected = usagi_core::domain::agent::prompt::launch_system_prompt(
+        usagi_core::domain::agent::prompt::PromptScope::Root,
+        Some(shipping_tool_families()),
+        Some((&id, &catalog.roles[&id].instructions)),
+    );
+    assert_eq!(shipping_system_prompt(&capture), expected);
     mcp.restart_with_credential(&director);
 
     // Each Worker or Reviewer reports a distinct result from its own isolated checkout.
@@ -3555,9 +3567,9 @@ printf '%s\n' \
 }
 
 #[test]
-fn production_hierarchical_manager_collects_two_workers_before_reporting_to_director() {
+fn production_manager_collects_two_workers_before_reporting_to_director() {
     let _guard = support::daemon::heavy_e2e_lock();
-    let mut mcp = director_with_reporting_leaves(TeamTemplate::Hierarchical);
+    let mut mcp = director_with_reporting_leaves();
     // Keep one authenticated MCP connection for the whole Manager run. Only
     // the Manager's own inbox responses can satisfy the two completion checks.
     mcp.replace_fixture_agent(
@@ -3586,6 +3598,7 @@ if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
         "session_delegate_brief",
         &json!({
             "name": "team-feature",
+            "role": "manager",
             "brief": "implement the feature",
             "agent": {"runtime": "claude", "model": "fixture-claude"}
         }),
@@ -3611,18 +3624,12 @@ if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
         ("codex", "worker", "implement API"),
         ("codex", "worker", "implement UI"),
     ] {
-        assert_delegated_role(&captures, TeamTemplate::Hierarchical, runtime, role, brief);
+        assert_delegated_role(&captures, runtime, role, brief);
     }
 }
 
-fn assert_delegated_role(
-    captures: &[FixtureArgv],
-    template: TeamTemplate,
-    runtime: &str,
-    role: &str,
-    brief: &str,
-) {
-    let catalog = usagi_core::infrastructure::role_catalog::builtin_catalog(template);
+fn assert_delegated_role(captures: &[FixtureArgv], runtime: &str, role: &str, brief: &str) {
+    let catalog = usagi_core::infrastructure::role_catalog::builtin_catalog();
     let policy = &catalog.roles[&RoleId::new(role).unwrap()].instructions;
     let argv = captures
         .iter()
@@ -3634,9 +3641,9 @@ fn assert_delegated_role(
 }
 
 #[test]
-fn production_reviewed_director_can_delegate_a_small_task_directly_to_a_worker() {
+fn production_director_can_delegate_a_small_task_to_a_worker_without_any_role_settings() {
     let _guard = support::daemon::heavy_e2e_lock();
-    let mut mcp = director_with_reporting_leaves(TeamTemplate::Reviewed);
+    let mut mcp = director_with_reporting_leaves();
     let tools = mcp.tools();
     let delegate = tools
         .iter()
@@ -3644,12 +3651,12 @@ fn production_reviewed_director_can_delegate_a_small_task_directly_to_a_worker()
         .unwrap();
     assert_eq!(
         delegate["inputSchema"]["properties"]["role"]["enum"],
-        json!(["manager", "reviewer", "worker"])
+        json!(BUILTIN_SESSION_ROLES)
     );
     let worker = tool_text(&mcp.tool(
         "session_delegate_brief",
         &json!({
-            "name": "quick-check", "role": "worker", "brief": "check a link",
+            "name": "quick-check", "brief": "check a link",
             "agent": {"runtime":"codex","model":"fixture-codex"}
         }),
     ));
@@ -3662,19 +3669,13 @@ fn production_reviewed_director_can_delegate_a_small_task_directly_to_a_worker()
     assert_eq!(report["run_id"], worker["run_id"]);
     assert_eq!(report["kind"], "completed");
     assert_eq!(report["summary"], "done-quick-check");
-    assert_delegated_role(
-        &mcp.fixture_argv(),
-        TeamTemplate::Reviewed,
-        "codex",
-        "worker",
-        "check a link",
-    );
+    assert_delegated_role(&mcp.fixture_argv(), "codex", "worker", "check a link");
 }
 
 #[test]
-fn production_reviewed_director_receives_only_its_managers_aggregate_reports() {
+fn production_director_receives_only_its_managers_aggregate_reports() {
     let _guard = support::daemon::heavy_e2e_lock();
-    let mut mcp = director_with_reporting_leaves(TeamTemplate::Reviewed);
+    let mut mcp = director_with_reporting_leaves();
 
     // Two Managers run the same script in separate checkouts. Each waits for
     // its own Worker's report before asking a fresh Reviewer for verification.
@@ -3738,7 +3739,7 @@ team=${PWD##*/}
             ("codex", "worker", format!("{team}-worker")),
             ("codex", "reviewer", format!("{team}-reviewer")),
         ] {
-            assert_delegated_role(&captures, TeamTemplate::Reviewed, runtime, role, &brief);
+            assert_delegated_role(&captures, runtime, role, &brief);
         }
     }
 }
@@ -3746,37 +3747,31 @@ team=${PWD##*/}
 #[test]
 #[allow(clippy::too_many_lines)] // End-to-end Director lifecycle scenario verifies create, implement, review, handoff, policy, sleep, and redispatch in one real daemon.
 fn production_root_director_end_to_end_session_create_impl_review_and_sleep_redispatch() {
-    use usagi_core::domain::settings::Settings;
-    use usagi_core::infrastructure::store::workspace::Storage;
-
     let _guard = support::daemon::heavy_e2e_lock();
 
     let mut mcp = McpHarness::start();
-    Storage::new(mcp.data_dir())
-        .save_settings(&Settings {
-            team_template: TeamTemplate::Hierarchical,
-            ..Settings::default()
-        })
-        .unwrap();
 
     // Create an operator-owned session before switching to the root Director caller
     // so we can prove `session_list` and `session_sleep` never leak sibling sessions.
     let manual = mcp.tool("session_create", &json!({"name": "manual-other"}));
     assert!(manual.get("error").is_none(), "{manual}");
+    let manual_sessions = tool_text(&mcp.tool("session_list", &json!({})));
+    assert_eq!(manual_sessions["sessions"][0]["name"], "manual-other");
+    assert!(manual_sessions["sessions"][0]["role_id"].is_null());
 
     let caller_credential = mcp.launch_root_caller();
     mcp.restart_with_credential(&caller_credential);
 
     // Root Director initialize instructions & tool list advertise orchestration tools including session_sleep
-    // and the effective hierarchical session roles (`manager`, `reviewer`, `worker`).
+    // and the built-in session roles without any prior configuration.
     let instructions = mcp.initialize_result()["instructions"]
         .as_str()
         .expect("root Director receives instructions");
     assert!(instructions.contains("`session_delegate_brief`"));
     assert!(instructions.contains("`session_sleep`"));
     assert!(
-        instructions.contains("manager, reviewer, worker"),
-        "instructions must list effective hierarchical roles: {instructions}"
+        instructions.contains(&BUILTIN_SESSION_ROLES.join(", ")),
+        "instructions must list effective session roles: {instructions}"
     );
     let tools = mcp.tools();
     let tool_names: std::collections::HashSet<String> = tools
@@ -3802,16 +3797,13 @@ fn production_root_director_end_to_end_session_create_impl_review_and_sleep_redi
             .expect("tool listed");
         assert_eq!(
             tool.pointer(pointer),
-            Some(&json!(["manager", "reviewer", "worker"])),
+            Some(&json!(BUILTIN_SESSION_ROLES)),
             "{name} must advertise effective session roles"
         );
     }
 
     // 1. Direct session_create returns structured created_session & session_id alongside accepted operation line.
-    let created = mcp.tool(
-        "session_create",
-        &json!({"name": "impl-direct", "role": "worker"}),
-    );
+    let created = mcp.tool("session_create", &json!({"name": "impl-direct"}));
     assert!(created.get("error").is_none(), "{created}");
     let created_text = created["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
@@ -3990,7 +3982,7 @@ printf '%s\n%s\n%s\n' \
                 })
     });
 
-    // 4. Built-in `reviewer` role delegation under hierarchical template, PLUS
+    // 4. Built-in `reviewer` role delegation, PLUS
     // same-session peer `agent_handoff` inside the `reviewer` session (`delegation.enabled=false`).
     mcp.replace_fixture_agent(
         "claude",
@@ -4064,22 +4056,15 @@ printf '%s\n%s\n%s\n' \
     mcp.restart_with_credential(&caller_credential);
 
     // Grandchild MCP child authenticated, `[session]`-only config preserves default allowlist,
-    // and unconfigured role catalog omits `role` enum while advising omission.
+    // and all built-in roles are available.
     let tools = mcp.tools();
     let brief_tool = tools
         .iter()
         .find(|t| t["name"] == "session_delegate_brief")
         .expect("default allowlist must remain active when [agents] is omitted");
-    assert!(
-        brief_tool
-            .pointer("/inputSchema/properties/role/enum")
-            .is_none()
-    );
-    assert!(
-        brief_tool
-            .pointer("/inputSchema/properties/role/description")
-            .and_then(|v| v.as_str())
-            .is_some_and(|desc| desc.contains("No session roles are currently configured"))
+    assert_eq!(
+        brief_tool.pointer("/inputSchema/properties/role/enum"),
+        Some(&json!(BUILTIN_SESSION_ROLES))
     );
 
     let delegated = tool_text(&mcp.tool(
@@ -4217,25 +4202,13 @@ while IFS= read -r _line; do :; done
                 })
     });
 
-    assert_hierarchical_custom_role_and_multiline_summary_e2e(&mut mcp, &caller_credential);
+    assert_custom_delegation_and_multiline_summary_e2e(&mut mcp, &caller_credential);
 }
 
-fn assert_hierarchical_custom_role_and_multiline_summary_e2e(
+fn assert_custom_delegation_and_multiline_summary_e2e(
     mcp: &mut McpHarness,
     caller_credential: &str,
 ) {
-    // First verify `TeamTemplate::Pipeline` narrows the authenticated root caller's
-    // `tools/list` role enum strictly to `["planner"]` (not `implementer`/`tester`).
-    let data_dir = mcp.data_dir().clone();
-    let save_template = |team_template| {
-        let settings = usagi_core::domain::settings::Settings {
-            team_template,
-            ..Default::default()
-        };
-        usagi_core::infrastructure::store::workspace::Storage::new(&data_dir)
-            .save_settings(&settings)
-            .unwrap();
-    };
     let advertised_roles = |mcp: &mut McpHarness| -> Vec<String> {
         let tools = mcp.tools();
         let brief_tool = tools
@@ -4251,9 +4224,35 @@ fn assert_hierarchical_custom_role_and_multiline_summary_e2e(
             .collect()
     };
 
-    save_template(usagi_core::domain::settings::TeamTemplate::Pipeline);
+    // Explicit workspace limits narrow the Director's choices and the daemon
+    // also rejects forbidden roles when a client ignores the advertised enum.
+    let roles = mcp.workspace().join(".usagi/roles.toml");
+    fs::write(
+        &roles,
+        r#"version = 1
+[roles.director]
+summary = "Director"
+scopes = ["root"]
+instructions = "Delegate planning"
+[roles.director.delegation]
+enabled = true
+child_roles = ["planner"]
+"#,
+    )
+    .unwrap();
     mcp.restart_with_credential(caller_credential);
     assert_eq!(advertised_roles(mcp), vec!["planner"]);
+    let denied = mcp.tool(
+        "session_create",
+        &json!({"name":"restricted", "role":"worker"}),
+    );
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("caller role may not delegate to role")),
+        "{denied}"
+    );
+    assert!(!mcp.workspace().join(".usagi/sessions/restricted").exists());
 
     // Scoped MCP `session_list` must omit `root_agent_phase` (unscoped TUI/CLI snapshots only).
     let scoped_list = tool_text(&mcp.tool("session_list", &json!({})));
@@ -4262,20 +4261,24 @@ fn assert_hierarchical_custom_role_and_multiline_summary_e2e(
         "scoped MCP session_list must omit root_agent_phase: {scoped_list}"
     );
 
-    // Built-in `hierarchical` team + custom workspace `.usagi/roles.toml` (`qa-lead`):
-    // root `tools/list` advertises `qa-lead`, `session_delegate_brief` accepts `role = "qa-lead"`,
-    // and a multiline/ANSI/Ctrl-C worker summary is preserved verbatim in `agent_inbox`.
-    save_template(usagi_core::domain::settings::TeamTemplate::Hierarchical);
-    fs::create_dir_all(mcp.workspace().join(".usagi")).unwrap();
+    // A custom default takes precedence over the built-in worker fallback.
     fs::write(
-        mcp.workspace().join(".usagi/roles.toml"),
-        "version = 1\n[roles.qa-lead]\nsummary = \"QA verification lead\"\nscopes = [\"session\"]\ninstructions = \"Verify quality.\"\n",
+        &roles,
+        "version = 1\n[defaults]\nsession = \"qa-lead\"\n[roles.qa-lead]\nsummary = \"QA verification lead\"\nscopes = [\"session\"]\ninstructions = \"Verify quality.\"\n",
     )
     .unwrap();
     mcp.restart_with_credential(caller_credential);
     assert_eq!(
         advertised_roles(mcp),
-        vec!["manager", "qa-lead", "reviewer", "worker"]
+        vec![
+            "implementer",
+            "manager",
+            "planner",
+            "qa-lead",
+            "reviewer",
+            "tester",
+            "worker"
+        ]
     );
 
     mcp.replace_fixture_agent(
@@ -4293,12 +4296,13 @@ printf '%s\n%s\n%s\n' \
         "session_delegate_brief",
         &json!({
             "name": "qa-custom-worker",
-            "role": "qa-lead",
             "brief": "verify custom role and multiline summary",
             "agent": {"runtime": "claude", "model": "fixture-claude"}
         }),
     ));
     assert_eq!(qa["name"], "qa-custom-worker");
+    let session = tool_text(&mcp.tool("session_get", &json!({"name":"qa-custom-worker"})));
+    assert_eq!(session["role_id"], "qa-lead");
     wait_until(|| {
         let inbox = mcp.tool("agent_inbox", &json!({"unread_only": true}));
         inbox.get("error").is_none()

@@ -799,7 +799,7 @@ pub(super) fn authorize_delegation(
     existing_session_name: Option<&str>,
     operation_id: Option<&str>,
 ) -> Result<DelegationPermit, SessionRuntimeError> {
-    use usagi_core::domain::role::{RoleId, RoleScope};
+    use usagi_core::domain::role::{RoleId, RoleScope, SessionRoleTarget};
     use usagi_core::infrastructure::store::dispatch::DelegationReservationOutcome;
 
     let requested = requested_role
@@ -819,17 +819,16 @@ pub(super) fn authorize_delegation(
             .resolve(None, RoleScope::Root)
             .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))?,
     };
-    let effective_requested = match requested {
-        Some(role) => Some(role),
-        None => match existing_session_name {
-            Some(name) => sessions
-                .existing_session_role_for_caller(name, caller)?
-                .flatten(),
-            None => None,
-        },
+    let existing = existing_session_name
+        .map(|name| sessions.existing_session_role_for_caller(name, caller))
+        .transpose()?
+        .flatten();
+    let role_target = match &existing {
+        Some(role) => SessionRoleTarget::Existing(role.as_ref()),
+        None => SessionRoleTarget::Delegated,
     };
     let child_role = catalog
-        .resolve(effective_requested.as_ref(), RoleScope::Session)
+        .resolve_session(requested.as_ref(), role_target)
         .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))?;
     let Some(policy) = parent_role
         .as_ref()
@@ -843,13 +842,11 @@ pub(super) fn authorize_delegation(
             "caller role is not allowed to delegate".into(),
         ));
     }
-    let child_role = child_role.ok_or_else(|| {
-        SessionRuntimeError::InvalidRole("delegation requires an authorized child role".into())
-    })?;
-    if !policy.child_roles.contains(&child_role) {
-        return Err(SessionRuntimeError::InvalidRole(format!(
-            "caller role may not delegate to role \"{child_role}\""
-        )));
+    if !policy.allows_child(role_target, child_role.as_ref()) {
+        return Err(SessionRuntimeError::InvalidRole(match child_role {
+            Some(id) => format!("caller role may not delegate to role \"{id}\""),
+            None => "delegation requires an authorized child role".into(),
+        }));
     }
     drop(sessions);
 

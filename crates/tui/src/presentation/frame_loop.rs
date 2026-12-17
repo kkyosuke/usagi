@@ -2575,8 +2575,7 @@ pub(super) fn drive_workspace_controller(
                 let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::SessionBranchCatalog(
                     session_catalogs.branches(&root_cwd, effective.default_branch.as_deref()),
                 )));
-                // Team selection changes the effective role catalog immediately
-                // for the next session creation or Agent launch.
+                // Refresh custom roles alongside the branch catalog before the next creation.
                 let role_catalog = session_catalogs.roles(&root_cwd);
                 let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::SessionRoleCatalog(
                     role_catalog,
@@ -3095,7 +3094,6 @@ pub(crate) fn run_screen_graph_with_backend_and_notice(
                 }
             },
             Screen::Config => {
-                config_form.set_viewport_width(width);
                 match step_config(&mut config_form, key, settings) {
                     ConfigStep::Stay => {}
                     ConfigStep::Quit => return Ok(Exit::Quit),
