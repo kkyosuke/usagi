@@ -140,19 +140,20 @@ fn load_diff_with(
     let (mut files, mut truncated) = parse_unified_diff(&String::from_utf8_lossy(&diff_bytes));
 
     let untracked = list_untracked_files(root, run)?;
-    let mut existing = files
+    // A staged deletion and its untracked replacement are separate patches.
+    let tracked = files
         .iter()
+        .filter(|file| file.status != DiffFileStatus::Deleted)
         .map(|file| file.path.clone())
         .collect::<BTreeSet<_>>();
     for path in untracked {
-        if existing.contains(&path) {
+        if tracked.contains(&path) {
             continue;
         }
         if files.len() >= MAX_DIFF_FILES {
             truncated = true;
             break;
         }
-        existing.insert(path.clone());
         let (file, file_truncated) = synthesize_untracked_diff(root, &path, read_untracked);
         truncated |= file_truncated;
         files.push(file);
@@ -596,7 +597,7 @@ diff --git \"a/esc.txt\" \"b/dir\\\\quote\\\"\\n\\r\\t\\x.txt\"
                 "diff --git a/staged.rs b/staged.rs\nnew file mode 100644\n@@ -0,0 +1,1 @@\n+hi\n",
             ),
             ["ls-files", ..] => ChildOutputObservation::Success {
-                stdout: b"staged.rs\0../outside\0/abs\0\xffinvalid\0bad\x1bpath\0empty.txt\0bin.dat\0long.txt\0ok.txt\0"
+                stdout: b"staged.rs\0../outside\0/abs\0\xffinvalid\0bad\x1bpath\0empty.txt\0bin.dat\0long.txt\0ok.txt\0ok.txt\0"
                     .to_vec(),
                 stderr: Vec::new(),
             },
@@ -764,5 +765,26 @@ diff --git \"a/esc.txt\" \"b/dir\\\\quote\\\"\\n\\r\\t\\x.txt\"
         assert!(paths.contains(&"日本語 file.txt"));
         assert!(paths.contains(&"notes.txt"));
         assert_eq!(dirty_wt.files[2].status, DiffFileStatus::Untracked);
+
+        // Remove the index entry while leaving the edited file in the worktree.
+        git(&["rm", "--cached", "tracked.txt"]);
+        for mode in [DiffMode::WorkingTree, DiffMode::VsBase] {
+            let doc = load_diff(root, mode).unwrap();
+            let same_path = doc
+                .files
+                .iter()
+                .filter(|file| file.path == "tracked.txt")
+                .collect::<Vec<_>>();
+            assert_eq!(same_path.len(), 2);
+            assert_eq!(same_path[0].status, DiffFileStatus::Deleted);
+            assert!(same_path[0].lines.iter().any(|line| line.text == "-one"));
+            assert_eq!(same_path[1].status, DiffFileStatus::Untracked);
+            assert!(
+                same_path[1]
+                    .lines
+                    .iter()
+                    .any(|line| line.text == "+working")
+            );
+        }
     }
 }
