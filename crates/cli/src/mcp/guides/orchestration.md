@@ -161,7 +161,8 @@ Director
    小さな単発作業は `role: "worker"` へ直接委譲できる。
 2. **Manager** は担当範囲と検証方法を決め、作業ごとに `role: "worker"` を明示する。
    独立した作業は同時実行枠内で並行して進める。同じ箇所を変更する作業や先行成果に依存する作業は順番に進め、
-   必要なコミットを確認して後続の `base_ref` に指定する。別 worktree の未コミット変更は共有されない。
+   先行作業の検証済みコミットを指すブランチの完全な参照名（例: `refs/heads/usagi/search-bench`）を後続の `base_ref` に指定する。
+   コミット SHA は `brief` に記載し、後続の Worker に開始時の HEAD と照合させる。別 worktree の未コミット変更は共有されない。
 3. **各親** は依頼と応答の `name`・`run_id` を対応付け、`agent_inbox` の報告を照合して処理後に `agent_inbox_ack` する。
    先に届いた一件だけで全体を完了にしない。失敗・`no_report` は原因を確認し、未解決ならその範囲を報告する。
 4. **Manager** は各 Worker のコミットと差分を確認する。変更は Manager の worktree に自動では反映されない。
