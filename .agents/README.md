@@ -11,6 +11,7 @@ historical design を置くディレクトリ。
 | [ci-followup.md](./ci-followup.md) | CI の結果に応じたフォローアップ |
 | [designs/258-controller-runtime-migration.md](./designs/258-controller-runtime-migration.md) | #258 の controller runtime 移行設計（履歴） |
 | [designs/372-modal-component-refactor.md](./designs/372-modal-component-refactor.md) | #372–#374 の modal component 設計（履歴） |
+| [session-checkpoint.md](./session-checkpoint.md) | セッションの Git 作業を退避して別のセッションに復元する手順 |
 
 ## Documentation
 

@@ -3227,3 +3227,91 @@ fn cli_session_keep_alive_sleep_all_and_cache_status_round_trip() {
 
     stop_daemon(&home);
 }
+
+#[test]
+fn memory_history_purge_never_falls_back_to_a_parent_workspace() {
+    use usagi_core::domain::{id::WorkspaceId, session_lifecycle::WorkspaceLifecycleState};
+    use usagi_core::infrastructure::{store::lifecycle::DaemonLifecycleStore, workspace_state};
+
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    let daemon = home.data_dir().join("daemon");
+    let parent = home.workspace().canonicalize().unwrap();
+    let child = parent.join("nested");
+    std::fs::create_dir(&child).unwrap();
+    let outer = workspace_state::resolve(&daemon, &parent).unwrap();
+    let inner = workspace_state::resolve(&daemon, &child).unwrap();
+    let state = WorkspaceLifecycleState::new(WorkspaceId::new(), chrono::Utc::now());
+    DaemonLifecycleStore::new(outer.dir())
+        .initialize(&state, &parent)
+        .unwrap();
+    let history = OsStr::new("memory-history");
+    assert!(home.run(&[history, OsStr::new("enable")]).status.success());
+    let archive = home
+        .data_dir()
+        .join("agent-memory")
+        .join(state.workspace_id.to_string())
+        .join(".usagi/memory/.history.json");
+    let before = std::fs::read(&archive).unwrap();
+    let refuse_purge = |reason: &str| {
+        let output = home.run_at(
+            &child,
+            &[history, OsStr::new("disable"), OsStr::new("--purge")],
+        );
+        assert!(!output.status.success());
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains(reason), "{err}");
+        assert_eq!(std::fs::read(&archive).unwrap(), before);
+    };
+    refuse_purge("sessions.json");
+    DaemonLifecycleStore::new(inner.dir())
+        .initialize(&state, &parent)
+        .unwrap();
+    refuse_purge("mismatch");
+    std::fs::write(inner.dir().join("root.json"), "invalid").unwrap();
+    refuse_purge("root.json");
+}
+
+#[test]
+fn memory_history_controls_adopted_mcp_snapshots_without_overwriting() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    let (workspace, session) = linked_session("history");
+    let history = |args: &[&str]| {
+        let args: Vec<_> = std::iter::once(OsStr::new("memory-history"))
+            .chain(args.iter().map(OsStr::new))
+            .collect();
+        home.command_at(Channel::Local, &session, &args)
+            .output()
+            .unwrap()
+    };
+    assert!(!history(&["enable"]).status.success());
+    start_daemon_for(&home, workspace.path());
+    assert!(
+        String::from_utf8(history(&["list"]).stdout)
+            .unwrap()
+            .contains("disabled")
+    );
+    assert!(history(&["enable"]).status.success());
+    let requests = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"name\":\"fact\",\"title\":\"Fact\",\"body\":\"private contents\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"name\":\"fact\",\"body\":\"updated\"}}}\n",
+    );
+    let output = run_mcp(&home, &session, requests);
+    assert!(output.status.success());
+    let listing = String::from_utf8(history(&["list"]).stdout).unwrap();
+    assert!(!listing.contains("private contents"));
+    let id = listing.lines().nth(1).unwrap().split('\t').next().unwrap();
+    assert!(!history(&["restore", id]).status.success());
+    assert!(history(&["restore", id, "--as", "copy"]).status.success());
+    let root = daemon_fixture::agent_memory_root(&home.data_dir(), workspace.path());
+    let store = usagi_core::infrastructure::store::memory::MemoryStore::new(root);
+    assert_eq!(store.read("fact").unwrap().unwrap().body, "updated");
+    assert_eq!(
+        store.read("copy").unwrap().unwrap().body,
+        "private contents"
+    );
+    assert!(history(&["disable", "--purge"]).status.success());
+    assert!(!history(&["restore", id, "--as", "other"]).status.success());
+    stop_daemon(&home);
+}

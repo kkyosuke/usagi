@@ -11,6 +11,7 @@
   - [CLI](#cli)
   - [利用量レポート](#利用量レポート)
   - [孤立資源の削除](#孤立資源の削除)
+  - [Memory の履歴と復元](#memory-の履歴と復元)
   - [daemon command](#daemon-command)
   - [session command](#session-command)
 - [実行モデル](#実行モデル)
@@ -50,6 +51,7 @@ shell を同じ pane model で起動できる。画面、キー操作、設定 U
 | `usagi` / `usagi hop` | Welcome TUI を開く。`hop` は互換用の非表示 alias |
 | `usagi open [path]` | workspace を登録して TUI で開く。省略時はカレントディレクトリ |
 | `usagi config` | Global Config TUI を開く |
+| `usagi memory-history <command>` | workspace の [Memory の履歴と復元](#memory-の履歴と復元) を管理する |
 | `usagi doctor [--fix]` | 必要ツール、settings、既存 daemon を診断し、daemon / Agent lifecycle 以外の修復可能項目だけを修復する |
 | `usagi daemon restart [--restart-agents] [--force]` | daemon を入れ替える。`--restart-agents` は実行中の Agent も中断して同じ会話から作業を続行する。再開条件は [daemon の Agent 更新](05-daemon.md#daemon-restart-による-agent-integration-更新) を参照する |
 | `usagi clean [--dry-run\|--apply [--force]]` | 孤立 workspace data、worktree、branch、process、capacity claim を照合する。既定は dry-run |
@@ -113,6 +115,31 @@ workspace root が Git repository でない mirror 構成では、配下の nest
 submodule worktree も含まれる。対象 worktree と branch はこの順に処理し、worktree が残っていれば Git が branch
 削除を拒否する。daemon は削除直前にも lifecycle を再照合し、登録中 session を保護する。
 TUI の cleanup と自動回収は [3. TUI](03-tui.md) を参照する。
+
+### Memory の履歴と復元
+
+履歴は workspace ごとに**既定で無効**である。削除した内容や秘密情報も平文で残るため、保存してよい
+workspace だけで明示的に有効にする。対象の workspace またはその配下の session で実行する。
+未登録なら先に `usagi open` で登録する。
+親子の workspace が登録されている場合、履歴操作と手動の `usagi mcp` は現在地に最も近い登録を使う。
+その登録の `root.json` や `sessions.json` が欠落・破損している場合や、両者が別の workspace を指す場合は
+処理を中止し、親の Memory にはアクセスしない。
+
+| コマンド | 動作 |
+|---|---|
+| `usagi memory-history enable` | 以降の更新・削除の直前の版を workspace 全体で最新 20 件まで保存する |
+| `usagi memory-history list` | 新しい順に版 ID、退避日時、名前を表示する。本文は表示しない |
+| `usagi memory-history restore <id>` | 削除済みの Memory を元の名前で復元する |
+| `usagi memory-history restore <id> --as recovered-note` | 元の名前が使用中なら、未使用の小文字の slug を指定して別名で復元する |
+| `usagi memory-history disable --purge` | 履歴の保存を停止して保存済みの全版を削除する。現在の Memory は維持する |
+
+履歴の対象は [TUI](03-tui.md#memory-の検索) と [MCP](07-mcp.md) からの共有ストアへの更新・削除である。
+手作業でのファイル変更や初回作成は記録しない。保存先は daemon data home の
+`agent-memory/<workspace-id>/.usagi/memory/.history.json` で、所有者だけが読み書きできる。
+退避に失敗した場合、更新・削除は実行しない。退避後に更新・削除が失敗した場合も直前の版が残ることがある。
+
+復元はストアの書込ロック下で既存の宛先を拒否し、作成日時と関連名を維持して更新日時を復元時刻にする。
+元のファイル名と本文の `name` が異なる場合は `--as` が必要になる。復元には通常の Memory 保存上限が適用される。
 
 ### daemon command
 

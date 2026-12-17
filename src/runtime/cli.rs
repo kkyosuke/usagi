@@ -59,33 +59,15 @@ mod action_io {
         McpDaemonRoute, PathBuf, RunOutcome, TuiRequest, Write, claude_sandbox, clean,
         cli_request_policy, daemon, doctor_exit_code, execute_self_update, exit_code,
         guard_workspace, managed_update_sync_exit_code, mcp_daemon_route,
-        resolve_manual_mcp_memory_root, resolve_mcp_child_claim, tui, workspace_id_from_list_reply,
+        resolve_manual_memory_root, resolve_mcp_child_claim, tui, workspace_id_from_list_reply,
         write_client_error, write_daemon_outcome,
     };
 
-    // Called only after the MCP server has resolved the effective tool families.
+    // Manual MCP calls this only after resolving the enabled tool families.
     fn manual_memory_root(root: &std::path::Path) -> std::io::Result<Option<PathBuf>> {
-        let Ok(data_dir) = usagi_core::infrastructure::paths::data_dir() else {
-            return Ok(None);
-        };
-        let Ok(states) =
-            usagi_core::infrastructure::workspace_state::adopted(&data_dir.join("daemon"))
-        else {
-            return Ok(None);
-        };
-        let adopted = states
-            .into_iter()
-            .filter_map(|state| {
-                let lifecycle =
-                    usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore::new(
-                        state.dir(),
-                    )
-                    .load()
-                    .ok()??;
-                Some((lifecycle.workspace_id, state.root().to_path_buf()))
-            })
-            .collect::<Vec<_>>();
-        resolve_manual_mcp_memory_root(&data_dir, root, &adopted)
+        let data_dir =
+            usagi_core::infrastructure::paths::data_dir().map_err(std::io::Error::other)?;
+        resolve_manual_memory_root(&data_dir, root)
     }
 
     #[allow(clippy::too_many_lines)] // 1 つの決定表を分けると読み手が追う状態が増えるため、この関数はまとめて置く。
@@ -232,6 +214,18 @@ mod action_io {
                         Ok(ExitCode::FAILURE)
                     }
                 }
+            }
+            RunOutcome::MemoryHistory(action) => {
+                let Some(root) = manual_memory_root(&std::env::current_dir()?)? else {
+                    writeln!(
+                        err,
+                        "Memory history requires an adopted workspace. Run usagi open first."
+                    )?;
+                    return Ok(ExitCode::FAILURE);
+                };
+                let store = usagi_core::infrastructure::store::memory::MemoryStore::new(root);
+                action.execute(&store, out)?;
+                Ok(ExitCode::SUCCESS)
             }
             RunOutcome::Clean { apply, force } => clean::run(out, err, apply, force),
             RunOutcome::CaptureCodexSession => {
@@ -989,42 +983,55 @@ fn format_client_error(context: &str, error: &ClientError) -> String {
     }
 }
 
-fn canonicalize_or_owned(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Resolves the canonical daemon-managed `agent-memory/<workspace-id>` root for
-/// a manually started `usagi mcp` running inside an adopted workspace (including
-/// any nested subdirectory or session worktree). Returns `None` when the path
-/// does not belong to an adopted workspace, letting standalone MCP fall back to
-/// the workspace root.
-fn resolve_manual_mcp_memory_root(
+/// Resolve the same shared store for manual MCP and Memory history. Select the
+/// closest registration before loading its lifecycle: an invalid child must
+/// never grant access to its parent's Memory. Only a genuinely unregistered
+/// path may fall back to repository-local storage in standalone MCP.
+fn resolve_manual_memory_root(
     data_dir: &Path,
     workspace_root: &Path,
-    adopted: &[(usagi_core::domain::id::WorkspaceId, PathBuf)],
 ) -> std::io::Result<Option<PathBuf>> {
-    let canonical_target = canonicalize_or_owned(workspace_root);
-    let Some((workspace_id, repo_root)) = adopted
-        .iter()
-        .filter_map(|(id, path)| {
-            let canonical_ws = canonicalize_or_owned(path);
-            canonical_target
-                .starts_with(&canonical_ws)
-                .then_some((canonical_ws.components().count(), (*id, path.as_path())))
-        })
-        .max_by_key(|(depth, _)| *depth)
-        .map(|(_, matched)| matched)
-    else {
+    use std::io::Error;
+    use usagi_core::infrastructure::{store::lifecycle::DaemonLifecycleStore, workspace_state};
+
+    let target = workspace_root.canonicalize()?;
+    let owner =
+        workspace_state::verified_owner(&data_dir.join("daemon"), &target).map_err(|_| {
+            Error::other("Cannot verify Memory workspace registration. Check root.json.")
+        })?;
+    let Some(owner) = owner else {
         return Ok(None);
     };
-    let primary = data_dir.join("agent-memory").join(workspace_id.to_string());
+    let store = DaemonLifecycleStore::new(owner.dir());
+    if store
+        .state_path()
+        .symlink_metadata()
+        .is_ok_and(|meta| !meta.is_file())
+    {
+        return Err(Error::other(
+            "Expected a regular workspace sessions.json file.",
+        ));
+    }
+    let Ok(Some((repo_root, lifecycle))) = store.load_with_workspace() else {
+        return Err(Error::other(
+            "Cannot verify Memory workspace. Check sessions.json.",
+        ));
+    };
+    if repo_root != owner.root() {
+        return Err(Error::other(
+            "Memory workspace mismatch between root.json and sessions.json.",
+        ));
+    }
+    let primary = data_dir
+        .join("agent-memory")
+        .join(lifecycle.workspace_id.to_string());
     // An empty store created after an error would permanently suppress retries.
     usagi_core::infrastructure::store::memory::migrate_repo_memory_if_uninitialized(
-        repo_root, &primary,
+        &repo_root, &primary,
     )
     .map_err(|_| {
         std::io::Error::other(
-            "Memory migration failed. Check workspace and data directory access, then restart usagi mcp.",
+            "Memory migration failed. Check workspace and data directory access, then retry.",
         )
     })?;
     Ok(Some(primary))
@@ -2138,7 +2145,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_manual_mcp_memory_root_maps_adopted_workspaces_deepest_prefix_and_migrates() {
+    fn resolve_manual_memory_root_maps_adopted_workspaces_deepest_prefix_and_migrates() {
         use usagi_core::domain::id::WorkspaceId;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -2158,13 +2165,25 @@ mod tests {
 
         let parent_id = WorkspaceId::new();
         let nested_id = WorkspaceId::new();
-        let missing_id = WorkspaceId::new();
-        let missing_path = tmp.path().join("does-not-exist");
-        let adopted = vec![
-            (parent_id, parent_repo.clone()),
-            (nested_id, nested_repo),
-            (missing_id, missing_path.clone()),
-        ];
+        for (id, path) in [(parent_id, &parent_repo), (nested_id, &nested_repo)] {
+            let root = path.canonicalize().unwrap();
+            let registration = usagi_core::infrastructure::workspace_state::resolve(
+                &data_dir.join("daemon"),
+                &root,
+            )
+            .unwrap();
+            usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore::new(
+                registration.dir(),
+            )
+            .initialize(
+                &usagi_core::domain::session_lifecycle::WorkspaceLifecycleState::new(
+                    id,
+                    chrono::Utc::now(),
+                ),
+                &root,
+            )
+            .unwrap();
+        }
 
         // A failed migration must never hand a writable empty store to manual MCP.
         let state = data_dir
@@ -2173,13 +2192,13 @@ mod tests {
             .join(".usagi");
         let bad_lock = state.join(".lock");
         std::fs::create_dir_all(&bad_lock).unwrap();
-        let err = super::resolve_manual_mcp_memory_root(&data_dir, &subdir, &adopted).unwrap_err();
+        let err = super::resolve_manual_memory_root(&data_dir, &subdir).unwrap_err();
         assert!(err.to_string().contains("Memory migration failed"));
         assert!(!state.join("memory").exists());
         std::fs::remove_dir(bad_lock).unwrap();
 
         // Subdirectory inside nested workspace selects deepest prefix and migrates legacy repo memories once.
-        let resolved_nested = super::resolve_manual_mcp_memory_root(&data_dir, &subdir, &adopted)
+        let resolved_nested = super::resolve_manual_memory_root(&data_dir, &subdir)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -2189,29 +2208,56 @@ mod tests {
         assert!(resolved_nested.join(".usagi/memory/legacy.md").is_file());
 
         // Parent repo outside nested matches parent workspace.
-        let resolved_parent =
-            super::resolve_manual_mcp_memory_root(&data_dir, &parent_repo, &adopted)
-                .unwrap()
-                .unwrap();
+        let resolved_parent = super::resolve_manual_memory_root(&data_dir, &parent_repo)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             resolved_parent,
             data_dir.join("agent-memory").join(parent_id.to_string())
         );
 
-        // Non-existent path exercises canonicalize fallback cleanly.
-        let resolved_missing =
-            super::resolve_manual_mcp_memory_root(&data_dir, &missing_path, &adopted)
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            resolved_missing,
-            data_dir.join("agent-memory").join(missing_id.to_string())
-        );
+        assert!(super::resolve_manual_memory_root(&data_dir, &tmp.path().join("missing")).is_err());
 
         // Unadopted directory returns None so standalone MCP stays on the directory root.
         assert_eq!(
-            super::resolve_manual_mcp_memory_root(&data_dir, &outside, &adopted).unwrap(),
+            super::resolve_manual_memory_root(&data_dir, &outside).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn resolve_manual_memory_root_refuses_unverifiable_child_lifecycle() {
+        use usagi_core::domain::{id::WorkspaceId, session_lifecycle::WorkspaceLifecycleState};
+        use usagi_core::infrastructure::{store::lifecycle::DaemonLifecycleStore, workspace_state};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let daemon = data_dir.join("daemon");
+        let parent = tmp.path().canonicalize().unwrap();
+        let child = parent.join("nested");
+        std::fs::create_dir(&child).unwrap();
+        let outer = workspace_state::resolve(&daemon, &parent).unwrap();
+        let inner = workspace_state::resolve(&daemon, &child).unwrap();
+        let state = WorkspaceLifecycleState::new(WorkspaceId::new(), chrono::Utc::now());
+        DaemonLifecycleStore::new(outer.dir())
+            .initialize(&state, &parent)
+            .unwrap();
+        let store = DaemonLifecycleStore::new(inner.dir());
+        let refused = || {
+            super::resolve_manual_memory_root(&data_dir, &child)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused().contains("sessions.json"));
+        std::fs::write(store.state_path(), "invalid").unwrap();
+        assert!(refused().contains("sessions.json"));
+        store.initialize(&state, &parent).unwrap();
+        assert!(refused().contains("mismatch"));
+        std::fs::remove_file(store.state_path()).unwrap();
+        std::fs::create_dir(store.state_path()).unwrap();
+        assert!(refused().contains("regular"));
+        std::fs::remove_file(inner.dir().join("root.json")).unwrap();
+        assert!(refused().contains("root.json"));
+        assert!(!data_dir.join("agent-memory").exists());
     }
 }

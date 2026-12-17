@@ -547,7 +547,7 @@ root/session caller が共有する。provider が MCP child を
 read で自己修復する。commit point と retry の正本は
 [2. アーキテクチャ](02-architecture.md#markdown-永続化の-commit-contract)を参照。
 `memory_get` は対象が無ければ `null`、delete は `deleted: boolean` を返す。
-検索は query 省略で全件を返す。
+検索は query 省略で全件を返す。更新・削除前の版の保持は人間が [Memory の履歴と復元](01-overview.md#memory-の履歴と復元) で設定する。
 
 TUI の人間回答面、Agent の所有権、回答の受信確認は [User decision](#user-decision) を参照する。
 

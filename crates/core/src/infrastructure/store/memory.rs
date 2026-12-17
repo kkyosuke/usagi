@@ -11,6 +11,8 @@
 //! The derived files are rebuilt whenever the cache is missing, unreadable, or
 //! stale relative to the markdown source files.
 
+pub mod history;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -143,6 +145,7 @@ impl std::error::Error for MemoryFileTooLarge {}
 /// File-based persistence rooted at a repository's `.usagi/memory/` directory.
 pub struct MemoryStore {
     inner: MarkdownStore<MemoryEntry>,
+    managed: bool,
 }
 
 impl MemoryStore {
@@ -151,6 +154,10 @@ impl MemoryStore {
     pub fn new(repo_root: impl AsRef<Path>) -> Self {
         Self {
             inner: MarkdownStore::new(repo_root.as_ref().join(STATE_DIR).join(MEMORY_DIR_NAME)),
+            managed: history::managed_root(
+                repo_root.as_ref(),
+                crate::infrastructure::paths::data_dir().ok().as_deref(),
+            ),
         }
     }
 
@@ -268,6 +275,7 @@ impl MemoryStore {
             markdown.len() as u64 <= MAX_MEMORY_FILE_BYTES,
             MemoryFileTooLarge
         );
+        self.archive_previous(&memory.name, &target)?;
         self.inner.mark_derived_dirty()?;
         self.inner.write_markdown(memory, &markdown)?;
         let refresh = self.inner.rebuild_derived().map(|_| ());
@@ -327,6 +335,7 @@ impl MemoryStore {
             "failed to remove {}: not a regular file",
             path.display()
         );
+        self.archive_previous(name, &path)?;
         self.inner.mark_derived_dirty()?;
         fs::remove_file(&path).context(format!("failed to remove {}", path.display()))?;
         let refresh = self.inner.rebuild_derived().map(|_| ());

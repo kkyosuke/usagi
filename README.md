@@ -53,7 +53,7 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 | daemon 再起動・クラッシュ後に作業面を戻したい | Overview の `restore` で中断された Agent と shell を一覧から一括復帰でき、各タブでは[最後の画面履歴](document/03-tui.md#interrupted-generic-terminal-と最後の画面履歴)を読み取り専用で確認できる |
 | 委譲先や PR までの流れが分断される | session、Agent、差分、PR、note を同じ作業単位で扱う |
 | GitHub の PR / Issue からすぐ作業を始めたい | `usagi session create --pr` / `--issue` や TUI の `+ new session`（`pr#番号` / `issue#番号` / GitHub URL）で [PR/Issue 起点のセッション](document/05-daemon.md#session-tree-と-ignore-rules)を作成し、初期メモと PR head を自動で揃える |
-| 過去の Memory を探したり管理したりしたい | [Memory 検索](document/03-tui.md#memory-の検索) で検索・閲覧・作成・編集・削除できる。保存上限はメタデータを含めて 320 KiB |
+| 過去の Memory を探したり管理したりしたい | [Memory 検索](document/03-tui.md#memory-の検索) で検索・閲覧・作成・編集・削除できる。保存上限はメタデータを含めて 320 KiB。[履歴](document/01-overview.md#memory-の履歴と復元) を有効にすると更新・削除前の版を復元できる |
 | 仕様書や変更差分など、確認を頼まれたファイルを開きたい | session 行の [Artifacts アイコンと件数](document/03-tui.md#artifacts)から対象を選び、Enter で開く。`artifact` の横断一覧はプロジェクト直下の成果物も表示し、削除後の保管済み成果物も検索できる |
 
 `Ctrl-O` → `Ctrl-F` で統合検索を開き、`Tab` で検索対象を切り替えられます。
@@ -236,6 +236,8 @@ toolchain は `rust-toolchain.toml` に固定されています。環境構築�
 
 クラウド環境の親ディレクトリの所有権が通常と異なる場合は、
 [`USAGI_TRUST_ROOT` で検査の起点を指定](document/05-daemon.md#private-directory-の検査起点)できます。
+
+セッションの変更をステージ状態ごと退避するには、[Git 作業のチェックポイント](.agents/session-checkpoint.md) を参照してください。
 
 ## ライセンス
 

@@ -214,6 +214,51 @@ pub fn owner(daemon_dir: &Path, candidate: &Path) -> Result<Option<WorkspaceStat
         .max_by_key(|state| state.root.components().count()))
 }
 
+/// Resolve the closest owner of a canonical path before a shared-store operation.
+///
+/// Unlike inventory lookup, a missing root record in an existing subtree must
+/// not silently transfer authority to a parent workspace. Probe only the
+/// candidate's ancestors so unrelated damaged workspaces cannot block access.
+///
+/// # Errors
+///
+/// Rejects incomplete, misplaced or ambiguous registrations.
+pub fn verified_owner(daemon_dir: &Path, candidate: &Path) -> Result<Option<WorkspaceState>> {
+    for root in candidate.ancestors() {
+        let mut matched = None;
+        for attempt in 0..MAX_PROBE_ATTEMPTS {
+            let dir = paths::workspace_state_dir(daemon_dir, root, attempt);
+            match dir.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+                Ok(meta) if !meta.is_dir() => bail!("Invalid workspace state directory"),
+                Ok(_) => {}
+            }
+            let marker = dir.join(paths::WORKSPACE_STATE_ROOT_FILE);
+            if !marker.symlink_metadata()?.is_file() {
+                bail!("Invalid workspace root.json");
+            }
+            let recorded = recorded_root(&dir)?.context("Missing workspace root.json")?;
+            // A genuine digest collision maps both roots to the same candidate.
+            if paths::workspace_state_dir(daemon_dir, &recorded, attempt) != dir {
+                bail!("Misplaced workspace root.json");
+            }
+            let owns_root = recorded == root;
+            if owns_root && matched.is_some() {
+                bail!("Ambiguous workspace registration");
+            }
+            matched = matched.or(owns_root.then_some(WorkspaceState {
+                root: recorded,
+                dir,
+            }));
+        }
+        if matched.is_some() {
+            return Ok(matched);
+        }
+    }
+    Ok(None)
+}
+
 /// Move a legacy `<daemon-dir>/sessions.json` into the subtree of the workspace
 /// it names, once.
 ///
@@ -418,6 +463,52 @@ mod tests {
         assert!(format!("{error:#}").contains("root.json"), "{error:#}");
         let error = adopted(daemon.path()).unwrap_err();
         assert!(format!("{error:#}").contains("root.json"), "{error:#}");
+    }
+
+    #[test]
+    fn verified_owner_never_skips_an_incomplete_nested_registration() {
+        let daemon = daemon_dir();
+        let parent = Path::new("/workspace");
+        let child = parent.join("child");
+        let target = child.join("src");
+        let lookup = || verified_owner(daemon.path(), &target);
+        assert_eq!(lookup().unwrap(), None);
+        let outer = resolve(daemon.path(), parent).unwrap();
+        assert_eq!(lookup().unwrap(), Some(outer));
+        let inner = resolve(daemon.path(), &child).unwrap();
+        let unrelated = resolve(daemon.path(), Path::new("/elsewhere")).unwrap();
+        let marker = paths::WORKSPACE_STATE_ROOT_FILE;
+        std::fs::write(unrelated.dir().join(marker), "invalid").unwrap();
+        assert_eq!(lookup().unwrap().as_ref(), Some(&inner));
+        let path = inner.dir().join(marker);
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(lookup().is_err());
+        std::fs::write(&path, r#"{"root":"/another"}"#).unwrap();
+        assert!(lookup().is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(lookup().is_err());
+        std::fs::create_dir(&path).unwrap();
+        assert!(lookup().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir(inner.dir()).unwrap();
+        std::fs::write(inner.dir(), "invalid").unwrap();
+        assert!(lookup().is_err());
+    }
+
+    #[test]
+    fn verified_owner_checks_probe_slots_and_refuses_duplicate_owners() {
+        let daemon = daemon_dir();
+        let root = Path::new("/workspace");
+        let lookup = || verified_owner(daemon.path(), root);
+        let state = resolve(daemon.path(), root).unwrap();
+        let slot = paths::workspace_state_dir(daemon.path(), root, 1);
+        std::fs::rename(state.dir(), &slot).unwrap();
+        assert_eq!(lookup().unwrap().unwrap().dir(), slot);
+        resolve(daemon.path(), root).unwrap();
+        assert!(lookup().is_err());
+        let blocked = daemon.path().join("file");
+        std::fs::write(&blocked, "").unwrap();
+        assert!(verified_owner(&blocked, root).is_err());
     }
 
     #[test]
