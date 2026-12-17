@@ -263,14 +263,24 @@ pub fn builtin_catalog(template: TeamTemplate) -> EffectiveRoleCatalog {
 }
 
 fn hierarchical_catalog() -> EffectiveRoleCatalog {
-    catalog(
+    use std::fmt::Write as _;
+
+    let mut team = catalog(
         defaults("director", "manager"),
         [
             built_in_role(
                 "director",
                 "全体方針と結果統合",
                 RoleScope::Root,
-                "要求を分解し、小さいタスクはWorkerへ、大きいタスクはManagerへ、レビューはReviewerへ委譲して結果を統合する。",
+                concat!(
+                    "利用者の窓口として、目的からチームを編成し、担当者の指定を待たずに着手する。\n",
+                    "独立した依頼ごとに Manager を立て、目的・制約・完了条件を伝える。",
+                    "依存しない依頼は並行して進め、上限を超える分は空き次第着手する。",
+                    "小さな単発作業は Worker へ直接委譲できる。\n",
+                    "追加指示は既存の担当へ伝え、同じ作業を二重に委譲しない。",
+                    "別 Agent によるレビューは利用者が明示した場合だけ Reviewer に依頼する。\n",
+                    "各担当の報告を確認し、依頼ごとに進捗・成果・検証結果・未解決事項をまとめて利用者へ返す。",
+                ),
                 &["manager", "worker", "reviewer"],
                 2,
             ),
@@ -278,7 +288,16 @@ fn hierarchical_catalog() -> EffectiveRoleCatalog {
                 "manager",
                 "タスクの分解と統合",
                 RoleScope::Session,
-                "担当範囲をWorkerやReviewerへ委譲し、各結果を検証して直近のcallerへ報告する。",
+                concat!(
+                    "依頼を作業に分解し、Worker ごとに担当範囲と完了条件を伝える。\n",
+                    "独立した作業が複数あるときは上限内で複数の Worker に並列で任せる。",
+                    "単独で完結する作業は分割せず、変更箇所が重なる作業は順に進める。",
+                    "依存する作業には検証済みの先行成果を引き継ぐ。追加指示は既存の担当へ伝える。\n",
+                    "別 Agent によるレビューは利用者が明示した場合だけ Reviewer に依頼する。",
+                    "各担当の報告を確認し、不足があれば差し戻す。\n",
+                    "必要な成果を統合して完了条件を検証する。未報告や失敗を成功として扱わない。",
+                    "結果と未解決事項を直近の依頼元へ報告する。手動起動で依頼元がない場合は利用者へ報告する。",
+                ),
                 &["worker", "reviewer"],
                 2,
             ),
@@ -286,7 +305,7 @@ fn hierarchical_catalog() -> EffectiveRoleCatalog {
                 "worker",
                 "実行と検証",
                 RoleScope::Session,
-                "依頼された作業を実行し、結果と検証内容をcallerへ報告する。",
+                "割り当てられた範囲で作業し、完了条件を検証する。成果の参照先（変更時はコミット等）・検証結果・未解決事項を直近の依頼元へ報告する。",
                 &[],
                 2,
             ),
@@ -299,7 +318,28 @@ fn hierarchical_catalog() -> EffectiveRoleCatalog {
                 2,
             ),
         ],
-    )
+    );
+    // Derive the hints before custom layers replace whole definitions or add
+    // session roles. The listed IDs cover the built-in routes only.
+    for role in team.roles.values_mut() {
+        if let Some(policy) = &role.delegation
+            && policy.enabled
+        {
+            let children = policy
+                .child_roles
+                .iter()
+                .map(RoleId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(
+                role.instructions,
+                "\n新規の子セッションには role を明示する。委譲できる組み込み role ID は {children}。直下の同時実行上限は {} 件。",
+                policy.max_concurrency
+            )
+            .expect("writing to a String cannot fail");
+        }
+    }
+    team
 }
 
 fn flat_catalog() -> EffectiveRoleCatalog {
@@ -865,6 +905,44 @@ mod tests {
     }
 
     #[test]
+    fn hierarchical_defaults_can_form_teams_and_split_work_without_role_overrides() {
+        let team = builtin_catalog(TeamTemplate::Hierarchical);
+        let director = team.resolve(None, RoleScope::Root).unwrap().unwrap();
+        let manager = team.resolve(None, RoleScope::Session).unwrap().unwrap();
+        let worker = role_id("worker");
+
+        for (parent, child, ids) in [
+            (&director, &manager, "manager, reviewer, worker"),
+            (&manager, &worker, "reviewer, worker"),
+        ] {
+            let role = &team.roles[parent];
+            let policy = role.delegation.as_ref().unwrap();
+            assert!(policy.enabled && policy.max_concurrency > 1);
+            assert!(policy.child_roles.contains(child));
+            assert!(role.instructions.contains(&format!(
+                "組み込み role ID は {ids}。直下の同時実行上限は {} 件。",
+                policy.max_concurrency
+            )));
+            assert!(
+                role.instructions
+                    .contains("利用者が明示した場合だけ Reviewer")
+            );
+        }
+        assert!(
+            team.roles[&director]
+                .instructions
+                .contains("独立した依頼ごとに")
+        );
+        let assignment = &team.roles[&manager].instructions;
+        assert!(assignment.contains("単独で完結する作業は分割せず"));
+        assert!(assignment.contains("依頼元がない場合は利用者へ報告"));
+        assert!(assignment.contains("検証済みの先行成果"));
+        assert!(assignment.contains("未報告や失敗を成功として扱わない"));
+        assert!(team.roles[&worker].instructions.contains("成果の参照先"));
+        assert!(!team.roles[&worker].instructions.contains("同時実行上限"));
+    }
+
+    #[test]
     fn config_selects_a_template_and_workspace_settings_override_global() {
         let _guard = crate::test_support::process_env_guard();
         let root = tempdir().unwrap();
@@ -1222,6 +1300,8 @@ instructions = "review"
             ),
         );
         assert_eq!(director_children(), vec!["manager"]);
+        let custom = load_effective(&home, root.path()).unwrap();
+        assert_eq!(custom.roles[&role_id("director")].instructions, "x");
 
         fs::remove_file(root.path().join(".usagi/roles.toml")).unwrap();
         write(

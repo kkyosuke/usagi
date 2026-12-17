@@ -22,10 +22,10 @@
       <rect x="120" y="157" width="164" height="23" fill="#17131f"/>
       <text x="126" y="175" fill="#ed73ff" font-weight="700">› Hierarchical</text>
       <text x="126" y="205" fill="#ffffff">♛ Director</text>
-      <text x="126" y="229" fill="#ffffff">├ ◆ Manager</text>
-      <text x="126" y="253" fill="#ffffff">│ └ ● Worker</text>
-      <text x="126" y="277" fill="#ffffff">└ ● Worker</text>
-      <text x="126" y="310" fill="#82788f">large / mixed work</text>
+      <text x="126" y="229" fill="#ffffff">└ ◆ Manager</text>
+      <text x="144" y="253" fill="#ffffff">├ ● Worker</text>
+      <text x="144" y="277" fill="#ffffff">└ ● Worker</text>
+      <text x="126" y="310" fill="#82788f">Brief the Director</text>
       <rect x="352" y="168" width="232" height="164" rx="5" fill="#211a2b" stroke="#51475f" stroke-width="1.5"/>
       <rect x="364" y="157" width="86" height="23" fill="#17131f"/>
       <text x="370" y="175" fill="#82788f">Flat</text>
