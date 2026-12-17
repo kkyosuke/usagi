@@ -47,7 +47,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
         "-c",
         "commit.gpgSign=false",
     ]);
-    String::from_utf8(run(cmd.args(args), 30).unwrap())
+    cmd.args(args);
+    String::from_utf8(run(cmd, 30).unwrap())
         .unwrap()
         .trim()
         .to_owned()

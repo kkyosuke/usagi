@@ -122,7 +122,8 @@ impl Plan {
             for name in usagi_core::infrastructure::git::environment::INHERITED_GIT_VARIABLES {
                 command.env_remove(name);
             }
-            let bytes = run(command.arg("--no-replace-objects").args(args), 30)?;
+            command.arg("--no-replace-objects").args(args);
+            let bytes = run(command, 30)?;
             Ok(String::from_utf8(bytes)?.trim_end_matches('\n').to_owned())
         }
         let top = ["rev-parse", "--show-toplevel"];
@@ -213,7 +214,7 @@ impl Tools {
             .current_dir(&self.root)
             .env("GH_PROMPT_DISABLED", "1")
             .args(args);
-        decode(&run(&mut command, 30)?)
+        decode(&run(command, 30)?)
     }
 
     fn session(&self, args: &[&str]) -> Result<Value> {

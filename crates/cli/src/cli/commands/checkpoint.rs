@@ -135,11 +135,9 @@ fn git(path: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
     if let Some(file) = index {
         cmd.env("GIT_INDEX_FILE", file);
     }
-    run(
-        cmd.args(["--no-replace-objects", "-c", "core.fsmonitor=false"])
-            .args(args),
-        120,
-    )
+    cmd.args(["--no-replace-objects", "-c", "core.fsmonitor=false"])
+        .args(args);
+    run(cmd, 120)
 }
 
 fn value(path: &Path, args: &[&str]) -> Result<String> {
@@ -315,12 +313,9 @@ fn pin(root: &Path, key: &str, head: &str) -> Result<()> {
 
 impl Workspace {
     fn session(&self, args: &[&str]) -> Result<Value> {
-        decode(&run(
-            command(&self.root, &self.executable)
-                .args(["session", "--json"])
-                .args(args),
-            120,
-        )?)
+        let mut cmd = command(&self.root, &self.executable);
+        cmd.args(["session", "--json"]).args(args);
+        decode(&run(cmd, 120)?)
     }
 
     fn managed(&self, name: &str, ids: &[String; 3], empty: bool) -> Result<PathBuf> {

@@ -16,14 +16,13 @@ use usagi_core::infrastructure::bounded_process::{
 };
 
 /// Consumes a prepared command. Keep successful bytes intact, never expose diagnostics.
-pub(super) fn run(command: &mut Command, timeout_secs: u64) -> Result<Vec<u8>> {
+pub(super) fn run(command: Command, timeout_secs: u64) -> Result<Vec<u8>> {
     let policy = ChildPolicy {
         timeout: Duration::from_secs(timeout_secs),
         terminate_grace: Duration::from_millis(100),
         output_limit: 16 * 1024 * 1024,
     };
-    let owned = std::mem::replace(command, Command::new(""));
-    match observe_command_output(owned, policy) {
+    match observe_command_output(command, policy) {
         ChildOutputObservation::Success { stdout, .. } => Ok(stdout),
         _ => bail!("automation command failed or exceeded its limits"),
     }
@@ -190,12 +189,12 @@ mod tests {
 
     #[test]
     fn process_output_is_exact_and_errors_are_redacted() {
-        assert_eq!(run(Command::new("printf").arg("a\n"), 5).unwrap(), b"a\n");
-        let error = run(
-            Command::new("sh").args(["-c", "echo secret >&2; exit 1"]),
-            5,
-        )
-        .unwrap_err();
+        let mut success = Command::new("printf");
+        success.arg("a\n");
+        assert_eq!(run(success, 5).unwrap(), b"a\n");
+        let mut failure = Command::new("sh");
+        failure.args(["-c", "echo secret >&2; exit 1"]);
+        let error = run(failure, 5).unwrap_err();
         assert!(!error.to_string().contains("secret"));
     }
 
