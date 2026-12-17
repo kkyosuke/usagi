@@ -712,16 +712,17 @@ fn apply_session_role_schema(schema: &mut Value, route: ToolRoute, session_roles
         role_schema.insert(
             "description".to_owned(),
             json!(
-                "Optional session role ID. No session roles are currently advertised. Omit this field and respect delegation restrictions."
+                "Optional session role ID. No session roles are currently advertised. Omitting this field does not override delegation restrictions."
             ),
         );
     } else {
         role_schema.insert("enum".to_owned(), json!(session_roles));
+        let candidates =
+            instructions::inline_role_ids(session_roles).unwrap_or_else(|| "see enum".to_owned());
         role_schema.insert(
             "description".to_owned(),
             json!(format!(
-                "Optional session role ID from the active role catalog ({}). Omit to keep an existing role or use the caller's default on creation.",
-                session_roles.join(", ")
+                "Optional session role ID ({candidates}). Omit to keep an existing role or use the default on creation. Delegation restrictions still apply."
             )),
         );
     }
@@ -3256,6 +3257,35 @@ mod tests {
         assert!(super::infer_root_caller(None, &missing, Some(&missing)));
     }
 
+    const SESSION_ROLE_SCHEMAS: [(&str, &str); 3] = [
+        ("session_create", "/inputSchema/properties/role"),
+        ("session_delegate_brief", "/inputSchema/properties/role"),
+        (
+            "session_dispatch",
+            "/inputSchema/properties/session/properties/role",
+        ),
+    ];
+
+    #[test]
+    fn large_role_catalog_keeps_all_choices_in_the_enum_without_repeating_them() {
+        let snapshot = RuntimeModelSnapshot::capture(
+            &WorkspaceAgentConfig::from_runtime_allowlists([("claude", vec!["sonnet".into()])]),
+            &FakeServeLocator(&["claude"]),
+        );
+        let roles: Vec<_> = (0..100).map(|i| format!("qa-{i:02}")).collect();
+        let tools = ServerTools::new_with_roles(&snapshot, McpToolFamilies::all(), roles.clone());
+        let listed = tools_list_result(&tools);
+        let entries = listed["tools"].as_array().unwrap();
+        for (name, pointer) in SESSION_ROLE_SCHEMAS {
+            let tool = entries.iter().find(|entry| entry["name"] == name).unwrap();
+            let schema = tool.pointer(pointer).unwrap();
+            assert_eq!(schema["enum"], serde_json::json!(roles), "{name}");
+            let description = schema["description"].as_str().unwrap();
+            assert!(description.contains("see enum"));
+            assert!(!description.contains("qa-"));
+        }
+    }
+
     #[test]
     fn tools_list_and_initialize_advertise_configured_and_empty_session_roles() {
         let snapshot = RuntimeModelSnapshot::capture(
@@ -3272,14 +3302,7 @@ mod tests {
         let listed = tools_list_result(&tools_with_roles);
         let entries = listed["tools"].as_array().unwrap();
 
-        for (name, pointer) in [
-            ("session_create", "/inputSchema/properties/role"),
-            ("session_delegate_brief", "/inputSchema/properties/role"),
-            (
-                "session_dispatch",
-                "/inputSchema/properties/session/properties/role",
-            ),
-        ] {
+        for (name, pointer) in SESSION_ROLE_SCHEMAS {
             let tool = entries.iter().find(|entry| entry["name"] == name).unwrap();
             let role_schema = tool.pointer(pointer).unwrap();
             assert_eq!(role_schema["enum"], serde_json::json!(roles), "{name}");
@@ -3295,14 +3318,7 @@ mod tests {
         let tools_without_roles = ServerTools::new(&snapshot, McpToolFamilies::all());
         let listed_empty = tools_list_result(&tools_without_roles);
         let empty_entries = listed_empty["tools"].as_array().unwrap();
-        for (name, pointer) in [
-            ("session_create", "/inputSchema/properties/role"),
-            ("session_delegate_brief", "/inputSchema/properties/role"),
-            (
-                "session_dispatch",
-                "/inputSchema/properties/session/properties/role",
-            ),
-        ] {
+        for (name, pointer) in SESSION_ROLE_SCHEMAS {
             let tool = empty_entries
                 .iter()
                 .find(|entry| entry["name"] == name)

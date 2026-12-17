@@ -16,6 +16,9 @@ use crate::domain::role::{
 
 const CATALOG_VERSION: u16 = 1;
 const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
+// Role IDs are at most 64 bytes. Keep the generated list near 1 KiB even
+// when both catalog layers add thousands of roles.
+const MAX_INLINE_CHILD_ROLES: usize = 16;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,35 +157,7 @@ fn merge_catalogs(
     global: Option<RoleCatalogFile>,
     workspace: Option<RoleCatalogFile>,
 ) -> Result<EffectiveRoleCatalog, RoleCatalogError> {
-    let mut effective = builtin_catalog();
-    let director_id = role_id("director");
-    let mut director_overridden = false;
-    for layer in [global, workspace].into_iter().flatten() {
-        if layer.defaults.root.is_some() {
-            effective.defaults.root = layer.defaults.root;
-        }
-        if layer.defaults.session.is_some() {
-            effective.defaults.session = layer.defaults.session;
-        }
-        director_overridden |= layer.roles.contains_key(&director_id);
-        effective.roles.extend(layer.roles);
-    }
-    // Only the built-in Director may discover new session roles automatically.
-    // Derive its routes from the final layer so a role narrowed to root is excluded.
-    if !director_overridden {
-        let session_roles = effective
-            .roles
-            .iter()
-            .filter(|(_, role)| role.scopes.contains(&RoleScope::Session))
-            .map(|(id, _)| id.clone())
-            .collect();
-        effective
-            .roles
-            .get_mut(&director_id)
-            .and_then(|director| director.delegation.as_mut())
-            .expect("the built-in director has a delegation policy")
-            .child_roles = session_roles;
-    }
+    let effective = catalog_with_layers([global, workspace].into_iter().flatten());
     validate_default(&effective, RoleScope::Root)?;
     validate_default(&effective, RoleScope::Session)?;
     Ok(effective)
@@ -191,7 +166,30 @@ fn merge_catalogs(
 /// Built-in roles available without any workspace or global configuration.
 #[must_use]
 pub fn builtin_catalog() -> EffectiveRoleCatalog {
-    let mut team = EffectiveRoleCatalog {
+    catalog_with_layers([])
+}
+
+fn catalog_with_layers(layers: impl IntoIterator<Item = RoleCatalogFile>) -> EffectiveRoleCatalog {
+    let mut effective = builtin_definitions();
+    let mut builtins = effective.roles.keys().cloned().collect::<BTreeSet<_>>();
+    for layer in layers {
+        if layer.defaults.root.is_some() {
+            effective.defaults.root = layer.defaults.root;
+        }
+        if layer.defaults.session.is_some() {
+            effective.defaults.session = layer.defaults.session;
+        }
+        for (id, role) in layer.roles {
+            builtins.remove(&id);
+            effective.roles.insert(id, role);
+        }
+    }
+    apply_builtin_routes(&mut effective, &builtins);
+    effective
+}
+
+fn builtin_definitions() -> EffectiveRoleCatalog {
+    EffectiveRoleCatalog {
         configured: true,
         defaults: RoleDefaults {
             root: Some(role_id("director")),
@@ -204,7 +202,7 @@ pub fn builtin_catalog() -> EffectiveRoleCatalog {
                 RoleScope::Root,
                 concat!(
                     "利用者の明示指示を優先し、目的・制約・リスクに応じて必要最小限の体制を選ぶ。",
-                    "手元で答えられる質問には直接回答する。小さな単発作業は Worker に直接委譲する。\n",
+                    "手元で答えられる質問には直接回答する。以下の担当例は委譲が許可された範囲で使う。小さな単発作業は Worker に直接委譲する。\n",
                     "独立した作業は並列に進める。複数人の調整や成果の統合が必要なら、目的ごとに Manager を立てる。",
                     "必要に応じて計画は Planner、実装は Implementer、検証は Tester に直接依頼できる。",
                     "受入条件を伝え、追加指示は既存の担当に送る。報告に応じて分担と計画を見直す。\n",
@@ -232,7 +230,7 @@ pub fn builtin_catalog() -> EffectiveRoleCatalog {
                     "独立した作業は並列で進め、変更箇所が重なる作業や依存する作業は順に進める。",
                     "追加指示は既存の担当へ送り、結果に応じて計画を見直す。\n",
                     "各成果を検証し、変更を自分の作業ブランチに統合してテストする。",
-                    "リスクに応じて Reviewer に独立レビューを依頼する場合は、基点の base_sha と統合後の head_sha を完全な SHA で渡す。",
+                    "Reviewer に委譲できる場合はリスクに応じて独立レビューを依頼し、基点の base_sha と統合後の head_sha を完全な SHA で渡す。",
                     "指摘は担当へ差し戻し、修正後は再統合・再テスト・再レビューを行う。最新の両 SHA に対する approved だけを承認とする。\n",
                     "失敗・未報告を成功扱いにしない。成果・検証結果・未解決事項を直近の依頼元へ報告する。依頼元がない場合は利用者へ報告する。",
                 ),
@@ -263,7 +261,7 @@ pub fn builtin_catalog() -> EffectiveRoleCatalog {
                 "planner",
                 "計画と受入条件の定義",
                 RoleScope::Session,
-                "要求から計画と受入条件を定める。実装まで依頼された場合は必要に応じて Implementer に任せ、結果を確認して直近の依頼元へ報告する。",
+                "要求から計画と受入条件を定める。実装まで依頼され、委譲が許可されていれば必要に応じて Implementer に任せる。結果を確認して直近の依頼元へ報告する。",
                 &["implementer"],
                 3,
             ),
@@ -271,7 +269,7 @@ pub fn builtin_catalog() -> EffectiveRoleCatalog {
                 "implementer",
                 "計画の実装",
                 RoleScope::Session,
-                "担当範囲を実装して検証する。必要に応じて Tester に検証を依頼し、成果・検証結果・未解決事項を直近の依頼元へ報告する。",
+                "担当範囲を実装して検証する。委譲が許可されていれば必要に応じて Tester に検証を依頼する。成果・検証結果・未解決事項を直近の依頼元へ報告する。",
                 &["tester"],
                 3,
             ),
@@ -284,33 +282,56 @@ pub fn builtin_catalog() -> EffectiveRoleCatalog {
                 3,
             ),
         ]),
-    };
-    add_delegation_hints(&mut team);
-    team
+    }
 }
 
-fn add_delegation_hints(team: &mut EffectiveRoleCatalog) {
+fn apply_builtin_routes(team: &mut EffectiveRoleCatalog, builtins: &BTreeSet<RoleId>) {
     use std::fmt::Write as _;
 
-    // Derive the hints before custom layers replace whole definitions or add
-    // session roles. The listed IDs cover the built-in routes only.
-    for role in team.roles.values_mut() {
-        if let Some(policy) = &role.delegation
-            && policy.enabled
-        {
-            let children = policy
+    // Only the built-in Director discovers new session roles. Other built-ins
+    // retain their own routes except for roles narrowed to root by an override.
+    let session_roles = team
+        .roles
+        .iter()
+        .filter(|(_, role)| role.scopes.contains(&RoleScope::Session))
+        .map(|(id, _)| id.clone())
+        .collect::<BTreeSet<_>>();
+    for (id, role) in &mut team.roles {
+        if !builtins.contains(id) {
+            continue;
+        }
+        let policy = role
+            .delegation
+            .as_mut()
+            .expect("built-in delegation policy");
+        if !policy.enabled {
+            continue;
+        }
+        if id.as_str() == "director" {
+            policy.child_roles.clone_from(&session_roles);
+        } else {
+            policy.child_roles.retain(|id| session_roles.contains(id));
+        }
+        if policy.child_roles.is_empty() {
+            role.instructions.push_str("\n現在、新規に委譲できる role はない。必要な作業を委譲できない場合は依頼元に報告する。");
+            continue;
+        }
+        let children = if policy.child_roles.len() > MAX_INLINE_CHILD_ROLES {
+            "tools/list の role 候補から選ぶ".to_owned()
+        } else {
+            policy
                 .child_roles
                 .iter()
                 .map(RoleId::as_str)
                 .collect::<Vec<_>>()
-                .join(", ");
-            write!(
-                role.instructions,
-                "\n新規の子セッションで役割を指定する場合は role を明示する。委譲できる組み込み role ID は {children}。直下の同時実行上限は {} 件。",
-                policy.max_concurrency
-            )
-            .expect("writing to a String cannot fail");
-        }
+                .join(", ")
+        };
+        write!(
+            role.instructions,
+            "\n新規委譲で担当を指定する場合は許可された role を明示する。委譲先は {children}。直下の同時実行上限は {} 件、Director を 0 として深さ {} まで。上限に達した場合は無理に分割しない。",
+            policy.max_concurrency, policy.max_depth
+        )
+        .expect("writing to a String cannot fail");
     }
 }
 
@@ -777,6 +798,11 @@ mod tests {
                 role.instructions.contains("直下の同時実行上限は 4 件"),
                 policy.enabled
             );
+            assert_eq!(
+                role.instructions
+                    .contains("Director を 0 として深さ 3 まで"),
+                policy.enabled
+            );
             if id.as_str() != "director" {
                 assert_eq!(
                     catalog
@@ -1015,6 +1041,84 @@ instructions = "review"
         for error in errors {
             assert_ne!(error.to_string(), "");
         }
+    }
+
+    #[test]
+    fn builtin_hints_use_only_current_session_routes_and_never_copy_custom_instructions() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        write(
+            &home.join("roles.toml"),
+            r#"version = 1
+[roles.security]
+summary = "CUSTOM_SUMMARY"
+scopes = ["session"]
+instructions = "CUSTOM_POLICY"
+[roles.security.delegation]
+enabled = true
+child_roles = ["tester"]
+"#,
+        );
+        write(
+            &root.path().join(".usagi/roles.toml"),
+            r#"version = 1
+[roles.implementer]
+summary = "Root only"
+scopes = ["root"]
+instructions = "ROOT_POLICY"
+"#,
+        );
+        let catalog = load_effective(&home, root.path()).unwrap();
+        let director = &catalog.roles[&role_id("director")].instructions;
+        assert!(
+            director.contains("委譲先は manager, planner, reviewer, security, tester, worker。")
+        );
+        assert!(!director.contains("CUSTOM_"));
+        let manager = &catalog.roles[&role_id("manager")];
+        assert!(
+            manager
+                .instructions
+                .contains("委譲先は planner, reviewer, tester, worker。")
+        );
+        let planner = &catalog.roles[&role_id("planner")];
+        assert!(
+            planner
+                .instructions
+                .contains("新規に委譲できる role はない")
+        );
+        for role in [manager, planner] {
+            let children = &role.delegation.as_ref().unwrap().child_roles;
+            assert!(!children.contains(&role_id("implementer")));
+            assert!(!children.contains(&role_id("security")));
+        }
+        assert_eq!(
+            catalog.roles[&role_id("security")].instructions,
+            "CUSTOM_POLICY"
+        );
+    }
+
+    #[test]
+    fn large_role_sets_keep_all_routes_without_unbounded_prompt_growth() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let mut source = String::from("version = 1\n");
+        for index in 0..MAX_INLINE_CHILD_ROLES {
+            use std::fmt::Write as _;
+            writeln!(
+                source,
+                "[roles.extra-{index}]\nsummary = 'role'\nscopes = ['session']\ninstructions = 'extra'"
+            ).unwrap();
+        }
+        write(&home.join("roles.toml"), &source);
+        let catalog = load_effective(&home, root.path()).unwrap();
+        let director = &catalog.roles[&role_id("director")];
+        assert!(director.instructions.contains("tools/list"));
+        assert!(!director.instructions.contains("extra-"));
+        assert!(director.instructions.len() <= MAX_ROLE_INSTRUCTIONS_BYTES);
+        assert_eq!(
+            director.delegation.as_ref().unwrap().child_roles.len(),
+            catalog.roles.len() - 1
+        );
     }
 
     #[test]

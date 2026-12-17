@@ -813,12 +813,16 @@ pub(super) fn authorize_delegation(
         .lock()
         .map_err(|_| SessionRuntimeError::Storage)?;
     let catalog = sessions.effective_role_catalog()?;
+    // A live caller can outlast its role definition. Validate its saved role
+    // before applying the permissive fallback for roles without a policy.
     let parent_role = match caller.session_id {
-        Some(id) => sessions.session_role(id)?,
-        None => catalog
-            .resolve(None, RoleScope::Root)
-            .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))?,
-    };
+        Some(id) => {
+            let saved = sessions.session_role(id)?;
+            catalog.resolve_session(None, SessionRoleTarget::Existing(saved.as_ref()))
+        }
+        None => catalog.resolve(None, RoleScope::Root),
+    }
+    .map_err(|error| SessionRuntimeError::InvalidRole(error.to_string()))?;
     let existing = existing_session_name
         .map(|name| sessions.existing_session_role_for_caller(name, caller))
         .transpose()?

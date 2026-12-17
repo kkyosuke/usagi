@@ -147,9 +147,11 @@ pub(super) fn update_role_editor(state: &mut AppState, key: &AppKey) -> Vec<Effe
         state.overlay = None;
         return Vec::new();
     };
-    if let Some(pending) = editor.pending_close
-        && !editor.saving
-    {
+    // Keep the draft (and any pending close/switch) until validation completes.
+    if editor.saving {
+        return Vec::new();
+    }
+    if let Some(pending) = editor.pending_close {
         return match update_close_confirm(editor, key) {
             RoleCloseOutcome::Stay(effects) => effects,
             RoleCloseOutcome::Discard => apply_pending_discard(state, pending),
@@ -157,7 +159,7 @@ pub(super) fn update_role_editor(state: &mut AppState, key: &AppKey) -> Vec<Effe
     }
     match key {
         AppKey::Escape => {
-            if !editor.loading && !editor.saving && editor.is_dirty() {
+            if editor.is_dirty() {
                 editor.pending_close = Some(RoleClosePending::Close);
                 editor.close_choice = NoteCloseChoice::KeepEditing;
             } else {
@@ -166,9 +168,7 @@ pub(super) fn update_role_editor(state: &mut AppState, key: &AppKey) -> Vec<Effe
             }
             Vec::new()
         }
-        AppKey::ToggleRoleScope | AppKey::Tab | AppKey::BackTab
-            if !editor.loading && !editor.saving =>
-        {
+        AppKey::ToggleRoleScope | AppKey::Tab | AppKey::BackTab if !editor.loading => {
             let scope = editor.scope.other();
             if editor.is_dirty() {
                 editor.pending_close = Some(RoleClosePending::SwitchScope(scope));
@@ -179,8 +179,8 @@ pub(super) fn update_role_editor(state: &mut AppState, key: &AppKey) -> Vec<Effe
                 vec![Effect::LoadRoles { scope }]
             }
         }
-        AppKey::SaveRoles if !editor.loading && !editor.saving => begin_save(editor),
-        _ if !editor.loading && !editor.saving => {
+        AppKey::SaveRoles if !editor.loading => begin_save(editor),
+        _ if !editor.loading => {
             apply_edit_key(editor, key);
             Vec::new()
         }
@@ -322,9 +322,13 @@ pub(super) fn loaded(state: &mut AppState, scope: RoleEditorScope, source: &str)
             }
         };
     }
-    editor.source.replace(source);
+    // The save acknowledgement normally echoes the draft. Replacing it would
+    // move the caret to the end of the file and discard the viewport.
+    if !editor.saving || editor.source.value() != source {
+        editor.source.replace(source);
+        editor.sync_scroll_to_cursor();
+    }
     editor.initial_source = editor.source.value().to_owned();
-    editor.sync_scroll_to_cursor();
     editor.error = None;
     editor.loading = false;
     editor.saving = false;

@@ -1369,6 +1369,8 @@ fn role_editor_reducer_keeps_invalid_source_and_switches_scopes() {
         matches!(saves.as_slice(), [Effect::SaveRoles { scope: RoleEditorScope::Workspace, source }]
             if source.ends_with('x'))
     );
+    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+    assert!(state.role_editor().unwrap().is_saving());
     let _ = update(
         &mut state,
         AppEvent::Backend(BackendEvent::RolesError {
@@ -1379,17 +1381,15 @@ fn role_editor_reducer_keeps_invalid_source_and_switches_scopes() {
             },
         }),
     );
-    assert!(state.role_editor().unwrap().source().ends_with('x'));
+    let editor = state.role_editor().unwrap();
+    assert!(editor.source().ends_with('x'));
     assert_eq!(
-        state
-            .role_editor()
-            .unwrap()
-            .error()
-            .unwrap()
-            .message
-            .as_str(),
+        editor.error().unwrap().message.as_str(),
         "invalid role catalog"
     );
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('y')));
+    assert!(state.role_editor().unwrap().source().ends_with("xy"));
+    assert!(state.role_editor().unwrap().error().is_none());
     // Dirty scope switch asks Save / Discard / Keep editing first.
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::Tab)),
@@ -1443,6 +1443,48 @@ fn role_editor_reducer_keeps_invalid_source_and_switches_scopes() {
             .as_str()
             .contains("roles takes")
     );
+}
+
+#[test]
+fn role_editor_save_keeps_the_caret_and_viewport_in_long_sources() {
+    let (workspace, _, _) = ids();
+    let mut state = AppState::home(workspace, Vec::new());
+    let scope = RoleEditorScope::Workspace;
+    state.overlay = Some(Overlay::Roles);
+    state.role_editor = Some(RoleEditor::loading(scope));
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::RolesLoaded {
+            scope,
+            source: format!("version = 1\n{}", "# role\n".repeat(30)),
+        }),
+    );
+    for key in [
+        AppKey::Home,
+        AppKey::Down,
+        AppKey::Right,
+        AppKey::Char('あ'),
+    ] {
+        let _ = update(&mut state, AppEvent::Key(key));
+    }
+    let editor = state.role_editor().unwrap();
+    let position = (editor.cursor(), editor.scroll_top());
+    let source = editor.source().to_owned();
+    assert!(editor.is_dirty());
+    let _ = update(&mut state, AppEvent::Key(AppKey::SaveRoles));
+    for key in [AppKey::Tab, AppKey::Char('x'), AppKey::Escape] {
+        assert_eq!(update(&mut state, AppEvent::Key(key)), [] as [Effect; 0]);
+    }
+    let _ = update(
+        &mut state,
+        AppEvent::Backend(BackendEvent::RolesLoaded { scope, source }),
+    );
+    let editor = state.role_editor().unwrap();
+    assert!(!editor.is_dirty());
+    assert!(!editor.is_saving());
+    assert_eq!((editor.cursor(), editor.scroll_top()), position);
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('い')));
+    assert!(state.role_editor().unwrap().source().contains("#あい role"));
 }
 
 #[test]

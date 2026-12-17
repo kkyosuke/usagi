@@ -82,6 +82,9 @@ session 削除の `--force` は、保管に失敗した成果物も破棄しま�
 「調査だけ」「レビューは別の Agent に」のように進め方も指定できます。
 `Ctrl-O b` で [Organization](document/03-tui.md#指示モードdirector-mode) に戻ると、各担当の進捗を確認できます。
 
+専門の担当を追加するには、Overview で `roles workspace`（このプロジェクト）または `roles global`（全プロジェクト）を開き、
+[設定例](document/10-session-roles.md#rolestoml-の設定例) を参考に編集して `Ctrl-S` で保存します。
+
 複数の workspace の対応待ちは、右上の黄色い `Action needed` から確認し、質問への回答・停止したタスクへの対応へ進めます。
 対象は usagi 内で操作が必要な項目で、GitHub の PR・CI 状態は受信箱に含めません。
 一覧は「要対応」と進行状況の `Updates` に分かれ、最初に対応が必要な項目だけを表示します。

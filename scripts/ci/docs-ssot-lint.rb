@@ -212,14 +212,14 @@ end
 role_catalog = read.call("crates/core/src/infrastructure/role_catalog.rs")
 role_spec = read.call("document/10-session-roles.md")
 orchestration_guide = read.call("crates/cli/src/mcp/guides/orchestration.md")
-catalog_body = role_catalog[/^pub fn builtin_catalog\(\).*?^\}/m].to_s
+catalog_body = role_catalog[/^fn builtin_definitions\(\).*?^\}/m].to_s
 # Parse calls separately so a malformed entry cannot borrow the next role's policy.
 role_calls = catalog_body.split(/\bbuilt_in_role\(/).drop(1)
 builtins = role_calls.filter_map do |call|
   call.match(/\A\s*"([^"]+)".*?RoleScope::(\w+),.*?&\[([^\]]*)\],\s*(\d+),\s*\)/m)&.captures
 end
 if builtins.empty? || builtins.size != role_calls.size
-  failures << "cannot extract built-in roles from builtin_catalog"
+  failures << "cannot extract built-in roles from builtin_definitions"
 end
 
 catalog_spec = role_spec[/^## catalog\n(.*?)(?=^##)/m, 1].to_s

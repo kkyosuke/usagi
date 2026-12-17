@@ -82,16 +82,31 @@ const MANUAL_MEMORY_LINE: &str = "\
 const MANUAL_AUTH_BOUNDARY_LINE: &str = "\
 - 認証が必要な操作: 委譲・Agent 観測と完了報告・同一 session 内協調・scratchpad・人への確認依頼・terminal 観測・Artifact 公開・`name` 省略の `session_pr` は、daemon が起動した Agent 内からのみ利用でき、手動接続では拒否される";
 
+// Leave room for all guidance in the 4096-byte initialize budget. The schema
+// enum always carries the whole catalog, so never show a partial list here.
+const MAX_INLINE_ROLE_BYTES: usize = 256;
+
+pub(super) fn inline_role_ids(session_roles: &[String]) -> Option<String> {
+    let separator = ", ";
+    let bytes = session_roles.iter().map(String::len).sum::<usize>()
+        + session_roles.len().saturating_sub(1) * separator.len();
+    (bytes <= MAX_INLINE_ROLE_BYTES).then(|| session_roles.join(separator))
+}
+
 fn push_session_role_line(text: &mut String, session_roles: &[String], manual: bool) {
     text.push('\n');
     if !session_roles.is_empty() {
-        text.push_str("- session role: 有効な `role` は ");
-        text.push_str(&session_roles.join(", "));
+        text.push_str("- session role: `role` の候補は ");
+        if let Some(ids) = inline_role_ids(session_roles) {
+            text.push_str(&ids);
+        } else {
+            text.push_str("`tools/list` の `role` の enum を参照");
+        }
         if manual {
             text.push_str("。手動作成で省略すると、設定した既定 role がなければ役割なし");
         } else {
             text.push_str(
-                "。依頼に応じて許可された役割を選ぶ。既存 session では保存済みの役割を使う",
+                "。委譲は自身に許可された役割に限る。既存 session では保存済みの役割を使う",
             );
             if session_roles.iter().any(|role| role == "worker") {
                 text.push_str("。新規作成で省略すると、設定した既定 role がなければ worker");
@@ -103,7 +118,7 @@ fn push_session_role_line(text: &mut String, session_roles: &[String], manual: b
         );
     } else {
         text.push_str(
-            "- session role: 現在案内できる役割がないため、session 作成・委譲時は `role` を省略する。委譲制限を尊重する",
+            "- session role: 現在案内できる役割がないため、新規作成・委譲は控える。`role` の省略でも委譲制限は変わらない",
         );
     }
 }
@@ -332,6 +347,44 @@ mod tests {
     }
 
     #[test]
+    fn role_hints_fit_the_initialize_budget_without_truncating_any_ids() {
+        let mut roles = vec![
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+            "d".repeat(50),
+            "worker".to_owned(),
+        ];
+        let ids = roles.join(", ");
+        assert_eq!(ids.len(), super::MAX_INLINE_ROLE_BYTES);
+        for context in all_contexts(&roles) {
+            let text = build(context);
+            assert!(text.len() <= 4096);
+            if !context.session_roles.is_empty() {
+                assert!(text.contains(&ids));
+            }
+        }
+
+        roles[3].push('d');
+        for context in all_contexts(&roles) {
+            if context.session_roles.is_empty() {
+                continue;
+            }
+            let text = build(context);
+            assert!(text.len() <= 4096);
+            assert!(text.contains("`tools/list` の `role` の enum"));
+            assert!(!text.contains(&roles[0]));
+            assert!(text.contains(ORCHESTRATION_GUIDE_URI));
+            if context.caller_mode == CallerMode::Manual {
+                assert!(text.contains("既定 role がなければ役割なし"));
+            } else {
+                assert!(text.contains("既定 role がなければ worker"));
+                assert!(text.contains("委譲は自身に許可された役割に限る"));
+            }
+        }
+    }
+
+    #[test]
     fn disabled_memory_family_is_never_mentioned() {
         for caller_mode in [CallerMode::Manual, CallerMode::AuthenticatedAgent] {
             for can_create_agent in [false, true] {
@@ -392,7 +445,8 @@ mod tests {
         });
         assert!(authenticated.contains("自身が作成した直下 session"));
         assert!(authenticated.contains("managed session 専用"));
-        assert!(authenticated.contains("有効な `role` は manager, reviewer, worker"));
+        assert!(authenticated.contains("`role` の候補は manager, reviewer, worker"));
+        assert!(authenticated.contains("委譲は自身に許可された役割に限る"));
         assert!(authenticated.contains("既定 role がなければ worker"));
         assert!(authenticated.contains("既存 session では保存済みの役割"));
         assert!(authenticated.contains("`user_decision_request`"));
@@ -413,7 +467,7 @@ mod tests {
             session_roles: &[],
         });
         assert!(authenticated_no_runtime.contains("既存 worker（`id` 指定）の再利用"));
-        assert!(authenticated_no_runtime.contains("session 作成・委譲時は `role` を省略する"));
+        assert!(authenticated_no_runtime.contains("新規作成・委譲は控える"));
         assert!(!authenticated_no_runtime.contains("session_delegate_brief"));
 
         let manual = build(InstructionsContext {
@@ -438,7 +492,7 @@ mod tests {
             caller_mode: CallerMode::Manual,
             session_roles: &configured_roles,
         });
-        assert!(manual_with_roles.contains("有効な `role` は manager, reviewer, worker"));
+        assert!(manual_with_roles.contains("`role` の候補は manager, reviewer, worker"));
         assert!(manual_with_roles.contains("既定 role がなければ役割なし"));
         let planner_only = build(InstructionsContext {
             families: McpToolFamilies::all(),
