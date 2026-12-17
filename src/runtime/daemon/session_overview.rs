@@ -29,7 +29,7 @@ pub(super) fn reply(
     payload: &serde_json::Value,
     root: &Path,
     snapshot: &SessionListSnapshot,
-    revision: impl FnOnce() -> Result<u64, SessionRuntimeError>,
+    revision: &dyn Fn() -> Result<u64, SessionRuntimeError>,
 ) -> Result<serde_json::Value, SessionRuntimeError> {
     if action != SessionAction::Overview || payload["change_summary"] != true {
         return serde_json::to_value(snapshot).or(Err(SessionRuntimeError::Storage));
@@ -308,15 +308,15 @@ mod tests {
             (SessionAction::Overview, serde_json::json!({})),
             (SessionAction::List, enabled.clone()),
         ] {
-            let body = reply(action, &args, root, &source, revision).unwrap();
+            let body = reply(action, &args, root, &source, &revision).unwrap();
             assert_eq!(body, serde_json::json!(source));
             assert_eq!(checks.get(), 0);
         }
-        let current = reply(SessionAction::Overview, &enabled, root, &source, revision).unwrap();
+        let current = reply(SessionAction::Overview, &enabled, root, &source, &revision).unwrap();
         assert_eq!(checks.get(), 1);
         assert_eq!(current["overlaps"], serde_json::json!({}));
         assert!(matches!(
-            reply(SessionAction::Overview, &enabled, root, &source, || Ok(8)),
+            reply(SessionAction::Overview, &enabled, root, &source, &|| Ok(8)),
             Err(SessionRuntimeError::ScopeUnavailable)
         ));
     }

@@ -276,7 +276,7 @@ pub(super) fn dispatch_session_action(
                         payload,
                         bound.tenant.root(),
                         &snapshot,
-                        || {
+                        &|| {
                             bound
                                 .sessions()
                                 .lock()
