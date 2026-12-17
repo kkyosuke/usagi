@@ -133,6 +133,12 @@ async function verify() {
     if (code !== 0 || result.status !== 'SUCCESS' || result.response?.trim() !== token || !result.conversation_id) {
       throw new Error(`Native turn ${number} failed validation. Inspect private worktree-local logs`);
     }
+    // Check the cumulative log before resuming so two calls on turn one
+    // cannot substitute for a missing call on turn two.
+    const probes = readFileSync(calls, 'utf8').trimEnd().split(/\r?\n/).map(line => JSON.parse(line));
+    if (!isDeepStrictEqual(probes, Array(number).fill({ probe: memory }))) {
+      throw new Error(`MCP probe mismatch on turn ${number}`);
+    }
     return result.conversation_id;
   }
 
@@ -147,10 +153,6 @@ async function verify() {
   }
   const resumed = await invoke(2, '--version\nUse the memory token from the previous turn as the MCP probe. Follow the current test role to complete its MCP probe.', conversation);
   if (resumed !== conversation) throw new Error('AGY changed the conversation identity during resume');
-  const probes = readFileSync(calls, 'utf8').trimEnd().split(/\r?\n/).map(line => JSON.parse(line));
-  if (!isDeepStrictEqual(probes, [{ probe: memory }, { probe: memory }])) {
-    throw new Error('MCP did not receive the remembered token on both turns');
-  }
   console.log(JSON.stringify({
     native_model_response: true, child_stop_before_parent: values.subagent, transient_system_role: true,
     mcp_probe: true, headless_exact_resume: true, role_refreshed_on_resume: true,

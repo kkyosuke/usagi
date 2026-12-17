@@ -16,24 +16,22 @@ export async function run(command, args, cwd, env, timeout = 40_000) {
   const stderr = [];
   child.stdout.on('data', chunk => stdout.push(chunk));
   child.stderr.on('data', chunk => stderr.push(chunk));
-  function stop(signal) {
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    // A child ignoring TERM can outlive the leader without holding either
+    // pipe open. Kill the group before 'close' can end the timeout handling.
     try {
-      process.kill(-child.pid, signal);
+      process.kill(-child.pid, 'SIGKILL');
     } catch (error) {
       if (error.code !== 'ESRCH') throw error;
     }
-  }
-  let force;
-  const timer = setTimeout(() => {
-    stop('SIGTERM');
-    force = setTimeout(() => stop('SIGKILL'), 3000);
   }, timeout);
   try {
     const [code] = await once(child, 'close');
-    return { code, timedOut: !!force, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
+    return { code, timedOut, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
   } finally {
     clearTimeout(timer);
-    clearTimeout(force);
   }
 }
 
