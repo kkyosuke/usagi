@@ -1,0 +1,317 @@
+use super::*;
+use clap::Parser;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use tempfile::TempDir;
+
+#[derive(Parser)]
+struct Args {
+    #[command(flatten)]
+    options: Checkpoint,
+}
+
+// The fake CLI only supplies identity and creates the new worktree. All
+// index operations, diffs, refs and patch application use the installed Git.
+const FAKE: &str = r#"#!/bin/sh
+set -eu
+test "$1 $2" = 'session --json'
+if test "$3" = list; then
+    if test -f mutate; then echo x >> .usagi/sessions/dev/a; fi
+    cat snapshot; exit
+fi
+test "$3" = create && test "$5" = --base
+case "$6" in refs/heads/checkpoint-*) ;; *) exit 1 ;; esac
+dest=".usagi/sessions/$4"
+git worktree add -q -b "usagi/$4" "$dest" "$6"
+sed "s/NEW/$4/g" reply > snapshot
+mkdir "$dest/.work" "$dest/artifacts"
+printf '*\n' > "$dest/.work/.gitignore"
+printf '# Generated artifacts are retained separately from Git.\n*\n' > "$dest/artifacts/.gitignore"
+printf '[]\n' > "$dest/artifacts/.index.json"
+case "$4" in
+    dirty) echo setup > "$dest/a" ;;
+    mismatch) sed s/33333333/55555555/g snapshot; exit ;;
+    wrong) sed 's/"created_session":"wrong"/"created_session":"ambiguous"/' snapshot; exit ;;
+    moved) git -C "$dest" -c user.name=Test -c user.email=test@example.org -c commit.gpgsign=false commit -qm moved --allow-empty ;;
+    live) sed -i.bak s/none/running/ snapshot ;;
+    ignored) echo setup > "$dest/artifacts/extra" ;;
+    modified) echo changed > "$dest/artifacts/.index.json" ;;
+    assume-unchanged|skip-worktree)
+        git -C "$dest" update-index "--$4" a
+        echo hidden > "$dest/a" ;;
+esac
+cat snapshot
+"#;
+
+const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
+const SOURCE: &str = r#"{"name":"dev","session_id":"22222222-2222-4222-8222-222222222222","worktree_id":"44444444-4444-4444-8444-444444444444","lifecycle":"available"}"#;
+const TARGET: &str = r#"{"name":"NEW","session_id":"33333333-3333-4333-8333-333333333333","worktree_id":"66666666-6666-4666-8666-666666666666","lifecycle":"available","agent_phase":"none"}"#;
+struct Fixture {
+    _temp: TempDir,
+    ws: Workspace,
+    dev: PathBuf,
+    store: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let executable = home.join("fake");
+        fs::write(&executable, FAKE).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = home.join("repo");
+        fs::create_dir(&root).unwrap();
+        git(&root, None, &["init", "-q"]).unwrap();
+        for file in ["a", "b"] {
+            fs::write(root.join(file), "old\n").unwrap();
+        }
+        fs::write(root.join(".gitignore"), "*.secret\n").unwrap();
+        git(&root, None, &["add", "."]).unwrap();
+        git(
+            &root,
+            None,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        )
+        .unwrap();
+        git(
+            &root,
+            None,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "usagi/dev",
+                ".usagi/sessions/dev",
+            ],
+        )
+        .unwrap();
+        fs::write(
+            root.join("snapshot"),
+            format!(r#"{{"workspace_id":"{WORKSPACE}","sessions":[{SOURCE}]}}"#),
+        )
+        .unwrap();
+        fs::write(root.join("reply"),format!(r#"{{"workspace_id":"{WORKSPACE}","sessions":[{SOURCE},{TARGET}],"created_session":"NEW"}}"#)).unwrap();
+        let dev = root.join(".usagi/sessions/dev");
+        let store = home.join(".usagi-checkpoints").join(WORKSPACE);
+        Self {
+            _temp: temp,
+            ws: Workspace {
+                root,
+                home,
+                executable,
+            },
+            dev,
+            store,
+        }
+    }
+
+    fn invoke(&self, args: &[&str]) -> Result<String> {
+        let options = Args::try_parse_from(
+            std::iter::once("session-checkpoint").chain(args.iter().copied()),
+        )?
+        .options;
+        let mut out = Vec::new();
+        self.ws.execute(&options.action, &mut out)?;
+        Ok(String::from_utf8(out)?)
+    }
+}
+
+#[test]
+fn checkpoint_roundtrip_preserves_binary_staging_and_private_files() {
+    let f = Fixture::new();
+    fs::write(f.dev.join("a"), b"staged\0data").unwrap();
+    fs::write(f.dev.join("new"), "added").unwrap();
+    git(&f.dev, None, &["add", "a", "new"]).unwrap();
+    fs::write(f.dev.join("a"), b"working\0data").unwrap();
+    fs::write(f.dev.join("new"), "edited").unwrap();
+    fs::remove_file(f.dev.join("b")).unwrap();
+    fs::write(f.dev.join("skip"), "private").unwrap();
+    fs::write(f.dev.join("include me"), b"\0ok").unwrap();
+    let index = value(
+        &f.dev,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )
+    .unwrap();
+    let before = fs::read(&index).unwrap();
+    f.invoke(&["save", "dev", "point", "--include", "include me"])
+        .unwrap();
+    assert!(f.invoke(&["save", "dev", "point"]).is_err());
+    assert!(f.invoke(&["list"]).unwrap().starts_with("point dev "));
+    f.invoke(&["restore", "point", "--into", "copy"]).unwrap();
+    let copy = f.ws.root.join(".usagi/sessions/copy");
+    assert_eq!(fs::read(index).unwrap(), before);
+    assert_eq!(git(&copy, None, &["show", ":a"]).unwrap(), b"staged\0data");
+    assert_eq!(fs::read(copy.join("a")).unwrap(), b"working\0data");
+    assert_eq!(value(&copy, &["show", ":new"]).unwrap(), "added");
+    assert_eq!(fs::read(copy.join("new")).unwrap(), b"edited");
+    assert!(!copy.join("b").exists() && !copy.join("skip").exists());
+    assert_eq!(fs::read(copy.join("include me")).unwrap(), b"\0ok");
+    assert_eq!(
+        fs::read(copy.join("artifacts/.index.json")).unwrap(),
+        b"[]\n"
+    );
+    assert_eq!(
+        fs::metadata(f.store.join("point.json")).unwrap().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn checkpoint_recreated_file_requires_opt_in() {
+    let f = Fixture::new();
+    git(&f.dev, None, &["rm", "-q", "b"]).unwrap();
+    fs::write(f.dev.join("b"), "again").unwrap();
+    f.invoke(&["save", "dev", "tracked"]).unwrap();
+    f.invoke(&["save", "dev", "extra", "--include", "b"])
+        .unwrap();
+    for name in ["tracked", "extra"] {
+        f.invoke(&["restore", name, "--into", name]).unwrap();
+        let path = f.ws.root.join(".usagi/sessions").join(name);
+        assert_eq!(git(&path, None, &["ls-files", "b"]).unwrap(), b"");
+        assert_eq!(path.join("b").exists(), name == "extra");
+    }
+}
+
+#[test]
+fn checkpoint_setup_cannot_hide_changes_or_replace_session() {
+    let f = Fixture::new();
+    fs::write(f.dev.join("b"), "staged").unwrap();
+    git(&f.dev, None, &["add", "b"]).unwrap();
+    fs::write(f.dev.join("b"), "work").unwrap();
+    f.invoke(&["save", "dev", "point"]).unwrap();
+    assert!(f.invoke(&["restore", "point", "--into", "dev"]).is_err());
+    for name in [
+        "dirty",
+        "mismatch",
+        "wrong",
+        "moved",
+        "live",
+        "ignored",
+        "modified",
+        "assume-unchanged",
+        "skip-worktree",
+    ] {
+        assert!(f.invoke(&["restore", "point", "--into", name]).is_err());
+        let path = f.ws.root.join(".usagi/sessions").join(name);
+        assert_eq!(fs::read(path.join("b")).unwrap(), b"old\n");
+        assert_eq!(value(&path, &["show", ":b"]).unwrap(), "old");
+    }
+    assert_eq!(
+        git(&f.ws.root, None, &["branch", "--list", "checkpoint-*"]).unwrap(),
+        b""
+    );
+}
+
+#[test]
+fn checkpoint_refuses_unsafe_paths_and_unsupported_index() {
+    let f = Fixture::new();
+    fs::write(f.dev.join("file.secret"), "secret").unwrap();
+    symlink("a", f.dev.join("link")).unwrap();
+    for item in ["file.secret", "link", ".", "../a", "a", ".git"] {
+        assert!(
+            f.invoke(&["save", "dev", "bad", "--include", item])
+                .is_err()
+        );
+    }
+    for name in ["artifacts", ".work"] {
+        fs::create_dir(f.dev.join(name)).unwrap();
+        let item = format!("{name}/data");
+        fs::write(f.dev.join(&item), "x").unwrap();
+        assert!(
+            f.invoke(&["save", "dev", "bad", "--include", &item])
+                .is_err()
+        );
+    }
+    git(&f.dev, None, &["add", ".work/data"]).unwrap();
+    assert!(f.invoke(&["save", "dev", "bad"]).is_err());
+    fs::write(f.dev.join("intent"), "new").unwrap();
+    git(&f.dev, None, &["add", "-N", "intent"]).unwrap();
+    assert!(capture(&f.dev, &[]).is_err());
+    let real = f.dev.with_file_name("real");
+    fs::rename(&f.dev, &real).unwrap();
+    symlink(real, &f.dev).unwrap();
+    assert!(f.invoke(&["save", "dev", "bad"]).is_err());
+    fs::remove_file(&f.dev).unwrap();
+    fs::create_dir(&f.dev).unwrap();
+    git(&f.dev, None, &["init", "-q", "-b", "usagi/dev"]).unwrap();
+    assert!(f.invoke(&["save", "dev", "bad"]).is_err());
+}
+
+#[test]
+fn checkpoint_reads_original_bytes_and_checks_ref_before_creation() {
+    let f = Fixture::new();
+    let head = value(&f.dev, &["rev-parse", "HEAD"]).unwrap();
+    let data = format!(
+        r#"{{"label": "old", "source": "dev", "ids": ["{WORKSPACE}", "22222222-2222-4222-8222-222222222222", "44444444-4444-4444-8444-444444444444"], "head": "{head}", "patches": ["", ""]}}"#
+    );
+    f.invoke(&["list"]).unwrap();
+    fs::write(f.store.join("ignored.txt"), "unused").unwrap();
+    f.invoke(&["list"]).unwrap();
+    let file = f.store.join("old.json");
+    fs::write(&file, &data).unwrap();
+    pin(&f.ws.root, &reference(WORKSPACE, data.as_bytes()), &head).unwrap();
+    let other = f.store.join("other.json");
+    fs::copy(&file, &other).unwrap();
+    assert!(f.invoke(&["list"]).is_err());
+    let mut record = f.ws.read(&file, WORKSPACE).unwrap();
+    record.patches[0] = STANDARD.encode("malformed");
+    assert!(f.ws.restore(&Value::Null, &record, "anything").is_err());
+    git(
+        &f.ws.root,
+        None,
+        &["worktree", "remove", ".usagi/sessions/dev"],
+    )
+    .unwrap();
+    fs::remove_dir(f.dev.parent().unwrap()).unwrap();
+    f.invoke(&["restore", "old", "--into", "again"]).unwrap();
+    fs::write(file, format!("{data} ")).unwrap();
+    assert!(f.invoke(&["restore", "old", "--into", "blocked"]).is_err());
+    assert!(!f.dev.with_file_name("blocked").exists());
+}
+
+#[test]
+fn checkpoint_guards_and_redaction() {
+    let f = Fixture::new();
+    assert!(f.invoke(&["save", "dev", "name", "--inc", "a"]).is_err());
+    assert!(f.invoke(&["restore", "name", "--int", "a"]).is_err());
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_CONFIG_COUNT",
+        "GIT_COMMON_DIR",
+    ] {
+        assert!(check_variable(key.as_bytes()).is_err());
+    }
+    let command = ["usagi", "session-checkpoint", "save", "dev", "../x"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    assert!(crate::cli::run(command, "1", &mut Vec::new(), &mut Vec::new()).is_err());
+    assert_eq!(
+        diagnostic(label("../x").unwrap_err()).to_string(),
+        "invalid name"
+    );
+    let mut nested = Fixture::new();
+    nested.ws.root.push(".usagi");
+    assert!(nested.invoke(&["list"]).is_err());
+    fs::write(f.ws.root.join("mutate"), "").unwrap();
+    assert!(f.invoke(&["save", "dev", "race"]).is_err());
+    assert!(!f.store.join("race.json").exists());
+    assert!(
+        !diagnostic(anyhow::anyhow!(String::from("private")))
+            .to_string()
+            .contains("private")
+    );
+}

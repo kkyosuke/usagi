@@ -55,6 +55,7 @@ coverage 例外、daemon E2E、背景 worker、release は該当する変更を�
 | `chrono` | domain エンティティの時刻 | 本依存 |
 | `serde` | エンティティ・インデックスの JSON (de)serialize derive | 本依存 |
 | `uuid` | v2 resource incarnation の typed ID（UUIDv4）と durable operation ID（UUIDv7） | 本依存 |
+| `base64` | `usagi-cli` が旧版と互換のチェックポイント形式で Git パッチを符号化・復号する | 本依存 |
 | `serde_json` | `index.json` / `workspaces.json` / `daemon.json` の (de)serialize、`usagi-cli` の MCP サーバの stdio JSON-RPC、`usagi-daemon` の IPC メッセージの wire JSON | 本依存 |
 | `toml` | `usagi-core` infrastructure による `.usagi/config.toml` の runtime/model allowlist・session setup command、および global/workspace `roles.toml` / `snippets.toml` の解析・出力 | 本依存 |
 | `toml_edit` | Workspace Config から `.usagi/config.toml` の session setup command だけをコメント・順序を保持して更新 | 本依存 |
@@ -66,7 +67,7 @@ coverage 例外、daemon E2E、背景 worker、release は該当する変更を�
 | `rayon` | markdown ファイルの並列スキャン | 本依存 |
 | `shell-words` | `usagi-core` の usecase（`workspace_guard`）による root モードの Bash command の字句分割 | 本依存 |
 | `unicode-width` | 端末セルの表示桁数測定（CJK など全角の 2 桁計上）。`usagi-core` の VT parser（`usecase::vt_screen`）と `usagi-tui` の描画が使う | 本依存 |
-| `unicode-segmentation` | `usagi-tui` の入力編集・表示の折り返しと省略・出力選択で結合文字と絵文字を見た目上の1文字単位に扱う | 本依存 |
+| `unicode-segmentation` | `usagi-tui` の入力編集・表示の折り返しと省略・出力選択で結合文字と絵文字を見た目上の1文字単位に扱う。`usagi-cli` では依頼文と CI ジョブ名の結合文字を判定する | 本依存 |
 | `clap` | 入口面 CLI の引数解析（コマンドツリー定義） | 本依存 |
 | `clap_complete` | `usagi completion <shell>` のシェル補完スクリプト生成 | 本依存 |
 | `crossterm` | 対話 TUI の実端末バックエンド（raw mode・代替スクリーン・キー/リサイズイベント） | 本依存 |
@@ -85,11 +86,14 @@ JSON-RPC）と `usagi-daemon` の IPC メッセージ (de)serialize でも使う
 `unicode-width` は
 `usagi-core` の usecase 層（VT parser `vt_screen`）と `usagi-tui` の描画が使う（domain の
 `chrono` / `serde` / `uuid` 規則は不変で、`unicode-width` は domain には持ち込まない）。
-`unicode-segmentation` は `usagi-tui` の入力 widget・表示の折り返しと省略・出力選択で使い、domain には持ち込まない。
+`unicode-segmentation` は `usagi-tui` の入力 widget・表示の折り返しと省略・出力選択と、`usagi-cli` の依頼文・CI ジョブ名の結合文字判定で使う。domain には持ち込まない。
 `clap` / `clap_complete` は `usagi-cli` が使う。
 `sha2` は合成ルートの `build.rs` が source / build configuration identity、runtime が workspace・executable 別の bootstrap broker endpoint、IPC contract が rollover operation ID を
 作るほか、root runtime が設定 env の secret cache を分離する `op read` credential identity と managed AGY の workspace alias 名を作り、
-`usagi-cli` が配布 binary に同梱した self-update installer の identity 検証にも使う。
+`usagi-cli` が配布 binary に同梱した self-update installer の identity 検証、依頼の重複防止、チェックポイントの整合性検証にも使う。
+`usagi-cli` のセッション操作では `uuid` で対象の ID を検証し、`libc` で状態保存先の所有者を検査して
+シンボリックリンクの追跡を防ぎ、`fs2` でディレクトリを排他ロックする。CI の再依頼では `rustix` で
+ロックしたディレクトリを基準に依頼記録を扱う。`tempfile` は依頼の状態更新とチェックポイント処理の一時ファイルに使う。
 `chrono` / `anyhow` は `usagi-cli` の MCP store adapter が実時計の束縛と core usecase の
 エラー変換にも使う。`fs2` は `usagi-daemon` の current locator publish / retire と、ルート結合テストの[重い E2E の直列化](#重い-e2e-の直列化)も直列化する。
 `portable-pty` は `usagi-daemon` の infrastructure に閉じ込め、daemon の usecase 層は PTY ポートを介して使う。

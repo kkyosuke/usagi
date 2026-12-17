@@ -23,7 +23,13 @@ anyhow.workspace = true
 # Binary に同梱した self-update installer の immutable digest を検証する。
 sha2.workspace = true
 
-[dev-dependencies]
+# CLI workflow identity and private, locked state files.
+fs2.workspace = true
+rustix.workspace = true
+base64.workspace = true
+libc.workspace = true
+uuid.workspace = true
+unicode-segmentation.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -93,11 +93,12 @@ toml_edit = "0.25"
 syn = "3.0"
 anyhow = "1.0"
 fs2 = "0.4"
+base64 = "0.22.1"
 rustix = { version = "1", features = ["fs"] }
 dirs = "7.0"
 rayon = "1.12.0"
 sha2 = "0.11"
-# テスト専用（一時ディレクトリ）。
+# テストや台帳の atomic write に使う一時ファイル。
 tempfile = "3"
 
 # 端末描画で表示桁数（CJK など全角を 2 桁と数える）を正しく測るため。
