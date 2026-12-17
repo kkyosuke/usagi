@@ -9,7 +9,7 @@ def definition(source, name)
   source[/^#{name}\(\) \{\n.*?^\}/m] or raise "missing function #{name}"
 end
 
-source = File.read(ARGV.fetch(0))
+source = File.read(ARGV.fetch(0), encoding: Encoding::UTF_8)
 declaration = source.lines.grep(/^readonly LEGACY_RELEASED_PID=/).fetch(0)
 functions = %w[
   cleanup fail process_is_live read_lock_metadata read_lock_pid lock_owner_alive

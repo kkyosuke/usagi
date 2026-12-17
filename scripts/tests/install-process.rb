@@ -61,11 +61,11 @@ class InstallerProcess
   end
 
   def stdout
-    File.read(@stdout.path)
+    File.read(@stdout.path, encoding: Encoding::UTF_8)
   end
 
   def stderr
-    File.read(@stderr.path)
+    File.read(@stderr.path, encoding: Encoding::UTF_8)
   end
 
   def close
