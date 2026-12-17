@@ -284,6 +284,21 @@ pub enum Command {
         #[command(flatten)]
         options: commands::Usage,
     },
+    /// Plan and explicitly advance an approved session workflow
+    SessionWorkflow {
+        #[command(flatten)]
+        options: commands::Workflow,
+    },
+    /// Check for an approved CI failure and optionally request a fix
+    CiFollowup {
+        #[command(flatten)]
+        options: commands::CiFollowup,
+    },
+    /// Manage session checkpoints
+    SessionCheckpoint {
+        #[command(flatten)]
+        options: commands::Checkpoint,
+    },
     /// Print the installed usagi version
     Version,
     /// Manage the usagi daemon lifecycle (defaults to start)
@@ -562,6 +577,9 @@ impl Command {
         use commands as h;
         match self {
             Command::Usage { options } => Box::new(options),
+            Command::SessionWorkflow { options } => Box::new(options),
+            Command::CiFollowup { options } => Box::new(options),
+            Command::SessionCheckpoint { options } => Box::new(options),
             Command::Hop => Box::new(h::Hop),
             Command::Open { path } => Box::new(h::Open { path }),
             Command::Config => Box::new(h::Config),

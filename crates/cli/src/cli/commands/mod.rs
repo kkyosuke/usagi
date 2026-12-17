@@ -10,6 +10,9 @@
 //! エージェント統合フック（Claude が呼ぶ `guard-workspace` / `agent-phase`）は人間向けでは
 //! ないため、ここではなく [`crate::cli::hooks`] に置く。
 
+mod automation;
+pub mod checkpoint;
+pub mod ci_followup;
 pub mod completion;
 pub mod config;
 pub mod doctor;
@@ -19,7 +22,10 @@ pub mod open;
 pub mod update;
 pub mod usage;
 pub mod version;
+pub mod workflow;
 
+pub use checkpoint::Checkpoint;
+pub use ci_followup::CiFollowup;
 pub use completion::Completion;
 pub use config::Config;
 pub use doctor::Doctor;
@@ -29,3 +35,4 @@ pub use open::Open;
 pub use update::Update;
 pub use usage::Usage;
 pub use version::Version;
+pub use workflow::Workflow;
