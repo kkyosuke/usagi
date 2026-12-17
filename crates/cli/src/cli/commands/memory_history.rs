@@ -5,6 +5,7 @@ use crate::cli::{Run, RunOutcome};
 use usagi_core::domain::id::OperationId;
 use usagi_core::domain::presentation_text::sanitize_presentation_line;
 use usagi_core::infrastructure::store::memory::MemoryStore;
+use usagi_core::infrastructure::store::memory::history::Revision;
 
 #[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
 pub enum MemoryHistory {
@@ -57,17 +58,7 @@ impl MemoryHistory {
                 let Some(entries) = store.history().map_err(io::Error::other)? else {
                     return writeln!(out, "Memory history is disabled.");
                 };
-                writeln!(out, "REVISION\tSAVED_AT\tNAME")?;
-                for entry in entries {
-                    writeln!(
-                        out,
-                        "{}\t{}\t{}",
-                        entry.id,
-                        entry.saved_at.to_rfc3339(),
-                        sanitize_presentation_line(&entry.name)
-                    )?;
-                }
-                Ok(())
+                write_list(out, &entries)
             }
             Self::Restore { id, alias } => {
                 store
@@ -79,11 +70,39 @@ impl MemoryHistory {
     }
 }
 
+fn write_list(out: &mut dyn Write, entries: &[Revision]) -> io::Result<()> {
+    writeln!(out, "REVISION\tSAVED_AT\tNAME")?;
+    for entry in entries {
+        writeln!(
+            out,
+            "{}\t{}\t{}",
+            entry.id,
+            entry.saved_at.to_rfc3339(),
+            sanitize_presentation_line(&entry.name)
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
     use clap::Parser as _;
+
+    #[test]
+    fn memory_history_reports_a_write_failure_after_the_list_header() {
+        let header = b"REVISION\tSAVED_AT\tNAME\n";
+        let mut output = vec![0; header.len()];
+        let entry = Revision {
+            id: OperationId::new(),
+            name: "note".to_owned(),
+            saved_at: chrono::Utc::now(),
+        };
+        let error = write_list(&mut output.as_mut_slice(), &[entry]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(output, header);
+    }
 
     #[test]
     fn memory_history_rejects_malformed_ids_and_routes_aliases() {

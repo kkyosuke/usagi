@@ -114,6 +114,30 @@ fn history_expires_the_oldest_revision_and_rejects_invalid_sources() {
 }
 
 #[test]
+fn history_rejects_excess_versions_without_discarding_the_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = store(tmp.path());
+    store.write(&note("current")).unwrap();
+    let entries: Vec<_> = (0..=MAX_VERSIONS)
+        .map(|_| Snapshot {
+            revision: Revision {
+                id: OperationId::new(),
+                name: "note".to_owned(),
+                saved_at: Utc::now(),
+            },
+            source: note("previous").to_markdown(),
+        })
+        .collect();
+    store.save_archive(&entries).unwrap();
+    let path = store.archive_path().unwrap();
+    let original = fs::read(&path).unwrap();
+    assert!(store.history().is_err());
+    assert!(store.remove("note").is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(store.read("note").unwrap().unwrap().body, "current");
+}
+
+#[test]
 fn history_failures_leave_the_current_memory_intact() {
     let tmp = tempfile::tempdir().unwrap();
     let store = store(tmp.path());
