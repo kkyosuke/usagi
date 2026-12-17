@@ -69,11 +69,11 @@ jobs:
             exit 0
           fi
 
-          # 既に同名タグが存在する場合は二重リリースを避ける
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            echo "::warning::tag ${TAG} already exists; skipping release."
-            echo "bumped=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          # A retry can encounter a tag created before an interrupted upload.
+          if git show-ref --quiet --verify "refs/tags/$TAG" &&
+             [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $TAG already points to another commit."
+            exit 1
           fi
 
           echo "version bumped: ${PREVIOUS:-<none>} -> ${CURRENT} (tag ${TAG})"
@@ -89,4 +89,3 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.check-version.outputs.tag }}
-    secrets: inherit
