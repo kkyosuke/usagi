@@ -2,9 +2,10 @@
 
 use std::fmt;
 use std::fs::{DirBuilder, File, OpenOptions};
+use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -14,6 +15,30 @@ use serde_json::{Map, Value};
 use usagi_core::infrastructure::bounded_process::{
     ChildOutputObservation, ChildPolicy, observe_command_output,
 };
+
+/// Never resolve private state relative to a checkout. An explicitly empty
+/// `HOME` must be rejected even on platforms where `home_dir` would ignore it.
+pub(super) fn private_home() -> io::Result<PathBuf> {
+    resolve_home(
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::home_dir,
+    )
+}
+
+fn resolve_home(
+    configured: Option<PathBuf>,
+    fallback: fn() -> Option<PathBuf>,
+) -> io::Result<PathBuf> {
+    configured
+        .or_else(fallback)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an absolute home directory",
+            )
+        })
+}
 
 /// Consumes a prepared command. Keep successful bytes intact, never expose diagnostics.
 pub(super) fn run(command: Command, timeout_secs: u64) -> Result<Vec<u8>> {
@@ -161,6 +186,25 @@ pub(super) fn decode(data: &[u8]) -> Result<Value> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn only_unset_home_may_use_the_os_default() {
+        let default = || Some(PathBuf::from("/home/default"));
+        for path in ["", ".", "./", "relative", "../outside"] {
+            let error = resolve_home(Some(path.into()), default).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(
+            resolve_home(Some("/private".into()), default).unwrap(),
+            Path::new("/private")
+        );
+        assert_eq!(
+            resolve_home(None, default).unwrap(),
+            Path::new("/home/default")
+        );
+        assert!(resolve_home(None, || Some("relative".into())).is_err());
+        assert!(resolve_home(None, || None).is_err());
+    }
 
     #[test]
     fn printable_preserves_combining_marks() {

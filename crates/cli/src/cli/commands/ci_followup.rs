@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use usagi_core::infrastructure::git::confined_git_command;
 use uuid::Uuid;
 
-use super::automation::{decode, lock_private, printable, run};
+use super::automation::{decode, lock_private, printable, private_home, run};
 use crate::cli::{Run, RunOutcome};
 
 mod inventory;
@@ -283,7 +283,7 @@ impl Run for CiFollowup {
     fn run(&self, out: &mut dyn Write) -> io::Result<RunOutcome> {
         let tools = Tools {
             root: std::env::current_dir()?,
-            home: std::env::home_dir().ok_or(io::Error::other(STOP))?,
+            home: private_home()?,
             gh: "gh".into(),
             usagi: std::env::current_exe()?,
         };

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use usagi_core::infrastructure::git::confined_git_command;
 use uuid::Uuid;
 
-use super::automation::{decode, lock_private, printable, run};
+use super::automation::{decode, lock_private, printable, private_home, run};
 use crate::cli::{Run, RunOutcome};
 
 #[derive(Debug, clap::Args)]
@@ -479,7 +479,7 @@ impl Workflow {
 
 impl Run for Workflow {
     fn run(&self, out: &mut dyn Write) -> io::Result<RunOutcome> {
-        let home = std::env::home_dir().ok_or(io::ErrorKind::NotFound)?;
+        let home = private_home()?;
         self.run_in(&home.join(".usagi-workflows"), out)
     }
 }

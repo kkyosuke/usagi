@@ -15,6 +15,7 @@
 ## 計画を作る
 
 Unix 環境で信頼できる `git` と `usagi` を PATH に置く。Agent の確認と配送には実行中と同じ `usagi` バイナリを使う。
+`HOME` は絶対パスで指定する。未設定なら OS の既定のホームを使い、空文字や相対パスなら処理を中止する。
 ワークスペースのルートで `usagi session --json agents` を実行し、各セッションの
 `session_name`、`runtime.session_id`、`agent_id` と共通の `workspace_id` を確認する。
 依頼先には、起動直後の `live` かつ `reported_phase: ready` の Agent を 1 人ずつ用意する。

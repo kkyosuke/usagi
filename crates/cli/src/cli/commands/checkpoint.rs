@@ -1,6 +1,6 @@
 //! Local checkpoints. Only HEAD is retained in Git. The two private patches
 //! preserve separate staged and working versions, including binary changes.
-use super::automation::{decode, lock_private, run};
+use super::automation::{decode, lock_private, private_home, run};
 use crate::cli::{Run, RunOutcome};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -44,7 +44,7 @@ impl Run for Checkpoint {
     fn run(&self, out: &mut dyn Write) -> io::Result<RunOutcome> {
         let context = Workspace {
             root: std::env::current_dir()?,
-            home: std::env::home_dir().ok_or(io::ErrorKind::NotFound)?,
+            home: private_home()?,
             executable: std::env::current_exe()?,
         };
         context.execute(&self.action, out).map_err(diagnostic)
