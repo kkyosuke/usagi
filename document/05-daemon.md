@@ -1136,9 +1136,9 @@ claim が成功した数、再開用 ID を得た数、再起動計画と同じ�
 
 [定期検査](../.github/workflows/agent-cli.yml) は週次と手動で固定版と最新版の CLI を検査する。
 Rust の `codex_cli_compatibility_fixture` が出力する合成データの設定を実 Codex に渡し、
-Claude の再開後の指示をローカル模擬 API で照合する。最新版では [Codex の非対話再開](../scripts/smoke-codex-resume.py) でも
+Claude の再開後の指示をローカル模擬 API で照合する。最新版では [Codex の非対話再開](../scripts/smoke-codex-resume.mjs) でも
 存在しない ID の拒否、同一会話とモデルの継承、本文の重複がないことを確認する。利用者の既存設定や認証情報を引き継がない。
-実モデルを使う [AGY 検査](../scripts/smoke-agy.py) は別途明示実行する。
+実モデルを使う [AGY 検査](../scripts/smoke-agy.mjs) は別途明示実行する。
 `--subagent` は子の開始・終了と親の終了順も検査するため、対応版で子を呼び出せる環境が必要になる。
 
 ### doctor --fix の修復範囲

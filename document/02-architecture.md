@@ -650,8 +650,8 @@ AGY の MCP 委譲 selector の設定は [MCP の runtime/model 選択](07-mcp.m
 AGY integration revision は 8。旧 integration の live Agent の更新は
 [daemon restart による Agent integration 更新](05-daemon.md#daemon-restart-による-agent-integration-更新) に従う。
 
-実 CLI の検証には [scripts/smoke-agy.py](../scripts/smoke-agy.py) を使う。ビルド後、
-`python3 scripts/smoke-agy.py --usagi target/debug/usagi --work-dir target/agy-smoke-new` を実行する。
+実 CLI の検証には [scripts/smoke-agy.mjs](../scripts/smoke-agy.mjs) を使う。Node.js 20 以降を用意してビルド後、
+`node scripts/smoke-agy.mjs --usagi target/debug/usagi --work-dir target/agy-smoke-new` を実行する。
 実モデルを 2 回呼び、system context、probe MCP tool、同一 conversation の headless 再開、会話記憶、
 再開時の context 更新を検証する。AGY 1.2.0 の内部 `--gemini_dir` を検証専用に使い、state と raw output は
 指定した新規 directory に閉じる。shipping launch はこの flag を使わない。probe は認証付き daemon MCP の
