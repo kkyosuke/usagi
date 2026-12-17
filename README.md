@@ -232,12 +232,16 @@ Codex Cloud で開発する場合は、[初期セットアップ](document/13-co
 toolchain は `rust-toolchain.toml` に固定されています。環境構築、開発フロー、品質 gate、PR の手順は
 [開発規約](document/06-conventions.md) を参照してください。
 
-複数の Agent に順序を指定して依頼する場合は、[セッション間の依存関係と差分レビュー](.agents/session-workflow.md) を参照してください。
+複数のセッションで開発を進めるときは、次のコマンドが使えます。
+
+| やりたいこと | コマンドと手順 |
+|---|---|
+| 先行作業の承認後に次の作業やレビューを依頼する | [`usagi session-workflow`](.agents/session-workflow.md) |
+| GitHub Actions の失敗を確認し、担当した Agent に修正を依頼する | [`usagi ci-followup`](.agents/ci-followup.md) |
+| ステージ状態を含む変更を保存し、新しいセッションに復元する | [`usagi session-checkpoint`](.agents/session-checkpoint.md) |
 
 クラウド環境の親ディレクトリの所有権が通常と異なる場合は、
 [`USAGI_TRUST_ROOT` で検査の起点を指定](document/05-daemon.md#private-directory-の検査起点)できます。
-
-セッションの変更をステージ状態ごと退避するには、[Git 作業のチェックポイント](.agents/session-checkpoint.md) を参照してください。
 
 ## ライセンス
 
