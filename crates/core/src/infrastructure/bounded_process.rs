@@ -1064,34 +1064,27 @@ mod tests {
         }
     }
 
-    const CLOSED_PIPE_CHILD: &str = r"
-import os, signal, sys, time
-path, mode = sys.argv[1:]
-pid = os.fork()
-if pid == 0:
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    for fd in (0, 1, 2):
-        os.close(fd)
-    with open(path + '.next', 'w') as marker:
-        marker.write(str(os.getpid()))
-    os.rename(path + '.next', path)
-    while True:
-        signal.pause()
-deadline = time.monotonic() + 5
-while not os.path.exists(path):
-    if time.monotonic() > deadline:
-        raise SystemExit(71)
-    time.sleep(0.001)
-if mode == 'exit':
-    print('done', flush=True)
-elif mode == 'fail':
-    raise SystemExit(7)
-elif mode == 'overflow':
-    os.write(1, b'x' * 8192)
-    time.sleep(30)
-else:
-    time.sleep(30)
-";
+    // A fresh shell gives the child its own $$, so it can publish its PID
+    // atomically after detaching the pipes and ignoring TERM.
+    const CLOSED_PIPE_CHILD: &str = r#"
+path=$1
+/bin/sh -c '
+    trap "" TERM
+    exec 0<&- 1>&- 2>&-
+    printf "%s" "$$" > "$1.next" && mv "$1.next" "$1" || exit 71
+    exec sleep 60
+' child "$path" &
+while [ ! -f "$path" ]; do
+    kill -0 "$!" || exit 71
+    sleep 0.01
+done
+case "$2" in
+    exit) echo done ;;
+    fail) exit 7 ;;
+    overflow) dd if=/dev/zero bs=8192 count=1 2>/dev/null; exec sleep 30 ;;
+    *) exec sleep 30 ;;
+esac
+"#;
 
     #[test]
     fn closed_pipe_descendants_are_killed_before_the_leader_is_reaped() {
@@ -1130,8 +1123,8 @@ else:
                 let started = Instant::now();
                 if with_input {
                     let result = write_stdin_bounded(
-                        "python3",
-                        &["-c", script, path.to_str().unwrap(), mode],
+                        "/bin/sh",
+                        &["-c", script, "fixture", path.to_str().unwrap(), mode],
                         b"",
                         0,
                         bounded,
@@ -1146,8 +1139,8 @@ else:
                         }
                     );
                 } else {
-                    let mut command = Command::new("python3");
-                    command.args(["-c", script, path.to_str().unwrap(), mode]);
+                    let mut command = Command::new("/bin/sh");
+                    command.args(["-c", script, "fixture", path.to_str().unwrap(), mode]);
                     let result = execute_command_output_until(
                         command,
                         Some(bounded.timeout),
@@ -1208,8 +1201,14 @@ else:
         let _cleanup = KillEscaped(preserved_path.clone());
         assert_eq!(
             write_stdin_bounded(
-                "python3",
-                &["-c", script, preserved_path.to_str().unwrap(), "exit"],
+                "/bin/sh",
+                &[
+                    "-c",
+                    script,
+                    "fixture",
+                    preserved_path.to_str().unwrap(),
+                    "exit"
+                ],
                 b"",
                 0,
                 policy(),
@@ -1228,8 +1227,14 @@ else:
         let _cleanup_failed = KillEscaped(failed_path.clone());
         assert_eq!(
             write_stdin_bounded(
-                "python3",
-                &["-c", script, failed_path.to_str().unwrap(), "fail"],
+                "/bin/sh",
+                &[
+                    "-c",
+                    script,
+                    "fixture",
+                    failed_path.to_str().unwrap(),
+                    "fail"
+                ],
                 b"",
                 0,
                 policy(),

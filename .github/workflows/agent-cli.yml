@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Test probe timeout and per-turn MCP checks
+        run: node --test scripts/tests/smoke-support.mjs
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly
@@ -55,7 +57,7 @@ jobs:
           tar -xzf agy.tar.gz antigravity
           install -m 755 antigravity tools/node_modules/.bin/agy
       - name: Check launch options and local mock requests
-        run: python3 scripts/smoke-agent-cli.py "$RUNNER_TEMP/config.txt"
+        run: node scripts/smoke-agent-cli.mjs "$RUNNER_TEMP/config.txt"
       - name: Check exact Codex exec resume with a local model stub
         if: matrix.codex == 'latest'
-        run: python3 scripts/smoke-codex-resume.py
+        run: node scripts/smoke-codex-resume.mjs
