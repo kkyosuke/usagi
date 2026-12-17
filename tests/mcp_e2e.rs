@@ -838,6 +838,58 @@ fn production_store_tools_round_trip_through_stdio_and_durable_files() {
 }
 
 #[test]
+fn production_delegation_revalidates_the_live_callers_saved_role() {
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = McpHarness::start();
+    let roles = mcp.workspace().join(".usagi/roles.toml");
+    let assigned = r#"version = 1
+[defaults]
+session = "coordinator"
+[roles.coordinator]
+summary = "Coordinator"
+scopes = ["session"]
+instructions = "Delegate implementation."
+[roles.coordinator.delegation]
+enabled = true
+child_roles = ["worker"]
+"#;
+    fs::write(&roles, assigned).unwrap();
+    mcp.launch_caller();
+
+    // Keep the original caller running across valid catalog edits. Neither
+    // removal nor a scope change should silently grant unrestricted delegation.
+    let child = json!({"name":"implementation", "role":"worker"});
+    let worktree = mcp.workspace().join(".usagi/sessions/implementation");
+    for (catalog, expected) in [
+        ("version = 1\n", "unknown role"),
+        (
+            r#"version = 1
+[roles.coordinator]
+summary = "Coordinator"
+scopes = ["root"]
+instructions = "Coordinate work."
+"#,
+            "not valid for Session scope",
+        ),
+    ] {
+        fs::write(&roles, catalog).unwrap();
+        let denied = mcp.tool("session_create", &child);
+        assert!(
+            denied["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(expected)),
+            "{denied}"
+        );
+        assert!(!worktree.exists());
+    }
+
+    fs::write(&roles, assigned).unwrap();
+    let created = mcp.tool("session_create", &child);
+    assert!(created.get("error").is_none(), "{created}");
+    assert!(worktree.join(".git").exists());
+}
+
+#[test]
 fn production_delegate_brief_counts_active_children_against_concurrency() {
     let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();

@@ -545,6 +545,17 @@ impl From<&CreateSessionForm> for CreateDraft {
     }
 }
 
+fn create_role_label(form: &CreateSessionForm) -> Option<String> {
+    if form.roles().is_empty() {
+        return None;
+    }
+    Some(
+        form.selected_role()
+            .map_or("(none)", |role| role.id.as_str())
+            .to_owned(),
+    )
+}
+
 fn clone_notice_message(notice: &Notice) -> String {
     notice.message.clone()
 }
@@ -858,9 +869,7 @@ impl HomeProjection {
         let cleanup_queue = project_cleanup_queue(state, &sessions);
         let remove_queue = project_remove_queue(state, &sessions);
         let restore_plan = project_restore_plan(state, &sessions);
-        let create_role = create_form
-            .and_then(CreateSessionForm::selected_role)
-            .map(|role| role.id.to_string());
+        let create_role = create_form.and_then(create_role_label);
         let preview = preview_session(state);
         // Derived before the sessions move into the projection: the counts are a
         // fold of the same daemon-authoritative rows, not a second source.
@@ -6651,6 +6660,33 @@ mod tests {
         let frame = joined_home(&HomeProjection::from_state(&state, "work", &[]));
         assert!(frame.contains("role: coder"));
         assert!(frame.contains("Tab"));
+    }
+
+    #[test]
+    fn create_session_projection_keeps_the_role_hint_visible_when_unassigned() {
+        let mut state = AppState::home(WorkspaceId::new(), Vec::new());
+        let _ = update(&mut state, AppEvent::Key(AppKey::CtrlA));
+        assert!(!joined_home(&HomeProjection::from_state(&state, "work", &[])).contains("role:"));
+        let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::SessionRoleCatalog(SessionRoleCatalog {
+                roles: vec![RoleChoice {
+                    id: RoleId::new("worker").unwrap(),
+                    summary: "Worker".into(),
+                }],
+                default: None,
+            })),
+        );
+        for (key, label) in [
+            (AppKey::CtrlA, "(none)"),
+            (AppKey::Tab, "worker"),
+            (AppKey::BackTab, "(none)"),
+        ] {
+            let _ = update(&mut state, AppEvent::Key(key));
+            let frame = joined_home(&HomeProjection::from_state(&state, "work", &[]));
+            assert!(frame.contains(&format!("role: {label}  (Tab)")), "{frame}");
+        }
     }
 
     #[test]

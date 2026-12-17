@@ -67,20 +67,42 @@ default は各 layer で指定された scope だけを上書きする。
 
 ### `roles.toml` の設定例
 
-組み込みロールをそのまま使う場合は `roles.toml` を作る必要はない。ファイルを作成する場合は `version = 1` を指定する。独自 role、既定 role、委譲制限を追加または
-上書きする場合は、Overview で `roles workspace`（既定）または `roles global` を開いて次の形式を編集する。
+「今回は調査だけ」「認証の変更は別の担当にレビューを依頼して」のような一度限りの希望は Director に直接伝える。
+複数の依頼で同じ専門担当を使いたい場合は、Overview で `roles workspace`（既定）または `roles global` を開く。
+
+例えば、組み込みの Director にセキュリティ担当を追加するには、次の設定を `Ctrl-S` で保存する。
+新規ファイルの先頭には `version = 1` が入っているので、`[roles.security]` から下を追記する。
+
+```toml
+version = 1
+
+[roles.security]
+summary = "セキュリティ担当"
+scopes = ["session"]
+instructions = "認証と認可の変更を読み、リスクと根拠を依頼元に報告する。"
+
+[roles.security.delegation]
+enabled = false
+```
+
+組み込みの Director は追加した `session` scope の role を必要に応じて選べる。
+この例では Manager の委譲先は変わらない。組み込みロールの起動時には、設定を合成した後に
+`session` scope を持ち、その担当が委譲できる role だけを候補として案内する。
+
+既定の担当や委譲先も指定する場合は、次のように定義する。`[roles.director]` を上書きすると、
+独自 role は委譲先に自動追加されない。上の `security` も使う場合は、その定義を残して Director の `child_roles` にも追加する。
 
 ```toml
 version = 1
 
 [defaults]
 root = "director"
-session = "manager"
+session = "worker"
 
 [roles.director]
 summary = "全体方針と結果統合"
 scopes = ["root"]
-instructions = "要求を分解し、Managerへ委譲して結果を統合する。"
+instructions = "複数の作業をまとめる場合は role に manager を指定して委譲し、結果を統合する。"
 
 [roles.director.delegation]
 enabled = true
@@ -91,7 +113,7 @@ max_concurrency = 4
 [roles.manager]
 summary = "タスクの分解と統合"
 scopes = ["session"]
-instructions = "担当範囲をWorkerへ委譲し、結果を検証してcallerへ報告する。"
+instructions = "担当範囲を Worker に委譲し、結果を検証して依頼元へ報告する。"
 
 [roles.manager.delegation]
 enabled = true
@@ -121,8 +143,6 @@ block 内で省略した場合は `enabled = false`、`child_roles = []`、`max_
 1ファイルは最大1 MiB、role IDは1–64 byteの小文字ASCII kebab-case、roleごとの`instructions`は最大16 KiBである。
 未知field、空の`scopes`、未知scope、NUL、対応scopeを持たないdefaultは保存時または次のlaunch admissionで拒否する。
 workspace layerで同じrole IDを定義するとglobalまたはbuilt-inの定義全体を置換するため、必要なfieldをすべて書く。
-global / workspace の `roles.toml` で追加した `session` scope の独自 role は、組み込みの `director.delegation.child_roles` に自動的に含める。
-`[roles.director]` を明示的に上書きした場合はその定義を優先し、委譲先を自動で追加しない。
 
 ### ロールごとの思考量
 
@@ -151,7 +171,8 @@ Claude と AGY には `--effort`、Codex には `-c model_reasoning_effort` で�
 組み込みの Director は、手元で答えられる質問には直接答え、小さな修正は Worker に任せる。
 独立した作業を並行して依頼したり、担当間の調整や結果の統合を Manager に任せたりできる。
 状況が変われば分担を見直す。別 session でのレビューは利用者の指示と変更のリスクに応じて判断する。
-レビューを依頼した場合は、最新の基点と変更結果に対する判定を確認する。
+別 session の Reviewer に依頼した場合は、依頼元が報告の `run_id` と対象の `base_sha`・`head_sha` を照合する。
+修正前の承認や報告の欠落を成功扱いせず、変更後の差分で再レビューを依頼する。
 手順は [階層的な委譲](../crates/cli/src/mcp/guides/orchestration.md#階層的に委譲する) と
 [専任レビュー付きの委譲](../crates/cli/src/mcp/guides/orchestration.md#専任レビュー付きの委譲) を参照する。
 
@@ -195,8 +216,8 @@ usagi session create implementation --role worker
 root で起動する Agent の既定 role は `director` である。`roles.toml` の `defaults.root` / `defaults.session` で既定値を明示すればその指定を優先する。
 
 MCP の `session_create` / `session_delegate_brief` は top-level `role`、`session_dispatch` は
-`session.role` を受け取る。wire に送るのは role ID だけで、instruction は送らない。`tools/list` と
-`initialize.instructions` は接続時点で有効な session-scope role ID 一覧（候補がない場合は省略案内）を動的に提示する。
+`session.role` を受け取る。wire に送るのは role ID だけで、instruction は送らない。
+接続時の候補は [`tools/list`](07-mcp.md#tool-面) で確認する。
 
 | 対象 | selector 省略 | selector 指定 |
 |---|---|---|
@@ -211,8 +232,11 @@ daemon は create / dispatch / delegate の reservation 直前に catalog を再
 MCP server 起動時の schema snapshot や client の cwd を policy authority にしない。malformed catalog でも list / get / status / remove は
 継続できるが、新しい reservation と launch は拒否する。
 
-launch / explicit resume では保存済み `role_id` に対して current catalog を再読する。definition の編集は実行中 Agent を変更せず、次の
-process launch だけに反映される。
+子 session の作成・委譲時には、委譲元の session に保存された role も再検証する。定義の削除や `scopes` の変更で
+その role が `session` scope で使えなくなった場合、その担当からの新規委譲を拒否する。未割り当ての session は従来の扱いを維持する。
+
+`defaults.session` を変更しても、既存 session の担当は変わらない。例えば `worker` で作成した session を
+明示的に再開すると、保存済みの `worker` に対して最新の定義を読み込む。実行中の Agent の指示は次の起動まで変わらない。
 
 ## prompt 合成
 
