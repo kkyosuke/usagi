@@ -259,12 +259,11 @@ pub fn builtin_catalog(template: TeamTemplate) -> EffectiveRoleCatalog {
         TeamTemplate::Hierarchical => hierarchical_catalog(),
         TeamTemplate::Flat => flat_catalog(),
         TeamTemplate::Pipeline => pipeline_catalog(),
+        TeamTemplate::Reviewed => reviewed_catalog(),
     }
 }
 
 fn hierarchical_catalog() -> EffectiveRoleCatalog {
-    use std::fmt::Write as _;
-
     let mut team = catalog(
         defaults("director", "manager"),
         [
@@ -319,6 +318,75 @@ fn hierarchical_catalog() -> EffectiveRoleCatalog {
             ),
         ],
     );
+    add_delegation_hints(&mut team);
+    team
+}
+
+fn reviewed_catalog() -> EffectiveRoleCatalog {
+    let mut team = catalog(
+        defaults("director", "manager"),
+        [
+            built_in_role(
+                "director",
+                "目的ごとのチーム編成とレビュー結果の確認",
+                RoleScope::Root,
+                concat!(
+                    "利用者は reviewed を選択し、コード変更ごとに別 Agent によるレビューを明示的に依頼している。\n",
+                    "手元で答えられる質問には直接回答する。小さな修正も含め、作業は独立した目的ごとに Manager へ委譲する。",
+                    "目的・制約・完了条件とレビュー要件を渡し、独立した依頼は並行して進める。",
+                    "追加指示は既存の Manager に伝え、二重に委譲しない。\n",
+                    "各 Manager の成果・検証結果・未解決事項を確認し、目的ごとに利用者へ返す。",
+                    "コード変更は最新の base_sha と head_sha に対する専任 Reviewer の承認を確認するまで完了としない。",
+                ),
+                &["manager"],
+                2,
+            ),
+            built_in_role(
+                "manager",
+                "作業の分担・統合と独立レビューの手配",
+                RoleScope::Session,
+                concat!(
+                    "利用者は reviewed を選択し、コード変更ごとに別 Agent によるレビューを明示的に依頼している。\n",
+                    "作業開始時の基点を記録する。Worker ごとに担当範囲と完了条件を伝え、追加指示は既存の担当に送る。",
+                    "独立した作業は複数の Worker に並列で任せる。変更箇所が重なる作業や依存する作業は順に進め、検証済みの成果を引き継ぐ。\n",
+                    "各成果を確認し、自分の作業ブランチに統合してテストする。コード変更には自分のチーム専任の Reviewer を別セッションで起動する。",
+                    "基点の base_sha と統合後の head_sha を完全な SHA で渡し、変更全体のレビューを依頼する。\n",
+                    "指摘は担当へ差し戻す。修正後は再統合・再テストし、SHA が変われば再レビューを依頼する。",
+                    "失敗・未報告や、最新の両 SHA に対する approved がないコード変更は成功扱いにしない。\n",
+                    "成果・テスト結果・レビュー対象の両 SHA と判定・未解決事項を直近の依頼元へ報告する。手動起動で依頼元がない場合は利用者へ報告する。",
+                ),
+                &["worker", "reviewer"],
+                2,
+            ),
+            built_in_role(
+                "worker",
+                "担当作業の実行と検証",
+                RoleScope::Session,
+                "担当範囲で作業し、完了条件を検証する。成果・変更したコミットの完全な SHA・検証結果・未解決事項を Manager へ報告する。統合とレビューの手配は Manager に任せる。",
+                &[],
+                2,
+            ),
+            built_in_role(
+                "reviewer",
+                "統合した変更の独立レビュー",
+                RoleScope::Session,
+                concat!(
+                    "コードを変更せず、指定の base_sha と head_sha を確認して両者の差分全体を正しさ・回帰・テスト・規約の観点で検証する。",
+                    "両 SHA と判定（approved または changes_requested）・根拠・指摘を Manager に報告する。",
+                    "指定の差分を確認できない場合は承認せず、失敗を報告する。",
+                ),
+                &[],
+                2,
+            ),
+        ],
+    );
+    add_delegation_hints(&mut team);
+    team
+}
+
+fn add_delegation_hints(team: &mut EffectiveRoleCatalog) {
+    use std::fmt::Write as _;
+
     // Derive the hints before custom layers replace whole definitions or add
     // session roles. The listed IDs cover the built-in routes only.
     for role in team.roles.values_mut() {
@@ -339,7 +407,6 @@ fn hierarchical_catalog() -> EffectiveRoleCatalog {
             .expect("writing to a String cannot fail");
         }
     }
-    team
 }
 
 fn flat_catalog() -> EffectiveRoleCatalog {
@@ -943,6 +1010,55 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_teams_route_even_small_changes_through_a_manager_and_separate_reviewer() {
+        let team = builtin_catalog(TeamTemplate::Reviewed);
+        assert_eq!(
+            team.resolve(None, RoleScope::Root).unwrap(),
+            Some(role_id("director"))
+        );
+        assert_eq!(
+            team.resolve(None, RoleScope::Session).unwrap(),
+            Some(role_id("manager"))
+        );
+        assert_eq!(team.roles.len(), 4);
+        for (id, children) in [
+            ("director", &["manager"][..]),
+            ("manager", &["worker", "reviewer"][..]),
+            ("worker", &[][..]),
+            ("reviewer", &[][..]),
+        ] {
+            let role = &team.roles[&role_id(id)];
+            let policy = role.delegation.as_ref().unwrap();
+            assert_eq!(
+                policy.child_roles,
+                children.iter().map(|id| role_id(id)).collect()
+            );
+            assert_eq!(policy.enabled, !children.is_empty());
+            assert_eq!(policy.max_depth, 2);
+            assert_eq!(policy.max_concurrency, 4);
+            if policy.enabled {
+                assert!(role.instructions.contains("直下の同時実行上限は 4 件"));
+                assert!(
+                    role.instructions
+                        .contains("別 Agent によるレビューを明示的に依頼")
+                );
+            }
+        }
+        let director = &team.roles[&role_id("director")].instructions;
+        assert!(director.contains("小さな修正も含め"));
+        assert!(director.contains("質問には直接回答"));
+        let manager = &team.roles[&role_id("manager")].instructions;
+        assert!(manager.contains("自分の作業ブランチに統合してテスト"));
+        assert!(manager.contains("専任の Reviewer を別セッション"));
+        assert!(manager.contains("SHA が変われば再レビュー"));
+        assert!(manager.contains("最新の両 SHA に対する approved"));
+        let reviewer = &team.roles[&role_id("reviewer")].instructions;
+        assert!(reviewer.contains("コードを変更せず"));
+        assert!(reviewer.contains("base_sha と head_sha"));
+        assert!(reviewer.contains("approved または changes_requested"));
+    }
+
+    #[test]
     fn config_selects_a_template_and_workspace_settings_override_global() {
         let _guard = crate::test_support::process_env_guard();
         let root = tempdir().unwrap();
@@ -1287,6 +1403,8 @@ instructions = "review"
         );
         save_template(TeamTemplate::Pipeline);
         assert_eq!(director_children(), vec!["planner"]);
+        save_template(TeamTemplate::Reviewed);
+        assert_eq!(director_children(), vec!["manager"]);
 
         // Explicit `[roles.director]` override in workspace or global keeps exact child_roles verbatim.
         save_template(TeamTemplate::Hierarchical);
@@ -1314,6 +1432,10 @@ instructions = "review"
             ),
         );
         assert_eq!(director_children(), vec!["worker"]);
+        save_template(TeamTemplate::Reviewed);
+        assert_eq!(director_children(), vec!["worker"]);
+        let custom = load_effective(&home, root.path()).unwrap();
+        assert_eq!(custom.roles[&role_id("director")].instructions, "x");
     }
 
     #[test]

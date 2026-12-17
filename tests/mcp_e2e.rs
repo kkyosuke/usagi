@@ -21,6 +21,7 @@ use usagi_core::domain::{
         UserDecisionId, WorkspaceId, WorktreeId,
     },
     role::RoleId,
+    settings::TeamTemplate,
     user_decision::UserDecision,
 };
 use usagi_core::infrastructure::client::DaemonClient;
@@ -1044,11 +1045,14 @@ fn assert_shipping_role_argv(
             .count(),
         1
     );
+    // Codex escapes line breaks in the TOML argument. Count raw arguments
+    // using the first line, after checking the full decoded role above.
+    let marker = instructions.lines().next().unwrap();
     assert_eq!(
         capture
             .arguments
             .iter()
-            .filter(|argument| argument.contains(instructions))
+            .filter(|argument| argument.contains(marker))
             .count(),
         usize::from(capture.runtime != "agy"),
         "role instruction escaped its single ephemeral system argument"
@@ -3521,24 +3525,21 @@ printf '%s\n%s\n%s\n' \
     assert!(!dispatch.contains("DISPATCH_ROLE_SECRET"));
 }
 
-#[test]
-fn production_hierarchical_manager_collects_two_workers_before_reporting_to_director() {
-    use usagi_core::domain::settings::{Settings, TeamTemplate};
-    use usagi_core::infrastructure::role_catalog::builtin_catalog;
+fn director_with_reporting_leaves(team_template: TeamTemplate) -> McpHarness {
+    use usagi_core::domain::settings::Settings;
     use usagi_core::infrastructure::store::workspace::Storage;
 
-    let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
     Storage::new(mcp.data_dir())
         .save_settings(&Settings {
-            team_template: TeamTemplate::Hierarchical,
+            team_template,
             ..Settings::default()
         })
         .unwrap();
     let director = mcp.launch_root_caller();
     mcp.restart_with_credential(&director);
 
-    // Each Worker reports a distinct result from its own isolated checkout.
+    // Each Worker or Reviewer reports a distinct result from its own isolated checkout.
     mcp.replace_fixture_agent(
         "codex",
         r#"#!/bin/sh
@@ -3550,6 +3551,13 @@ printf '%s\n' \
   | "$USAGI_E2E_USAGI" mcp >> "$USAGI_MCP_FIXTURE_LOG"
 "#,
     );
+    mcp
+}
+
+#[test]
+fn production_hierarchical_manager_collects_two_workers_before_reporting_to_director() {
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = director_with_reporting_leaves(TeamTemplate::Hierarchical);
     // Keep one authenticated MCP connection for the whole Manager run. Only
     // the Manager's own inbox responses can satisfy the two completion checks.
     mcp.replace_fixture_agent(
@@ -3597,28 +3605,134 @@ if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
     assert_eq!(visible.len(), 1, "only the direct report is visible");
     assert_eq!(visible[0]["role_id"], "manager");
 
-    let catalog = builtin_catalog(TeamTemplate::Hierarchical);
     let captures = mcp.fixture_argv();
     for (runtime, role, brief) in [
         ("claude", "manager", "implement the feature"),
         ("codex", "worker", "implement API"),
         ("codex", "worker", "implement UI"),
     ] {
-        let policy = &catalog.roles[&RoleId::new(role).unwrap()].instructions;
-        let argv = captures
-            .iter()
-            .find(|argv| {
-                argv.runtime == runtime && argv.arguments.iter().any(|arg| arg.ends_with(brief))
-            })
-            .expect("the delegated brief reached the intended runtime");
-        assert_shipping_role_argv(argv, role, policy, None);
+        assert_delegated_role(&captures, TeamTemplate::Hierarchical, runtime, role, brief);
+    }
+}
+
+fn assert_delegated_role(
+    captures: &[FixtureArgv],
+    template: TeamTemplate,
+    runtime: &str,
+    role: &str,
+    brief: &str,
+) {
+    let catalog = usagi_core::infrastructure::role_catalog::builtin_catalog(template);
+    let policy = &catalog.roles[&RoleId::new(role).unwrap()].instructions;
+    let argv = captures
+        .iter()
+        .find(|argv| {
+            argv.runtime == runtime && argv.arguments.iter().any(|arg| arg.ends_with(brief))
+        })
+        .expect("the delegated brief reached the intended runtime");
+    assert_shipping_role_argv(argv, role, policy, None);
+}
+
+#[test]
+fn production_reviewed_director_receives_only_its_managers_aggregate_reports() {
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = director_with_reporting_leaves(TeamTemplate::Reviewed);
+    let tools = mcp.tools();
+    let delegate = tools
+        .iter()
+        .find(|tool| tool["name"] == "session_delegate_brief")
+        .unwrap();
+    assert_eq!(
+        delegate["inputSchema"]["properties"]["role"]["enum"],
+        json!(["manager"])
+    );
+    for role in ["worker", "reviewer"] {
+        let denied = mcp.tool(
+            "session_delegate_brief",
+            &json!({
+                "name": format!("direct-{role}"), "role": role, "brief": "bypass manager",
+                "agent": {"runtime":"codex","model":"fixture-codex"}
+            }),
+        );
+        assert!(
+            denied["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("caller role may not delegate to role")),
+            "{denied}"
+        );
+    }
+
+    // Two Managers run the same script in separate checkouts. Each waits for
+    // its own Worker's report before asking a fresh Reviewer for verification.
+    mcp.replace_fixture_agent(
+        "claude",
+        r#"#!/bin/sh
+if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
+team=${PWD##*/}
+{
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"manager","version":"1"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  id=2
+  for role in worker reviewer; do
+    child="$team-$role"
+    printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"session_delegate_brief","arguments":{"role":"%s","name":"%s","brief":"%s","agent":{"runtime":"codex","model":"fixture-codex"}}}}\n' "$id" "$role" "$child" "$child"
+    id=$((id+1))
+    until grep -q "done-$child" manager.log; do
+      [ "$id" -lt 150 ] || exit 9
+      printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"agent_inbox","arguments":{"unread_only":true}}}\n' "$id"
+      id=$((id+1))
+      sleep 0.1
+    done
+  done
+  printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"agent_complete","arguments":{"summary":"verified-%s"}}}\n' "$id" "$team"
+} | "$USAGI_E2E_USAGI" mcp > manager.log
+"#,
+    );
+    let managers = ["backend", "frontend"].map(|team| {
+        let accepted = tool_text(&mcp.tool(
+            "session_delegate_brief",
+            &json!({
+                "name": team, "role": "manager", "brief": format!("implement {team}"),
+                "agent": {"runtime":"claude","model":"fixture-claude"}
+            }),
+        ));
+        (team, accepted["run_id"].clone())
+    });
+    wait_until(|| {
+        let page = tool_text(&mcp.tool("agent_inbox", &json!({})));
+        page["messages"].as_array().unwrap().len() >= managers.len()
+    });
+    let page = tool_text(&mcp.tool("agent_inbox", &json!({})));
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), managers.len());
+    let listed = tool_text(&mcp.tool("session_list", &json!({})));
+    let visible = listed["sessions"].as_array().unwrap();
+    assert_eq!(visible.len(), managers.len());
+    let captures = mcp.fixture_argv();
+    for (team, run) in managers {
+        let report = messages.iter().find(|msg| msg["run_id"] == run).unwrap();
+        assert_eq!(report["kind"], "completed");
+        assert_eq!(report["summary"], format!("verified-{team}"));
+        assert!(
+            visible
+                .iter()
+                .any(|s| s["name"] == team && s["role_id"] == "manager")
+        );
+        for (runtime, role, brief) in [
+            ("claude", "manager", format!("implement {team}")),
+            ("codex", "worker", format!("{team}-worker")),
+            ("codex", "reviewer", format!("{team}-reviewer")),
+        ] {
+            assert_delegated_role(&captures, TeamTemplate::Reviewed, runtime, role, &brief);
+        }
     }
 }
 
 #[test]
 #[allow(clippy::too_many_lines)] // End-to-end Director lifecycle scenario verifies create, implement, review, handoff, policy, sleep, and redispatch in one real daemon.
 fn production_root_director_end_to_end_session_create_impl_review_and_sleep_redispatch() {
-    use usagi_core::domain::settings::{Settings, TeamTemplate};
+    use usagi_core::domain::settings::Settings;
     use usagi_core::infrastructure::store::workspace::Storage;
 
     let _guard = support::daemon::heavy_e2e_lock();

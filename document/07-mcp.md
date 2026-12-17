@@ -559,6 +559,7 @@ payload に送信者や session を指定することはできない。session �
 配信する [orchestration ガイド](../crates/cli/src/mcp/guides/orchestration.md#同じ-session-の-agent-にレビューを依頼する場合) は、
 レビュー用 peer の起動を利用者がその分担を明示した場合の手順として扱う。これは Agent への利用指針であり、
 daemon の認可条件を追加するものではない。
+[Reviewed](10-session-roles.md#委譲の制限) の専任レビューは Manager が別 session へ委譲する。Reviewed の選択だけで同一 session の peer は起動しない。
 
 | tool | 用途 |
 |---|---|

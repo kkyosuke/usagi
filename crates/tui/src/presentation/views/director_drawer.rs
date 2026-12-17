@@ -428,28 +428,70 @@ fn focused_organization_session(projection: &DirectorDrawerProjection) -> Option
         .flatten()
 }
 
+fn append_organization_members(
+    rows: &mut Vec<String>,
+    members: &[DirectorOrganizationRow],
+    cursor: usize,
+    member_focused: bool,
+    capacity: usize,
+) {
+    let (start, end, show_above, show_below) =
+        modal::bounded_list_window(members.len(), cursor, capacity);
+    if show_above {
+        rows.push(modal::scroll_above(start));
+    }
+    // The projection is in preorder. Walk backwards so later siblings, even
+    // below the viewport, are known before drawing each visible branch.
+    let first = rows.len();
+    let mut siblings = Vec::new();
+    for (index, member) in members.iter().enumerate().skip(start).rev() {
+        siblings.resize(member.depth, false);
+        if index < end {
+            rows.push(format_organization_member(
+                index,
+                cursor,
+                member_focused,
+                member,
+                &siblings,
+            ));
+        }
+        if let Some(seen) = siblings.last_mut() {
+            *seen = true;
+        }
+    }
+    rows[first..].reverse();
+    if show_below {
+        rows.push(modal::scroll_below(members.len() - end));
+    }
+}
+
 fn format_organization_member(
     index: usize,
     cursor: usize,
     member_focused: bool,
     member: &DirectorOrganizationRow,
+    siblings: &[bool],
 ) -> String {
     let marker = if index == cursor && member_focused {
         "› "
     } else {
         "  "
     };
-    let branch = if member.depth == 0 { "" } else { "└─ " };
+    let mut branch = String::new();
+    if let Some((&has_next, ancestors)) = siblings.split_last() {
+        branch.push_str("  ");
+        for &continues in ancestors {
+            branch.push_str(if continues { "│ " } else { "  " });
+        }
+        branch.push_str(if has_next { "├─ " } else { "└─ " });
+    }
     let label = if index == cursor {
         Role::Accent.style().bold().paint(&member.label)
     } else {
         member.label.clone()
     };
     format!(
-        "{marker}{}{}{}  {}",
-        "  ".repeat(member.depth),
-        branch,
-        label,
+        "{marker}{branch}{label}  {}",
         Style::new().dim().paint(&member.status)
     )
 }
@@ -517,19 +559,18 @@ fn organization_body(
                 projection.organization.len()
             )));
         }
-        let members = projection
-            .organization
-            .iter()
-            .enumerate()
-            .map(|(index, member)| {
-                format_organization_member(index, cursor, member_focused, member)
-            })
-            .collect::<Vec<_>>();
         let capacity = height.saturating_sub(rows.len() + 1);
         if capacity == 0 {
             footer_hint = "Resize to view Sessions · Enter Console · Esc close";
+        } else {
+            append_organization_members(
+                &mut rows,
+                &projection.organization,
+                cursor,
+                member_focused,
+                capacity,
+            );
         }
-        rows.extend(modal::bounded_list_rows(&members, cursor, capacity));
     } else if projection.conversations.is_empty() {
         empty_conversation_rows(&mut rows, content_capacity);
     } else if rows.len() < height.saturating_sub(1) {
@@ -994,6 +1035,53 @@ mod tests {
     }
 
     #[test]
+    fn organization_keeps_team_branches_when_siblings_are_offscreen() {
+        let projection = DirectorDrawerProjection {
+            conversations: vec![DirectorConversation {
+                label: "Feature work".into(),
+                selected: true,
+            }],
+            organization: [
+                (0, "♛ Director"),
+                (1, "◆ Manager A"),
+                (2, "● Worker API"),
+                (2, "● Worker UI"),
+                (2, "◇ Reviewer A"),
+                (1, "◆ Manager B"),
+                (2, "● Worker Fix"),
+                (2, "◇ Reviewer B"),
+            ]
+            .into_iter()
+            .map(|(depth, label)| DirectorOrganizationRow {
+                depth,
+                label: label.into(),
+                status: "running".into(),
+                session_id: (depth > 0).then(SessionId::new),
+            })
+            .collect(),
+            organization_cursor: 2,
+            ..DirectorDrawerProjection::default()
+        };
+        let full = strip_ansi(&drawer_body(48, 20, &projection).join("\n"));
+        for expected in [
+            "    ├─ ◆ Manager A",
+            "›   │ ├─ ● Worker API",
+            "    │ ├─ ● Worker UI",
+            "    │ └─ ◇ Reviewer A",
+            "    └─ ◆ Manager B",
+            "      ├─ ● Worker Fix",
+            "      └─ ◇ Reviewer B",
+        ] {
+            assert!(full.contains(expected), "{full}");
+        }
+        let short = drawer_body(24, 8, &projection);
+        assert!(short.iter().all(|row| display_width(row) <= 24));
+        let visible = strip_ansi(&short.join("\n"));
+        assert!(visible.contains("›   │ ├─ ● Worker API"));
+        assert!(!visible.contains("Manager"));
+    }
+
+    #[test]
     fn terminal_rows_render_even_when_conversation_inventory_is_empty() {
         let projection = DirectorDrawerProjection {
             route: DirectorRoute::Console,
@@ -1372,7 +1460,7 @@ mod tests {
         );
         let row_a_idx = plain
             .iter()
-            .position(|line| line.contains("›   └─ worker-a"))
+            .position(|line| line.contains("›   ├─ worker-a"))
             .expect("selected cursor row is marked with ›");
         let row_a = cell(row_a_idx);
         let row_b = cell(

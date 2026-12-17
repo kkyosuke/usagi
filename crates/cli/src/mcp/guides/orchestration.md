@@ -42,7 +42,7 @@ session lifecycle 利用手順である。tool の名前・引数は `tools/list
 
 Director は workspace root で動作する read-only の統括者である。コード変更・テスト実行・レビューの隔離作業は session へ委譲し、自身は `agent_inbox` の結果確認・統合・利用者への報告を担う（root 自身は `agent_complete` を呼ばない）。
 
-- **実装を新規委譲する**: 組み込みの `hierarchical` では「階層的に委譲する」に従って担当を決める。`session_delegate_brief` に `brief`・`agent`・必要なら `name` / `role`・`issue` / `base_ref` を渡す。1 回の呼び出しで worktree 作成と worker 起動が完了する。
+- **実装を新規委譲する**: 組み込みの `hierarchical` では「階層的に委譲する」、`reviewed` では「専任レビュー付きの委譲」に従って担当を決める。`session_delegate_brief` に `brief`・`agent`・必要なら `name` / `role`・`issue` / `base_ref` を渡す。1 回の呼び出しで worktree 作成と worker 起動が完了する。
 - **利用者が別 Agent によるレビューを明示した場合**: `session_delegate_brief` に `pr`（PR 番号または URL）と `role: "reviewer"`（`hierarchical` / `flat` の組み込み role、または独自 role）、レビュー観点の `brief` を渡す。PR head を基点にした隔離 worktree で reviewer が検証し、`agent_complete` で結果を返す。
 - **session だけ先に作る**: `session_create` に `name` または `pr` / `issue` を渡す。応答には受理 operation と作成した `created_session` / `session_id` / `source` が含まれる。
 - **完了した live worker へ新しい run として追指示する**: 実行中 run への追指示には `session_prompt {"name":"...","prompt":"..."}`（`mode: "live"`）を使う。既に `agent_complete` / `agent_fail` / `NoReport` で完了した live worker への認証済み `live` prompt は新しい完了報告を発火できないため daemon が拒否する。新しい `run_id` と `agent_complete` 報告サイクルを回すには、先に `session_sleep {"name":"..."}` で対象 session の live Agent を休止してから `session_dispatch` で再投入する。
@@ -52,6 +52,7 @@ Director は workspace root で動作する read-only の統括者である。�
 ### 同じ session の Agent にレビューを依頼する場合
 
 この手順は、利用者が usagi 上の別 Agent とのレビュー分担を明示した場合に使う。
+Team の `reviewed` を選んだだけでは同じ session の peer を起動しない。
 実装・commit・PR 作成の完了や、リポジトリの「サブエージェントレビュー必須」という規約だけを理由に
 `agent_handoff` / `session_dispatch` でレビュー用 Agent を起動しない。通常のサブエージェントレビューには
 実行中の coding agent の組み込み機能を使う。このガイドを読んだこと自体は Agent 起動の指示ではない。
@@ -196,6 +197,40 @@ daemon が保存する `DispatchBinding` を権威にする。
 Worker の報告は Manager の inbox に入り、Manager が検証・統合してから自身の caller へ一度だけ報告する。
 worker は宛先 ID や `:root` を指定しない。親から dispatch されず単独で launch された Agent は self-binding を持つため、
 存在しない親を root として補完せず、自身の inbox が報告先になる。
+
+## 専任レビュー付きの委譲
+
+組み込みの `reviewed` では、利用者がこの設定を選ぶことで、各 Manager に別 session でのコードレビューを毎回依頼している。
+担当者の指定や個別のレビュー依頼を待たず、利用者の目的に応じて編成する。
+
+```text
+Director
+├─ Manager  認証機能の開発
+│  ├─ Worker    API 実装
+│  ├─ Worker    UI 実装
+│  └─ Reviewer  コードレビュー
+├─ Manager  パフォーマンス改善
+│  ├─ Worker    ボトルネック調査
+│  ├─ Worker    高速化実装
+│  └─ Reviewer  コードレビュー
+└─ Manager  バグ修正
+   ├─ Worker    原因調査・修正
+   └─ Reviewer  コードレビュー
+```
+
+1. **Director** は小さな修正も含め、独立した目的ごとに `role: "manager"` へ委譲する。追加指示は既存の担当に伝える。
+2. **Manager** は作業開始時の基点を記録して `role: "worker"` に分担を伝え、依存しない作業は並行して進める。
+   担当ごとの変更を自分の作業ブランチに依存順に取り込んでテストする。以下のレビュー手順はコード変更がある場合に行う。
+3. **Manager** は統合結果をコミットした状態で `session_delegate_brief` を呼び、`role: "reviewer"` の専任 session を作る。
+   `base_ref` は統合結果を指す完全なブランチ参照（例: `refs/heads/usagi/auth`）とする。
+   `brief` に基点の `base_sha` と統合後の `head_sha` を完全なコミット SHA で記載し、検証内容とレビュー観点を添える。
+4. **Reviewer** は開始時の HEAD が `head_sha` と一致することを確認し、両 SHA 間の差分を編集せずに検証する。
+   `agent_complete` の `summary` に両 SHA、判定（`approved` または `changes_requested`）と根拠を含める。
+   SHA の不一致などで検証できなければ `agent_fail` で報告する。
+5. **Manager** は `agent_inbox` で該当する Reviewer の `run_id`・両 SHA・判定を照合する。
+   `changes_requested` は担当 Worker に差し戻す。修正を再統合してテストし、元の基点から最新の統合結果までの差分全体を別 session で再レビューする。
+   最新の両 SHA に対する `approved` がありテストも通った場合だけ、両 SHA と判定・検証結果を Director に成功報告する。
+   失敗・未報告・古い承認は成功扱いせず、解消できない場合は理由を報告する。許可のない push や PR のマージは行わない。
 
 ## worker を観測する
 
