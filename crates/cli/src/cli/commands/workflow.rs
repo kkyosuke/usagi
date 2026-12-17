@@ -464,19 +464,23 @@ impl Workflow {
         }
         Ok(())
     }
+
+    fn run_in(&self, directory: &Path, out: &mut dyn Write) -> io::Result<RunOutcome> {
+        let tools = Tools {
+            root: std::env::current_dir()?,
+            usagi: std::env::current_exe()?,
+        };
+        if let Err(error) = self.advance(directory, &tools, out) {
+            return Err(io::Error::other(error.to_string()));
+        }
+        Ok(RunOutcome::Exit(0))
+    }
 }
 
 impl Run for Workflow {
     fn run(&self, out: &mut dyn Write) -> io::Result<RunOutcome> {
         let home = std::env::home_dir().ok_or(io::ErrorKind::NotFound)?;
-        let tools = Tools {
-            root: std::env::current_dir()?,
-            usagi: std::env::current_exe()?,
-        };
-        if let Err(error) = self.advance(&home.join(".usagi-workflows"), &tools, out) {
-            return Err(io::Error::other(error.to_string()));
-        }
-        Ok(RunOutcome::Exit(0))
+        self.run_in(&home.join(".usagi-workflows"), out)
     }
 }
 

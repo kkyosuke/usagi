@@ -108,10 +108,8 @@ fn workflow_dry_run_dispatch_and_legacy_digest() {
         "42ebf63cfd45b967665dad8a84601462ecc730aea03f4bcc2cc2ad256bb35ebd"
     );
     let mut f = Fixture::new();
-    assert!(f.args.run(&mut Vec::new()).is_err());
-    f.args.apply = false;
-    assert!(f.invoke().unwrap().contains("blocked check"));
-    assert!(!f.directory.exists());
+    // Exercise CLI parsing and dispatch before creating the plan. Even an
+    // accidentally accepted flag must not read or lock the user's ledger.
     let args = vec![
         "usagi".into(),
         "session-workflow".into(),
@@ -125,12 +123,19 @@ fn workflow_dry_run_dispatch_and_legacy_digest() {
             RunOutcome::Exit(2)
         );
     }
+    assert!(crate::cli::run(args, "1", &mut Vec::new(), &mut Vec::new()).is_err());
+
+    f.args.apply = false;
+    f.prepare();
     let mut out = Vec::new();
     assert_eq!(
-        crate::cli::run(args, "1", &mut out, &mut Vec::new()).unwrap(),
+        f.args.run_in(&f.directory, &mut out).unwrap(),
         RunOutcome::Exit(0)
     );
-    assert!(String::from_utf8(out).unwrap().contains("eligible dev"));
+    let status = String::from_utf8(out).unwrap();
+    assert!(status.contains("eligible dev"));
+    assert!(status.contains("blocked check"));
+    assert!(!f.directory.exists());
 }
 
 #[test]

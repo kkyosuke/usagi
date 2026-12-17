@@ -67,7 +67,7 @@ coverage 例外、daemon E2E、背景 worker、release は該当する変更を�
 | `rayon` | markdown ファイルの並列スキャン | 本依存 |
 | `shell-words` | `usagi-core` の usecase（`workspace_guard`）による root モードの Bash command の字句分割 | 本依存 |
 | `unicode-width` | 端末セルの表示桁数測定（CJK など全角の 2 桁計上）。`usagi-core` の VT parser（`usecase::vt_screen`）と `usagi-tui` の描画が使う | 本依存 |
-| `unicode-segmentation` | `usagi-tui` の入力編集・表示の折り返しと省略・出力選択で結合文字と絵文字を見た目上の1文字単位に扱う | 本依存 |
+| `unicode-segmentation` | `usagi-tui` の入力編集・表示の折り返しと省略・出力選択で結合文字と絵文字を見た目上の1文字単位に扱う。`usagi-cli` では依頼文と CI ジョブ名の結合文字を判定する | 本依存 |
 | `clap` | 入口面 CLI の引数解析（コマンドツリー定義） | 本依存 |
 | `clap_complete` | `usagi completion <shell>` のシェル補完スクリプト生成 | 本依存 |
 | `crossterm` | 対話 TUI の実端末バックエンド（raw mode・代替スクリーン・キー/リサイズイベント） | 本依存 |
@@ -86,7 +86,7 @@ JSON-RPC）と `usagi-daemon` の IPC メッセージ (de)serialize でも使う
 `unicode-width` は
 `usagi-core` の usecase 層（VT parser `vt_screen`）と `usagi-tui` の描画が使う（domain の
 `chrono` / `serde` / `uuid` 規則は不変で、`unicode-width` は domain には持ち込まない）。
-`unicode-segmentation` は `usagi-tui` の入力 widget・表示の折り返しと省略・出力選択で使い、domain には持ち込まない。
+`unicode-segmentation` は `usagi-tui` の入力 widget・表示の折り返しと省略・出力選択と、`usagi-cli` の依頼文・CI ジョブ名の結合文字判定で使う。domain には持ち込まない。
 `clap` / `clap_complete` は `usagi-cli` が使う。
 `sha2` は合成ルートの `build.rs` が source / build configuration identity、runtime が workspace・executable 別の bootstrap broker endpoint、IPC contract が rollover operation ID を
 作るほか、root runtime が設定 env の secret cache を分離する `op read` credential identity と managed AGY の workspace alias 名を作り、
