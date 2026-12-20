@@ -383,9 +383,116 @@ fn daemon_status_reports_not_running_with_a_fresh_data_dir() {
     // （`FsRecordFile` を backing にした `DaemonRecordStore`）を通す。データディレクトリを
     // 空の一時パスへ向けるので、レコードは無く「daemon not running」を報告する。
     let home = short_home();
+    let started = Instant::now();
     let output = home.run(&[OsStr::new("daemon"), OsStr::new("status")]);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "status waited for a new daemon"
+    );
+    assert!(!stdout(&output).contains("tenant:"));
     assert!(output.status.success());
     assert!(stdout(&output).contains("daemon not running"));
+}
+
+#[test]
+fn cold_restart_keeps_the_initial_workspace_across_channels() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    let other = short_home();
+    let start = ["daemon".as_ref(), "start".as_ref()];
+    let production = home.run_in_production(&start);
+    assert!(production.status.success(), "{}", stderr(&production));
+    let local = home.run_at(other.workspace(), &start);
+    assert!(local.status.success(), "{}", stderr(&local));
+    let local_owner = daemon_record(&home.data_dir()).unwrap();
+    let root = home.workspace().canonicalize().unwrap();
+    let mut owner = daemon_record(&home.production_data_dir()).unwrap();
+    for force in [false, true] {
+        let mut command = home.command_at(
+            Channel::Production,
+            other.workspace(),
+            &["daemon".as_ref(), "restart".as_ref()],
+        );
+        if force {
+            command.arg("--force");
+        }
+        let result = command.output().unwrap();
+        assert!(result.status.success(), "{}", stderr(&result));
+        let successor = daemon_record(&home.production_data_dir()).unwrap();
+        assert_ne!(owner, successor);
+        owner = successor;
+        assert_eq!(daemon_record(&home.data_dir()).as_ref(), Some(&local_owner));
+        let status = home.run_in_production(&["daemon".as_ref(), "status".as_ref()]);
+        assert!(
+            stdout(&status).contains(&format!("tenant: {}", root.display())),
+            "{status:?}"
+        );
+    }
+}
+
+#[test]
+fn daemon_management_survives_a_deleted_caller_directory() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    let start = home.run_in_production(&["daemon".as_ref(), "start".as_ref()]);
+    assert!(start.status.success(), "{}", stderr(&start));
+    let deleted = home.workspace().join("vanished");
+    let run = |args: &[&OsStr]| {
+        std::fs::create_dir(&deleted).unwrap();
+        let path = std::ffi::CString::new(deleted.as_os_str().as_encoded_bytes()).unwrap();
+        let mut command = home.command_at(Channel::Production, &deleted, args);
+        // SAFETY: rmdir is async-signal-safe and path is a preallocated,
+        // NUL-terminated fixture path. Only the child's cwd is removed.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::rmdir(path.as_ptr()) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        command.output().unwrap()
+    };
+    let status = run(&["daemon".as_ref(), "status".as_ref()]);
+    assert!(stdout(&status).contains("daemon running"), "{status:?}");
+    let restart = ["daemon".as_ref(), "restart".as_ref(), "--force".as_ref()];
+    let restarted = run(&restart);
+    assert!(restarted.status.success(), "{}", stderr(&restarted));
+    let stopped = run(&["daemon".as_ref(), "stop".as_ref(), "--force".as_ref()]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    assert!(daemon_record(&home.production_data_dir()).is_none());
+    let missing = run(&restart);
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("existing workspace"),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn long_data_home_supports_bootstrap_restart_and_stop() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    let long = home.path().join("d".repeat(125));
+    let run = |args: &[&OsStr]| {
+        daemon_fixture::usagi_command(&long, Channel::Production, home.workspace(), args)
+            .output()
+            .unwrap()
+    };
+    let results = [
+        run(&["session".as_ref(), "list".as_ref()]),
+        run(&["daemon".as_ref(), "restart".as_ref()]),
+        run(&["daemon".as_ref(), "status".as_ref()]),
+        run(&["daemon".as_ref(), "stop".as_ref()]),
+    ];
+    let stopped = daemon_record(&long).is_none() && !long.join("daemon/current.json").exists();
+    daemon_fixture::reap(&long);
+    for result in &results {
+        assert!(result.status.success(), "{result:?}");
+    }
+    assert!(stdout(&results[2]).contains("tenant: "));
+    assert!(stopped, "{}", stdout(&results[3]));
 }
 
 #[test]
@@ -1151,6 +1258,14 @@ fn daemon_stop_waits_for_lifecycle_custody() {
         data_dir.join("daemon/current.json").is_file()
     }));
 
+    let record = std::fs::File::open(data_dir.join("daemon/record.lock")).unwrap();
+    FileExt::lock_exclusive(&record).unwrap();
+    let blocked = home.run_in_production(&["daemon".as_ref(), "status".as_ref()]);
+    assert!(!blocked.status.success());
+    assert!(stderr(&blocked).contains("record.lock"), "{blocked:?}");
+    assert!(stderr(&blocked).contains("jobs"));
+    FileExt::unlock(&record).unwrap();
+
     let lifecycle = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1160,6 +1275,15 @@ fn daemon_stop_waits_for_lifecycle_custody() {
         .open(data_dir.join("daemon/lifecycle.lock"))
         .unwrap();
     FileExt::lock_exclusive(&lifecycle).unwrap();
+    let started = Instant::now();
+    let forced =
+        home.run_in_production(&["daemon".as_ref(), "restart".as_ref(), "--force".as_ref()]);
+    assert!(!forced.status.success());
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(stderr(&forced).contains("lifecycle.lock"), "{forced:?}");
+    assert!(stderr(&forced).contains("lsof"));
+    assert!(daemon_record(&data_dir).is_some());
+
     let mut stop = home
         .production_command(&[OsStr::new("daemon"), OsStr::new("stop")])
         .stdout(Stdio::piped())

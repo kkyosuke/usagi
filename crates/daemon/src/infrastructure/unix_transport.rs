@@ -22,6 +22,68 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use usagi_core::infrastructure::ipc::DaemonGeneration;
 
+/// Bind a daemon or broker endpoint, including addresses too long for `sun_path`.
+///
+/// # Errors
+/// Returns the directory verification or socket bind error.
+pub fn bind_local_socket(path: &Path) -> io::Result<UnixListener> {
+    with_socket_path(path, |address| UnixListener::bind(address))
+}
+
+/// Connect to a previously validated daemon or broker endpoint.
+///
+/// # Errors
+/// Returns the directory verification or socket connection error.
+pub fn connect_local_socket(path: &Path) -> io::Result<UnixStream> {
+    with_socket_path(path, |address| UnixStream::connect(address))
+}
+
+// Keep the canonical socket layout and all ownership checks. Only the address
+// supplied to the kernel needs to fit in sockaddr_un. Never change process cwd.
+fn with_socket_path<T: Send>(path: &Path, operation: fn(&Path) -> io::Result<T>) -> io::Result<T> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return operation(path);
+    };
+    if std::os::unix::net::SocketAddr::from_pathname(path).is_ok() {
+        return operation(path);
+    }
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | PRIVATE_FILE_FLAGS)
+        .open(parent)?;
+    verify_open_directory(parent, &directory, true)?;
+    let leaf = Path::new(name);
+    #[cfg(target_os = "linux")]
+    {
+        let short = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(leaf);
+        operation(&short)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS has no /proc/self/fd directory traversal. Give just this
+        // short-lived thread a directory, so even early returns or unwind
+        // cannot change the caller's working directory.
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    unsafe extern "C" {
+                        fn pthread_fchdir_np(fd: libc::c_int) -> libc::c_int;
+                    }
+                    // SAFETY: the verified directory stays open until the scoped
+                    // thread exits. No other code runs on this thread.
+                    if unsafe { pthread_fchdir_np(directory.as_raw_fd()) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    operation(leaf)
+                })?
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    operation(path)
+}
+
 const DIR_MODE: u32 = 0o700;
 const SOCKET_MODE: u32 = 0o600;
 const LOCATOR_LOCK: &str = "current.lock";
@@ -518,7 +580,7 @@ impl SecureUnixListener {
         let result = (|| {
             verify_locked_generation_directory(&generation_dir, &generation_directory)?;
             bind_attempted = true;
-            let listener = UnixListener::bind(&temporary)?;
+            let listener = bind_local_socket(&temporary)?;
             verify_locked_generation_directory(&generation_dir, &generation_directory)?;
             before(BindStage::CaptureIdentity)?;
             let identity = capture_owned_socket_identity_at(&generation_directory, ".sock.bind")?;
@@ -814,7 +876,7 @@ pub fn connect_active_with_locator(data_dir: &Path) -> io::Result<(UnixStream, E
         checked_endpoint(&daemon, &locator).map_err(classify_published_endpoint_error)?;
     #[cfg(test)]
     pause_connect_endpoint(&endpoint);
-    let stream = UnixStream::connect(endpoint).map_err(classify_published_endpoint_error)?;
+    let stream = connect_local_socket(&endpoint).map_err(classify_published_endpoint_error)?;
     Ok((stream, locator))
 }
 
@@ -854,7 +916,7 @@ pub fn connect_generation(
     let path =
         generation_endpoint_path(&daemon, &endpoint.generation.as_str(), &endpoint.endpoint)?;
     verify_private(&path, SOCKET_MODE, false).map_err(classify_published_endpoint_error)?;
-    UnixStream::connect(path).map_err(classify_published_endpoint_error)
+    connect_local_socket(&path).map_err(classify_published_endpoint_error)
 }
 
 const CLIENT_AUTH_DIR: &str = "client-auth";
@@ -3130,6 +3192,24 @@ mod tests {
         let replacement = UnixListener::bind(path).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_MODE)).unwrap();
         replacement
+    }
+
+    #[test]
+    fn long_socket_addresses_use_the_private_directory_without_changing_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let root = temp.path().join("d".repeat(125));
+        ensure_private_dir(&root).unwrap();
+        let mut listener = SecureUnixListener::bind(&root, generation()).unwrap();
+        let _client = connect_current(&root).unwrap();
+        assert!(listener.accept().is_ok());
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+        listener.retire().unwrap();
+
+        let link = temp.path().join("s".repeat(125));
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert!(bind_local_socket(&link.join("broker.sock")).is_err());
+        assert!(connect_local_socket(Path::new("/")).is_err());
     }
 
     #[test]

@@ -368,14 +368,13 @@ pub(super) fn build_probe_is_needed(
 pub(super) fn observed_daemon_endpoint(
     command: &PresentationDaemonCommand,
     data_dir: &Path,
-    store: &DaemonRecordStore<FsRecordFile>,
+    record: Option<&super::DaemonRecord>,
 ) -> (EndpointObservation, Option<BuildIdentity>) {
-    let record = store.load().ok().flatten();
-    let observation = record.as_ref().map_or(
+    let observation = record.map_or(
         usagi_core::domain::daemon::DaemonProcessObservation::Unknown,
         |record| ExactProcessControl.observe(record),
     );
-    let state = usagi_core::domain::daemon::classify(record.as_ref(), observation);
+    let state = usagi_core::domain::daemon::classify(record, observation);
     if endpoint_probe_is_needed(command, state) {
         return endpoint_observation_within(
             ENDPOINT_PROBE_ATTEMPTS,

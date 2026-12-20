@@ -1830,6 +1830,7 @@ impl Drop for ShutdownAcceptedStreamOnDrop {
 }
 
 pub(super) struct ServeLauncher {
+    pub(super) cold_workspace: Option<PathBuf>,
     pub(super) exe: PathBuf,
     pub(super) launched: RefCell<Option<std::process::Child>>,
 }
@@ -1883,6 +1884,9 @@ impl DaemonLauncher for ServeLauncher {
             .stderr(std::process::Stdio::null());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        if let Some(root) = &self.cold_workspace {
+            command.current_dir(root);
+        }
         let child = command.spawn()?;
         self.launched.replace(Some(child));
         Ok(())
@@ -1973,7 +1977,7 @@ pub(super) fn serve_bootstrap_broker(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    let listener = usagi_daemon::infrastructure::unix_transport::bind_local_socket(&socket)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
