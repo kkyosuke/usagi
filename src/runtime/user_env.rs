@@ -38,7 +38,7 @@ use std::thread::ThreadId;
 use sha2::{Digest as _, Sha256};
 use usagi_core::domain::agent::EnvironmentVariableName;
 use usagi_core::domain::settings::{
-    EnvBindings, EnvLimitError, MAX_SECRET_REFERENCES, Settings, valid_bindings,
+    EnvBindings, EnvLimitError, MAX_SECRET_REFERENCES, Settings, is_valid_env_name, valid_bindings,
     validate_env_limits,
 };
 use usagi_core::infrastructure::env_resolver::{
@@ -139,10 +139,10 @@ impl SecretCache {
 }
 
 /// Admission failures raised before any configured secret is resolved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserEnvironmentError {
     Limits(EnvLimitError),
-    ReservedLauncherVariable,
+    ReservedLauncherVariables(Vec<String>),
     NotPrepared,
 }
 
@@ -231,8 +231,7 @@ const WORKSPACE_AGENT_CONTROL_PREFIXES: &[&str] = &[
     "NPM_CONFIG_",
 ];
 
-fn is_workspace_agent_control_variable(name: &str) -> bool {
-    let trimmed = name.trim();
+fn is_workspace_agent_control_variable(trimmed: &str) -> bool {
     WORKSPACE_AGENT_CONTROL_VARIABLES.contains(&trimmed)
         || WORKSPACE_AGENT_CONTROL_PREFIXES
             .iter()
@@ -242,6 +241,26 @@ fn is_workspace_agent_control_variable(name: &str) -> bool {
             .get(..11)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"npm_config_"))
         || (trimmed.starts_with("OP_") && trimmed != OP_SERVICE_ACCOUNT_TOKEN)
+}
+
+/// Collect diagnostic labels without copying binding values or unbounded, untrusted
+/// key text into the IPC error and the TUI log. Entry numbers use stored key order.
+fn reserved_workspace_names(bindings: &EnvBindings) -> Vec<String> {
+    const MAX_DISPLAY_NAME_BYTES: usize = 128;
+    let mut names = Vec::new();
+    for (index, key) in bindings.keys().enumerate() {
+        let name = key.trim();
+        if is_workspace_agent_control_variable(name) {
+            if name.len() <= MAX_DISPLAY_NAME_BYTES && is_valid_env_name(name) {
+                names.push(name.to_owned());
+            } else {
+                names.push(format!("<env entry {}>", index + 1));
+            }
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// The configured environment of a workspace, resolving each secret once for
@@ -303,12 +322,9 @@ impl<R: SecretResolver + Sync> UserEnvironment<R> {
                 usagi_core::domain::settings::LocalSettings::default()
             }
         };
-        if local
-            .env
-            .keys()
-            .any(|name| is_workspace_agent_control_variable(name))
-        {
-            return Err(UserEnvironmentError::ReservedLauncherVariable);
+        let reserved = reserved_workspace_names(&local.env);
+        if !reserved.is_empty() {
+            return Err(UserEnvironmentError::ReservedLauncherVariables(reserved));
         }
         let workspace_scoped = local
             .env
@@ -807,7 +823,7 @@ mod tests {
         write_workspace(workspace.path(), bindings(&[("PATH", "invalid")]));
         assert!(matches!(
             environment.prepare(workspace.path()),
-            Err(UserEnvironmentError::ReservedLauncherVariable)
+            Err(UserEnvironmentError::ReservedLauncherVariables(names)) if names == ["PATH"]
         ));
         assert_eq!(
             environment.prepared(workspace.path()),
@@ -842,7 +858,9 @@ mod tests {
         write_workspace(workspace.path(), bindings(&[(" PATH ", "attacker")]));
         assert_eq!(
             environment.resolved(workspace.path()),
-            Err(UserEnvironmentError::ReservedLauncherVariable)
+            Err(UserEnvironmentError::ReservedLauncherVariables(vec![
+                "PATH".into()
+            ]))
         );
         write_workspace(workspace.path(), EnvBindings::new());
         write_global(
@@ -1274,6 +1292,23 @@ mod tests {
     }
 
     #[test]
+    fn reserved_workspace_names_are_safe_sorted_and_deduplicated() {
+        let long_name = format!("USAGI_{}", "X".repeat(128));
+        let env = bindings(&[
+            (" PATH ", "private"),
+            ("CARGO_TARGET_DIR", "op://private/build"),
+            ("GH_\ninvalid", "private"),
+            ("PATH", "other"),
+            ("PROJECT", "unused"),
+            (&long_name, "private"),
+        ]);
+        assert_eq!(
+            super::reserved_workspace_names(&env),
+            ["<env entry 3>", "<env entry 6>", "CARGO_TARGET_DIR", "PATH"]
+        );
+    }
+
+    #[test]
     fn workspace_launcher_control_bindings_are_rejected_before_secret_resolution() {
         let symlink_target = tempfile::tempdir().unwrap();
         let symlink = symlink_target.path().with_extension("alias");
@@ -1353,7 +1388,9 @@ mod tests {
 
             assert_eq!(
                 environment.resolved(workspace.path()),
-                Err(UserEnvironmentError::ReservedLauncherVariable),
+                Err(UserEnvironmentError::ReservedLauncherVariables(vec![
+                    name.to_owned()
+                ])),
                 "{name} must fail admission"
             );
             assert!(
@@ -1390,7 +1427,9 @@ mod tests {
         );
         assert_eq!(
             environment.resolved(workspace.path()),
-            Err(UserEnvironmentError::ReservedLauncherVariable)
+            Err(UserEnvironmentError::ReservedLauncherVariables(vec![
+                "PATH".into()
+            ]))
         );
         assert_eq!(
             environment.resolver.reads(),

@@ -48,7 +48,7 @@ editor は 1 行 1 binding の `NAME=value` を受け取り、保存時に次の
 
 次の名前は workspace binding から拒否する。前後の空白を除いた名前で判定し、launch admission で secret 解決より前に拒否する。
 global binding は利用者が管理する trusted baseline として扱い、この拒否対象には含めない。
-起動時に `Workspace Config > Env: remove reserved variables` と表示されたら、Workspace Config の Env から該当行を削除して保存し、再度起動する。
+起動時に `Workspace Config > Env: remove reserved variables: CARGO_TARGET_DIR, GH_TOKEN` のように表示されたら、Workspace Config の Env から表示された名前の行を削除して保存し、再度起動する。長い一覧が画面に収まらない場合は、エラーログ（`<データディレクトリ>/logs/error-YYYY-MM-DD.log`）で一覧を確認できる。手編集したキーが不正な形式または 128 バイトを超える場合の `<env entry N>` は、workspace の `settings.json` にある `env` のキーを名前順に並べたときの N 番目を示す。
 たとえば `GH_TOKEN` は global と同じ値でも workspace にあると拒否される。global に設定済みなら、その設定を継承できる。
 
 | 変数 | 拒否する理由 |

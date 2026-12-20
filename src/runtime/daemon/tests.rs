@@ -7346,19 +7346,8 @@ fn launch_environment_preparation_uses_no_agent_owner_and_requires_an_available_
     assert!(
         matches!(agent.prepare_environment(WorkspaceId::new(), true), Err(error) if error.code == ErrorCode::Unavailable)
     );
-    WorkspaceSettingsStore::new(&root)
-        .save(&LocalSettings {
-            env: BTreeMap::from([("GH_TOKEN".into(), "op://private/token".into())]),
-            ..LocalSettings::default()
-        })
-        .unwrap();
-    assert!(
-        matches!(agent.prepare_environment(workspace, true), Err(error)
-            if error.code == ErrorCode::InvalidArgument
-                && error.message.contains("Workspace Config > Env")
-                && !error.message.contains("private"))
-    );
     let settings = WorkspaceSettingsStore::new(&root);
+    assert_reserved_variable_errors(&agent, workspace, &settings);
     let invalid = LocalSettings {
         env: (0..=usagi_core::domain::settings::MAX_ENV_BINDINGS)
             .map(|i| (format!("KEY_{i}"), "value".into()))
@@ -7371,6 +7360,45 @@ fn launch_environment_preparation_uses_no_agent_owner_and_requires_an_available_
         if error.message == "configured launch environment is invalid")
     );
     drop(owner);
+}
+
+fn assert_reserved_variable_errors(
+    agent: &SharedAgentState,
+    workspace: WorkspaceId,
+    settings: &usagi_core::infrastructure::store::settings::WorkspaceSettingsStore,
+) {
+    use usagi_core::domain::settings::LocalSettings;
+    settings
+        .save(&LocalSettings {
+            env: BTreeMap::from([
+                ("GH_TOKEN".into(), "op://private/token".into()),
+                ("CARGO_TARGET_DIR".into(), "/private/build".into()),
+            ]),
+            ..LocalSettings::default()
+        })
+        .unwrap();
+    assert!(
+        matches!(agent.prepare_environment(workspace, true), Err(error)
+            if error.code == ErrorCode::InvalidArgument
+                && error.message == "Workspace Config > Env: remove reserved variables: CARGO_TARGET_DIR, GH_TOKEN")
+    );
+    let reserved_names: Vec<_> = (0..20).map(|i| format!("CARGO_VAR_{i:02}")).collect();
+    settings
+        .save(&LocalSettings {
+            env: reserved_names
+                .iter()
+                .map(|name| (name.clone(), "private".into()))
+                .collect(),
+            ..LocalSettings::default()
+        })
+        .unwrap();
+    assert!(
+        matches!(agent.prepare_environment(workspace, true), Err(error)
+        if error.message == format!(
+            "Workspace Config > Env: remove 20 reserved variables (full list in error log): {}",
+            reserved_names.join(", ")
+        ))
+    );
 }
 
 #[test]
