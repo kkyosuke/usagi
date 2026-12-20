@@ -1487,6 +1487,11 @@ fn singleton_owners_refresh_the_home_workspace_hint_only_after_locking() {
     drop(lock);
 
     let promoted = standby::acquire_promoted_instance_lock(&observer.path, 4567).unwrap();
+    // A cold start that loses to the promoted generation must not
+    // publish its own PID on the shared lock.
+    let contender = process_instance_lock(observer.path.clone(), &workspace);
+    assert!(!contender.acquire().unwrap());
+    assert!(contender.locked_inode().is_none());
     assert_eq!(observer.acquire().unwrap(), held_by(4567));
     drop(promoted);
     assert_eq!(observer.acquire().unwrap(), WorkspaceFenceOutcome::Acquired);
