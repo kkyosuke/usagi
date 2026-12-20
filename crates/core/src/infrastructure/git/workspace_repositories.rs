@@ -153,6 +153,14 @@ pub fn workspace_repositories_with_check(
     workspace_root: &Path,
     check: &dyn Fn() -> std::io::Result<()>,
 ) -> std::io::Result<Vec<PathBuf>> {
+    discover(workspace_root, false, check)
+}
+
+fn discover(
+    workspace_root: &Path,
+    linked_worktrees: bool,
+    check: &dyn Fn() -> std::io::Result<()>,
+) -> std::io::Result<Vec<PathBuf>> {
     check()?;
     if is_repo_root(workspace_root) {
         return Ok(vec![PathBuf::new()]);
@@ -161,7 +169,7 @@ pub fn workspace_repositories_with_check(
     collect(
         workspace_root,
         Path::new(""),
-        false,
+        linked_worktrees,
         &mut repositories,
         check,
     )?;
@@ -185,17 +193,7 @@ pub fn workspace_repositories_with_check(
 ///
 /// Returns an error when a directory entry cannot be read.
 pub fn workspace_checkouts(workspace_root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    if is_repo_root(workspace_root) {
-        return Ok(vec![PathBuf::new()]);
-    }
-    let mut checkouts = Vec::new();
-    collect(workspace_root, Path::new(""), true, &mut checkouts, &|| {
-        Ok(())
-    })?;
-    if checkouts.is_empty() {
-        checkouts.push(PathBuf::new());
-    }
-    Ok(checkouts)
+    discover(workspace_root, true, &|| Ok(()))
 }
 
 /// Joins a path returned by [`workspace_repositories`] onto its base.
@@ -398,18 +396,20 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("group/a/.git")).unwrap();
         std::fs::create_dir_all(root.path().join("group/b/.git")).unwrap();
-        // Pass the root check and both visits to its only entry, then
-        // interrupt the recursive walk while reading group/.
-        let remaining = std::cell::Cell::new(3u8);
-        let error = workspace_repositories_with_check(root.path(), &|| {
-            let Some(next) = remaining.get().checked_sub(1) else {
-                return Err(std::io::ErrorKind::Interrupted.into());
-            };
-            remaining.set(next);
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        // Interrupt while reading group/, then after collecting its first
+        // repository. Neither path may return a partial inventory.
+        for limit in [3u8, 6] {
+            let remaining = std::cell::Cell::new(limit);
+            let error = workspace_repositories_with_check(root.path(), &|| {
+                let Some(next) = remaining.get().checked_sub(1) else {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                };
+                remaining.set(next);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        }
     }
 
     #[test]
