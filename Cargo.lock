@@ -1162,6 +1162,7 @@ dependencies = [
  "fs2",
  "libc",
  "portable-pty",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

@@ -1130,6 +1130,22 @@ const ZERO_LOCK_WAIT: super::instance_lock::PrivateLockWait =
         poll: Duration::from_millis(1),
     };
 
+/// The data-home singleton can also be the home workspace's fence, even
+/// when this generation started in another workspace.
+pub(super) fn acquire_promoted_instance_lock(
+    path: &Path,
+    pid: u32,
+) -> std::io::Result<super::instance_lock::LockedPrivateFile> {
+    let locked = super::instance_lock::lock_private_exclusive(
+        path,
+        "daemon instance lock",
+        super::instance_lock::PrivateLockModePolicy::OwnerLegacy0644,
+        ZERO_LOCK_WAIT,
+    )?;
+    super::write_owner_hint(&locked, pid)?;
+    Ok(locked)
+}
+
 struct StandbyPromotionTarget<'a> {
     data_dir: &'a Path,
     workspace_root: &'a Path,
@@ -1220,12 +1236,7 @@ pub(super) fn start_standby_custody_worker(
                                 && data_dir.exists()
                             {
                                 if !instance_lock_acquired
-                                    && let Ok(locked) = super::instance_lock::lock_private_exclusive(
-                                        &lock_path,
-                                        "daemon instance lock",
-                                        super::instance_lock::PrivateLockModePolicy::OwnerLegacy0644,
-                                        ZERO_LOCK_WAIT,
-                                    )
+                                    && let Ok(locked) = acquire_promoted_instance_lock(&lock_path, process.pid)
                                     && !shutdown.process.is_requested()
                                     && data_dir.exists()
                                     && let Ok(mut state) = worker_state.lock()

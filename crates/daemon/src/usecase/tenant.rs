@@ -35,6 +35,8 @@ use usagi_core::domain::id::WorkspaceId;
 use usagi_core::infrastructure::daemon::{WorkspaceFence, WorkspaceFenceOutcome};
 use usagi_core::infrastructure::workspace_state;
 
+use crate::usecase::session_teardown::TeardownSignal;
+
 /// The lifecycle runtime of one workspace, shared between the connections and
 /// workers that serve it.
 pub type SharedSessionRuntime =
@@ -244,6 +246,7 @@ pub struct TenantRegistry<F, O: TenantRuntimeOpener> {
     /// independent.
     adopting: Mutex<BTreeSet<PathBuf>>,
     adoption_changed: Condvar,
+    teardown: std::sync::Arc<TeardownSignal>,
     held: Mutex<BTreeMap<PathBuf, Held<O::Runtime>>>,
 }
 
@@ -330,8 +333,15 @@ where
             limit,
             adopting: Mutex::new(BTreeSet::new()),
             adoption_changed: Condvar::new(),
+            teardown: std::sync::Arc::default(),
             held: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// New tenants may bring unfinished removals after the startup drain.
+    #[must_use]
+    pub fn teardown_signal(&self) -> std::sync::Arc<TeardownSignal> {
+        std::sync::Arc::clone(&self.teardown)
     }
 
     /// Register the workspace this process was started in, whose fence `serve`
@@ -378,7 +388,11 @@ where
             .acquire()
             .map_err(|error| AdoptError::Storage(error.to_string()))?
         {
-            WorkspaceFenceOutcome::Acquired => self.register(workspace_root, Some(fence)),
+            WorkspaceFenceOutcome::Acquired => {
+                let tenant = self.register(workspace_root, Some(fence))?;
+                self.teardown.notify();
+                Ok(tenant)
+            }
             WorkspaceFenceOutcome::Held { workspace, owner } => {
                 Err(AdoptError::Owned { workspace, owner })
             }
@@ -891,7 +905,9 @@ mod tests {
         let (registry, live) = fixture(daemon.path(), WorkspaceFenceOutcome::Acquired, 8);
         let root = Path::new("/workspace/one");
 
+        let signal = registry.teardown_signal();
         let tenant = registry.adopt(root).unwrap();
+        assert!(signal.wait(std::time::Duration::ZERO));
         assert_eq!(tenant.root(), root);
         assert_eq!(tenant.runtime(), "/workspace/one");
         assert_eq!(
@@ -903,6 +919,7 @@ mod tests {
         // Adopting again is the same tenant, and does not take a second fence
         // over a workspace this daemon already owns.
         assert_eq!(registry.adopt(root).unwrap(), tenant);
+        assert!(!signal.wait(std::time::Duration::ZERO));
         assert_eq!(live.load(Ordering::SeqCst), 1);
         assert!(registry.lock()[root].owns_fence());
         assert_eq!(registry.adopted(), vec![tenant.clone()]);

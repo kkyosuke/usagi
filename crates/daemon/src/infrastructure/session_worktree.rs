@@ -4,16 +4,17 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use usagi_core::infrastructure::bounded_process::{
     ChildCommandOutput, ChildOutputError, ChildPolicy, execute_command_output,
-    execute_command_output_without_timeout,
+    execute_command_output_until,
 };
 use usagi_core::infrastructure::git::{
     GitOutput, GitRunner, add_worktree, confined_git_command, delete_branch, is_linked_worktree,
     is_repo_root, is_stray_git_marker, is_unmirrored_entry, nested_repository_refusal,
-    remove_worktree, workspace_repositories,
+    remove_worktree, workspace_repositories_with_check,
 };
 
 use crate::usecase::session_runtime::SessionWorktreeIo;
@@ -29,7 +30,22 @@ impl GitRunner for SystemGit {
     /// namespace) outranks the `-C <repo>` this passes.
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=session_runtime_fake_git_contract,git_environment_confinement
     fn run(&self, repo: &Path, args: &[&str]) -> anyhow::Result<GitOutput> {
-        execute_git_command(git_command(repo, args), git_timeout(args))
+        execute_git_command(
+            git_command(repo, args),
+            git_timeout(args),
+            &AtomicBool::new(false),
+        )
+    }
+}
+
+/// A teardown may spend minutes inside Git itself. Keep its normal unbounded
+/// removal budget, but reap the process group when the daemon shuts down.
+pub struct TeardownGit(pub Arc<AtomicBool>);
+
+impl GitRunner for TeardownGit {
+    fn run(&self, repo: &Path, args: &[&str]) -> anyhow::Result<GitOutput> {
+        check_shutdown(&|| self.0.load(Ordering::Acquire))?;
+        execute_git_command(git_command(repo, args), git_timeout(args), &self.0)
     }
 }
 
@@ -67,20 +83,18 @@ fn git_timeout(args: &[&str]) -> Option<Duration> {
     Some(Duration::from_secs(if observation { 2 } else { 30 }))
 }
 
-fn execute_git_command(command: Command, timeout: Option<Duration>) -> anyhow::Result<GitOutput> {
-    let terminate_grace = Duration::from_millis(100);
-    let output_limit = 8 * 1024 * 1024;
-    bounded_git_output(match timeout {
-        Some(timeout) => execute_command_output(
-            command,
-            ChildPolicy {
-                timeout,
-                terminate_grace,
-                output_limit,
-            },
-        ),
-        None => execute_command_output_without_timeout(command, terminate_grace, output_limit),
-    })
+fn execute_git_command(
+    command: Command,
+    timeout: Option<Duration>,
+    abort: &AtomicBool,
+) -> anyhow::Result<GitOutput> {
+    bounded_git_output(execute_command_output_until(
+        command,
+        timeout,
+        Duration::from_millis(100),
+        8 * 1024 * 1024,
+        abort,
+    ))
 }
 
 fn bounded_git_output(
@@ -107,13 +121,28 @@ pub type SessionEffectReport = Arc<dyn Fn(&str) + Send + Sync>;
 /// Filesystem boundary used by the daemon composition root.
 pub struct SystemSessionWorktreeIo {
     report: SessionEffectReport,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl SystemSessionWorktreeIo {
     /// Reports every overridden refusal and skipped directory to `report`.
     #[must_use]
     pub fn new(report: SessionEffectReport) -> Self {
-        Self { report }
+        Self {
+            report,
+            shutdown: Arc::default(),
+        }
+    }
+
+    /// Stop long filesystem walks promptly when the worker is being joined.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
     }
 
     /// Drops the reports. Only for callers that cannot reach a session effect
@@ -172,7 +201,9 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
     fn workspace_repositories(&self, workspace_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         // Shared with `usagi clean`, which has to find a branch in every
         // repository a teardown may have left it in.
-        Ok(workspace_repositories(workspace_root)?)
+        Ok(workspace_repositories_with_check(workspace_root, &|| {
+            check_shutdown(&|| self.cancelled())
+        })?)
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=session_runtime_fake_fs_contract
@@ -217,7 +248,7 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
                     cleanup.push(error.to_string());
                 }
             }
-            if let Err(remove_error) = remove_tree(destination)
+            if let Err(remove_error) = remove_tree(destination, &|| false)
                 && remove_error.kind() != std::io::ErrorKind::NotFound
             {
                 cleanup.push(remove_error.to_string());
@@ -258,6 +289,8 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
         session_root: &Path,
         force: bool,
     ) -> anyhow::Result<()> {
+        let cancelled = || self.cancelled();
+        check_shutdown(&cancelled)?;
         usagi_core::infrastructure::artifacts::archive_before_removal(
             session_root,
             force,
@@ -265,15 +298,21 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
         )?;
         let mut worktrees = Vec::new();
         if collect_session_worktrees(self, session_root, &mut worktrees).is_err() {
-            let _ = grant_owner_access(session_root);
+            check_shutdown(&cancelled)?;
+            let _ = grant_owner_access(session_root, &cancelled);
             worktrees.clear();
             collect_session_worktrees(self, session_root, &mut worktrees)?;
         }
         worktrees.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-        remove_linked_worktrees(git, &worktrees, force, &*self.report)?;
-        match remove_tree(session_root) {
+        remove_linked_worktrees(git, &worktrees, force, &*self.report, &cancelled)?;
+        match remove_tree(session_root, &cancelled) {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !session_root.try_exists()? =>
+            {
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -303,9 +342,13 @@ fn remove_linked_worktrees(
     worktrees: &[PathBuf],
     force: bool,
     report: &dyn Fn(&str),
+    cancelled: &dyn Fn() -> bool,
 ) -> anyhow::Result<()> {
     for worktree in worktrees {
+        check_shutdown(cancelled)?;
         if let Err(error) = remove_worktree(git, worktree, worktree, force) {
+            // A forced delete overrides a refusal, never a shutdown.
+            check_shutdown(cancelled)?;
             if !force {
                 return Err(error);
             }
@@ -389,6 +432,46 @@ fn is_confined_relative_symlink(target: &Path) -> bool {
             .any(|component| matches!(component, std::path::Component::ParentDir))
 }
 
+fn check_shutdown(cancelled: &dyn Fn() -> bool) -> std::io::Result<()> {
+    if cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+/// Like `remove_dir_all`, keep each parent pinned and never descend through
+/// a symlink. Check shutdown between entries, even in a single huge directory.
+fn remove_directory(
+    parent: std::os::fd::BorrowedFd<'_>,
+    name: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    check_shutdown(cancelled)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut entries = Dir::new(openat(parent, name, flags, Mode::empty())?)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        let child = entry.file_name();
+        if matches!(child.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        check_shutdown(cancelled)?;
+        let dir = entries.fd()?;
+        let mode = statat(dir, child, AtFlags::SYMLINK_NOFOLLOW)?.st_mode;
+        if FileType::from_raw_mode(mode) == FileType::Directory {
+            let child = Path::new(std::ffi::OsStr::from_bytes(child.to_bytes()));
+            remove_directory(dir, child, cancelled)?;
+        } else {
+            unlinkat(dir, child, AtFlags::empty())?;
+        }
+    }
+    unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+    Ok(())
+}
+
 /// Remove `root` and everything under it.
 ///
 /// A directory without the owner-write bit refuses the unlink of its own
@@ -406,11 +489,11 @@ fn is_confined_relative_symlink(target: &Path) -> bool {
 /// next one sees the deep directory already open and skips the retry. The walk
 /// itself is bounded by the tree being deleted, and widening permissions there
 /// costs nothing, since the tree is on its way out.
-fn remove_tree(root: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(root) {
+fn remove_tree(root: &Path, cancelled: &dyn Fn() -> bool) -> std::io::Result<()> {
+    match remove_directory(rustix::fs::CWD, root, cancelled) {
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            if grant_owner_access(root) {
-                std::fs::remove_dir_all(root)
+            if grant_owner_access(root, cancelled) {
+                remove_directory(rustix::fs::CWD, root, cancelled)
             } else {
                 Err(error)
             }
@@ -431,7 +514,7 @@ fn remove_tree(root: &Path) -> std::io::Result<()> {
 /// directory, so the walk stops at the link rather than reaching through it into
 /// a tree that is not being deleted. Every effect is best-effort — the retry in
 /// [`remove_tree`] is what reports whether the removal actually became possible.
-fn grant_owner_access(root: &Path) -> bool {
+fn grant_owner_access(root: &Path, cancelled: &dyn Fn() -> bool) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(root) else {
         return false;
     };
@@ -451,7 +534,10 @@ fn grant_owner_access(root: &Path) -> bool {
     // is what would have to fail for the listing to, and the owner's own chmod
     // does not.
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        granted |= grant_owner_access(&entry.path());
+        if cancelled() {
+            break;
+        }
+        granted |= grant_owner_access(&entry.path(), cancelled);
     }
     granted
 }
@@ -462,6 +548,7 @@ fn collect_session_worktrees(
     directory: &Path,
     worktrees: &mut Vec<PathBuf>,
 ) -> anyhow::Result<()> {
+    check_shutdown(&|| io.cancelled())?;
     if !directory.exists() {
         return Ok(());
     }
@@ -470,6 +557,7 @@ fn collect_session_worktrees(
         return Ok(());
     }
     for entry in std::fs::read_dir(directory)? {
+        check_shutdown(&|| io.cancelled())?;
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             collect_session_worktrees(io, &entry.path(), worktrees)?;
@@ -502,6 +590,58 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_interrupts_a_partly_removed_tree_without_following_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("session");
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, target.join("link")).unwrap();
+        for name in ["one", "two", "three"] {
+            std::fs::write(target.join(name), "work").unwrap();
+        }
+
+        let remaining = || std::fs::read_dir(&target).unwrap().count();
+        let error = remove_tree(&root, &|| remaining() < 4).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(remaining(), 3);
+        assert!(!grant_owner_access(&root, &|| true));
+        remove_tree(&root, &|| false).unwrap();
+        assert!(!root.exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("keep")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn teardown_git_uses_the_shutdown_flag_before_and_during_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let git = TeardownGit(Arc::clone(&shutdown));
+        assert!(git.run(tmp.path(), &["--version"]).unwrap().success);
+
+        let ready = tmp.path().join("ready");
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", r#"printf ready > "$1"; exec sleep 10"#, "git"])
+            .arg(&ready);
+        let flag = Arc::clone(&shutdown);
+        let worker = std::thread::spawn(move || execute_git_command(command, None, &flag));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shutdown.store(true, Ordering::Release);
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(ready.exists());
+        assert_eq!(error.downcast_ref(), Some(&ChildOutputError::TimedOut));
+        assert!(git.run(tmp.path(), &["--version"]).is_err());
+    }
+
+    #[test]
     fn a_write_denying_directory_no_longer_strands_the_removal() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("session");
@@ -531,7 +671,7 @@ mod tests {
             std::io::ErrorKind::PermissionDenied
         );
 
-        remove_tree(&root).unwrap();
+        remove_tree(&root, &|| false).unwrap();
         assert!(!root.exists());
     }
 
@@ -548,7 +688,7 @@ mod tests {
         // rewriting a tree that is not being deleted.
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
-        assert!(!grant_owner_access(&link));
+        assert!(!grant_owner_access(&link, &|| false));
         assert_eq!(mode(&outside), 0o500);
 
         // A read-only file is unlinked through its parent, and a path that is not
@@ -556,8 +696,8 @@ mod tests {
         let file = tmp.path().join("file.txt");
         std::fs::write(&file, b"x").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
-        assert!(!grant_owner_access(&file));
-        assert!(!grant_owner_access(&tmp.path().join("absent")));
+        assert!(!grant_owner_access(&file, &|| false));
+        assert!(!grant_owner_access(&tmp.path().join("absent"), &|| false));
         assert_eq!(mode(&file), 0o400);
 
         // A directory the owner can already use fully has nothing to grant, so a
@@ -568,7 +708,7 @@ mod tests {
         // Set explicitly rather than trusting the runner's umask to leave every
         // owner bit on.
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(!grant_owner_access(&open));
+        assert!(!grant_owner_access(&open, &|| false));
     }
 
     #[test]
@@ -576,11 +716,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let plain = tmp.path().join("plain");
         std::fs::create_dir_all(plain.join("child")).unwrap();
-        remove_tree(&plain).unwrap();
+        remove_tree(&plain, &|| false).unwrap();
         assert!(!plain.exists());
 
         assert_eq!(
-            remove_tree(&tmp.path().join("missing")).unwrap_err().kind(),
+            remove_tree(&tmp.path().join("missing"), &|| false)
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::NotFound
         );
 
@@ -593,7 +735,7 @@ mod tests {
         let _unlock = UnlockOnDrop(container.clone());
         std::fs::set_permissions(&container, std::fs::Permissions::from_mode(0o500)).unwrap();
         assert_eq!(
-            remove_tree(&inside).unwrap_err().kind(),
+            remove_tree(&inside, &|| false).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
         );
         assert_eq!(mode(&container), 0o500);
@@ -914,7 +1056,7 @@ mod tests {
         // Unforced, the first refusal ends the walk: the worktrees after it are
         // not even attempted, and the caller never reaches the tree removal.
         let git = RefusingGit(std::cell::RefCell::default());
-        let error = remove_linked_worktrees(&git, &worktrees, false, &report)
+        let error = remove_linked_worktrees(&git, &worktrees, false, &report, &|| false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("cannot remove a locked working tree"));
@@ -927,10 +1069,23 @@ mod tests {
         );
         assert!(reports.borrow().is_empty());
 
+        // A shutdown racing a refusal also stops a forced removal. Nothing
+        // after the interrupted Git call should be attempted or reported.
+        let git = RefusingGit(std::cell::RefCell::default());
+        let cancelled = || git.0.borrow().len() == 2;
+        let error =
+            remove_linked_worktrees(&git, &worktrees, true, &report, &cancelled).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert_eq!(git.0.borrow().len(), 2);
+        assert!(reports.borrow().is_empty());
+
         // Forced, every worktree is attempted and each refusal is reported
         // instead of returned.
         let git = RefusingGit(std::cell::RefCell::default());
-        remove_linked_worktrees(&git, &worktrees, true, &report).unwrap();
+        remove_linked_worktrees(&git, &worktrees, true, &report, &|| false).unwrap();
         assert_eq!(
             *git.0.borrow(),
             worktrees.map(|worktree| [
@@ -1069,6 +1224,7 @@ mod bounded_git_tests {
                 &temp.path().join("bounded-release"),
             ),
             Some(former_budget),
+            &AtomicBool::new(false),
         )
         .unwrap_err();
         assert_eq!(error.downcast_ref(), Some(&ChildOutputError::TimedOut));
@@ -1077,8 +1233,13 @@ mod bounded_git_tests {
             let ready = temp.path().join("removal-ready");
             let release = temp.path().join("removal-release");
             let command = held_command(&ready, &release);
-            let worker = scope
-                .spawn(move || execute_git_command(command, git_timeout(&["worktree", "remove"])));
+            let worker = scope.spawn(move || {
+                execute_git_command(
+                    command,
+                    git_timeout(&["worktree", "remove"]),
+                    &AtomicBool::new(false),
+                )
+            });
             // Release before the scope joins, including when an assertion fails.
             let release = ReleaseOnDrop(release);
             let ready_deadline = Instant::now() + Duration::from_secs(5);
@@ -1108,6 +1269,14 @@ mod bounded_git_tests {
         let multi = temp.path().join("multi");
         std::fs::create_dir_all(multi.join("group/repo-a/.git")).unwrap();
         std::fs::create_dir_all(multi.join("repo-b/.git")).unwrap();
+        let error = SystemSessionWorktreeIo::unreported()
+            .with_shutdown(Arc::new(AtomicBool::new(true)))
+            .workspace_repositories(&multi)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
         assert_eq!(
             SystemSessionWorktreeIo::unreported()
                 .workspace_repositories(&multi)

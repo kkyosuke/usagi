@@ -693,7 +693,15 @@ impl InstanceLockCustody for ProcessInstanceLock<'_> {
 impl InstanceLock for ProcessInstanceLock<'_> {
     fn acquire(&self) -> std::io::Result<bool> {
         match self {
-            Self::Independent(lock) => lock.acquire(),
+            Self::Independent(lock) => {
+                // Only a serving process publishes its PID. Transient users
+                // of FileInstanceLock (e.g. stale cleanup) never own a workspace.
+                let acquired = lock.acquire()?;
+                if acquired && let Some(file) = lock.held.borrow().as_ref() {
+                    write_owner_hint(file, std::process::id())?;
+                }
+                Ok(acquired)
+            }
             Self::WorkspaceAlias { path, workspace } => {
                 let held = workspace
                     .held
