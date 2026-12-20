@@ -477,6 +477,58 @@ fn production_session_remove_is_accepted_before_the_daemon_tears_the_worktree_do
 }
 
 #[test]
+fn shutdown_releases_the_workspace_mid_removal_and_restart_resumes_the_delete() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = McpHarness::start();
+    let session = json!({"name":"restart-removal"});
+    assert!(mcp.tool("session_create", &session)["error"].is_null());
+    let root = mcp.workspace().join(".usagi/sessions/restart-removal");
+    let state = support::daemon::lifecycle_state_path(&mcp.data_dir());
+    let store = usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore::new(
+        state.parent().unwrap(),
+    );
+    let sessions = || store.load().unwrap().unwrap().sessions;
+
+    // The fixture's PATH is private to this daemon. Hold only the first
+    // generation's removal until shutdown, independently of filesystem speed.
+    let git = mcp.fixture_bin().join("git");
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+if [ "$3 $4" = "worktree remove" ]; then
+    touch "$(dirname "$0")/removing"
+    exec sleep 30
+fi
+exec /usr/bin/git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let accepted = mcp.tool("session_remove", &session);
+    assert!(accepted.get("error").is_none(), "{accepted}");
+    wait_until(|| mcp.fixture_bin().join("removing").exists());
+    assert!(support::daemon::signal_exact_daemon(
+        &mcp.data_dir(),
+        libc::SIGTERM
+    ));
+    assert!(root.is_dir());
+    assert_eq!(
+        sessions()[0].lifecycle,
+        usagi_core::domain::session_lifecycle::SessionLifecycle::Deleting
+    );
+
+    fs::remove_file(git).unwrap();
+    let restart = decision_daemon_command(&mcp, &["daemon".as_ref(), "restart".as_ref()])
+        .output()
+        .unwrap();
+    assert!(restart.status.success(), "{restart:?}");
+    wait_until(|| sessions().is_empty());
+    assert!(!root.exists());
+}
+
+#[test]
 fn production_session_prompt_is_durable_and_status_observes_the_session() {
     let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();

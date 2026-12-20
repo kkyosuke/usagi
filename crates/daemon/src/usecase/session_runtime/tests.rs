@@ -4536,6 +4536,15 @@ fn a_teardown_failure_records_the_reason_on_a_failed_row_and_frees_the_name_afte
 
 #[test]
 fn an_interrupted_teardown_is_resumed_after_restart_instead_of_failing() {
+    struct StopDuringRemoval(Arc<std::sync::atomic::AtomicBool>);
+    impl GitRunner for StopDuringRemoval {
+        fn run(&self, _: &Path, args: &[&str]) -> anyhow::Result<GitOutput> {
+            assert!(args.starts_with(&["worktree", "remove"]));
+            self.0.store(true, Ordering::Release);
+            FakeSessionGit::ok().run(Path::new("."), args)
+        }
+    }
+
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir(tmp.path().join(".git")).unwrap();
     let state_dir = tmp.path().join("daemon");
@@ -4561,8 +4570,28 @@ fn an_interrupted_teardown_is_resumed_after_restart_instead_of_failing() {
     std::fs::write(session_root.join("file"), "work").unwrap();
     let signal = TeardownSignal::new();
     perform_remove(&first, &signal, &operation(), &json!({"name":"one"})).unwrap();
-    // The daemon dies here: the record stays `Deleting` with its durable
-    // delete plan, and the worktree is still on disk.
+    // The daemon shuts down while Git is removing the checkout. The
+    // interrupted effect must not commit a failure or delete a branch.
+    write_linked_worktree_marker(tmp.path(), &session_root);
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let journal = SharedSessionTeardown::new(Arc::clone(&first));
+    let admitted = journal.pending();
+    let reports = drain_pending_teardowns(
+        &journal,
+        &WorktreeTeardown::new(
+            StopDuringRemoval(Arc::clone(&shutdown)),
+            SystemSessionWorktreeIo::unreported().with_shutdown(Arc::clone(&shutdown)),
+        ),
+        &|| shutdown.load(Ordering::Acquire),
+    );
+    assert!(shutdown.load(Ordering::Acquire));
+    assert_eq!(
+        reports,
+        [] as [crate::usecase::session_teardown::TeardownReport; 0]
+    );
+    assert!(session_root.join("file").exists());
+    assert_eq!(journal.pending(), admitted);
+    drop(journal);
     drop(first);
 
     let restarted = Arc::new(Mutex::new(
@@ -4581,6 +4610,7 @@ fn an_interrupted_teardown_is_resumed_after_restart_instead_of_failing() {
     assert_eq!(listed["sessions"][0]["lifecycle"], "deleting");
     let pending = restarted.lock().unwrap().pending_teardowns().unwrap();
     assert_eq!(pending.len(), 1);
+    assert_eq!(pending, admitted);
 
     // The new daemon's worker completes the operation the previous
     // generation journaled.

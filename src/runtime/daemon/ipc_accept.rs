@@ -363,7 +363,9 @@ pub(super) fn spawn_ipc_server(
         fence.gate.clone(),
         Arc::clone(&shutdown),
     )?);
-    let (teardown, teardown_worker) = start_session_teardown_worker(
+    let teardown = tenants.teardown_signal();
+    let teardown_worker = start_session_teardown_worker(
+        Arc::clone(&teardown),
         Arc::clone(&workspaces),
         Arc::clone(&agent),
         Arc::clone(&terminal),

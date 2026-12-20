@@ -1470,6 +1470,29 @@ fn workspace_fence_refuses_a_second_owner_and_names_its_pid() {
 }
 
 #[test]
+fn singleton_owners_refresh_the_home_workspace_hint_only_after_locking() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    ensure_private_dir_all(&home.path().join(".usagi/daemon")).unwrap();
+    let other = tempfile::tempdir_in("/tmp").unwrap();
+    let observer = impatient_workspace_fence(home.path(), 1234);
+    let workspace = workspace_fence(other.path(), std::process::id());
+    let lock = process_instance_lock(observer.path.clone(), &workspace);
+    assert!(lock.acquire().unwrap());
+    assert!(standby::acquire_promoted_instance_lock(&observer.path, 4567).is_err());
+    let held_by = |pid| WorkspaceFenceOutcome::Held {
+        workspace: observer.workspace.display().to_string(),
+        owner: Some(pid),
+    };
+    assert_eq!(observer.acquire().unwrap(), held_by(std::process::id()));
+    drop(lock);
+
+    let promoted = standby::acquire_promoted_instance_lock(&observer.path, 4567).unwrap();
+    assert_eq!(observer.acquire().unwrap(), held_by(4567));
+    drop(promoted);
+    assert_eq!(observer.acquire().unwrap(), WorkspaceFenceOutcome::Acquired);
+}
+
+#[test]
 fn a_home_workspace_reuses_its_fence_as_the_instance_lock() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     ensure_private_dir_all(&home.path().join(".usagi/daemon")).unwrap();

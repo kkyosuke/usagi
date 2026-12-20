@@ -140,6 +140,7 @@ usagi doctor  # CLI の起動オプション、設定、接続実績、再開準
 Agent の停止・本体更新・daemon 切替・同じ会話での再開をまとめて行う場合は `usagi update --restart-agents` を使います。
 更新中はダウンロード・検証・切替の進捗バーと Agent の再開件数を表示します。
 導入済み binary へ切り替える場合は `usagi daemon restart --restart-agents` を使います。
+セッションの削除中に daemon を再起動すると、[未完了の削除](document/05-daemon.md#session-teardown-worker)は対象のワークスペースを開いたときに再開します。
 同じ会話への再開では、人への確認依頼と回答、委譲元への完了通知も引き継ぎます。
 同じ会話での作業再開と再開できない場合の扱いは [daemon の Agent 更新](document/05-daemon.md#daemon-restart-による-agent-integration-更新) を参照してください。
 中断タブの再開エラーと再試行の扱いは [TUI の明示 resume](document/03-tui.md#明示-resume-の検証) を参照してください。

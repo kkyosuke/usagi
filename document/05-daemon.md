@@ -87,7 +87,7 @@ registry や resume metadata を投影しない。
 観測を lock の外で行う。観測中の session 作成・削除は次の snapshot に反映される。daemon の Git subprocess は
 status / revision / merge-base 等の観測を 2 秒、worktree 作成等の effect を 30 秒、stdout / stderr を各 8 MiB に
 制限する。worktree 撤去の `git worktree remove` は時間制限を持たず、daemon 所有の
-[session teardown worker](#session-teardown-worker) が完了まで待つ。長い撤去は一覧の `deleting` 行から確認でき、
+[session teardown worker](#session-teardown-worker) が完了または daemon の終了要求まで待つ。長い撤去は一覧の `deleting` 行から確認でき、
 経過時間だけを理由に失敗へ遷移しない。deadline または capture 上限超過は storage failure として返す。
 完了した nonzero exit の stderr は従来の Git 診断用に保持し、process 終了後の pipe 回収には時間上限を設ける。
 
@@ -517,7 +517,9 @@ client 起点の auto-start はこの process-side 解決より前に
 repository でない directory も許可する。この preflight は lifecycle child より前なので、拒否した cwd に fence や
 project-local `.usagi` を残さない。
 
-workspace fence の node には、取得した owner が自分の pid を 1 行書く。別の data directory の daemon は互いの
+workspace fence の node には、取得した owner が自分の pid を 1 行書く。ホームの workspace fence は
+単一インスタンス lock と同じ node になり得るため、別の workspace で起動した daemon や昇格した standby も
+単一インスタンス lock の取得時に pid を更新する。別の data directory の daemon は互いの
 `daemon.json` を読めないため、この hint が cross-mode の唯一の発見経路である（`daemon status` は自分の mode の
 record しか見ない）。hint は診断専用であり、refusal を決めるのは `flock` である。したがって hint が未公開・破損・
 過大な場合は pid を伏せて refuse し、owner の交代中に読んだ場合は直前の owner の pid を示すことがある。node は `<workspace>/.usagi` 配下なので
@@ -1588,9 +1590,10 @@ client ── session_list ─────▶ deleting 行 → 完了で消滅�
 |---|---|
 | queue | 新設しない。`lifecycle == deleting` かつ `delete_plan` を持つ record が未完了 teardown の集合である（durable state から導出） |
 | 並列度 | worker は 1 本・直列。N 件の削除が同時に filesystem を飽和させない。queue 深さは session 数で有界 |
-| 起床 | 起動時に pending を一度導出して中断分を resume し、以後は受理通知で即時起床する。確定に失敗している間だけ 1 秒 tick で pending を再導出して retry し、待機中の tick では durable state を読まない |
+| 起床 | 起動時に pending を一度導出し、以後は削除の受理時と新しい workspace の登録後に即時起床する。確定に失敗している間だけ 1 秒 tick で pending を再導出して retry し、待機中の tick では durable state を読まない |
 | 冪等性 | 同一 `operation_id` の再送は journal replay。`deleting` な session への新しい `operation_id` は進行中 operation を返し、teardown を二重投入しない |
-| resume | 中断された delete は `failed` に落とさず `deleting` のまま残し、次の daemon 起動で worker が再開する。teardown は「対象が無ければ成功」で冪等なので、途中まで削除された tree に安全に再実行できる |
+| daemon 終了時 | 終了要求を受けると、ディレクトリの走査・削除をエントリ単位で中断し、実行中の Git 子プロセスを停止・回収する。worker の終了を待ってロックを解放する |
+| resume | 削除が完了した場合は終了要求と重なっても結果を確定する。中断した削除は `deleting` と元の `DeletePlan` を保持し、次の daemon がその workspace を開いたときに再開する。既に消えた対象は削除済みとして扱う |
 | 残存登録 | physical tree の除去後、trusted workspace root を Git の実行元にして exact session path の `git worktree remove` を再実行する。中断時に session の `.git` file や directory が先に消えても、owner repository の登録を回収してから branch 削除へ進む。登録の撤去に失敗した場合は branch を残して `failed` にする。対象外の stale worktree は prune しない |
 | 既に終端状態 | git が owner repository を解決できない対象と、owner の write を拒否する directory は teardown を止めない。前者は解決可能な repository が無いため no-op として進み、後者は owner の read/write/traverse を回復してから除去を再試行する（[終端状態と復旧](#teardown-が終端状態とみなす形)） |
 | completion fence | 確定時の state から再計算する（受理時 revision は teardown 完了時点では陳腐化している）。identity は session incarnation・attempt・受理 operation で fence され、journal の owner generation を使うため restart 後の worker も同じ operation を確定できる |

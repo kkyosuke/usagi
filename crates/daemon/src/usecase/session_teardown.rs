@@ -107,9 +107,9 @@ pub struct TeardownReport {
 /// The pending set is re-derived on every call, which is what makes crash
 /// resume free: a `Deleting` record left behind by a dead daemon is simply
 /// pending again. `cancelled` is consulted before each teardown so a shutdown
-/// stops taking new work; a teardown whose effect already ran is always
-/// finalized, because dropping it would leave a removed tree recorded as
-/// unfinished.
+/// stops taking new work. Successful effects always finalize. A failed effect
+/// racing shutdown may have been interrupted mid-removal: keep the original
+/// delete plan pending so the next owner can safely retry it.
 pub fn drain_pending_teardowns(
     journal: &dyn TeardownJournal,
     effect: &dyn TeardownEffect,
@@ -121,6 +121,9 @@ pub fn drain_pending_teardowns(
             break;
         }
         let outcome = effect.tear_down(&teardown);
+        if outcome.is_err() && cancelled() {
+            break;
+        }
         let effect_error = outcome.as_ref().err().cloned();
         let finalize_error = journal.finish(&teardown, outcome).err();
         reports.push(TeardownReport {
