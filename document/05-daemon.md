@@ -306,12 +306,13 @@ daemon verb を含む process argv は、合成ルートが side effect より�
 ### 停止・再起動時の確認手順
 
 `status` と `stop` は呼び出し元の作業ディレクトリを削除した後でも実行できる。
+`status` は endpoint の観測中に owner の交代を検出した場合、異なる世代の PID と build が混在しないよう結果を破棄し、再実行を案内する。
 `stop` 成功後の bootstrap broker の終了要求は、呼び出し元のワークスペースを解決できた場合に行う。
 
 `restart` の cold transition は `--force` の有無を問わず、停止前に起動先を決める。
 接続先の process と generation を検証し、tenant inventory に含まれる起動時のワークスペースを引き継ぐ。
 起動時の root を返さない旧版では、一覧の先頭の root を使う。応答がない場合や daemon 不在時は呼び出し元の作業ディレクトリを使う。
-どちらも解決できない場合は停止前にエラーを返すので、既存のワークスペースに移動して再実行する。
+選んだ起動先を解決できない場合は停止前にエラーを返す。`USAGI_HOME` の相対指定は呼び出し元を基準に解決し、起動先が変わっても保存先と runtime mode を維持する。
 
 `lifecycle.lock` の取得は `--force` 指定時に[待ち時間](04-ipc.md#bootstrap-section-の-bounded-wait)を短縮する。先行する更新・停止・再起動の完了を確認してから再実行する。
 競合時はエラーに表示されたパスを `lsof` で調べる。同じシェルで中断した操作は `jobs` で確認し、該当するジョブを
@@ -336,8 +337,8 @@ record を回収していない — は pid も `daemon.lock` も保ったまま
 
 probe を払うのは、稼働中 daemon について主張する verb だけである。`status`（報告する）と
 **planned な** `replace`（その transition が当の daemon への request である）の 2 つで、いずれも record が
-Alive のときだけ払う。cold な `replace`（`--force`）は recorded owner へ何も尋ねずに signal し、refusal を
-読まないため probe しない — 到達できない daemon に残された唯一の経路を遅らせないためでもある。
+Alive のときだけ払う。cold な `replace`（`--force`）は応答の有無で停止の可否を判断しないため、この probe を省く。
+[再起動先を選ぶ](#停止再起動時の確認手順)ための tenant inventory は 1 回だけ問い合わせる。
 `serve` は決して probe しない（自分がこれから publish する endpoint へ接続しにいくことになる）。
 
 **上限は attempt 数で置き、wall clock では置かない。** 1 attempt は connect と hello 全体に

@@ -185,6 +185,7 @@ fn stderr(output: &Output) -> String {
 
 #[derive(Clone, Copy)]
 enum FakeDaemonReply {
+    ReplaceBeforeHello,
     CloseAfterRequest,
     Error(ErrorCode, &'static str, &'static str),
     Accepted,
@@ -238,6 +239,22 @@ fn spawn_fake_daemon(
             record,
             workspace_root,
         );
+        if matches!(reply, FakeDaemonReply::ReplaceBeforeHello) {
+            // The fixture's status client is a second live process. Publish
+            // its identity before the original owner answers the probe.
+            let pid = usagi_daemon::infrastructure::unix_transport::peer_pid(&stream).unwrap();
+            let successor = usagi_core::domain::daemon::DaemonRecord::identified(
+                pid,
+                daemon_fixture::process_start_identity(pid),
+            );
+            std::fs::write(
+                data_dir.join("daemon/daemon.json"),
+                serde_json::to_vec(&successor).unwrap(),
+            )
+            .unwrap();
+            usagi_daemon::presentation::ipc::handshake(&mut stream, &mut writer, &server).unwrap();
+            return;
+        }
         // A refused handshake (e.g. the workspace fence) writes its typed error
         // frame and ends the connection; there is no request to script after it.
         let Some(hello) =
@@ -255,7 +272,9 @@ fn spawn_fake_daemon(
             panic!("fake daemon expected a request envelope");
         };
         let (outcome, body) = match reply {
-            FakeDaemonReply::CloseAfterRequest => unreachable!(),
+            FakeDaemonReply::ReplaceBeforeHello | FakeDaemonReply::CloseAfterRequest => {
+                unreachable!()
+            }
             FakeDaemonReply::Error(code, message, error_id) => {
                 let mut error = ProtocolError::new(code, message);
                 error.error_id = error_id.into();
@@ -395,6 +414,22 @@ fn daemon_status_reports_not_running_with_a_fresh_data_dir() {
 }
 
 #[test]
+fn daemon_status_discards_the_original_probe_if_the_owner_changes() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    let server = spawn_fake_daemon(
+        home.path(),
+        home.workspace(),
+        FakeDaemonReply::ReplaceBeforeHello,
+    );
+    let output = home.run(&["daemon".as_ref(), "status".as_ref()]);
+    server.join().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(stderr(&output).contains("retry"), "{output:?}");
+}
+
+#[test]
 fn cold_restart_keeps_the_initial_workspace_across_channels() {
     let _guard = daemon_fixture::heavy_e2e_lock();
     let home = short_home();
@@ -428,6 +463,36 @@ fn cold_restart_keeps_the_initial_workspace_across_channels() {
             "{status:?}"
         );
     }
+}
+
+#[test]
+fn cold_restart_keeps_a_relative_home_when_switching_workspace() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    // Both possible homes are fixtures so even a misdirected launch is reaped.
+    let initial = short_home();
+    git(initial.path(), &["init", "-q"]);
+    let home = short_home();
+    let start = home.run_at(initial.path(), &["daemon".as_ref(), "start".as_ref()]);
+    assert!(start.status.success(), "{start:?}");
+    let owner = daemon_record(&home.data_dir()).unwrap();
+    let restarted = home
+        .command_at(
+            Channel::Local,
+            home.path(),
+            &["daemon".as_ref(), "restart".as_ref()],
+        )
+        .env("USAGI_HOME", ".")
+        .output()
+        .unwrap();
+    assert!(restarted.status.success(), "{restarted:?}");
+    assert_ne!(daemon_record(&home.data_dir()).unwrap(), owner);
+    assert!(!initial.data_dir().exists());
+    let status = home.run(&["daemon".as_ref(), "status".as_ref()]);
+    let root = initial.path().canonicalize().unwrap();
+    assert!(
+        stdout(&status).contains(&format!("tenant: {}", root.display())),
+        "{status:?}"
+    );
 }
 
 #[test]

@@ -2982,8 +2982,17 @@ fn run_inner(
         };
         bound_workspace_root(&daemon_dir, &candidate)?
     };
+    // Resolve the caller's relative data home before stopping the owner. The
+    // successor may start in a different directory and must find this record.
+    let cold_workspace = if replacing {
+        let home =
+            paths::DataHome::from_selected(std::path::absolute(&data_dir)?, paths::runtime_mode());
+        Some((workspace_root.clone(), home))
+    } else {
+        None
+    };
     let launcher = ServeLauncher {
-        cold_workspace: replacing.then(|| workspace_root.clone()),
+        cold_workspace,
         exe: std::env::current_exe()?,
         launched: RefCell::new(None),
     };
@@ -3048,6 +3057,35 @@ fn run_inner(
         build: build_observation(daemon_build),
         rollover: &rollover,
     };
+    if reporting {
+        // Presentation re-reads the record after the probe. Hold even the
+        // first line until we know its pid still belongs to the same owner
+        // as the endpoint observation, build and optional tenant inventory.
+        let mut line = Vec::new();
+        usagi_daemon::presentation::run(&mut line, command, info, &env)?;
+        let inventory = if endpoint == EndpointObservation::Answering {
+            live_tenant_inventory(&data_dir)
+        } else {
+            None
+        };
+        if endpoint != EndpointObservation::NotObserved && store.load()? != record {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "daemon owner changed during status; retry `usagi daemon status`",
+            ));
+        }
+        out.write_all(&line)?;
+        if let Some(inventory) = inventory {
+            for tenant in inventory.tenants {
+                writeln!(
+                    out,
+                    "  tenant: {} (sessions: {}, live/unknown runtimes: {})",
+                    tenant.root, tenant.sessions, tenant.live_runtimes
+                )?;
+            }
+        }
+        return pending_update::report_pending_update(out, &data_dir);
+    }
     // A stop that leaves the broker running leaves a usagi process the operator
     // has no command to end. Retirement follows the stop rather than preceding
     // it, so a refused stop keeps the broker that a later cold start needs.
@@ -3058,23 +3096,6 @@ fn run_inner(
         && let Ok(root) = bound_workspace_root(&daemon_dir, &cwd)
     {
         retire_bootstrap_broker(&data_dir, &root, &launcher.exe);
-    }
-    if reporting && outcome.is_ok() {
-        // Never wait for a stopped daemon to start, or append a different
-        // incarnation's tenants to this observation.
-        if endpoint == EndpointObservation::Answering
-            && let Some(inventory) = live_tenant_inventory(&data_dir)
-            && store.load().ok() == Some(record)
-        {
-            for tenant in inventory.tenants {
-                writeln!(
-                    out,
-                    "  tenant: {} (sessions: {}, live/unknown runtimes: {})",
-                    tenant.root, tenant.sessions, tenant.live_runtimes
-                )?;
-            }
-        }
-        pending_update::report_pending_update(out, &data_dir)?;
     }
     outcome
 }

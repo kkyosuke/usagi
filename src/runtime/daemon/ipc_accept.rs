@@ -1830,7 +1830,7 @@ impl Drop for ShutdownAcceptedStreamOnDrop {
 }
 
 pub(super) struct ServeLauncher {
-    pub(super) cold_workspace: Option<PathBuf>,
+    pub(super) cold_workspace: Option<(PathBuf, paths::DataHome)>,
     pub(super) exe: PathBuf,
     pub(super) launched: RefCell<Option<std::process::Child>>,
 }
@@ -1884,8 +1884,11 @@ impl DaemonLauncher for ServeLauncher {
             .stderr(std::process::Stdio::null());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        if let Some(root) = &self.cold_workspace {
-            command.current_dir(root);
+        if let Some((root, home)) = &self.cold_workspace {
+            command
+                .current_dir(root)
+                .env(paths::DATA_DIR_ENV, home.base())
+                .env(paths::RUNTIME_MODE_ENV, home.mode().as_env_value());
         }
         let child = command.spawn()?;
         self.launched.replace(Some(child));

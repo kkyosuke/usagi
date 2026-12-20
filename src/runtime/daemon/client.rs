@@ -295,11 +295,9 @@ pub(super) const ENDPOINT_PROBE_DELAY: Duration = Duration::from_millis(100);
 /// to know whether the recorded owner still answers.
 ///
 /// Only `status` (which reports it) and a **planned** `replace` (whose
-/// transition is a request *to* that daemon) do. A cold `replace` is excluded
-/// on the same reasoning: it terminates the recorded owner without asking it
-/// anything, [`plan_replacement`](usagi_daemon::usecase::replacement::plan_replacement)
-/// never consults the refusal, and connecting to a process this command is
-/// about to signal would only delay the one remedy an unreachable daemon has.
+/// transition is a request *to* that daemon) do. A forced replacement makes
+/// one separate inventory request to choose a startup workspace, but skips
+/// the repeated probe because its refusal cannot prevent the forced stop.
 /// `serve` above all must not probe: it would reach the endpoint this very
 /// process is about to publish.
 ///

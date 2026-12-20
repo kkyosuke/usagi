@@ -1285,6 +1285,8 @@ socket の inode identity を再検証するため、bind 後に endpoint が置
 generation と bootstrap broker の socket path が `sockaddr_un` に収まらない場合は、所有者・mode・inode を照合した
 親ディレクトリの descriptor を基準に bind / connect する。Linux では `/proc/self/fd`、macOS では専用スレッドの
 `pthread_fchdir_np` を使う。プロセス全体の作業ディレクトリ、socket の配置、locator の形式は変わらない。
+Linux では接続待ちキューが満杯でも停止・再起動の確認処理が固まらないように、connect の間だけ non-blocking にする。
+キューが満杯なら `WouldBlock` を返し、接続後は通常のストリームとして扱う。
 
 active / standby の accept loop は peer UID の一致を確認した後、[pre-handshake admission と deadline](#frame-と-handshake)を適用する。
 credential check は admission permit と worker spawn より前であり、不一致 peer は従来どおり protocol byte を読まずに close する。
