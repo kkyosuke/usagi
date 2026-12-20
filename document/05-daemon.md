@@ -1592,7 +1592,7 @@ client ── session_list ─────▶ deleting 行 → 完了で消滅�
 | 並列度 | worker は 1 本・直列。N 件の削除が同時に filesystem を飽和させない。queue 深さは session 数で有界 |
 | 起床 | 起動時に pending を一度導出し、以後は削除の受理時と新しい workspace の登録後に即時起床する。確定に失敗している間だけ 1 秒 tick で pending を再導出して retry し、待機中の tick では durable state を読まない |
 | 冪等性 | 同一 `operation_id` の再送は journal replay。`deleting` な session への新しい `operation_id` は進行中 operation を返し、teardown を二重投入しない |
-| daemon 終了時 | 終了要求を受けると、ディレクトリの走査・削除をエントリ単位で中断し、実行中の Git 子プロセスを停止・回収する。worker の終了を待ってロックを解放する |
+| daemon 終了時 | 終了要求を受けると、セッションツリーの走査・削除と、Git 登録・ブランチ回収のためのリポジトリ探索をエントリ単位で中断し、実行中の Git 子プロセスを停止・回収する。worker の終了を待ってロックを解放する |
 | resume | 削除が完了した場合は終了要求と重なっても結果を確定する。中断した削除は `deleting` と元の `DeletePlan` を保持し、次の daemon がその workspace を開いたときに再開する。既に消えた対象は削除済みとして扱う |
 | 残存登録 | physical tree の除去後、trusted workspace root を Git の実行元にして exact session path の `git worktree remove` を再実行する。中断時に session の `.git` file や directory が先に消えても、owner repository の登録を回収してから branch 削除へ進む。登録の撤去に失敗した場合は branch を残して `failed` にする。対象外の stale worktree は prune しない |
 | 既に終端状態 | git が owner repository を解決できない対象と、owner の write を拒否する directory は teardown を止めない。前者は解決可能な repository が無いため no-op として進み、後者は owner の read/write/traverse を回復してから除去を再試行する（[終端状態と復旧](#teardown-が終端状態とみなす形)） |

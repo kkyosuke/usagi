@@ -30,6 +30,7 @@ pub use workspace_repositories::{
     NESTED_REPOSITORY_PROBE, RepositoryResolution, is_linked_worktree, is_repo_root,
     is_stray_git_marker, is_unmirrored_entry, join_repository, nested_repository_refusal,
     repository_anchor, resolve_repository, workspace_checkouts, workspace_repositories,
+    workspace_repositories_with_check,
 };
 pub use worktree::{
     WorktreeInfo, add_worktree, delete_branch, list_worktrees, remove_locked_worktree,

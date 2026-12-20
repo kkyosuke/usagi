@@ -14,7 +14,7 @@ use usagi_core::infrastructure::bounded_process::{
 use usagi_core::infrastructure::git::{
     GitOutput, GitRunner, add_worktree, confined_git_command, delete_branch, is_linked_worktree,
     is_repo_root, is_stray_git_marker, is_unmirrored_entry, nested_repository_refusal,
-    remove_worktree, workspace_repositories,
+    remove_worktree, workspace_repositories_with_check,
 };
 
 use crate::usecase::session_runtime::SessionWorktreeIo;
@@ -201,7 +201,9 @@ impl SessionWorktreeIo for SystemSessionWorktreeIo {
     fn workspace_repositories(&self, workspace_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         // Shared with `usagi clean`, which has to find a branch in every
         // repository a teardown may have left it in.
-        Ok(workspace_repositories(workspace_root)?)
+        Ok(workspace_repositories_with_check(workspace_root, &|| {
+            check_shutdown(&|| self.cancelled())
+        })?)
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=session_runtime_fake_fs_contract
@@ -1267,6 +1269,14 @@ mod bounded_git_tests {
         let multi = temp.path().join("multi");
         std::fs::create_dir_all(multi.join("group/repo-a/.git")).unwrap();
         std::fs::create_dir_all(multi.join("repo-b/.git")).unwrap();
+        let error = SystemSessionWorktreeIo::unreported()
+            .with_shutdown(Arc::new(AtomicBool::new(true)))
+            .workspace_repositories(&multi)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
         assert_eq!(
             SystemSessionWorktreeIo::unreported()
                 .workspace_repositories(&multi)

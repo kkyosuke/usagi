@@ -139,11 +139,32 @@ pub fn is_stray_git_marker(directory: &Path) -> bool {
 ///
 /// Returns an error when a directory entry cannot be read.
 pub fn workspace_repositories(workspace_root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    workspace_repositories_with_check(workspace_root, &|| Ok(()))
+}
+
+/// Like [`workspace_repositories`], checking for interruption before starting
+/// and between entries, including while reading a single large directory.
+///
+/// # Errors
+///
+/// Propagates a failed check or directory entry read without returning a
+/// partial repository inventory.
+pub fn workspace_repositories_with_check(
+    workspace_root: &Path,
+    check: &dyn Fn() -> std::io::Result<()>,
+) -> std::io::Result<Vec<PathBuf>> {
+    check()?;
     if is_repo_root(workspace_root) {
         return Ok(vec![PathBuf::new()]);
     }
     let mut repositories = Vec::new();
-    collect(workspace_root, Path::new(""), false, &mut repositories)?;
+    collect(
+        workspace_root,
+        Path::new(""),
+        false,
+        &mut repositories,
+        check,
+    )?;
     if repositories.is_empty() {
         repositories.push(PathBuf::new());
     }
@@ -168,7 +189,9 @@ pub fn workspace_checkouts(workspace_root: &Path) -> std::io::Result<Vec<PathBuf
         return Ok(vec![PathBuf::new()]);
     }
     let mut checkouts = Vec::new();
-    collect(workspace_root, Path::new(""), true, &mut checkouts)?;
+    collect(workspace_root, Path::new(""), true, &mut checkouts, &|| {
+        Ok(())
+    })?;
     if checkouts.is_empty() {
         checkouts.push(PathBuf::new());
     }
@@ -250,13 +273,19 @@ fn collect(
     relative_prefix: &Path,
     linked_worktrees: bool,
     repositories: &mut Vec<PathBuf>,
+    check: &dyn Fn() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Ok(());
     };
-    let mut entries = entries.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(std::fs::DirEntry::file_name);
+    let mut sorted = Vec::new();
     for entry in entries {
+        check()?;
+        sorted.push(entry?);
+    }
+    sorted.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in sorted {
+        check()?;
         let name = entry.file_name();
         if is_unmirrored_entry(&name) {
             continue;
@@ -269,7 +298,7 @@ fn collect(
         if is_repo_root(&path) {
             repositories.push(relative);
         } else {
-            collect(&path, &relative, linked_worktrees, repositories)?;
+            collect(&path, &relative, linked_worktrees, repositories, check)?;
         }
     }
     Ok(())
@@ -362,6 +391,25 @@ mod tests {
         std::fs::write(git_dir.join("gitdir"), format!("{}\n", target.display())).unwrap();
         std::os::unix::fs::symlink(&target, &marker).unwrap();
         assert!(!is_linked_worktree(&worktree));
+    }
+
+    #[test]
+    fn workspace_repositories_propagates_interruption_during_nested_discovery() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("group/a/.git")).unwrap();
+        std::fs::create_dir_all(root.path().join("group/b/.git")).unwrap();
+        // Pass the root check and both visits to its only entry, then
+        // interrupt the recursive walk while reading group/.
+        let remaining = std::cell::Cell::new(3u8);
+        let error = workspace_repositories_with_check(root.path(), &|| {
+            let Some(next) = remaining.get().checked_sub(1) else {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            };
+            remaining.set(next);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
     }
 
     #[test]
