@@ -37,7 +37,7 @@ pub struct WorkspaceState {
     /// Empty (the default) is omitted from the file.
     #[serde(default, skip_serializing_if = "Scratchpad::is_empty")]
     pub root_notes: Scratchpad,
-    /// When the state was last refreshed.
+    /// Timestamp ordering scratchpad and display-name updates across writers.
     pub updated_at: DateTime<Utc>,
 }
 
@@ -45,12 +45,28 @@ impl WorkspaceState {
     /// A fresh, empty workspace state stamped `updated_at` with the current time.
     #[must_use]
     pub fn new() -> Self {
+        Self::for_update(None, Utc::now())
+    }
+
+    /// Prepare an annotation write from the state read under the store lock.
+    /// Writers can sample their clocks before acquiring the lock. Order their
+    /// commits even if samples tie or regress, saturating at the last instant.
+    #[must_use]
+    pub fn for_update(previous: Option<Self>, now: DateTime<Utc>) -> Self {
+        if let Some(mut state) = previous {
+            let next = state
+                .updated_at
+                .checked_add_signed(chrono::Duration::nanoseconds(1))
+                .unwrap_or(state.updated_at);
+            state.updated_at = now.max(next);
+            return state;
+        }
         Self {
             sessions: Vec::new(),
             session_notes: BTreeMap::new(),
             session_display_names: BTreeMap::new(),
             root_notes: Scratchpad::default(),
-            updated_at: Utc::now(),
+            updated_at: now,
         }
     }
 }

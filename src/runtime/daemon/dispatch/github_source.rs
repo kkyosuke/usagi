@@ -23,6 +23,7 @@ use usagi_core::domain::id::{AgentContinuationRef, AgentId, SessionId};
 use usagi_core::domain::note::Scratchpad;
 use usagi_core::domain::presentation_text::sanitize_presentation_line;
 use usagi_core::domain::session_lifecycle::validate_session_name;
+use usagi_core::domain::workspace_state::WorkspaceState;
 use usagi_core::infrastructure::bounded_process::{
     ChildOutputObservation, ChildPolicy, observe_command_output,
 };
@@ -684,7 +685,7 @@ pub(super) fn seed_session_memo(workspace_root: &Path, session_id: SessionId, me
         return;
     }
     if let Err(error) = store.transact(|tx| {
-        let mut state = tx.load()?.unwrap_or_default();
+        let mut state = WorkspaceState::for_update(tx.load()?, Utc::now());
         if state.session_notes.contains_key(&session_id) {
             return Ok(());
         }
@@ -693,7 +694,6 @@ pub(super) fn seed_session_memo(workspace_root: &Path, session_id: SessionId, me
             ..Scratchpad::default()
         };
         state.session_notes.insert(session_id, scratchpad);
-        state.updated_at = Utc::now();
         tx.save(&state)
     }) {
         usagi_core::infrastructure::error_log::ErrorLog::record(&format!(
@@ -1467,8 +1467,15 @@ mod tests {
                 .as_deref(),
             Some("# PR #1: Fix")
         );
+        // Seeding another session shares the annotation timestamp.
+        let future = chrono::DateTime::<Utc>::MAX_UTC - chrono::Duration::seconds(1);
+        note::set_note(&store, note::Target::Root, "other memo", future).unwrap();
+        seed_session_memo(dir.path(), SessionId::new(), "second session");
+        let seeded = store.load().unwrap().unwrap();
+        assert!(seeded.updated_at > future);
         // Existing note is preserved on idempotent re-seed.
         seed_session_memo(dir.path(), id, "overwrite attempt");
+        assert_eq!(store.load().unwrap().unwrap(), seeded);
         assert_eq!(
             note::read(&store, note::Target::Managed(id))
                 .unwrap()

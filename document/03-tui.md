@@ -1335,6 +1335,8 @@ note icon はノート形で、Icons の Text 設定では `▤` を使う。
 
 TUI と MCP の `session_note_get` / `session_note_update` は同じ scratchpad を使用する。
 枠には agent との共有メモであることを明記する。agent が MCP から保存した内容もここに表示される。
+メモと session 表示名の更新では、`state.json` の `updated_at` を保存順に進める。複数の処理が同じ時刻を取得した場合や、
+時刻の取得順と保存順が異なる場合も、Switch は保存直後のプレビューを後から保存されたメモに更新する。
 保存先と認証境界は [MCP の scratchpad](07-mcp.md#session-scratchpad) を正本とする。
 
 ## Overview と modal
