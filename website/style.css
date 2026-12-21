@@ -44,7 +44,7 @@ nav a:hover, .foot-inner a:hover { color: var(--pink); }
 
 /* The illustration spans the entire first section. Its empty left sky keeps the type legible. */
 .hero { overflow: hidden; isolation: isolate; position: relative; display: grid; align-items: center; min-height: clamp(578px, 44vw, 756px); }
-.scene { position: absolute; z-index: -1; inset: 0; pointer-events: none; margin: auto; max-width: 2110px; }
+.scene { position: absolute; z-index: -1; inset: 0; pointer-events: none; margin: auto; width: 100%; height: 100%; max-width: 2110px; }
 .scene img { width: 100%; height: 100%; object-fit: cover; object-position: 65% 80%; }
 .scene::after { content: ""; position: absolute; inset: 0; background: linear-gradient(0deg, var(--background), transparent 9%), linear-gradient(90deg, rgba(8,10,18,.40) 0%,rgba(8,10,18,.16) 41%, transparent 60%); }
 .scene i { position: absolute; width: 5px; aspect-ratio: 1; background: #fff6cb; opacity: .85; box-shadow: 0 0 10px #ffd2a7; animation: glow 5s ease-in-out infinite; }
@@ -163,6 +163,7 @@ body:has(dialog[open]) { overflow: hidden; }
   .hero-copy p { font-size: 1.0625rem; max-width: 51%; }
   .scene img { object-position: 60% 80%; }
   .scene::after { background: linear-gradient(0deg,var(--background),transparent 10%),linear-gradient(90deg,#090b134d 0%,#090b1394 37%,transparent 62%); }
+  .hero-copy p br { display: none; }
 }
 @media (max-width: 1100px) {
   .hero { min-height: 550px; }
@@ -170,7 +171,6 @@ body:has(dialog[open]) { overflow: hidden; }
   .scene img { object-position: 60% 80%; }
   .scene::after { background: linear-gradient(0deg,var(--background),transparent 10%),linear-gradient(90deg,#090b1350 0%,#090b13c4 36%,transparent 62%); }
   .hero-copy p { max-width: 50%; font-size: 1rem; }
-  .hero-copy p br { display: none; }
   .head-inner { min-height: 72px; gap: 2rem; }
   .agent-list { gap: 3.75vw; }
   .walkthrough { grid-template-columns: 39% 56.5%; }
@@ -222,7 +222,7 @@ body:has(dialog[open]) { overflow: hidden; }
   h1 { font-size: clamp(2.15rem, 9.1vw, 3.125rem); margin-top: 1rem; line-height: 1.37; }
   .hero-copy p { max-width: 32rem; font-size: 1rem; margin-top: 1.1rem; line-height: 1.85; }
   .release { padding: .33rem .64rem; font-size: .8125rem; }
-  .scene { order: 2; width: 100%; aspect-ratio: 1.4; overflow: hidden; position: relative; margin: -1.45rem auto 0; }
+  .scene { order: 2; width: 100%; height: auto; aspect-ratio: 1.4; overflow: hidden; position: relative; margin: -1.45rem auto 0; }
   .scene img { position: absolute; inset: 0; object-position: 99% 55%; }
   .scene::after { background: linear-gradient(180deg,var(--background),transparent 27%,transparent 89%,var(--background)); }
   .hero-actions { margin-top: 1.45rem; }

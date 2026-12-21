@@ -46,6 +46,8 @@ select('.watch').addEventListener('click', () => showStep(0));
 showStep(0);
 
 const gardenImage = select('#garden-img');
+const zoom = select('#zoom');
+const zoomImage = zoom.querySelector('img');
 const views = [...document.querySelectorAll('[data-view]')];
 const motion = select('#motion');
 const caption = select('#caption');
@@ -59,7 +61,7 @@ const gallery = {
   },
   ascii: {
     src: './assets/session-garden.gif',
-    alt: '文字絵のうさぎが動き、PRのマージをお祝いするSession Gardenの例',
+    alt: '文字絵のうさぎがPRのマージをお祝いするSession Gardenの例',
     label: '文字絵のうさぎも、作業中と入力待ちで動きが変わります。'
   }
 };
@@ -67,6 +69,7 @@ let animated = false;
 function setMotion(play) {
   animated = play;
   gardenImage.src = play ? gallery.ascii.src : './assets/session-garden.png';
+  if (zoom.open) zoomImage.src = gardenImage.src;
   motion.textContent = play ? '静止画に切り替え' : 'アニメーションを再生';
 }
 motion.addEventListener('click', () => setMotion(!animated));
@@ -84,11 +87,9 @@ quiet.addEventListener('change', () => {
   if (quiet.matches && !motion.hidden) setMotion(false);
 });
 
-const zoom = select('#zoom');
 function expand() {
-  const image = zoom.querySelector('img');
-  image.src = gardenImage.src;
-  image.alt = gardenImage.alt;
+  zoomImage.src = gardenImage.src;
+  zoomImage.alt = gardenImage.alt;
   zoom.showModal();
 }
 select('#expand-garden').addEventListener('click', expand);
@@ -97,7 +98,7 @@ zoom.querySelector('button').addEventListener('click', () => zoom.close());
 zoom.addEventListener('click', (event) => {
   if (event.target === zoom) zoom.close();
 });
-zoom.addEventListener('close', () => zoom.querySelector('img').removeAttribute('src'));
+zoom.addEventListener('close', () => zoomImage.removeAttribute('src'));
 
 const status = select('#status');
 let timer;
