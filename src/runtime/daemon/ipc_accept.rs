@@ -1910,17 +1910,6 @@ impl DaemonLauncher for ServeLauncher {
         // The child records itself before it binds or claims the generation.
         // A concurrent successful launch can also satisfy this request, but
         // only if the same exact owner is still current after its hello.
-        let Ok(Some(registry)) = super::read_registry_document(&self.data_dir) else {
-            return false;
-        };
-        let Some(active) = registry.active() else {
-            return false;
-        };
-        if active.process.pid != owner.pid
-            || Some(&active.process.start_identity) != owner.process_start_identity.as_ref()
-        {
-            return false;
-        }
         let Ok(client) = super::connect_client(
             &self.data_dir,
             super::ClientPolicy::cli(),
@@ -1936,6 +1925,17 @@ impl DaemonLauncher for ServeLauncher {
         ) else {
             return false;
         };
+        let Ok(Some(registry)) = super::recovery::validated_registry(&self.data_dir) else {
+            return false;
+        };
+        let Some(active) = registry.active() else {
+            return false;
+        };
+        if active.process.pid != owner.pid
+            || Some(&active.process.start_identity) != owner.process_start_identity.as_ref()
+        {
+            return false;
+        }
         let store = DaemonRecordStore::new(FsRecordFile {
             path: self.data_dir.join("daemon/daemon.json"),
         });

@@ -322,7 +322,8 @@ device・inode を確認できた場合に限って、その root を使う。�
 競合時はエラーに表示されたパスを `lsof` で調べる。同じシェルで中断した操作は `jobs` で確認し、該当するジョブを
 `fg` で再開してから再試行する。ロックファイルを削除すると別のプロセスが同時に操作できるため、削除しない。
 
-再起動用の JSON が途中で切れた場合は、まず `usagi doctor --fix` を試す。停止中は起動や停止を伴わずに復旧できる。
+再起動用の JSON が途中で切れた場合は、まず `usagi doctor --fix` を試す。この操作は daemon を起動しない。
+停止中は修復後も `Daemon: Unavailable` と表示して終了コード 1 を返すことがある。`usagi daemon start` で起動を確認する。
 稼働中の Agent や端末、未完了の Agent 再開を放棄してよい場合は `usagi daemon stop --force` または
 `usagi daemon restart --force` でも復旧を試みる。いずれも修復前の内容を同じディレクトリの
 `<元のファイル名>.corrupt-<操作ID>` に残す。所有者・権限を確認できないファイルや、未知の形式でも JSON として読めるものは自動で退避しない。
@@ -393,6 +394,7 @@ daemon の build は [daemon metrics](04-ipc.md#daemon-metrics) の `build` で�
 `usagi daemon start` と `usagi daemon restart` は、起動した `serve` が authority を公開して request を
 serve できるまで **最大 30 秒**待つ。cold start では `daemon.json` の process と active generation の process が一致し、
 その generation の endpoint が認証付き hello に応答して登録情報が変わらないことを確認する。
+世代台帳の schema や current と active の対応が不正な場合は、起動成功を返さず、再起動も停止前に中止する。
 同時に別の `start` が先に登録された PID を見つけた場合も、同じ確認ができるまで成功を返さない。seamless rollover は standby の
 verified readiness に最大30秒を与え、W2 commit 後の promotion にはそこから独立した最大30秒を与えて successor が
 harmless inventory request に応答するまで待つ。

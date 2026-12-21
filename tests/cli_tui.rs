@@ -453,6 +453,21 @@ fn daemon_start_waits_for_publication_and_a_usable_endpoint() {
     drop(lock);
     let result = home.run(&start);
     assert!(result.status.success(), "{result:?}");
+
+    // A matching process and a responsive hello cannot make a non-active
+    // registry entry authoritative, even when current still points at it.
+    let registry = state.join("generations.json");
+    let original = std::fs::read(&registry).unwrap();
+    let mut inconsistent: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    inconsistent["generations"][0]["role"] = "draining".into();
+    std::fs::write(&registry, serde_json::to_vec(&inconsistent).unwrap()).unwrap();
+    let owner = daemon_record(&home.data_dir()).unwrap();
+    let repeated = home.run(&start);
+    let restart = home.run(&["daemon".as_ref(), "restart".as_ref(), "--force".as_ref()]);
+    std::fs::write(&registry, original).unwrap();
+    assert!(!repeated.status.success(), "{repeated:?}");
+    assert!(!restart.status.success(), "{restart:?}");
+    assert_eq!(daemon_record(&home.data_dir()), Some(owner));
     assert!(
         home.run(&["session".as_ref(), "list".as_ref()])
             .status

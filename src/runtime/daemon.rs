@@ -2823,7 +2823,7 @@ fn run_inner(
     } else if matches!(
         command,
         CliDaemonCommand::Start | CliDaemonCommand::Serve { .. } | CliDaemonCommand::Restart { .. }
-    ) && read_registry_document(&data_dir).is_err()
+    ) && recovery::validated_registry(&data_dir).is_err()
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

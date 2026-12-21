@@ -9,12 +9,24 @@ use usagi_core::domain::daemon::DaemonRecord;
 use usagi_core::infrastructure::daemon::{InstanceLock, RecordFile};
 use usagi_core::infrastructure::paths;
 
-use super::{FsRecordFile, node_identity};
+use super::{DEFAULT_GENERATION_LIMIT, FsRecordFile, RegistryDocument, node_identity};
+
+/// A pointer to an entry does not establish its role. Check the same
+/// invariants the successor must satisfy before it can claim authority.
+pub(super) fn validated_registry(data_dir: &Path) -> io::Result<Option<RegistryDocument>> {
+    let registry = super::read_registry_document(data_dir).map_err(io::Error::other)?;
+    if let Some(document) = &registry {
+        document
+            .validate(DEFAULT_GENERATION_LIMIT)
+            .map_err(io::Error::other)?;
+    }
+    Ok(registry)
+}
 
 /// Caller serializes lifecycle changes. A verified copy can be restored
 /// while the daemon is live, but initialization requires positive exclusion.
 pub(super) fn repair_registry(data_dir: &Path) -> io::Result<()> {
-    if super::read_registry_document(data_dir).is_ok() {
+    if validated_registry(data_dir).is_ok() {
         return Ok(());
     }
     let absence = super::FileInstanceLock {
@@ -202,11 +214,12 @@ mod tests {
         std::fs::write(&registry, "{").unwrap();
         std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o600)).unwrap();
         super::super::client::repair_non_lifecycle_doctor_state(data);
-        assert!(
-            super::super::read_registry_document(data)
-                .unwrap()
-                .is_some()
-        );
+        let mut document = validated_registry(data).unwrap().unwrap();
+        document.schema.push_str("-future");
+        let future = serde_json::to_vec(&document).unwrap();
+        std::fs::write(&registry, &future).unwrap();
+        assert!(repair_registry(data).is_err());
+        assert_eq!(std::fs::read(&registry).unwrap(), future);
         std::fs::write(&registry, "{").unwrap();
         std::fs::write(daemon.join("generations.recovery"), "invalid").unwrap();
         super::super::client::repair_non_lifecycle_doctor_state(data);

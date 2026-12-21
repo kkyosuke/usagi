@@ -27,7 +27,9 @@ use crate::infrastructure::unix_transport::{
     ensure_private_dir, lock_private_node, read_private_bytes_if_present, write_private_file,
 };
 use crate::usecase::authority::handoff::{LocatorObservation, PublishedLocator};
-use crate::usecase::authority::registry::{REGISTRY_SCHEMA, RegistryDocument, RegistryFile};
+use crate::usecase::authority::registry::{
+    DEFAULT_GENERATION_LIMIT, REGISTRY_SCHEMA, RegistryDocument, RegistryFile,
+};
 use crate::usecase::authority::rollover::CurrentLocator;
 use crate::usecase::generation::GenerationRole;
 
@@ -123,8 +125,9 @@ impl GenerationRegistryFile {
         };
         // Do not downgrade a syntactically valid future schema.
         if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() {
-            serde_json::from_slice::<RegistryDocument>(&bytes)?;
-            return Ok(());
+            return serde_json::from_slice::<RegistryDocument>(&bytes)?
+                .validate(DEFAULT_GENERATION_LIMIT)
+                .map_err(io::Error::other);
         }
         let meta = std::fs::symlink_metadata(&path)?;
         let restored =
@@ -139,7 +142,7 @@ impl GenerationRegistryFile {
                 }
                 let document: RegistryDocument = serde_json::from_str(&saved.contents)?;
                 document
-                    .validate(crate::usecase::authority::registry::DEFAULT_GENERATION_LIMIT)
+                    .validate(DEFAULT_GENERATION_LIMIT)
                     .map_err(io::Error::other)?;
                 saved.contents
             } else if empty_home_locked && !has_generation_evidence(&self.daemon)? {
