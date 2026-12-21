@@ -138,6 +138,7 @@ curl -fsSL https://raw.githubusercontent.com/KKyosuke/usagi/main/scripts/install
 usagi doctor  # CLI の起動オプション、設定、接続実績、再開準備を確認
 ```
 
+[`USAGI_HOME` に相対パスを指定した場合](document/12-installation.md#更新)、`usagi update` はコマンドを実行したディレクトリを基準に更新先を決めます。
 `usagi update` は、実行中 Agent や複数プロジェクトの端末を継続するため daemon の切り替えを保留した場合も binary の更新成功を表示し、切り替えをバックグラウンドで自動再試行します。
 更新中の中断は非 0 で終了し、旧版へ戻した後も再更新できます。
 切り替えの扱いは [更新](document/12-installation.md#更新) を参照してください。
