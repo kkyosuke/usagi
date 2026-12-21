@@ -1,6 +1,7 @@
 //! dispatch の振る舞いを固定するテスト。
 
 use super::*;
+use usagi_core::domain::agent::{AgentLaunchEntry, AgentLaunchSource};
 
 #[test]
 fn dispatch_provider_default_omits_model_flags_and_preserves_agent_identity() {
@@ -117,7 +118,6 @@ fn daemon_dispatch_store_requires_ownership_without_reparenting() {
     );
     assert!(store.run(missing).unwrap().is_none());
 
-    store.upsert_agent(workspace, worker.clone()).unwrap();
     let initial_parent = SessionId::new();
     store
         .record_session_parent(workspace, session, Some(initial_parent))
@@ -125,8 +125,12 @@ fn daemon_dispatch_store_requires_ownership_without_reparenting() {
     let admitted = OperationId::new();
     let (agent, run, binding, reservation) = admission(admitted, SessionId::new());
     store
-        .reserve_admission(agent, run, binding, reservation)
+        .reserve_admission_for_workspace(workspace, agent, run, binding, reservation)
         .unwrap();
+    assert_eq!(
+        store.workspace_for_agent(worker.agent_id).unwrap(),
+        Some(workspace)
+    );
 
     let conflicting = OperationId::new();
     let (agent, run, binding, reservation) = admission(conflicting, SessionId::new());
@@ -257,6 +261,8 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         )
         .unwrap();
 
+    let context =
+        AgentLaunchContext::new(AgentLaunchSource::Mcp, AgentLaunchEntry::SessionDispatch);
     let planned_session = SessionId::new();
     let planned_operation = OperationId::new().to_string();
     let planned_ticket = dispatch_runtime
@@ -267,13 +273,14 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .plan_dispatch_worker(workspace, planned_session, &dispatch.agent)
         .unwrap();
     dispatch_runtime
-        .dispatch_planned_after_readiness(
+        .dispatch_from_after_readiness(
             &planned_operation,
             &dispatch,
             planned_session,
             &FakeScope(Ok(configured_scope(worktree.path()))),
             Some(&planned_ticket),
-            &planned,
+            Some(&planned),
+            context.clone(),
         )
         .unwrap();
 
@@ -286,13 +293,14 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .unwrap();
     assert_eq!(
         dispatch_runtime
-            .dispatch_planned_after_readiness(
+            .dispatch_from_after_readiness(
                 &wrong_session_operation,
                 &dispatch,
                 planned_session,
                 &FakeScope(Ok(configured_scope(worktree.path()))),
                 Some(&wrong_session_ticket),
-                &wrong_session,
+                Some(&wrong_session),
+                context.clone(),
             )
             .unwrap_err()
             .code,
@@ -313,13 +321,14 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .unwrap();
     assert_eq!(
         dispatch_runtime
-            .dispatch_planned_after_readiness(
+            .dispatch_from_after_readiness(
                 &wrong_agent_operation,
                 &existing_selection,
                 planned_session,
                 &FakeScope(Ok(configured_scope(worktree.path()))),
                 Some(&wrong_agent_ticket),
-                &wrong_agent,
+                Some(&wrong_agent),
+                context,
             )
             .unwrap_err()
             .code,
@@ -456,7 +465,7 @@ fn restart_hydrates_file_snapshot_before_dispatch_admission_and_preserves_ledger
     }
     .save(reconciled.clone())
     .unwrap();
-    let mut second = AgentRuntime::hydrate_with_dispatch_and_locator(
+    let mut second = AgentRuntime::hydrate_with_retention(
         DaemonGeneration::new(),
         claude_registry(),
         Store {
@@ -473,6 +482,7 @@ fn restart_hydrates_file_snapshot_before_dispatch_admission_and_preserves_ledger
         DispatchStore::new(&dispatch_dir),
         FixtureLocator(executable_dir.path().to_path_buf()),
         reconciled,
+        SharedTerminalRetention::new(),
     )
     .unwrap();
 
@@ -1158,10 +1168,7 @@ fn completed_dispatch_does_not_receive_no_report_and_wrong_fence_is_noop() {
                 &dispatch.prompt,
             ),
             &FakeScope(Ok(configured_scope(worktree.path()))),
-            AgentLaunchContext::new(
-                usagi_core::domain::agent::AgentLaunchSource::Mcp,
-                usagi_core::domain::agent::AgentLaunchEntry::SessionDispatch,
-            ),
+            AgentLaunchContext::new(AgentLaunchSource::Mcp, AgentLaunchEntry::SessionDispatch),
         )
         .unwrap();
     runtime.remember_operation(
@@ -2417,17 +2424,14 @@ fn exact_resume_recovers_pruned_binding_from_daemon_anchors_and_fails_closed_oth
             .is_none()
     );
 
-    let session_agent = Agent {
-        agent_id: AgentId::new(),
-        session_id: Some(SessionId::new()),
-        runtime: AgentProfileId::new("claude").unwrap(),
-        model: ModelSelector::new("default").unwrap(),
-        status: AgentStatus::Idle,
-        current_run: None,
-    };
-    runtime
+    let session_agent = runtime
         .dispatch
-        .upsert_agent(workspace, session_agent.clone())
+        .upsert_agent_by_runtime_model(
+            workspace,
+            Some(SessionId::new()),
+            AgentProfileId::new("claude").unwrap(),
+            ModelSelector::new("default").unwrap(),
+        )
         .unwrap();
     let mut wrong_session_agent = pruned.clone();
     wrong_session_agent
@@ -2445,15 +2449,7 @@ fn exact_resume_recovers_pruned_binding_from_daemon_anchors_and_fails_closed_oth
     // Simulate RUN_RETENTION pruning the finished run's binding while keeping
     // the Agent record durable, and verify `resume_exact` succeeds end-to-end.
     assert!(runtime.dispatch.binding(orig_op).unwrap().is_some());
-    let pruned_dir = tempfile::tempdir().unwrap();
-    let pruned_store = DispatchStore::new(pruned_dir.path());
-    let dir_agent = runtime
-        .dispatch
-        .agent(record.launch_provenance.as_ref().unwrap().agent_id.unwrap())
-        .unwrap()
-        .unwrap();
-    pruned_store.upsert_agent(workspace, dir_agent).unwrap();
-    runtime.dispatch = pruned_store;
+    forget_dispatch_history(&runtime.dispatch, orig_op);
     assert!(runtime.dispatch.binding(orig_op).unwrap().is_none());
     let target = runtime
         .inventory(workspace)
@@ -3704,13 +3700,16 @@ fn fresh_root_director_mints_new_agent_id_when_prior_run_or_coordinator_record_e
     assert_ne!(second_agent, first_agent);
     rt.exit(&second.terminal, 0).unwrap();
 
-    // Case 2: dispatch runs pruned (fresh dispatch store with only the Agent record),
-    // leaving ONLY `coordinator.records()` with `launch_provenance.agent_id == Some(first_agent)`.
-    let pruned_dir = tempfile::tempdir().unwrap();
-    let pruned_dispatch = DispatchStore::new(pruned_dir.path());
-    let orig_agent = rt.dispatch.agent(first_agent).unwrap().unwrap();
-    pruned_dispatch.upsert_agent(ws, orig_agent).unwrap();
-    rt.dispatch = pruned_dispatch;
+    // Case 2: after retention only the coordinator can prove that each
+    // of the two durable Director identities had a prior conversation.
+    for admission in [&first, &second] {
+        forget_dispatch_history(
+            &rt.dispatch,
+            OperationId::parse(&admission.operation_id).unwrap(),
+        );
+    }
+    assert_eq!(rt.dispatch.runs().unwrap(), [] as [DispatchRun; 0]);
+    assert_eq!(rt.dispatch.agents_in_workspace(ws).unwrap().len(), 2);
 
     let third = rt
         .launch(

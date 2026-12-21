@@ -674,7 +674,10 @@ product 固有 adapter、secret、IPC schema はこの coordinator の境界外�
 
 daemon の production composition は store、PTY、journal、writer、session scope、record publisher を trait object の
 port として同じ constructor に注入する。テスト専用 constructor や別実装の wiring は持たず、production が使う
-composition を fake port / failpoint で直接通す。store failpoint は reservation 後の partial effect、restart hydrate、
+composition を fake port / failpoint で直接通す。再起動のテストでは `hydrate_with_retention` に端末履歴の保持量を管理する
+`SharedTerminalRetention` を渡し、計画済み worker の dispatch では `dispatch_from_after_readiness` に起動元を渡す。
+Agent の登録は `DispatchStore` で runtime/model を指定する経路と、起動予約時に workspace の所有権を確定する経路を検証する。
+store failpoint は reservation 後の partial effect、restart hydrate、
 stale ref、observer exit の ordering を検証し、実 socket accept・OS signal・PTY syscall だけを理由付き
 `coverage(off)` と integration test の対象にする。
 

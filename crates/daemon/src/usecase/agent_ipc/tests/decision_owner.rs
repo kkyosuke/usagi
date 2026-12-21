@@ -200,21 +200,6 @@ impl Conversation {
         self.agent.coordinator = RuntimeCoordinator::hydrate(snapshot, 16, 64 * 1024, 64).unwrap();
     }
 
-    fn forget_dispatch_history(&self, operation: OperationId) {
-        let path = self.agent.dispatch.registry_path();
-        let mut registry: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for field in ["runs", "bindings", "admissions"] {
-            registry[field].as_array_mut().unwrap().retain(|entry| {
-                entry[if field == "admissions" {
-                    "operation_id"
-                } else {
-                    "run_id"
-                }] != json!(operation)
-            });
-        }
-        std::fs::write(path, serde_json::to_vec(&registry).unwrap()).unwrap();
-    }
-
     fn collect_ancestors(&mut self) {
         let current = self.current.runtime.clone();
         let mut snapshot = self.agent.coordinator.snapshot();
@@ -318,7 +303,7 @@ fn exact_resume_keeps_decision_owner_and_caller_after_source_and_dispatch_gc() {
 
     // Independent runtime and dispatch retention can forget the original run.
     conversation.collect_ancestors();
-    conversation.forget_dispatch_history(owner.run_id);
+    forget_dispatch_history(&conversation.agent.dispatch, owner.run_id);
     assert!(
         conversation
             .agent
@@ -473,8 +458,8 @@ fn legacy_exact_lineage_recovers_original_decision_owner_and_dispatch_caller() {
     );
     conversation.finish();
     conversation.collect_ancestors();
-    conversation.forget_dispatch_history(original.run_id);
-    conversation.forget_dispatch_history(legacy_owner.run_id);
+    forget_dispatch_history(&conversation.agent.dispatch, original.run_id);
+    forget_dispatch_history(&conversation.agent.dispatch, legacy_owner.run_id);
     conversation.resume();
     assert_eq!(conversation.owners(), vec![legacy_owner, original]);
     assert_eq!(conversation.record().user_decision_owner_aliases.len(), 1);
@@ -574,7 +559,7 @@ fn legacy_missing_ancestor_binding_is_a_safe_authority_boundary() {
         record.user_decision_owner = None;
     }
     conversation.restore(snapshot);
-    conversation.forget_dispatch_history(original);
+    forget_dispatch_history(&conversation.agent.dispatch, original);
     conversation.resume();
     assert_eq!(conversation.owner().run_id, operation);
     assert_ne!(conversation.owner().run_id, original);
@@ -767,19 +752,17 @@ fn legacy_decision_authority_refuses_another_worker_in_the_same_scope() {
         .binding(initial)
         .unwrap()
         .unwrap();
-    let mut peer = conversation
+    let peer = conversation
         .agent
         .dispatch
-        .agent(binding.worker.agent_id)
-        .unwrap()
+        .upsert_agent_by_runtime_model(
+            current.operation.workspace_id,
+            binding.worker.session_id,
+            AgentProfileId::new("claude").unwrap(),
+            ModelSelector::new("default").unwrap(),
+        )
         .unwrap();
-    peer.agent_id = AgentId::new();
-    peer.current_run = None;
-    conversation
-        .agent
-        .dispatch
-        .upsert_agent(current.operation.workspace_id, peer.clone())
-        .unwrap();
+    assert_ne!(peer.agent_id, binding.worker.agent_id);
     binding.worker.agent_id = peer.agent_id;
     conversation.agent.dispatch.upsert_binding(binding).unwrap();
     assert!(

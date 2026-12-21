@@ -700,31 +700,9 @@ impl AgentRuntime {
         self.dispatch(operation_id, intent, session, scope)
     }
 
-    /// Dispatches with the exact read-only worker plan already fenced by a
-    /// dispatch admission. The worker is persisted atomically with Agent
-    /// admission, after readiness and idempotency checks have passed.
-    pub fn dispatch_planned_after_readiness(
-        &mut self,
-        operation_id: &str,
-        intent: &DispatchIntent,
-        session: SessionId,
-        scope: &dyn SessionScopeResolver,
-        preflight: Option<&AgentReadinessPreflight>,
-        planned_worker: &usagi_core::domain::agent::Agent,
-    ) -> Result<AgentAdmission, ProtocolError> {
-        let current = self.prepare_dispatch_readiness(operation_id, intent)?;
-        self.validate_readiness(preflight, current.as_ref())?;
-        self.dispatch_with_planned_worker(
-            operation_id,
-            intent,
-            session,
-            scope,
-            Some(planned_worker),
-        )
-    }
-
     /// The composition root supplies the actual tool entry point; it is never
-    /// accepted from a worker selector or prompt.
+    /// accepted from a worker selector or prompt. A planned worker is persisted
+    /// atomically with admission after readiness and idempotency checks pass.
     #[allow(clippy::too_many_arguments)] // Preserve readiness and planned worker fences while carrying the trusted audit entry.
     pub fn dispatch_from_after_readiness(
         &mut self,
@@ -836,37 +814,9 @@ impl AgentRuntime {
         }
     }
 
-    /// Constructs the runtime only after a reconciled durable snapshot has
-    /// been validated and loaded. No admission path is available on failure.
-    pub fn hydrate_with_dispatch_and_locator(
-        generation: DaemonGeneration,
-        registry: AdapterRegistry,
-        store: impl super::runtime::RuntimeStore + Send + 'static,
-        journal: impl OutputJournal + Send + 'static,
-        pty: impl PtySpawner + PtyWriter + Send + 'static,
-        default_profile: AgentProfileId,
-        geometry: Geometry,
-        dispatch: DispatchStore,
-        locator: impl ExecutableLocator + 'static,
-        snapshot: super::runtime::RuntimeStoreSnapshot,
-    ) -> Result<Self, super::runtime::RuntimeSnapshotError> {
-        Self::hydrate_with_retention(
-            generation,
-            registry,
-            store,
-            journal,
-            pty,
-            default_profile,
-            geometry,
-            dispatch,
-            locator,
-            snapshot,
-            SharedTerminalRetention::new(),
-        )
-    }
-
     /// Hydrates the owner bound to the daemon-wide retention authority, so
     /// Agent runtimes and generic terminals share one aggregate budget (#526).
+    /// Admission opens only after validating and loading the reconciled snapshot.
     pub fn hydrate_with_retention(
         generation: DaemonGeneration,
         registry: AdapterRegistry,

@@ -231,7 +231,7 @@ impl DispatchStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::agent::{Agent, AgentProfileId, AgentStatus, ModelSelector};
+    use crate::domain::agent::{AgentProfileId, ModelSelector};
     use crate::domain::agent_message::ReviewTarget;
 
     fn participant(
@@ -240,23 +240,17 @@ mod tests {
         session: SessionId,
         runtime: &str,
     ) -> CallerRef {
-        let agent_id = AgentId::new();
-        store
-            .upsert_agent(
+        let agent = store
+            .upsert_agent_by_runtime_model(
                 workspace,
-                Agent {
-                    agent_id,
-                    session_id: Some(session),
-                    runtime: AgentProfileId::new(runtime).unwrap(),
-                    model: ModelSelector::new("default").unwrap(),
-                    status: AgentStatus::Idle,
-                    current_run: None,
-                },
+                Some(session),
+                AgentProfileId::new(runtime).unwrap(),
+                ModelSelector::new("default").unwrap(),
             )
             .unwrap();
         CallerRef {
-            session_id: Some(session),
-            agent_id,
+            session_id: agent.session_id,
+            agent_id: agent.agent_id,
         }
     }
 
@@ -486,7 +480,7 @@ mod tests {
         let session = SessionId::new();
         let a = participant(&store, workspace, session, "codex");
         let b = participant(&store, workspace, session, "claude");
-        let c = participant(&store, workspace, session, "claude");
+        let c = participant(&store, workspace, session, "agy");
         let run = OperationId::new();
         let private = store.send_message(workspace, &b, run, message(&c)).unwrap();
         assert_eq!(

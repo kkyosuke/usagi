@@ -163,27 +163,26 @@ pub fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use usagi_core::domain::agent::{Agent, AgentProfileId, AgentStatus, ModelSelector};
+    use usagi_core::domain::agent::{AgentProfileId, ModelSelector};
     use usagi_core::domain::id::{AgentId, SessionId};
 
-    fn participant(store: &DispatchStore, workspace: WorkspaceId, session: SessionId) -> CallerRef {
-        let agent_id = AgentId::new();
-        store
-            .upsert_agent(
+    fn participant(
+        store: &DispatchStore,
+        workspace: WorkspaceId,
+        session: SessionId,
+        runtime: &str,
+    ) -> CallerRef {
+        let agent = store
+            .upsert_agent_by_runtime_model(
                 workspace,
-                Agent {
-                    agent_id,
-                    session_id: Some(session),
-                    runtime: AgentProfileId::new("claude").unwrap(),
-                    model: ModelSelector::new("default").unwrap(),
-                    status: AgentStatus::Idle,
-                    current_run: None,
-                },
+                Some(session),
+                AgentProfileId::new(runtime).unwrap(),
+                ModelSelector::new("default").unwrap(),
             )
             .unwrap();
         CallerRef {
-            session_id: Some(session),
-            agent_id,
+            session_id: agent.session_id,
+            agent_id: agent.agent_id,
         }
     }
 
@@ -193,9 +192,9 @@ mod tests {
         let store = DispatchStore::new(dir.path());
         let workspace = WorkspaceId::new();
         let session = SessionId::new();
-        let sender = participant(&store, workspace, session);
-        let receiver = participant(&store, workspace, session);
-        let foreign = participant(&store, workspace, SessionId::new());
+        let sender = participant(&store, workspace, session, "claude");
+        let receiver = participant(&store, workspace, session, "codex");
+        let foreign = participant(&store, workspace, SessionId::new(), "claude");
         let run = OperationId::new();
         let call = |caller: &CallerRef, action, payload| {
             handle(&store, workspace, caller, run, action, payload)
