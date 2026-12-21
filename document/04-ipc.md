@@ -416,7 +416,8 @@ endpoint へ attach するだけでこの section に入らない。これらは
 |---|---|---|---|
 | `bootstrap.lock` | readiness ceiling（40 × 50ms = 2s）＋ spawn margin 3s | section は 1 回の `connect_or_start` を跨いで保持され、最悪ケースは cold start（lifecycle child の spawn ＋ readiness 探索） | typed `bootstrap_contended` |
 | `current.lock` / `generations.lock` | setup section と inode lock を合わせて 2s | locator publication / registry CAS は短い永続化 section。停止・停止状態の holder に期限なく待たない | `would_block`。lock inode と既存の locator / registry は保持する |
-| `lifecycle.lock` | 65s | planned rollover の standby verification 30s と commit 後 serving hydration 30s に launch/output margin 5s を加える | `would_block` の IO error。stop/restart は update と交差せず失敗する |
+| `record.lock` | 2s | `daemon.json` の読み書きと条件付き削除を直列化する | `would_block` と競合したファイルのパスを返す |
+| `lifecycle.lock` | 通常 65s、明示的な `stop` / `restart` の `--force` は 2s | planned rollover の standby verification 30s と commit 後 serving hydration 30s に launch/output margin 5s を加える | `would_block` の IO error。stop/restart は update と交差せず失敗する |
 | private directory setup | 2s | 1 ディレクトリの作成 / 修復だけなので、健全な保持者は microsecond 単位で去る | `would_block` の IO error |
 
 `bootstrap_contended` は `unavailable` と別の typed error である。daemon は健全に動いていて、単に別 client が接続を
@@ -702,6 +703,8 @@ durable な写像は [Agent phase の投影](05-daemon.md#agent-phase-の投影)
 予約中・稼働中の任意フィールド `integration` は `hook_observed`、`mcp_observed` と
 `resume`（`unobserved` / `captured` / `ready`）を返す。
 tenant inventory の `agent_integrations` は同じ証跡を workspace 単位で集計する。
+inventory の任意フィールド `initial_root` は、起動時の workspace を現在も保持している場合にその canonical root を返す。
+[再起動時の起動先](05-daemon.md#停止再起動時の確認手順)の選択には同じ応答の `tenants` に含まれる root だけを使う。
 古い daemon の省略は未確認扱いにし、ID 本体や hook payload は返さない。
 resumable item は runtime ごとに
 `available` と provider ID を含まない closed enum の safe reason を持ち、現 schema の record には
@@ -1278,6 +1281,12 @@ socket の inode identity を再検証するため、bind 後に endpoint が置
 `publish_recovered_locator` は crash recovery 専用で、listener を所有しない process が committed handoff を roll forward
 するときにだけ使い、endpoint が当該 generation の private directory 内の安全な socket であることを再検証する
 （[5. daemon の cross-process generation authority](05-daemon.md#cross-process-generation-authority)）。
+
+generation と bootstrap broker の socket path が `sockaddr_un` に収まらない場合は、所有者・mode・inode を照合した
+親ディレクトリの descriptor を基準に bind / connect する。Linux では `/proc/self/fd`、macOS では専用スレッドの
+`pthread_fchdir_np` を使う。プロセス全体の作業ディレクトリ、socket の配置、locator の形式は変わらない。
+Linux では接続待ちキューが満杯でも停止・再起動の確認処理が固まらないように、connect の間だけ non-blocking にする。
+キューが満杯なら `WouldBlock` を返し、接続後は通常のストリームとして扱う。
 
 active / standby の accept loop は peer UID の一致を確認した後、[pre-handshake admission と deadline](#frame-と-handshake)を適用する。
 credential check は admission permit と worker spawn より前であり、不一致 peer は従来どおり protocol byte を読まずに close する。

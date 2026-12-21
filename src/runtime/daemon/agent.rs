@@ -28,11 +28,11 @@ use super::{
     RuntimeHydration, Serialize, SessionScopeResolver, ShardedAgentStore, SharedAgentRuntime,
     SharedSessionRuntime, SharedUserEnvironment, ShutdownRequest, SpawnProvision, SpawnedChildren,
     SyncSender, SystemAgentReadiness, TenantRegistry, TenantRuntimeOpener, TerminalOutcome,
-    TerminalPipelineMetrics, TrySendError, UserDecisionStore, WorkspaceId, Workspaces, Write,
-    existing_policy_client, hydrate_runtime_state, implicit_bound_workspace, known_sessions,
-    observe_generation_process, open_runtime_state, open_session_runtime,
-    pending_daemon_agent_restart_path, recover_rollover, repair_agent_codex_arg0_permissions,
-    resolve_sandbox_cache_dir, run_agent_readiness, unopened_bound_workspace_refusal,
+    TerminalPipelineMetrics, TrySendError, UserDecisionStore, WorkspaceId, Workspaces,
+    hydrate_runtime_state, implicit_bound_workspace, known_sessions, observe_generation_process,
+    open_runtime_state, open_session_runtime, pending_daemon_agent_restart_path, recover_rollover,
+    repair_agent_codex_arg0_permissions, resolve_sandbox_cache_dir, run_agent_readiness,
+    unopened_bound_workspace_refusal,
 };
 
 /// Resolves the workspace a connecting client will act on, adopting it when the
@@ -1268,33 +1268,33 @@ impl TenantRuntimeOpener for SystemTenantOpener {
     }
 }
 
-/// Append live-only tenant state. An absent daemon or stale lifecycle record
-/// deliberately leaves the presentation layer's existing status text intact.
+/// One bounded, owner-verified attempt. Never bootstrap or reconnect to
+/// another generation while reporting status or choosing a cold restart root.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-08-31 tests=one_daemon_adopts_every_selected_workspace_and_refuses_only_the_fenced_one
-pub(super) fn append_live_tenant_inventory(out: &mut dyn Write) {
-    use usagi_core::infrastructure::ipc::{DaemonReply, TenantAction, TenantInventory};
+pub(super) fn live_tenant_inventory(
+    data_dir: &Path,
+) -> Option<usagi_core::infrastructure::ipc::TenantInventory> {
+    use usagi_core::infrastructure::ipc::{DaemonReply, TenantAction};
 
-    let Ok(mut client) = existing_policy_client(ClientPolicy::cli(), ClientWorkspace::Unbound)
+    let mut client = super::connect_client(
+        data_dir,
+        ClientPolicy::cli(),
+        super::current_build(),
+        ClientWorkspace::Unbound,
+        |stream| super::deadline_transport(super::SystemClock::new(), stream, 1_000),
+    )
+    .ok()?;
+    let DaemonReply::Ok(value) = client
+        .request(DaemonRequest::Tenant {
+            action: TenantAction::Inventory,
+            root: None,
+            force: false,
+        })
+        .ok()?
     else {
-        return;
+        return None;
     };
-    let Ok(DaemonReply::Ok(value)) = client.request(DaemonRequest::Tenant {
-        action: TenantAction::Inventory,
-        root: None,
-        force: false,
-    }) else {
-        return;
-    };
-    let Ok(inventory) = serde_json::from_value::<TenantInventory>(value) else {
-        return;
-    };
-    for tenant in inventory.tenants {
-        let _ = writeln!(
-            out,
-            "  tenant: {} (sessions: {}, live/unknown runtimes: {})",
-            tenant.root, tenant.sessions, tenant.live_runtimes
-        );
-    }
+    serde_json::from_value(value).ok()
 }
 
 pub(super) fn current_agent_integrations() -> Vec<AgentIntegrationRevision> {

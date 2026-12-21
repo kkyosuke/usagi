@@ -290,13 +290,11 @@ pub trait WorkspaceActivity<R> {
 
 /// A tenant together with the fence that keeps it.
 ///
-/// The fence is never read after it is stored: holding it *is* what it does, and
-/// dropping this entry is what gives the workspace back.
+/// Dropping a registry-owned fence gives the workspace back.
 struct Held<R> {
     tenant: Tenant<R>,
     /// Absent for the initial tenant, whose fence `serve` holds for the
     /// process's lifetime.
-    #[cfg_attr(not(test), allow(dead_code, reason = "holding it is its only job"))]
     fence: Option<Box<dyn WorkspaceFence + Send>>,
     /// When this workspace was first observed with nothing left to do. Cleared
     /// as soon as it has work again, so the idle period a retirement waits for
@@ -312,7 +310,6 @@ struct Held<R> {
     use_epoch: u64,
 }
 
-#[cfg(test)]
 impl<R> Held<R> {
     /// Whether this registry — rather than `serve` — holds the fence.
     fn owns_fence(&self) -> bool {
@@ -449,6 +446,15 @@ where
                 .filter(|entry| !entry.retiring)
                 .map(|entry| entry.tenant.clone())
                 .collect()
+        })
+    }
+
+    /// The tenant whose fence is held by serve itself, if still active.
+    pub fn initial_root(&self) -> Option<PathBuf> {
+        self.with_held(|held| {
+            held.iter()
+                .find(|(_, entry)| !entry.owns_fence() && !entry.retiring)
+                .map(|(root, _)| root.clone())
         })
     }
 
@@ -972,7 +978,9 @@ mod tests {
         );
         let root = Path::new("/workspace/one");
 
+        assert_eq!(registry.initial_root(), None);
         let tenant = registry.adopt_initial(root).unwrap();
+        assert_eq!(registry.initial_root().as_deref(), Some(root));
         assert_eq!(tenant.root(), root);
         assert_eq!(live.load(Ordering::SeqCst), 0);
         assert!(!registry.lock()[root].owns_fence());

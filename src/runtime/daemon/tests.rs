@@ -1666,6 +1666,28 @@ fn workspace_fence_rejects_a_path_replacement_after_flock() {
 }
 
 #[test]
+fn cold_restart_root_requires_an_absolute_live_tenant_and_accepts_old_inventory() {
+    use usagi_core::infrastructure::ipc::TenantInventory;
+
+    let mut inventory: TenantInventory = serde_json::from_value(serde_json::json!({
+        "tenants": [
+            {"root": "/a", "sessions": 0, "live_runtimes": 0},
+            {"root": "/b", "sessions": 0, "live_runtimes": 0}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(cold_restart_root(&inventory), Some(Path::new("/a")));
+    inventory.initial_root = Some("/b".into());
+    assert_eq!(cold_restart_root(&inventory), Some(Path::new("/b")));
+    inventory.initial_root = Some("/unowned".into());
+    assert_eq!(cold_restart_root(&inventory), Some(Path::new("/a")));
+    inventory.tenants[0].root = "relative".into();
+    assert_eq!(cold_restart_root(&inventory), None);
+    inventory.tenants.clear();
+    assert_eq!(cold_restart_root(&inventory), None);
+}
+
+#[test]
 fn bound_workspace_root_canonicalizes_and_fails_on_an_unresolvable_root() {
     let workspace = tempfile::tempdir_in("/tmp").unwrap();
     let daemon = workspace.path().join("data/daemon");
