@@ -276,8 +276,14 @@ freshness check の cost は source file 数を `N`、総 byte 数を `B` とす
 sort が `O(N log N)`、read/hash が `O(B)`、作業 memory が 16 KiB buffer と path list の `O(N)` である。
 fast path は全 source byte を各 1 回読む一方、frontmatter の parse と summary 再構築、derived file write
 を省略する。この read/hash が cache hit の契約であり、mtime や file size だけを freshness identity として
-利用しない。source mutation 後は一部 summary の patch ではなく全 source を走査して fingerprint と summary
-を再生成し、外部編集された sibling の stale summary に新しい fingerprint を付けない。
+利用しない。
+
+一覧の取得時や書き込み・削除後に index を再構築するときは、全ファイルを順に走査する。
+各ファイルで fingerprint の計算に使ったバイト列から要約を作り、その都度本文を解放する。
+これにより、外部で編集されたファイルの古い要約に新しい fingerprint が付くのを防ぐ。
+解析に失敗したファイルも、読み取れたバイト列は fingerprint の計算に含める。
+修復に失敗して一覧を直接読み取る場合も、各 worker が 1 ファイルずつ処理して要約だけを残す。
+どちらの経路でも要約を宣言名の昇順、同名なら実ファイル名の昇順で並べる。
 
 TUI と MCP の Memory 検索は、検索語がある場合、各 worker が Markdown を 1 ファイルずつ読み、
 名前・タイトル・本文を照合する。照合後は本文を解放し、一致した要約だけを更新日時の降順、同日時なら
