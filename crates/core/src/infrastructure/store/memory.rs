@@ -348,9 +348,35 @@ struct LockedMemoryStore<'a> {
     lock: StoreLock,
 }
 
+// A case- or Unicode-insensitive filesystem can resolve two spellings to
+// the same entry. Distinct hard links share an inode, but an atomic rename
+// would replace just one of them, so they are not interchangeable.
+#[cfg(unix)]
+fn same_source(dir: &Path, selected: &str, declared: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = |name: &str| fs::symlink_metadata(dir.join(memory_file_name(name).ok()?)).ok();
+    matches!(
+        (metadata(selected), metadata(declared)),
+        (Some(a), Some(b)) if a.is_file() && a.nlink() == 1 && a.dev() == b.dev() && a.ino() == b.ino()
+    )
+}
+
+#[cfg(not(unix))]
+fn same_source(_: &Path, _: &str, _: &str) -> bool {
+    false
+}
+
 impl MemoryTransaction for LockedMemoryStore<'_> {
     fn get(&self, name: &str) -> Result<Option<Memory>> {
-        self.store.read_locked(name)
+        let current = self.store.read_locked(name)?;
+        if let Some(memory) = &current {
+            anyhow::ensure!(
+                name == memory.name || same_source(self.store.dir(), name, &memory.name),
+                "Cannot save Memory whose filename differs from its name"
+            );
+        }
+        Ok(current)
     }
 
     fn save(&self, memory: &Memory) -> Result<()> {
@@ -820,6 +846,22 @@ mod tests {
         let toc = fs::read_to_string(store.toc_path()).unwrap();
         assert!(toc.starts_with("# Memory\n"));
         assert!(toc.contains("- [A fact](a-fact.md) — project\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_write_aliases_must_resolve_to_a_single_directory_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let source = dir.join("note.md");
+        std::fs::write(&source, "source").unwrap();
+        assert!(same_source(dir, "note", "note"));
+        assert!(!same_source(dir, "note", "missing"));
+        assert!(!same_source(dir, "note", "../note"));
+        std::os::unix::fs::symlink(&source, dir.join("link.md")).unwrap();
+        assert!(!same_source(dir, "note", "link"));
+        std::fs::hard_link(&source, dir.join("other.md")).unwrap();
+        assert!(!same_source(dir, "note", "other"));
     }
 
     #[test]

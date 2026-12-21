@@ -768,6 +768,39 @@ fn delete_memory_only_removes_the_exact_file_stem() {
 }
 
 #[test]
+fn knowledge_search_detects_mcp_updates_to_the_same_mixed_case_source() {
+    use usagi_cli::mcp::tool::Tool;
+    use usagi_cli::mcp::tools::memory::{MemoryGet, MemorySave};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    memory(root, "My_Note.md", "My_Note", "original");
+    memory(root, "my-note.md", "my-note", "unrelated");
+    let sibling = root.join(".usagi/memory/my-note.md");
+    let before = fs::read(&sibling).unwrap();
+    let mut port = KnowledgeSearch::new(root);
+    let path = ".usagi/memory/My_Note.md";
+    let document = port.read(path).unwrap().document;
+    let mut draft = port.load_memory(path, Arc::default()).unwrap();
+    draft.body = "local edit".into();
+
+    let saved = MemorySave
+        .call(r#"{"name":"My_Note","body":"agent edit"}"#, root)
+        .unwrap();
+    assert_eq!(
+        saved,
+        MemoryGet.call(r#"{"name":"My_Note"}"#, root).unwrap()
+    );
+    assert!(port.save_memory(&draft, true, Arc::default()).is_err());
+    assert!(port.delete_memory(&document, Arc::default()).is_err());
+    assert_eq!(
+        port.load_memory(path, Arc::default()).unwrap().body,
+        "agent edit"
+    );
+    assert_eq!(fs::read(sibling).unwrap(), before);
+}
+
+#[test]
 fn knowledge_search_cas_detects_concurrent_edit_and_delete() {
     let tmp = tempfile::tempdir().unwrap();
     memory(tmp.path(), "shared.md", "shared", "version 1");

@@ -80,7 +80,7 @@ impl Tool for MemorySave {
         "memory_save"
     }
     fn description(&self) -> &'static str {
-        "セッションをまたいで残す事実（user/feedback/project/reference）を保存するときに使う。upsert で、既存は渡したフィールドだけ部分更新、新規は title 必須。name が識別子になる。"
+        "セッションをまたいで残す事実（user/feedback/project/reference）を保存するときに使う。upsert で、既存は渡したフィールドだけ部分更新、新規は title 必須。既存の更新には正確な name を指定する。ファイル名と name が異なる場合は保存を中止する。"
     }
     fn input_schema(&self) -> &'static str {
         r#"{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"type":{"type":"string","enum":["user","feedback","project","reference"]},"related":{"type":"array","items":{"type":"string"}},"body":{"type":"string"}},"required":["name"],"additionalProperties":false}"#

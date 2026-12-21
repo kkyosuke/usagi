@@ -23,11 +23,12 @@ pub struct MemorySource {
 
 /// Operations available while a memory repository transaction is locked.
 pub trait MemoryTransaction {
-    /// Read one memory from the locked source set.
+    /// Read a memory whose declared name addresses the same source, so
+    /// saving the returned record cannot redirect an update to another file.
     ///
     /// # Errors
     ///
-    /// Returns an error when the name or source is invalid.
+    /// Returns an error for an invalid name, invalid source or mismatched identity.
     fn get(&self, name: &str) -> Result<Option<Memory>>;
 
     /// Commit one memory source.
