@@ -367,6 +367,36 @@ fn checkpoint_roundtrip_preserves_binary_staging_and_private_files() {
 }
 
 #[test]
+fn checkpoint_includes_only_literal_paths_after_a_dot_slash_prefix() {
+    let f = Fixture::new();
+    let (_, working) = f.edit_middle_line();
+    let index = git(&f.dev, None, &["ls-files", "--stage"]).unwrap();
+    let selected = ["./docs[1].md", "./draft*.txt", "./:name", "./-notes"];
+    let skipped = ["docs1.md", "draft1.txt", "name"];
+    let mut args = vec!["save", "dev", "point"];
+    for item in selected {
+        fs::write(f.dev.join(item), item).unwrap();
+        args.extend(["--include", item]);
+    }
+    for item in skipped {
+        fs::write(f.dev.join(item), item).unwrap();
+    }
+
+    f.invoke(&args).unwrap();
+    f.invoke(&["restore", "point", "--into", "copy"]).unwrap();
+    let copy = f.dev.with_file_name("copy");
+    for item in selected {
+        assert_eq!(fs::read_to_string(copy.join(item)).unwrap(), item);
+    }
+    for item in skipped {
+        assert!(!copy.join(item).exists());
+        assert_eq!(fs::read_to_string(f.dev.join(item)).unwrap(), item);
+    }
+    assert_eq!(git(&copy, None, &["ls-files", "--stage"]).unwrap(), index);
+    assert_eq!(fs::read_to_string(copy.join("a")).unwrap(), working);
+}
+
+#[test]
 fn checkpoint_recreated_file_requires_opt_in() {
     let f = Fixture::new();
     git(&f.dev, None, &["rm", "-q", "b"]).unwrap();
@@ -418,10 +448,12 @@ fn checkpoint_refuses_unsafe_paths_and_unsupported_index() {
     fs::write(f.dev.join("file.secret"), "secret").unwrap();
     symlink("a", f.dev.join("link")).unwrap();
     for item in ["file.secret", "link", ".", "../a", "a", ".git"] {
-        assert!(
-            f.invoke(&["save", "dev", "bad", "--include", item])
-                .is_err()
-        );
+        for path in [item, &format!("./{item}")] {
+            assert!(
+                f.invoke(&["save", "dev", "bad", "--include", path])
+                    .is_err()
+            );
+        }
     }
     for name in ["artifacts", ".work"] {
         fs::create_dir(f.dev.join(name)).unwrap();

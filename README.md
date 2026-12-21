@@ -258,7 +258,7 @@ toolchain は `rust-toolchain.toml` に固定されています。環境構築�
 |---|---|
 | 先行作業の承認後に次の作業やレビューを依頼する | [`usagi session-workflow`](.agents/session-workflow.md) |
 | GitHub Actions の失敗を確認し、担当した Agent に修正を依頼する | [`usagi ci-followup`](.agents/ci-followup.md) |
-| ステージ状態を含む変更を保存し、適用できるか確認してから新しいセッションに復元する | [`usagi session-checkpoint`](.agents/session-checkpoint.md) |
+| ステージ状態と指定した未追跡ファイルを含めて変更を保存し、適用できるか確認してから新しいセッションに復元する | [`usagi session-checkpoint`](.agents/session-checkpoint.md) |
 
 クラウド環境の親ディレクトリの所有権が通常と異なる場合は、
 [`USAGI_TRUST_ROOT` で検査の起点を指定](document/05-daemon.md#private-directory-の検査起点)できます。

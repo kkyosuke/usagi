@@ -32,10 +32,11 @@ usagi session-checkpoint list
 一覧の列は保存名、元のセッション名、保存時点の HEAD である。
 保存元が `-` から始まる場合は `usagi session-checkpoint save -- -dev before-refactor` のように指定する。
 既定では追跡中の変更とステージした新規ファイルを保存する。未追跡ファイルは内容を確認し、
-セッションルートからの相対パスを 1 ファイルずつ明示する。
+セッションルートからの相対パスを `--include` で 1 ファイルずつ指定する。先頭の `./` は省略できる。
+`*` や `[1]` もファイル名の一部として扱う。シェルが展開しないようにパスを引用する。
 
 ```bash
-usagi session-checkpoint save dev with-tests --include tests/case.py --include tests/data.bin
+usagi session-checkpoint save dev with-tests --include tests/case.py --include './tests/data[1].bin'
 ```
 
 無視対象、ディレクトリ、未追跡のシンボリックリンクは指定できない。

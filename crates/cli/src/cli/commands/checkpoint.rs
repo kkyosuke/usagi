@@ -221,6 +221,8 @@ fn capture(path: &Path, extra: &[String]) -> Result<(String, [Vec<u8>; 2])> {
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
         for item in extra {
+            // Match the session-relative spelling emitted by git ls-files.
+            let item = item.trim_start_matches("./");
             let file = path.join(item);
             ensure!(
                 allowed.split(|b| *b == 0).any(|p| p == item.as_bytes())
