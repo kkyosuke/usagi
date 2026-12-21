@@ -1633,7 +1633,7 @@ client ── session_list ─────▶ deleting 行 → 完了で消滅�
 |---|---|
 | queue | 新設しない。`lifecycle == deleting` かつ `delete_plan` を持つ record が未完了 teardown の集合である（durable state から導出） |
 | 並列度 | worker は 1 本・直列。N 件の削除が同時に filesystem を飽和させない。queue 深さは session 数で有界 |
-| 起床 | 起動時に pending を一度導出し、以後は削除の受理時と新しい workspace の登録後に即時起床する。確定に失敗している間だけ 1 秒 tick で pending を再導出して retry し、待機中の tick では durable state を読まない |
+| 起床 | 起動時、削除の受理時、新しい workspace の登録後に未完了の削除を確認する。一部の workspace の状態を読めなくても、読み取れた分の削除を進める。状態の読み取りか削除結果（成功・失敗）の保存に失敗した場合だけ 1 秒ごとに再試行する。待機中は durable state を読まない |
 | 冪等性 | 同一 `operation_id` の再送は journal replay。`deleting` な session への新しい `operation_id` は進行中 operation を返し、teardown を二重投入しない |
 | daemon 終了時 | 終了要求を受けると、セッションツリーの走査・削除と、Git 登録・ブランチ回収のためのリポジトリ探索をエントリ単位で中断し、実行中の Git 子プロセスを停止・回収する。worker の終了を待ってロックを解放する |
 | resume | 削除が完了した場合は終了要求と重なっても結果を確定する。中断した削除は `deleting` と元の `DeletePlan` を保持し、次の daemon がその workspace を開いたときに再開する。既に消えた対象は削除済みとして扱う |
@@ -1652,19 +1652,23 @@ daemon 起動時は canonical な `.usagi/sessions/` 直下も走査し、lifecy
 workspace root の現在の `HEAD` に未統合な commit 件数だけを safe failure summary に投影する（status の filename と Git stderr は
 投影しない）。actual branch が `usagi/` namespace の local branchで、worktree が clean、未統合 commit が 0 件の場合だけ
 通常の remove を受理し、actual branch と規約上の `usagi/<session-name>` branch を Git の安全な `-d` で回収する。
-dirty、未統合、detached、`usagi/` 外 branch、診断不能、linked worktree でない entry は remove のたびに再診断して拒否する。
-worktree `force` 単独では保護を解除せず、`DeletePlan.force_delete_branch` を対で送った remove だけがこの再診断を省く。利用者は変更を commit/stash し、branch を PR で基点へ統合してから再実行する。
+削除要求ごとに worktree を診断し、dirty、未統合、detached、`usagi/` 外 branch、診断不能、linked worktree でない entry は
+worktree `force` 単独でも保護する。利用者は変更を commit/stash し、branch を PR で基点へ統合してから再実行する。
 内容を破棄すると確認できた integrity orphan だけは、CLI の
 `usagi session remove <name> --force --purge-orphan`、MCP `session_remove` の
 `force: true, purge_orphan: true`、または TUI で exact integrity row を選択して `Ctrl-X` を押すことで
 exact session target を回収できる。
 
+`purge_orphan` は `force` との対が必須で、対象は `failed/integrity` の orphan と、その削除に失敗して
+`failed/delete` になった同じ orphan に限る。再試行時も残っている worktree を再診断し、前回の破棄許可は引き継がない。
+記録した branch と現在の branch が異なる場合、破棄を指定しても削除を拒否する。
+worktree だけが撤去済みの場合は、記録した branch を再び回収対象にする。
+
 mirror 構成の orphan は nested repository ごとに診断する。全 repository の linked worktree が session tree に揃い、
 その actual branch が同じ `usagi/` namespace の local branch で、すべて clean、各 repository の `HEAD` に対する
 未統合 commit の合計が 0 件の場合だけ通常の remove を受理する。worktree が欠けた repository が 1 つでもあれば
 linked worktree でない entry として扱う。
-`purge_orphan` は integrity failure 以外へ指定できず、`force` との対が必須である。effect 直前の canonical
-path confinement は通常 remove と同じく再検証し、session container 外や保護 root を削除対象にしない。
+effect 直前の canonical path confinement は通常 remove と同じく再検証し、session container 外や保護 root を削除対象にしない。
 
 daemon 起動時にも session lifecycle の全 `SessionId` と Agent inventory を照合する。session record が既に無い
 Agent は旧 teardown が残した orphan として、terminal state の保存による capacity claim 解放を先行させてから durable

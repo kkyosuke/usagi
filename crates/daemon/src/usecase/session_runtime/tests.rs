@@ -159,7 +159,8 @@ fn artifact_preparation_failure_can_be_removed_and_release_the_session_name() {
         &SharedSessionTeardown::new(Arc::clone(&runtime)),
         &WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported()),
         &|| false,
-    );
+    )
+    .reports;
     assert_eq!(reports.len(), 1);
     assert!(
         reports[0].effect_error.is_none(),
@@ -1375,6 +1376,79 @@ fn explicit_orphan_purge_removes_unregistered_files_and_unmerged_work() {
                     .iter()
                     .any(|args| { args == &["branch", "-D", "--", "usagi/protected-work"] })
             );
+        }
+    }
+}
+
+#[test]
+fn a_failed_branchless_purge_preserves_orphan_protection_without_reusing_consent() {
+    let (temp, mut runtime) = runtime(FakeSessionGit::ok());
+    let path = temp.path().join(".usagi/sessions/review");
+    std::fs::create_dir_all(&path).unwrap();
+    runtime.reconcile_orphan_worktrees().unwrap();
+    let purge = json!({"name":"review","force":true,"purge_orphan":true});
+    runtime
+        .begin_remove(RemoveKind::Requested, &operation(), &purge, None)
+        .unwrap();
+    let pending = runtime.pending_teardowns().unwrap().pop().unwrap();
+    assert!(pending.branch_name.is_none());
+    assert!(matches!(
+        runtime.finish_teardown(&pending, Err("busy".into())),
+        Err(SessionRuntimeError::DurableFailure(_))
+    ));
+    drop(runtime);
+
+    let mut restored = open_fixture_runtime(
+        temp.path().to_owned(),
+        &temp.path().join("daemon"),
+        DaemonGeneration::new(),
+        FakeSessionGit::ok(),
+        SystemSessionWorktreeIo::unreported(),
+    )
+    .unwrap();
+    assert!(matches!(
+        restored.handle(
+            SessionAction::Remove,
+            &operation(),
+            &json!({"name":"review", "force":true})
+        ),
+        Err(SessionRuntimeError::OrphanRecoveryBlocked(_))
+    ));
+    assert!(path.exists());
+    restored
+        .handle(SessionAction::Remove, &operation(), &purge)
+        .unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn legacy_orphan_retries_only_recover_branches_in_the_session_namespace() {
+    let (_temp, runtime) = runtime(FakeSessionGit::ok());
+    let mut session = ManagedSession::adopt_orphan(
+        "review".into(),
+        Failure {
+            stage: FailureStage::Delete,
+            summary: "busy".into(),
+        },
+        Utc::now(),
+    );
+    assert_eq!(removal_target(&session), SessionRemovalTarget::Managed);
+    for branch in ["usagi/retained", "feature/unrelated"] {
+        session.delete_plan = Some(
+            serde_json::from_value(json!({
+                "targets":["review"], "force":false, "delete_branch":true, "branch_name":branch
+            }))
+            .unwrap(),
+        );
+        assert_eq!(removal_target(&session), SessionRemovalTarget::Orphan);
+        let result = runtime.orphan_branch_for_remove(&session, true, None);
+        if branch == "usagi/retained" {
+            assert_eq!(result.unwrap().as_deref(), Some(branch));
+        } else {
+            assert!(matches!(
+                result,
+                Err(SessionRuntimeError::OrphanRecoveryBlocked(_))
+            ));
         }
     }
 }
@@ -3234,6 +3308,7 @@ fn pending_teardowns_skip_incomplete_delete_records() {
         ManagedSession::new_creating("missing-operation".into(), OperationId::new(), Utc::now());
     missing_operation.lifecycle = SessionLifecycle::Deleting;
     missing_operation.delete_plan = Some(DeletePlan {
+        target_kind: SessionRemovalTarget::Managed,
         targets: vec!["missing-operation".into()],
         force: false,
         delete_branch: false,
@@ -3897,7 +3972,8 @@ fn compensating_a_delegated_create_undoes_the_branch_and_frees_the_name() {
         &SharedSessionTeardown::new(Arc::clone(&runtime)),
         &WorktreeTeardown::new(git, SystemSessionWorktreeIo::unreported()),
         &|| false,
-    );
+    )
+    .reports;
     assert_eq!(reports[0].effect_error, None);
     assert!(!session_root.exists());
     let calls = calls.lock().unwrap().clone();
@@ -4010,7 +4086,8 @@ fn removing_a_session_with_unmerged_commits_keeps_the_branch_and_failed_name() {
             SystemSessionWorktreeIo::unreported(),
         ),
         &|| false,
-    );
+    )
+    .reports;
 
     assert!(
         reports[0]
@@ -4056,7 +4133,8 @@ fn removing_a_session_with_unmerged_commits_keeps_the_branch_and_failed_name() {
             SystemSessionWorktreeIo::unreported(),
         ),
         &|| false,
-    );
+    )
+    .reports;
 
     assert_eq!(reports[0].effect_error, None);
     assert_eq!(
@@ -4137,7 +4215,8 @@ fn removing_a_failed_session_deletes_its_branch() {
         &SharedSessionTeardown::new(Arc::clone(&runtime)),
         &WorktreeTeardown::new(git, SystemSessionWorktreeIo::unreported()),
         &|| false,
-    );
+    )
+    .reports;
 
     assert_eq!(reports[0].effect_error, None);
     assert!(!session_root.exists());
@@ -4233,7 +4312,8 @@ fn perform_remove_accepts_without_touching_the_worktree_and_hands_it_to_the_work
             SystemSessionWorktreeIo::unreported(),
         ),
         &|| false,
-    );
+    )
+    .reports;
     assert_eq!(reports[0].effect_error, None);
     assert_eq!(reports[0].finalize_error, None);
     // Checkout removal, registration removal, temporary branch inventory, session branch deletion.
@@ -4627,7 +4707,8 @@ fn a_teardown_failure_records_the_reason_on_a_failed_row_and_frees_the_name_afte
         &SharedSessionTeardown::new(Arc::clone(&runtime)),
         &FailingTeardown,
         &|| false,
-    );
+    )
+    .reports;
 
     assert!(reports[0].effect_error.is_some());
     assert_eq!(reports[0].finalize_error, None);
@@ -4710,7 +4791,8 @@ fn an_interrupted_teardown_is_resumed_after_restart_instead_of_failing() {
             SystemSessionWorktreeIo::unreported().with_shutdown(Arc::clone(&shutdown)),
         ),
         &|| shutdown.load(Ordering::Acquire),
-    );
+    )
+    .reports;
     assert!(shutdown.load(Ordering::Acquire));
     assert_eq!(
         reports,
@@ -4737,7 +4819,7 @@ fn an_interrupted_teardown_is_resumed_after_restart_instead_of_failing() {
     assert_eq!(listed["sessions"][0]["lifecycle"], "deleting");
     let pending = restarted.lock().unwrap().pending_teardowns().unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending, admitted);
+    assert_eq!(pending, admitted.items);
 
     // The new daemon's worker completes the operation the previous
     // generation journaled.
@@ -5035,16 +5117,17 @@ fn the_shared_teardown_journal_reports_an_unavailable_session_owner() {
     perform_remove(&shared, &signal, &operation(), &json!({"name":"one"})).unwrap();
     let journal = SharedSessionTeardown::new(Arc::clone(&shared));
     let pending = journal.pending();
-    assert_eq!(pending.len(), 1);
+    assert!(!pending.incomplete);
+    assert_eq!(pending.items.len(), 1);
     poison_lock(&shared);
 
     // A poisoned session lock leaves the record `Deleting`, so the next
     // drain retries it instead of losing the teardown.
     assert_eq!(
-        journal.finish(&pending[0], Ok(())),
+        journal.finish(&pending.items[0], Ok(())),
         Err("session lifecycle owner is unavailable".into())
     );
-    assert!(journal.pending().is_empty(), "the poisoned read is empty");
+    assert!(journal.pending().incomplete);
 }
 
 #[test]
@@ -5588,8 +5671,15 @@ fn shared_teardown_reports_storage_failure() {
         force_delete_branch: false,
         merged_head_oid: None,
     };
+    let journal = SharedSessionTeardown::new(shared);
+    let drain = drain_pending_teardowns(&journal, &FailingTeardown, &|| false);
     assert_eq!(
-        SharedSessionTeardown::new(shared).finish(&pending, Ok(())),
+        drain.reports,
+        [] as [crate::usecase::session_teardown::TeardownReport; 0]
+    );
+    assert!(drain.retry_required);
+    assert_eq!(
+        journal.finish(&pending, Ok(())),
         Err("daemon could not persist session lifecycle state".into())
     );
 }
@@ -5746,14 +5836,16 @@ fn lifecycle_reservation_write_failures_leave_create_and_remove_retryable() {
         .begin_remove(RemoveKind::Requested, &remove, &payload, None)
         .unwrap();
     let pending = runtime.pending_teardowns().unwrap().pop().unwrap();
-    let error = with_lifecycle_writes_blocked(&mut runtime, |runtime| {
-        runtime.finish_teardown(&pending, Ok(())).unwrap_err()
-    });
-    assert_eq!(error, SessionRuntimeError::Storage);
-    assert_eq!(
-        runtime.pending_teardowns().unwrap(),
-        std::slice::from_ref(&pending)
-    );
+    for outcome in [Ok(()), Err("checkout is locked".into())] {
+        let error = with_lifecycle_writes_blocked(&mut runtime, |runtime| {
+            runtime.finish_teardown(&pending, outcome).unwrap_err()
+        });
+        assert_eq!(error, SessionRuntimeError::Storage);
+        assert_eq!(
+            runtime.pending_teardowns().unwrap(),
+            std::slice::from_ref(&pending)
+        );
+    }
     runtime.finish_teardown(&pending, Ok(())).unwrap();
     assert_eq!(runtime.state().unwrap().sessions, [] as [ManagedSession; 0]);
 }

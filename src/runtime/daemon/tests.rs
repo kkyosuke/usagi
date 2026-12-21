@@ -5085,10 +5085,13 @@ struct FakeTeardownJournal {
     finalize_error: Option<String>,
 }
 impl TeardownJournal for FakeTeardownJournal {
-    fn pending(&self) -> Vec<usagi_daemon::usecase::session_teardown::PendingTeardown> {
-        let pending = self.pending.lock().unwrap().clone();
+    fn pending(&self) -> usagi_daemon::usecase::session_teardown::PendingTeardowns {
+        let items = self.pending.lock().unwrap().clone();
         self.pending_calls.fetch_add(1, Ordering::AcqRel);
-        pending
+        usagi_daemon::usecase::session_teardown::PendingTeardowns {
+            items,
+            incomplete: false,
+        }
     }
     fn finish(
         &self,
@@ -5232,6 +5235,98 @@ fn production_teardown_worker_does_not_reread_an_idle_journal_on_each_tick() {
 
     shutdown.request();
     handle.join().unwrap();
+}
+
+#[test]
+fn production_teardown_worker_retries_unreadable_workspaces_without_blocking_healthy_ones() {
+    use usagi_core::domain::id::OperationId;
+    use usagi_core::infrastructure::ipc::SessionAction;
+
+    // Both admissions precede startup. The healthy workspace restores the
+    // other's unreadable journal, without notifying the worker a second time.
+    struct RepairOnRemoval {
+        state: PathBuf,
+        saved: Vec<u8>,
+        observed: std::sync::mpsc::Sender<String>,
+    }
+    impl TeardownEffect for RepairOnRemoval {
+        fn tear_down(&self, teardown: &PendingTeardown) -> Result<(), String> {
+            if teardown.name == "healthy" {
+                std::fs::write(&self.state, &self.saved).unwrap();
+            }
+            self.observed.send(teardown.name.clone()).unwrap();
+            Ok(())
+        }
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().canonicalize().unwrap();
+    let data = base.join("data");
+    let daemon_dir = data.join("daemon");
+    ensure_private_dir_all(&daemon_dir).unwrap();
+    let tenants = Arc::new(TenantRegistry::new(
+        daemon_dir,
+        FileWorkspaceFences {
+            singleton: None,
+            pid: std::process::id(),
+        },
+        SystemTenantOpener {
+            data_home: data,
+            generation: DaemonGeneration::new(),
+        },
+        DEFAULT_TENANT_LIMIT,
+    ));
+    let admit = |name: &str| {
+        let root = base.join(name);
+        std::fs::create_dir(&root).unwrap();
+        let tenant = tenants.adopt(&root).unwrap();
+        let payload = serde_json::json!({"name":name});
+        tenant
+            .runtime()
+            .lock()
+            .unwrap()
+            .handle(
+                SessionAction::Create,
+                &OperationId::new().to_string(),
+                &payload,
+            )
+            .unwrap();
+        perform_remove_with_merged_head(
+            tenant.runtime(),
+            &TeardownSignal::new(),
+            &OperationId::new().to_string(),
+            &payload,
+            None,
+        )
+        .unwrap();
+        tenant.state_dir().join("sessions.json")
+    };
+    let state = admit("recover");
+    admit("healthy");
+    let saved = std::fs::read(&state).unwrap();
+    std::fs::write(&state, "unreadable").unwrap();
+    let (observed, removed) = std::sync::mpsc::channel();
+    let shutdown = Arc::new(ShutdownRequest::new());
+    let handle = spawn_session_teardown_worker(
+        workers::WorkspacesTeardown {
+            workspaces: tenants,
+        },
+        RepairOnRemoval {
+            state,
+            saved,
+            observed,
+        },
+        Arc::new(TeardownSignal::new()),
+        Arc::clone(&shutdown),
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    let first = removed.recv_timeout(Duration::from_secs(3));
+    let second = removed.recv_timeout(Duration::from_secs(3));
+    shutdown.request();
+    handle.join().unwrap();
+    assert_eq!(first.as_deref(), Ok("healthy"));
+    assert_eq!(second.as_deref(), Ok("recover"));
 }
 
 #[test]

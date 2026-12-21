@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use usagi_daemon::infrastructure::session_worktree::TeardownGit;
 use usagi_daemon::usecase::lock_watch::{LockTarget, LockWatchTiming};
+use usagi_daemon::usecase::session_teardown::PendingTeardowns;
 
 use super::agent::AgentOwnerLock;
 use super::{
@@ -543,12 +544,14 @@ pub(super) struct WorkspacesTeardown {
 
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_session_remove_is_accepted_before_the_daemon_tears_the_worktree_down
 impl TeardownJournal for WorkspacesTeardown {
-    fn pending(&self) -> Vec<PendingTeardown> {
-        self.workspaces
-            .all()
-            .into_iter()
-            .flat_map(|tenant| SharedSessionTeardown::new(tenant.runtime().clone()).pending())
-            .collect()
+    fn pending(&self) -> PendingTeardowns {
+        let mut all = PendingTeardowns::default();
+        for tenant in self.workspaces.all() {
+            let pending = SharedSessionTeardown::new(tenant.runtime().clone()).pending();
+            all.items.extend(pending.items);
+            all.incomplete |= pending.incomplete;
+        }
+        all
     }
 
     fn finish(
@@ -620,12 +623,14 @@ where
             // The first drain resumes a teardown left `Deleting` by a previous
             // daemon. Afterwards durable state can only gain pending work
             // through an admission or adoption. A periodic re-read is needed
-            // only while durable finalization is failing.
+            // only while a durable read or finalization is failing.
             let mut should_drain = true;
             while !shutdown.is_requested() {
-                let mut retry_finalization = false;
+                let mut retry_required = false;
                 if should_drain {
-                    for report in drain_pending_teardowns(&journal, &effect, &cancelled) {
+                    let drain = drain_pending_teardowns(&journal, &effect, &cancelled);
+                    retry_required = drain.retry_required;
+                    for report in drain.reports {
                         if let Some(error) = report.effect_error {
                             ErrorLog::record(&format!(
                                 "session teardown failed for \"{}\": {error}",
@@ -633,7 +638,6 @@ where
                             ));
                         }
                         if let Some(error) = report.finalize_error {
-                            retry_finalization = true;
                             ErrorLog::record(&format!(
                                 "session teardown outcome could not be recorded for \"{}\": {error}",
                                 report.name
@@ -644,10 +648,9 @@ where
                 if shutdown.is_requested() {
                     break;
                 }
-                // An admitted removal wakes this immediately; the tick only
-                // re-derives the pending set while a teardown whose
-                // finalization failed still needs retrying.
-                should_drain = signal.wait(tick) || retry_finalization;
+                // A successful drain goes idle. Journal failures get a
+                // bounded retry even when no new admission wakes the worker.
+                should_drain = signal.wait(tick) || retry_required;
             }
             worker_health.finish_planned();
         })

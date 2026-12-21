@@ -19,8 +19,8 @@ use usagi_core::domain::id::{
 use usagi_core::domain::role::{EffectiveRoleCatalog, RoleId, SessionRoleTarget};
 use usagi_core::domain::session_lifecycle::{
     AgentPhase, DeletePlan, Failure, FailureStage, LifecycleEvent, ManagedSession,
-    OperationJournal, OperationStatus, SessionBranchScope, SetupPlan, WorkspaceLifecycleState,
-    join_merged_heads, merged_heads, validate_session_name,
+    OperationJournal, OperationStatus, SessionBranchScope, SessionRemovalTarget, SetupPlan,
+    WorkspaceLifecycleState, join_merged_heads, merged_heads, validate_session_name,
 };
 use usagi_core::domain::workspace_layout::session_temporary_branch_directory;
 use usagi_core::infrastructure::git::worktree::repository_unresolved;
@@ -37,7 +37,7 @@ use usagi_core::infrastructure::session_snapshot::{
 };
 
 use crate::usecase::session_teardown::{
-    PendingTeardown, TeardownEffect, TeardownJournal, TeardownSignal,
+    PendingTeardown, PendingTeardowns, TeardownEffect, TeardownJournal, TeardownSignal,
 };
 
 /// Display associations, never authorization inputs.
@@ -1025,11 +1025,7 @@ fn pre_inspect_remove_orphan(
     let target = {
         let guard = lock_runtime(runtime)?;
         let is_integrity_orphan = guard.state()?.sessions.iter().any(|session| {
-            session.name == name
-                && session
-                    .failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.stage == FailureStage::Integrity)
+            session.name == name && removal_target(session) == SessionRemovalTarget::Orphan
         });
         is_integrity_orphan.then(|| {
             (
@@ -1061,12 +1057,20 @@ impl SharedSessionTeardown {
 }
 
 impl TeardownJournal for SharedSessionTeardown {
-    fn pending(&self) -> Vec<PendingTeardown> {
-        self.runtime
-            .lock()
-            .ok()
-            .and_then(|runtime| runtime.pending_teardowns().ok())
-            .unwrap_or_default()
+    fn pending(&self) -> PendingTeardowns {
+        if let Ok(runtime) = self.runtime.lock()
+            && let Ok(items) = runtime.pending_teardowns()
+        {
+            PendingTeardowns {
+                items,
+                incomplete: false,
+            }
+        } else {
+            PendingTeardowns {
+                items: Vec::new(),
+                incomplete: true,
+            }
+        }
     }
 
     fn finish(
@@ -2414,11 +2418,8 @@ impl SessionRuntime {
                 .map(SessionRemoveStep::Settled);
         }
         let session = existing_session.ok_or(SessionRuntimeError::UnknownSession)?;
-        let integrity_orphan = session
-            .failure
-            .as_ref()
-            .is_some_and(|failure| failure.stage == FailureStage::Integrity);
-        if options.orphan == OrphanRemoveIntent::Purge && !integrity_orphan {
+        let target_kind = removal_target(session);
+        if options.orphan == OrphanRemoveIntent::Purge && target_kind.is_managed() {
             return Err(SessionRuntimeError::InvalidRequest);
         }
         // A removal already in flight owns the worktree effect. Reporting its
@@ -2428,27 +2429,31 @@ impl SessionRuntime {
         if let Some(in_progress) = in_progress_remove(session, &before, self.root_worktree_id) {
             return Ok(in_progress);
         }
-        let orphan_branch =
-            self.orphan_branch_for_remove(session, &name, options.orphan.discards(), pre_orphan)?;
-        let branch_scope = removal_branch_scope(kind, session);
-        let session_id = session.session_id;
+        let orphan_branch = if target_kind == SessionRemovalTarget::Orphan {
+            self.orphan_branch_for_remove(session, options.orphan.discards(), pre_orphan)?
+        } else {
+            None
+        };
+        let delete_plan = DeletePlan {
+            targets: vec![name],
+            force: options.force,
+            delete_branch: true,
+            branch_scope: removal_branch_scope(kind, session),
+            target_kind,
+            branch_name: orphan_branch,
+            force_delete_branch: options.force_delete_branch,
+            merged_head_oid,
+        };
+        let pending = self.planned_teardown(session, operation_id, &delete_plan);
         let operation = journal(operation_id, self.generation, semantic_key);
         let removing = self
             .store
             .apply(
                 self.generation,
                 LifecycleEvent::BeginRemove {
-                    session_id,
+                    session_id: session.session_id,
                     operation,
-                    delete_plan: DeletePlan {
-                        targets: vec![name.clone()],
-                        force: options.force,
-                        delete_branch: true,
-                        branch_scope,
-                        branch_name: orphan_branch.clone(),
-                        force_delete_branch: options.force_delete_branch,
-                        merged_head_oid: merged_head_oid.clone(),
-                    },
+                    delete_plan,
                 },
                 Utc::now(),
             )
@@ -2462,21 +2467,7 @@ impl SessionRuntime {
                 revision: removing.state_revision,
                 body: snapshot(&removing, self.root_worktree_id),
             },
-            pending: Box::new(PendingTeardown {
-                session_id,
-                operation_id,
-                repository_root: self.repo_root.clone(),
-                data_home: self.data_home.clone(),
-                session_container: self.session_container(),
-                session_root: self.session_root(&name),
-                name,
-                force: options.force,
-                delete_branch: true,
-                branch_scope,
-                branch_name: orphan_branch,
-                force_delete_branch: options.force_delete_branch,
-                merged_head_oid,
-            }),
+            pending: Box::new(pending),
         })
     }
 
@@ -2552,24 +2543,37 @@ impl SessionRuntime {
                     == usagi_core::domain::session_lifecycle::SessionLifecycle::Deleting
             })
             .filter_map(|session| {
-                let plan = session.delete_plan.as_ref()?;
-                Some(PendingTeardown {
-                    session_id: session.session_id,
-                    operation_id: session.operation_id?,
-                    repository_root: self.repo_root.clone(),
-                    data_home: self.data_home.clone(),
-                    session_container: self.session_container(),
-                    session_root: self.session_root(&session.name),
-                    name: session.name.clone(),
-                    force: plan.force,
-                    delete_branch: plan.delete_branch,
-                    branch_scope: plan.branch_scope,
-                    branch_name: plan.branch_name.clone(),
-                    force_delete_branch: plan.force_delete_branch,
-                    merged_head_oid: plan.merged_head_oid.clone(),
-                })
+                Some(self.planned_teardown(
+                    session,
+                    session.operation_id?,
+                    session.delete_plan.as_ref()?,
+                ))
             })
             .collect())
+    }
+
+    // Synchronous removal and a later worker drain must honor the same plan.
+    fn planned_teardown(
+        &self,
+        session: &ManagedSession,
+        operation_id: OperationId,
+        plan: &DeletePlan,
+    ) -> PendingTeardown {
+        PendingTeardown {
+            session_id: session.session_id,
+            operation_id,
+            repository_root: self.repo_root.clone(),
+            data_home: self.data_home.clone(),
+            session_container: self.session_container(),
+            session_root: self.session_root(&session.name),
+            name: session.name.clone(),
+            force: plan.force,
+            delete_branch: plan.delete_branch,
+            branch_scope: plan.branch_scope,
+            branch_name: plan.branch_name.clone(),
+            force_delete_branch: plan.force_delete_branch,
+            merged_head_oid: plan.merged_head_oid.clone(),
+        }
     }
 
     /// Records the durable outcome of a teardown whose worktree effect already
@@ -2638,17 +2642,19 @@ impl SessionRuntime {
                     pending.name,
                     worktree_failure_detail(&error)
                 ));
-                let _ = self.store.apply(
-                    self.generation,
-                    LifecycleEvent::Failed {
-                        fence,
-                        failure: Failure {
-                            stage: FailureStage::Delete,
-                            summary: failure.safe_message(),
+                self.store
+                    .apply(
+                        self.generation,
+                        LifecycleEvent::Failed {
+                            fence,
+                            failure: Failure {
+                                stage: FailureStage::Delete,
+                                summary: failure.safe_message(),
+                            },
                         },
-                    },
-                    Utc::now(),
-                );
+                        Utc::now(),
+                    )
+                    .map_err(|_| SessionRuntimeError::Storage)?;
                 Err(failure)
             }
         }
@@ -2858,22 +2864,31 @@ impl SessionRuntime {
     fn orphan_branch_for_remove(
         &self,
         session: &usagi_core::domain::session_lifecycle::ManagedSession,
-        name: &str,
         discard: bool,
         pre_orphan: Option<OrphanDiagnosis>,
     ) -> Result<Option<String>, SessionRuntimeError> {
-        if !session
-            .failure
-            .as_ref()
-            .is_some_and(|failure| failure.stage == FailureStage::Integrity)
-        {
-            return Ok(None);
-        }
+        let name = &session.name;
         let diagnosis = pre_orphan.unwrap_or_else(|| self.inspect_orphan(name));
         if !discard && !diagnosis.safe_to_remove() {
             return Err(SessionRuntimeError::OrphanRecoveryBlocked(
                 diagnosis.summary(name),
             ));
+        }
+        // The previous attempt can have removed the checkout before Git
+        // refused the branch deletion. Keep its exact target across retries,
+        // but never extend a retry to a different checkout's branch.
+        if let Some(plan) = &session.delete_plan {
+            if plan
+                .branch_name
+                .as_deref()
+                .is_some_and(|branch| !valid_orphan_branch(branch))
+                || (diagnosis.path_present && diagnosis.branch != plan.branch_name)
+            {
+                return Err(SessionRuntimeError::OrphanRecoveryBlocked(format!(
+                    "orphan session \"{name}\": cleanup blocked: inspect the changed branch before retrying"
+                )));
+            }
+            return Ok(plan.branch_name.clone());
         }
         Ok(diagnosis.branch)
     }
@@ -2988,6 +3003,20 @@ fn inspect_orphan_worktree(
             .and_then(|output| output.stdout.trim().parse().ok())
     });
     (branch, dirty, unmerged_commits)
+}
+
+/// A failed removal replaces the original integrity failure. Older plans
+/// identify an orphan only by the exact branch they saved for recovery.
+fn removal_target(session: &ManagedSession) -> SessionRemovalTarget {
+    match session.failure.as_ref().map(|failure| &failure.stage) {
+        Some(FailureStage::Integrity) => SessionRemovalTarget::Orphan,
+        Some(FailureStage::Delete) => match &session.delete_plan {
+            Some(plan) if plan.branch_name.is_some() => SessionRemovalTarget::Orphan,
+            Some(plan) => plan.target_kind,
+            None => SessionRemovalTarget::Managed,
+        },
+        _ => SessionRemovalTarget::Managed,
+    }
 }
 
 fn orphan_failure_summary(

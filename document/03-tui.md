@@ -840,8 +840,8 @@ modal と、`Ctrl-C` を acknowledge として閉じる session 作成エラー�
 
 daemon 未登録の `.usagi/sessions/<name>` が見つかった場合は、attach 不能・remove 可能な `failed` recovery row として
 sidebar に現れ、failure detail に actual branch、dirty、未統合 commit 件数を表示する。この exact orphan は `Ctrl-X` で
-`--force --purge-orphan` 相当の回収を要求できる。daemon は診断済みの integrity orphan にだけこの acknowledgement を
-受理し、それ以外の row の `purge_orphan` は拒否する。
+`--force --purge-orphan` 相当の回収を要求できる。削除に失敗した場合の再試行条件は
+[5. daemon の session teardown worker](05-daemon.md#session-teardown-worker) を参照する。
 
 左 sidebar は、実 session・`+ new session` の左クリックで cursor だけを移し、active session や mode を
 変更しない。実 session は、同じ stable `SessionId` を 400ms 以内（境界を含む）にもう一度左クリックした場合だけ、
