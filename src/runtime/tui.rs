@@ -996,15 +996,16 @@ struct ProductionWorkspaceCommands {
     overview_worker: Option<thread::JoinHandle<()>>,
 }
 
+type OverviewFetch =
+    Box<dyn FnOnce(ClientPolicy, &Path, DaemonRequest) -> Result<DaemonReply, ClientError> + Send>;
+
 impl ProductionWorkspaceCommands {
     fn start_overview(
         &mut self,
         workspace: WorkspaceId,
         request_id: RequestId,
         completions: Completions,
-        fetch: impl FnOnce(ClientPolicy, &Path, DaemonRequest) -> Result<DaemonReply, ClientError>
-        + Send
-        + 'static,
+        fetch: OverviewFetch,
     ) {
         let completions = Arc::new(completions);
         let started = if workspace == self.workspace
@@ -1259,10 +1260,10 @@ impl BackendWorkspaceCommandPort for ProductionWorkspaceCommands {
             workspace,
             request_id,
             completions,
-            |policy, root, request| {
+            Box::new(|policy, root, request| {
                 crate::runtime::daemon::policy_client_for_selected_workspace(policy, root)?
                     .request(request)
-            },
+            }),
         );
     }
 
@@ -11140,17 +11141,20 @@ mod tests {
         let request_id = RequestId::new();
         let (release, waiting) = mpsc::channel();
         let (worker, result) = Completions::channel();
-        port.start_overview(workspace, request_id, worker, move |policy, root, request| {
+        let fetch: super::OverviewFetch = Box::new(move |policy, root, request| {
             assert_eq!(root, std::path::Path::new("/selected"));
             assert_eq!(policy.surface, ClientPolicy::tui().surface);
             assert_eq!(policy.reconnect_attempts, 0);
             assert_eq!(policy.timeout_ms, 10_000);
-            assert!(matches!(request, DaemonRequest::Session {action: SessionAction::Overview, payload, ..} if payload == serde_json::json!({"change_summary": true})));
+            assert!(
+                matches!(request, DaemonRequest::Session {action: SessionAction::Overview, payload, ..} if payload == serde_json::json!({"change_summary": true}))
+            );
             waiting.recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(DaemonReply::Ok(serde_json::json!({
                 "workspace_id": workspace, "revision": 12, "sessions": [], "overlaps": {}
             })))
         });
+        port.start_overview(workspace, request_id, worker, fetch);
         assert!(result.try_recv().is_err());
         for target in [workspace, WorkspaceId::new()] {
             let (sink, events) = Completions::channel();
@@ -11173,6 +11177,24 @@ mod tests {
         }) if ws == workspace && id == request_id)
         );
         port.overview_worker.take().unwrap().join().unwrap();
+
+        let retry = RequestId::new();
+        let (sink, events) = Completions::channel();
+        port.start_overview(
+            workspace,
+            retry,
+            sink,
+            Box::new(|_, _, _| Err(ClientError::Unavailable("offline".into()))),
+        );
+        port.overview_worker.take().unwrap().join().unwrap();
+        assert_eq!(
+            events.try_recv().unwrap(),
+            AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                workspace,
+                request_id: retry,
+                report: None,
+            })
+        );
     }
 
     #[test]
