@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use usagi_core::domain::session_lifecycle::validate_session_name;
 use usagi_core::infrastructure::git::confined_git_command;
 use uuid::Uuid;
 
@@ -89,10 +90,7 @@ impl Plan {
         let plan: Self = serde_json::from_value(fields)?;
         let (owner, repo) = plan.repo.split_once('/').context(INVALID)?;
         check(name(owner, "", "-") && name(repo, "_", "_.-"), INVALID)?;
-        check(
-            plan.session.len() <= 64 && name(&plan.session, "", "_-"),
-            INVALID,
-        )?;
+        check(validate_session_name(&plan.session).is_ok(), INVALID)?;
         check(
             plan.pr > 0 && plan.workflow_id > 0 && (1..=3).contains(&plan.max_attempts),
             INVALID,

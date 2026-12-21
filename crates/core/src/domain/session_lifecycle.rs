@@ -901,6 +901,14 @@ fn reserve_create(
 /// Maximum allowed length (in bytes/ASCII characters) of a canonical session name.
 pub const MAX_SESSION_NAME_LEN: usize = 64;
 
+/// Why a name cannot identify a managed session. The input itself stays private.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionNameError {
+    Empty,
+    InvalidCharacter,
+    TooLong,
+}
+
 /// Validates the canonical, path-safe spelling used for every managed session.
 ///
 /// The same predicate guards request admission, reducer events, and durable
@@ -909,18 +917,30 @@ pub const MAX_SESSION_NAME_LEN: usize = 64;
 ///
 /// # Errors
 ///
+/// Returns the specific [`SessionNameError`] for callers providing input feedback.
+pub fn validate_session_name_detailed(name: &str) -> Result<(), SessionNameError> {
+    if name.is_empty() {
+        return Err(SessionNameError::Empty);
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(SessionNameError::InvalidCharacter);
+    }
+    if name.len() > MAX_SESSION_NAME_LEN {
+        return Err(SessionNameError::TooLong);
+    }
+    Ok(())
+}
+
+/// Apply [`validate_session_name_detailed`] with the lifecycle error contract.
+///
+/// # Errors
+///
 /// Returns [`LifecycleError::InvalidSessionName`] for a non-canonical name.
 pub fn validate_session_name(name: &str) -> Result<(), LifecycleError> {
-    if !name.is_empty()
-        && name.len() <= MAX_SESSION_NAME_LEN
-        && name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-    {
-        Ok(())
-    } else {
-        Err(LifecycleError::InvalidSessionName)
-    }
+    validate_session_name_detailed(name).map_err(|_| LifecycleError::InvalidSessionName)
 }
 
 fn create_completed(
@@ -1505,6 +1525,27 @@ mod tests {
         assert_eq!(state.operations[0].status, OperationStatus::Failed);
         state.format = "legacy".into();
         assert_eq!(state.validate(), Err(LifecycleError::UnsupportedFormat));
+    }
+
+    #[test]
+    fn session_names_accept_ascii_components_through_64_bytes() {
+        for name in ["-", "_", "--help", "Ab-09_cd", &"a".repeat(64)] {
+            assert_eq!(validate_session_name(name), Ok(()));
+        }
+        for (name, reason) in [
+            ("", SessionNameError::Empty),
+            ("../x", SessionNameError::InvalidCharacter),
+            ("a\\b", SessionNameError::InvalidCharacter),
+            ("a b", SessionNameError::InvalidCharacter),
+            ("日本語", SessionNameError::InvalidCharacter),
+            (&"a".repeat(65), SessionNameError::TooLong),
+        ] {
+            assert_eq!(validate_session_name_detailed(name), Err(reason));
+            assert_eq!(
+                validate_session_name(name),
+                Err(LifecycleError::InvalidSessionName)
+            );
+        }
     }
 
     #[test]
