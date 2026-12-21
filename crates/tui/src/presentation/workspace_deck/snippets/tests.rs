@@ -399,94 +399,53 @@ fn snippets_delete_covers_confirmation_paths_and_shadowing() {
 }
 
 #[test]
-fn snippets_body_input_handles_multiline_edges_and_byte_limit() {
-    let mut body = editor::BodyInput::default();
+fn snippet_rejects_oversized_body_edits_and_blocks_save_even_from_close_prompt() {
+    let mut deck = deck();
+    deck.open_snippets();
+    let (token, _) = deck.take_snippets_request().unwrap();
+    assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(catalog()))));
+    let draft = "a".repeat(MAX_SNIPPET_BODY_BYTES - 1);
     for key in [
-        Key::Backspace,
-        Key::Delete,
-        Key::Left,
-        Key::Right,
-        Key::Char('a'),
-        Key::Char('b'),
-        Key::Char('\u{1}'),
+        Key::Char('\u{e}'),
         Key::Enter,
-        Key::Paste("cd\r\nef\rg".into()),
-        Key::Up,
-        Key::Up,
-        Key::Up,
-        Key::Home,
-        Key::End,
-        Key::Down,
-        Key::Down,
-        Key::Down,
-        Key::Down,
-        Key::Home,
-        Key::End,
-        Key::LineStart,
-        Key::LineEnd,
-        Key::Left,
-        Key::Right,
-        Key::Backspace,
-        Key::Up,
-        Key::Up,
-        Key::Up,
-        Key::Up,
-        Key::Home,
-        Key::Delete,
-        Key::Char('A'),
-        Key::Other,
+        Key::Paste("review-pr".into()),
+        Key::Enter,
+        Key::Paste("Review PR".into()),
+        Key::Enter,
+        Key::Paste(draft.clone()),
+        Key::Paste("あ".into()),
     ] {
-        body.edit(&key);
+        deck.handle_overlay_key(&key);
     }
-    assert_eq!(body.value(), "Ab\ncd\nef\n");
-    assert_eq!(body.clone(), body);
-    assert!(format!("{body:?}").contains("BodyInput"));
-
-    let mut capped = editor::BodyInput::new(&"x".repeat(MAX_SNIPPET_BODY_BYTES + 16));
-    assert_eq!(capped.value().len(), MAX_SNIPPET_BODY_BYTES);
-    capped.edit(&Key::Char('y'));
-    assert_eq!(capped.value().len(), MAX_SNIPPET_BODY_BYTES);
-    capped.edit(&Key::Backspace);
-    capped.edit(&Key::Char('y'));
-    assert_eq!(capped.value().len(), MAX_SNIPPET_BODY_BYTES);
-    assert!(capped.value().ends_with('y'));
-
-    // Multi-byte / combining truncation must stop at cap without splicing trailing ASCII.
-    let mut near_cap = editor::BodyInput::new(&"a".repeat(MAX_SNIPPET_BODY_BYTES - 2));
-    near_cap.edit(&Key::Paste("日本語ab".into()));
-    assert_eq!(near_cap.value().len(), MAX_SNIPPET_BODY_BYTES - 2);
-    near_cap.edit(&Key::Paste("e\u{301}x".into()));
-    assert_eq!(near_cap.value().len(), MAX_SNIPPET_BODY_BYTES - 2);
-
-    // ZWJ cluster merge keeps cursor on valid grapheme boundary.
-    let mut zwj = editor::BodyInput::new("👩💻");
-    zwj.edit(&Key::Left);
-    zwj.edit(&Key::Paste("\u{200d}".into()));
-    assert_eq!(zwj.value(), "👩\u{200d}💻");
-    assert_eq!(zwj.caret_line_and_offset(), (0, "👩\u{200d}💻".len()));
-    zwj.edit(&Key::Backspace);
-    assert_eq!(zwj.value(), "");
-
-    let mut exact = editor::BodyInput::new("abcd\nefgh\nijkl");
-    assert_eq!(exact.caret_line_and_offset(), (2, 4));
-    exact.edit(&Key::Left);
-    exact.edit(&Key::Left);
-    assert_eq!(exact.caret_line_and_offset(), (2, 2));
-    exact.edit(&Key::Char('Z'));
-    assert_eq!(exact.value(), "abcd\nefgh\nijZkl");
-    exact.edit(&Key::Home);
-    assert_eq!(exact.caret_line_and_offset(), (2, 0));
-    exact.edit(&Key::Char('H'));
-    exact.edit(&Key::Up);
-    assert_eq!(exact.caret_line_and_offset(), (1, 1));
-    exact.edit(&Key::Char('U'));
-    exact.edit(&Key::End);
-    assert_eq!(exact.caret_line_and_offset(), (1, 5));
-    exact.edit(&Key::Char('E'));
-    exact.edit(&Key::Up);
-    assert_eq!(exact.caret_line_and_offset(), (0, 4));
-    exact.edit(&Key::Char('T'));
-    assert_eq!(exact.value(), "abcdT\neUfghE\nHijZkl");
+    let frame = render_overlay(&deck, 24, 80, &[]).join("\n");
+    assert!(
+        frame.contains("Body input rejected (max 65536 bytes)"),
+        "{frame}"
+    );
+    assert!(frame.contains("Shorten and retry"), "{frame}");
+    deck.handle_overlay_key(&Key::Paste("bあ".into()));
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Enter);
+    assert!(deck.take_snippets_request().is_none());
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Char('s'));
+    assert!(deck.take_snippets_request().is_none());
+    let Mode::Edit(editor) = &snippets(&deck).mode else {
+        panic!()
+    };
+    assert_eq!(editor.body.value(), draft);
+    deck.handle_overlay_key(&Key::BackTab);
+    deck.handle_overlay_key(&Key::Paste("z".into()));
+    assert!(
+        !render_overlay(&deck, 24, 80, &[])
+            .join("\n")
+            .contains("rejected")
+    );
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    let (_, Request::Save { definition, .. }) = deck.take_snippets_request().unwrap() else {
+        panic!()
+    };
+    assert_eq!(definition.body, draft + "z");
 }
 
 #[test]
@@ -496,7 +455,7 @@ fn snippets_editor_highlights_only_active_field_and_caret_line() {
     ed.handle_field_key(&Key::Tab);
     assert_eq!(ed.field, editor::EditorField::Id);
 
-    ed.body = editor::BodyInput::new("one\n\ttwo\nthree");
+    ed.body.edit(&Key::Paste("one\n\ttwo\nthree".into()));
     assert_eq!(ed.body.value(), "one\n\ttwo\nthree");
     ed.body.edit(&Key::Up);
 

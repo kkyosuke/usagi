@@ -347,51 +347,6 @@ fn knowledge_search_create_memory_edits_fields_and_saves_with_refresh() {
 }
 
 #[test]
-fn knowledge_search_body_input_edits_multiline_movement_and_line_edges() {
-    let mut body = editor::BodyInput::default();
-    for key in [
-        Key::Backspace,
-        Key::Delete,
-        Key::Left,
-        Key::Right,
-        Key::Char('a'),
-        Key::Char('b'),
-        Key::Char('\u{1}'),
-        Key::Enter,
-        Key::Paste("cd\r\nef\rg".into()),
-        Key::Up,
-        Key::Up,
-        Key::Up,
-        Key::Home,
-        Key::End,
-        Key::Down,
-        Key::Down,
-        Key::Down,
-        Key::Down,
-        Key::Home,
-        Key::End,
-        Key::LineStart,
-        Key::LineEnd,
-        Key::Left,
-        Key::Right,
-        Key::Backspace,
-        Key::Up,
-        Key::Up,
-        Key::Up,
-        Key::Up,
-        Key::Home,
-        Key::Delete,
-        Key::Char('A'),
-        Key::Other,
-    ] {
-        body.edit(&key);
-    }
-    assert_eq!(body.value(), "Ab\ncd\nef\n");
-    assert_eq!(body.clone(), body);
-    assert!(format!("{body:?}").contains("BodyInput"));
-}
-
-#[test]
 fn knowledge_search_edit_existing_memory_loads_skips_readonly_name_and_returns_to_reader() {
     let mut deck = deck();
     deck.open_knowledge_search();
@@ -536,16 +491,48 @@ fn knowledge_search_delete_confirmation_handles_cancel_failure_and_success() {
 }
 
 #[test]
-fn knowledge_search_body_input_enforces_byte_limit() {
-    let mut body = editor::BodyInput::new(&"x".repeat(MAX_MEMORY_BODY_BYTES + 16));
-    assert_eq!(body.value().len(), MAX_MEMORY_BODY_BYTES);
-    body.edit(&Key::Char('y'));
-    assert_eq!(body.value().len(), MAX_MEMORY_BODY_BYTES);
-    body.edit(&Key::Backspace);
-    assert_eq!(body.value().len(), MAX_MEMORY_BODY_BYTES - 1);
-    body.edit(&Key::Char('y'));
-    assert_eq!(body.value().len(), MAX_MEMORY_BODY_BYTES);
-    assert!(body.value().ends_with('y'));
+fn memory_rejects_oversized_body_edits_and_saves_only_after_correction() {
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let (token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(token, Response::Search(results())));
+    let draft = "a".repeat(MAX_MEMORY_BODY_BYTES - 1);
+    for key in [
+        Key::Char('\u{e}'),
+        Key::Paste("my-note".into()),
+        Key::Enter,
+        Key::Paste("My Title".into()),
+        Key::Enter,
+        Key::Enter,
+        Key::Paste(draft.clone()),
+        Key::Char('あ'),
+    ] {
+        deck.handle_overlay_key(&key);
+    }
+    let frame = render_overlay(&deck, 24, 80, &[]).join("\n");
+    assert!(
+        frame.contains("Body input rejected (max 262144 bytes)"),
+        "{frame}"
+    );
+    assert!(frame.contains("Shorten and retry"), "{frame}");
+    deck.handle_overlay_key(&Key::Paste("bあ".into()));
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    assert!(deck.take_knowledge_request().is_none());
+    let Mode::Edit(editor) = &search(&deck).mode else {
+        panic!()
+    };
+    assert_eq!(editor.body.value(), draft);
+    deck.handle_overlay_key(&Key::Char('z'));
+    assert!(
+        !render_overlay(&deck, 24, 80, &[])
+            .join("\n")
+            .contains("rejected")
+    );
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    let (_, Request::Save { memory, .. }) = deck.take_knowledge_request().unwrap() else {
+        panic!()
+    };
+    assert_eq!(memory.body, draft + "z");
 }
 
 fn read_horizontal(deck: &WorkspaceDeck) -> usize {
@@ -612,43 +599,9 @@ fn knowledge_search_epoch_status_fence_read_navigation_and_empty_guard() {
 }
 
 #[test]
-fn knowledge_search_body_input_exact_movement_and_caret_coordinates() {
-    let mut body = editor::BodyInput::new("abcd\nefgh\nijkl");
-    assert_eq!(body.caret_line_and_offset(), (2, 4));
-
-    body.edit(&Key::Left);
-    body.edit(&Key::Left);
-    assert_eq!(body.caret_line_and_offset(), (2, 2));
-    body.edit(&Key::Char('Z'));
-    assert_eq!(body.value(), "abcd\nefgh\nijZkl");
-
-    body.edit(&Key::Home);
-    assert_eq!(body.caret_line_and_offset(), (2, 0));
-    body.edit(&Key::Char('H'));
-    assert_eq!(body.value(), "abcd\nefgh\nHijZkl");
-    assert_eq!(body.caret_line_and_offset(), (2, 1));
-
-    body.edit(&Key::Up);
-    assert_eq!(body.caret_line_and_offset(), (1, 1));
-    body.edit(&Key::Char('U'));
-    assert_eq!(body.value(), "abcd\neUfgh\nHijZkl");
-    assert_eq!(body.caret_line_and_offset(), (1, 2));
-
-    body.edit(&Key::End);
-    assert_eq!(body.caret_line_and_offset(), (1, 5));
-    body.edit(&Key::Char('E'));
-    assert_eq!(body.value(), "abcd\neUfghE\nHijZkl");
-
-    body.edit(&Key::Up);
-    assert_eq!(body.caret_line_and_offset(), (0, 4));
-    body.edit(&Key::Char('T'));
-    assert_eq!(body.value(), "abcdT\neUfghE\nHijZkl");
-}
-
-#[test]
 fn knowledge_search_editor_cycles_kind_backwards_and_highlights_only_active_field_and_caret_line() {
     let mut ed = editor::Editor::new_memory();
-    ed.body = editor::BodyInput::new("one\ntwo\nthree");
+    ed.body.edit(&Key::Paste("one\ntwo\nthree".into()));
     ed.body.edit(&Key::Up);
 
     // Name active: Title and all Body lines are unhighlighted.
@@ -692,31 +645,10 @@ fn knowledge_search_editor_cycles_kind_backwards_and_highlights_only_active_fiel
 }
 
 #[test]
-fn knowledge_search_body_input_preserves_tabs_graphemes_and_zwj_cursor_invariant() {
-    // Multi-byte / combining truncation must stop at the cap without splicing trailing ASCII
-    // or splitting a combining cluster.
-    let mut near_cap = editor::BodyInput::new(&"a".repeat(MAX_MEMORY_BODY_BYTES - 2));
-    near_cap.edit(&Key::Paste("日本語ab".into()));
-    assert_eq!(near_cap.value().len(), MAX_MEMORY_BODY_BYTES - 2);
-    near_cap.edit(&Key::Paste("e\u{301}x".into()));
-    assert_eq!(near_cap.value().len(), MAX_MEMORY_BODY_BYTES - 2);
-    near_cap.edit(&Key::Paste("xy".into()));
-    assert_eq!(near_cap.value().len(), MAX_MEMORY_BODY_BYTES);
-    assert!(near_cap.value().ends_with("xy"));
-
-    // Inserting ZWJ between two emojis merges them into one grapheme cluster and snaps the cursor
-    // to a valid grapheme boundary so backspace deletes the whole cluster cleanly.
-    let mut zwj = editor::BodyInput::new("👩💻");
-    zwj.edit(&Key::Left);
-    zwj.edit(&Key::Paste("\u{200d}".into()));
-    assert_eq!(zwj.value(), "👩\u{200d}💻");
-    assert_eq!(zwj.caret_line_and_offset(), (0, "👩\u{200d}💻".len()));
-    zwj.edit(&Key::Backspace);
-    assert_eq!(zwj.value(), "");
-
+fn knowledge_search_body_input_preserves_tabs() {
     // Tabs are preserved in the buffer and rendered safely as spaces on both active and plain lines.
     let mut ed = editor::Editor::new_memory();
-    ed.body = editor::BodyInput::new("\tindented\n\tsecond");
+    ed.body.edit(&Key::Paste("\tindented\n\tsecond".into()));
     assert_eq!(ed.body.value(), "\tindented\n\tsecond");
     ed.field = editor::EditorField::Body;
     let mut rendered = Vec::new();

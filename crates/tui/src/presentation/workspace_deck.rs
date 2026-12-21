@@ -7,6 +7,7 @@
 
 mod attention;
 mod knowledge_search;
+mod multiline_input;
 pub(crate) mod output_search;
 pub(crate) mod palette;
 mod search_input;
