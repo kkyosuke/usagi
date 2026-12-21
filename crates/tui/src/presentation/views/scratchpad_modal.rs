@@ -91,10 +91,36 @@ fn note_list_body(editor: &NoteEditor) -> Vec<String> {
 fn memo_body(editor: &NoteEditor, body_height: usize, inner_width: usize) -> Vec<String> {
     let mut lines = vec![modal::caption("Shared with agent")];
     if editor.confirmation() {
-        lines.push(modal::heading("Save changes before closing?"));
-        lines.push(String::new());
+        let save_label = if let Some(note) = editor.conflict_preview() {
+            if note.is_empty() {
+                lines.push(modal::heading("Memo cleared elsewhere"));
+            } else {
+                lines.push(modal::heading("Memo changed · saved version"));
+                let (preview, _) = wrapped_memo(
+                    &note,
+                    0,
+                    inner_width.saturating_sub(modal::BODY_INDENT_WIDTH),
+                    false,
+                );
+                let rows = body_height.saturating_sub(4);
+                let truncated = preview.len() > rows;
+                for row in preview
+                    .iter()
+                    .take(rows.saturating_sub(usize::from(truncated)))
+                {
+                    lines.push(modal::content_line(row, inner_width));
+                }
+                if truncated {
+                    lines.push(modal::caption("… preview only"));
+                }
+            }
+            "Overwrite"
+        } else {
+            lines.push(modal::heading("Save changes before closing?"));
+            "Save"
+        };
         let buttons = [
-            (NoteCloseChoice::Save, "Save"),
+            (NoteCloseChoice::Save, save_label),
             (NoteCloseChoice::Discard, "Discard"),
             (NoteCloseChoice::KeepEditing, "Keep editing"),
         ]
@@ -107,12 +133,12 @@ fn memo_body(editor: &NoteEditor, body_height: usize, inner_width: usize) -> Vec
             }
         })
         .collect::<Vec<_>>()
-        .join("   ");
+        .join(" ");
+        if body_height == 1 {
+            return vec![modal::content_line(&buttons, inner_width)];
+        }
         lines.push(modal::content_line(&buttons, inner_width));
-        lines.push(String::new());
-        lines.push(modal::footer(
-            "←→/Tab: select   Enter: confirm   Esc: keep editing",
-        ));
+        lines.push(modal::footer("←→ select  Enter confirm  Esc edit"));
         return fit_memo_body(lines, body_height);
     }
     let (source, cursor_line) = wrapped_memo(
@@ -489,6 +515,52 @@ mod tests {
             }
         }
         assert_eq!(editor.draft(), draft);
+    }
+
+    #[test]
+    fn memo_conflict_previews_the_stored_version_safely_and_defaults_to_keep_editing() {
+        let session = SessionId::new();
+        let target = Target::Session(session);
+        let mut state = AppState::home(WorkspaceId::new(), vec![session]);
+        let _ = update(&mut state, AppEvent::Key(AppKey::OpenNotes));
+        let request_id = state.note_editor().unwrap().request_id();
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::NotesLoaded {
+                request_id,
+                target,
+                scratchpad: Scratchpad::default(),
+            }),
+        );
+        let _ = update(&mut state, AppEvent::Key(AppKey::Paste("draft".into())));
+        for (current, expected) in [
+            (Some("Agent\u{1b} edit\r\nnext\nthird".into()), "Agent edit"),
+            (Some("short update".into()), "short update"),
+            (None, "Memo cleared elsewhere"),
+        ] {
+            let _ = update(&mut state, AppEvent::Key(AppKey::SaveNotes));
+            let request_id = state.note_editor().unwrap().request_id();
+            let _ = update(
+                &mut state,
+                AppEvent::Backend(BackendEvent::NotesConflict {
+                    request_id,
+                    target,
+                    current,
+                }),
+            );
+            let editor = state.note_editor().unwrap();
+            assert_eq!(editor.draft(), "draft");
+            let card = super::memo_card(editor, 40, 8, "memo");
+            let rendered = strip_ansi(&card.join("\n"));
+            assert!(rendered.contains(expected), "{rendered}");
+            assert!(
+                rendered.contains("Overwrite Discard [Keep editing]"),
+                "{rendered}"
+            );
+            let tiny = super::memo_card(editor, 40, 3, "memo");
+            assert!(strip_ansi(&tiny.join("\n")).contains("[Keep editing]"));
+            let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        }
     }
 
     #[test]

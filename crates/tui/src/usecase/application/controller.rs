@@ -2527,6 +2527,12 @@ pub enum BackendEvent {
         target: Target,
         error: SafeError,
     },
+    /// The memo changed since the editor read it, including a possible clear.
+    NotesConflict {
+        request_id: RequestId,
+        target: Target,
+        current: Option<String>,
+    },
     /// A successful note write, fenced separately from reads.
     NotesSaved {
         request_id: RequestId,
@@ -2763,6 +2769,7 @@ pub enum Effect {
     SaveNotes {
         request_id: RequestId,
         target: Target,
+        expected_note: Option<String>,
         scratchpad: Scratchpad,
     },
     /// Read one scope's environment bindings through the settings owner.
@@ -3315,6 +3322,7 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
         BackendEvent::RolesError { scope, error } => roles::error(state, scope, &error),
         event @ (BackendEvent::NotesLoaded { .. }
         | BackendEvent::NotesSaved { .. }
+        | BackendEvent::NotesConflict { .. }
         | BackendEvent::NotesError { .. }
         | BackendEvent::SessionNoteObserved { .. }
         | BackendEvent::EnvironmentLoaded { .. }
@@ -3650,6 +3658,11 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
             scratchpad,
             updated_at,
         } => notes::saved(state, *request_id, *target, scratchpad, *updated_at),
+        BackendEvent::NotesConflict {
+            request_id,
+            target,
+            current,
+        } => notes::conflict(state, *request_id, *target, current.as_deref()),
         BackendEvent::NotesError {
             request_id,
             target,

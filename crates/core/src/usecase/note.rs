@@ -155,6 +155,41 @@ pub fn set_note(
     })
 }
 
+/// Result of saving a memo opened for editing, observed under the store lock.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoteEditOutcome {
+    Saved(Scratchpad),
+    Conflict { current: Option<String> },
+    MissingTarget,
+}
+
+/// Replace only the memo if it still matches the exact text read by the editor.
+/// A concurrent todo or decision change is retained in the returned snapshot.
+///
+/// # Errors
+/// Returns an error when the store cannot be locked, read, or written.
+pub fn save_note_edit(
+    store: &impl WorkspaceStateRepository,
+    target: Target<'_>,
+    expected: Option<&str>,
+    note: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<NoteEditOutcome> {
+    let mut outcome = NoteEditOutcome::MissingTarget;
+    mutate(store, target, now, |pad| {
+        if pad.note() != expected {
+            outcome = NoteEditOutcome::Conflict {
+                current: pad.note.clone(),
+            };
+            return false;
+        }
+        pad.note = note.filter(|text| !text.is_empty());
+        outcome = NoteEditOutcome::Saved(pad.clone());
+        true
+    })?;
+    Ok(outcome)
+}
+
 /// The target's todo checklist (empty when the target is absent or has none).
 ///
 /// # Errors
@@ -269,7 +304,8 @@ pub fn log_decision(
 #[cfg(test)]
 mod tests {
     use super::{
-        Target, add_todo, decisions, log_decision, note, remove_todo, set_note, todos, update_todo,
+        NoteEditOutcome, Target, add_todo, decisions, log_decision, note, read, remove_todo,
+        save_note_edit, set_note, todos, update_todo,
     };
     use crate::domain::note::Scratchpad;
     use crate::domain::session::{SessionOrigin, SessionRecord};
@@ -341,6 +377,57 @@ mod tests {
         );
         assert!(add_todo(&store, Target::Root, "triage", ts(21)).unwrap());
         assert_eq!(todos(&store, Target::Root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn memo_edits_compare_only_the_note_and_return_the_saved_snapshot() {
+        let (_tmp, store) = store_with_alpha();
+        let target = Target::Session("alpha");
+        assert!(add_todo(&store, target, "new todo", ts(21)).unwrap());
+        assert!(log_decision(&store, target, "new decision", ts(22)).unwrap());
+        let mut expected = read(&store, target).unwrap();
+        for text in [Some("first"), Some("next"), None] {
+            let result = save_note_edit(
+                &store,
+                target,
+                expected.note(),
+                text.map(str::to_owned),
+                ts(23),
+            )
+            .unwrap();
+            expected.note = text.map(str::to_owned);
+            assert_eq!(result, NoteEditOutcome::Saved(expected.clone()));
+            assert_eq!(read(&store, target).unwrap(), expected);
+        }
+        assert_eq!(store.load().unwrap().unwrap().updated_at, ts(23));
+        assert_eq!(
+            save_note_edit(&store, Target::Session("gone"), None, None, ts(24)).unwrap(),
+            NoteEditOutcome::MissingTarget
+        );
+    }
+
+    #[test]
+    fn memo_edits_never_erase_a_concurrent_update_or_clear() {
+        let (_tmp, store) = store_with_alpha();
+        let target = Target::Session("alpha");
+        for (original, current, draft) in [
+            (None, "created", Some("draft")),
+            (Some("before"), "edited", None),
+            (Some("before"), "edited", Some("before")),
+            (Some("before"), "", Some("draft")),
+        ] {
+            set_note(&store, target, current, ts(21)).unwrap();
+            let before = store.load().unwrap();
+            let result =
+                save_note_edit(&store, target, original, draft.map(str::to_owned), ts(22)).unwrap();
+            assert_eq!(
+                result,
+                NoteEditOutcome::Conflict {
+                    current: note(&store, target).unwrap(),
+                }
+            );
+            assert_eq!(store.load().unwrap(), before);
+        }
     }
 
     #[test]

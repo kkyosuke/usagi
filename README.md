@@ -204,6 +204,7 @@ sleep は Agent の process を止めるため、その Agent が起動した de
 
 Switch では選択中の session の [メモ](document/03-tui.md#session-memo) が右ペイン上部に表示され、`n` で同じ枠を編集できます。メモは Agent と共有され、長文は画面幅で折り返します。
 `Ctrl-S` で保存した内容は、その session の Agent も MCP の `session_note_get` から読めます。
+編集中に Agent などがメモを更新した場合は、下書きを残したまま保存済みの内容を確認できます。
 
 不要になった孤立資源は `usagi clean --dry-run` で確認できます。削除条件と daemon 稼働中の動作は
 [孤立資源の削除](document/01-overview.md#孤立資源の削除)を参照してください。
