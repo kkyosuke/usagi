@@ -1772,15 +1772,26 @@ cursor、sequence gap、epoch mismatch は resync を要求する。
 registry は terminal grid / scrollback の唯一の権威でもある。terminal ごとに VT screen を 1 つ持ち、
 受理した全 byte を feed し、resize で screen を reshape するため、attach / resync / resize の snapshot は
 bounded journal の先頭位置に依存しない完全な screen state を返せる（wire 表現と revision の正本は
-[4. IPC](04-ipc.md#snapshot-payload-と-revision)）。screen の retention は per-terminal 524,288 cell（概算 16 MiB）と
-process-local 2,097,152 cell（概算 64 MiB）の実使用量 budget で bound する。この値は事前確保量ではない。例えば
+[4. IPC](04-ipc.md#snapshot-payload-と-revision)）。可視 grid と scrollback の cell の確保数は
+terminal ごとに 524,288 cell、process 全体で 2,097,152 cell を上限とする。例えば
 80×24 の新規 terminal が最初に保持するのは可視 grid の 1,920 cell で、出力により scrollback が生じた分だけ増える。
 process-local budget のうち 524,288 cell は可視 grid のための reserve であり、scrollback は全 terminal の合計で
 残りの 1,572,864 cell までしか保持しない。Agent と generic terminal は別の registry を持ち同じ process-local budget を
 共有するため、reserve が無いと一方の registry の scrollback が上限を埋め、他方の起動と resize を止める。
-新規登録と resize は可視 grid がいずれかの予算を
-超える geometry を cell 確保と PTY effect の前に拒否し、出力で増えた超過分は古い scrollback から trim して
-trim 行数を counter に計上する。新規登録、resize、viewport を伴う attach の可視 grid が process-local の残りに
+新規登録と resize は可視 grid がいずれかの予算を超える geometry を cell 確保と PTY effect の前に拒否する。
+resize を PTY が受理したら、新しい行数・列数で収まる分まで古い scrollback を先に捨て、残る各行の
+cell 確保数を新しい列数に合わせる。代替画面の表示中は保存した主画面も同時に変更する。
+出力によるスクロールでも、次の行を確保する前に必要な分だけ古い履歴を捨てる。予算により捨てた行は
+`screen_trimmed_rows` に計上する。
+
+代替画面への切り替え（`DECSET 47 / 1047 / 1049`）では、その terminal の履歴を必要な分だけ減らして両画面の領域を確保する。
+履歴の残り枠は両画面で等分し、片方の余りを他方に回す。代替画面に履歴がないときは、主画面が全枠を使える。
+他の terminal の保持分を除いた残りと端末ごとの上限のどちらかに両画面の可視 grid が収まらない場合は、
+切り替えを見送り、`alternate_screen_refusals` に計上して主画面に出力を続ける。
+このとき、切り替え要求を処理した出力までの journal を破棄する。切り替え前の offset で再開する client は
+`resync_required` を受け取り、最新の checkpoint から表示を再開する。
+
+新規登録、resize、viewport を伴う attach の可視 grid が process-local の残りに
 収まらないときは、拒否する前に同じ registry の他の screen から古い scrollback を回収する。回収は次の順で行い、
 各段階の中では保持量の大きい screen を先にする。可視 grid は回収しない。
 

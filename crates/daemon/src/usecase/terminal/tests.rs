@@ -2211,6 +2211,159 @@ fn disconnect_and_retain_live_connections_respect_process_aggregate_budget() {
 }
 
 #[test]
+fn widening_full_history_trims_for_the_new_width_and_returns_clipped_cells() {
+    let limit = SCREEN_CELLS_PER_TERMINAL_MAX;
+    let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)
+        .with_screen_cell_budgets(limit, usize::MAX);
+    let terminal = reference();
+    let narrow = Geometry { cols: 80, rows: 24 };
+    let wide = Geometry {
+        cols: 320,
+        rows: 24,
+    };
+    registry.register(terminal.clone(), narrow).unwrap();
+    registry
+        .append_output(&terminal, numbered_lines(7_000))
+        .unwrap();
+    let initial = limit / 80;
+    assert_eq!(registry.retained_screen_cells(), counted(initial * 80));
+
+    let mut writer = Writer {
+        resize_failure: true,
+        ..Writer::default()
+    };
+    assert_eq!(
+        registry.resize(&terminal, wide, None, &mut writer),
+        Err(RegistryError::PtyResizeFailed)
+    );
+    assert_eq!(registry.retained_screen_cells(), counted(initial * 80));
+    let before = output_pipeline_counters().screen_trimmed_rows;
+    writer.resize_failure = false;
+    let kept = limit / 320;
+    for geometry in [wide, narrow, Geometry { cols: 81, rows: 24 }] {
+        registry
+            .resize(&terminal, geometry, None, &mut writer)
+            .unwrap();
+        let screen = &registry.entry(&terminal).unwrap().screen;
+        let cols = usize::from(geometry.cols);
+        assert_eq!(screen.retained_cells(), kept * cols);
+        assert_eq!(registry.retained_screen_cells(), counted(kept * cols));
+        assert!(screen.grid().iter().all(|row| row.capacity() == cols));
+        assert_eq!(screen.scrollback_origin(), counted(7_001 - kept));
+        let first = screen.scrollback_row(0).unwrap();
+        let text: String = first
+            .iter()
+            .map(usagi_core::usecase::vt_screen::Cell::ch)
+            .collect();
+        assert_eq!(text.trim_end(), (7_001 - kept).to_string());
+    }
+    assert!(output_pipeline_counters().screen_trimmed_rows >= before + counted(initial - kept));
+}
+
+#[test]
+fn alternate_entry_over_the_terminal_limit_fences_replay_and_allows_shrinking() {
+    let terminal = reference();
+    let mut registry = TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2)
+        .with_screen_cell_budgets(SCREEN_CELLS_PER_TERMINAL_MAX, usize::MAX);
+    let grid = Geometry {
+        cols: 1024,
+        rows: 300,
+    };
+    registry.register(terminal.clone(), grid).unwrap();
+    let prefix = registry
+        .append_output(&terminal, b"a\x1b[?10".to_vec())
+        .unwrap();
+    let before = output_pipeline_counters().alternate_screen_refusals;
+    let (suffix, replies) = registry
+        .append_output_with_replies(&terminal, b"49hb\x1b[6n".to_vec())
+        .unwrap();
+    assert_eq!(replies, b"\x1b[1;3R");
+    assert!(output_pipeline_counters().alternate_screen_refusals > before);
+    assert_eq!(registry.retained_screen_cells(), 1024 * 300);
+    assert_eq!(
+        registry.replay_from(&terminal, prefix.end_offset, None),
+        Err(RegistryError::ResyncRequired)
+    );
+    let snapshot = registry.snapshot(&terminal).unwrap();
+    assert_eq!(snapshot.base_offset, suffix.end_offset);
+    assert_eq!(snapshot.output_offset, suffix.end_offset);
+    assert_eq!(snapshot.screen.active, ActiveBuffer::Primary);
+    assert!(snapshot.screen.alternate.is_none());
+
+    let mut writer = Writer::default();
+    for rows in [299, 256] {
+        registry
+            .resize(&terminal, Geometry { rows, ..grid }, None, &mut writer)
+            .unwrap();
+    }
+    registry
+        .append_output(&terminal, b"\x1b[?1049l\x1b[?1049h".to_vec())
+        .unwrap();
+    assert_eq!(
+        registry.retained_screen_cells(),
+        counted(SCREEN_CELLS_PER_TERMINAL_MAX)
+    );
+    assert_eq!(
+        registry.entry(&terminal).unwrap().screen.active_buffer(),
+        ActiveBuffer::Alternate
+    );
+    registry
+        .append_output(&terminal, b"\x1b[?1049l".to_vec())
+        .unwrap();
+    assert_eq!(registry.retained_screen_cells(), 1024 * 256);
+    assert_eq!(registry.entry(&terminal).unwrap().screen.cursor(), (0, 2));
+}
+
+#[test]
+fn alternate_entry_uses_the_current_aggregate_share_when_a_frame_commits() {
+    let terminal = reference();
+    let peer = reference();
+    let grid = Geometry { cols: 4, rows: 4 };
+    let mut registry =
+        TerminalRegistry::new(MAX_RETAINED_OUTPUT_BYTES, 2).with_screen_cell_budgets(64, 48);
+    registry.register(terminal.clone(), grid).unwrap();
+    registry
+        .append_output(&terminal, b"\x1b[?2026h\x1b[?1;1047h".to_vec())
+        .unwrap();
+    registry.register(peer.clone(), grid).unwrap();
+    registry.append_output(&peer, numbered_lines(12)).unwrap();
+    let prefix = registry.output_window(&terminal).unwrap().output_offset;
+    registry
+        .append_output(&terminal, b"hi\x1b[?2026l".to_vec())
+        .unwrap();
+    assert_eq!(registry.retained_screen_cells(), 48);
+    assert_eq!(registry.entry(&peer).unwrap().screen_cells, 32);
+    assert_eq!(
+        registry.replay_from(&terminal, prefix, None),
+        Err(RegistryError::ResyncRequired)
+    );
+    let frame = registry
+        .snapshot(&terminal)
+        .unwrap()
+        .into_frame(SnapshotWire::ScreenCheckpoint);
+    let mut client = restored(&frame);
+    assert_eq!(client.active_buffer(), ActiveBuffer::Primary);
+    assert!(client.application_cursor());
+    assert_eq!(client.cursor(), (0, 2));
+
+    // After the peer releases its history both grids fit exactly. Replay
+    // starts at the replacement checkpoint and agrees with the authority.
+    assert_eq!(registry.release_history(&peer), 16);
+    registry
+        .append_output(&terminal, b"\x1b[?1047hfound".to_vec())
+        .unwrap();
+    for segment in registry
+        .replay_from(&terminal, frame.output_offset, None)
+        .unwrap()
+    {
+        client.advance(&segment.data);
+    }
+    assert_eq!(client.active_buffer(), ActiveBuffer::Alternate);
+    assert_eq!(client, registry.entry(&terminal).unwrap().screen);
+    assert_eq!(registry.retained_screen_cells(), 48);
+}
+
+#[test]
 fn alternate_screen_resize_accounts_for_both_visible_grids() {
     let grid = Geometry { cols: 4, rows: 4 };
     let medium = Geometry { cols: 6, rows: 4 };
