@@ -795,7 +795,6 @@ pub(super) fn dispatch_agent_tool(
                     .map_or(input.summary.clone(), |error| {
                         format!("{}: {error}", input.summary)
                     });
-                let reported_result = input.result.clone();
                 let mut runtime = agent.lock().map_err(|_| {
                     ProtocolError::new(ErrorCode::Unavailable, "agent owner is unavailable")
                 })?;
@@ -807,14 +806,15 @@ pub(super) fn dispatch_agent_tool(
                     input.result,
                 )?;
                 drop(runtime);
-                let completed = kind == InboxKind::Completed
-                    && delivery
-                        .committed
-                        .as_ref()
-                        .is_some_and(|message| message.kind == InboxKind::Completed);
-                let reported_pr = completed
-                    .then_some(reported_result.as_ref())
-                    .flatten()
+                // A retry can repair a failed projection, but only the first
+                // durable report can supply the PR for this run.
+                let reported_pr = delivery
+                    .committed
+                    .as_ref()
+                    .filter(|message| {
+                        kind == InboxKind::Completed && message.kind == InboxKind::Completed
+                    })
+                    .and_then(|message| message.result.as_ref())
                     .and_then(|result| result.pr.as_deref());
                 project_reported_pr(pr_inventory, delivery.worker.session_id, reported_pr)
                     .inspect_err(|_| ErrorLog::record("reported PR projection failed"))?;

@@ -424,12 +424,16 @@ dispatch 系は credential から caller と current run を復元する。`sess
 `agent_complete` / `agent_fail` は保存済み binding の caller inbox へ配送され、`agent_inbox` は認証済み caller 自身の
 inbox だけを最大100件のstable cursor pageで返す。readにeffectはなく、処理済みpageの`next_cursor`を
 `agent_inbox_ack`へ渡したときだけdurable ACK watermarkが進む。応答を失ったquery、duplicate ACK、daemon restartは同じ
-unread stateへ収束し、retention済みcursorはexpiredとして拒否する。最初に受理された `agent_complete.result.pr` が canonical GitHub PR URL の場合は、同じ binding の
-worker `SessionId` に daemon-owned PR inventory も更新し、TUI の sidebar / PR modal が通常の revision 付き snapshot
-から観測する。短縮参照と不正値は inbox には保持するが inventory へ推測して補完しない。projection が失敗した場合も
-inbox の完了報告は維持して retryable error を返す。同じ report の再送は request の kind や artifact を信用せず、inbox に最初に
-保存された outcome から run / agent status を冪等に収束させ、`Completed` result だけを読み直して投影するため、失敗への反転や別 URL への差し替えを許さず回復できる。late report と
-`agent_fail` は inventory を変更しない。payload の caller 名や cwd から identity を補完しない。
+unread stateへ収束し、retention済みcursorはexpiredとして拒否する。payload の caller 名や cwd から identity を補完しない。
+
+同じ run への再送では、inbox に最初に保存した報告に基づいて run と Agent の状態を更新する。
+初回の報告が `agent_complete` で `result.pr` が完全な GitHub PR URL なら、daemon は保存済みの binding から
+worker のセッションを特定し、PR 一覧にその URL を登録する。TUI のサイドバーと PR 画面は同じ一覧を参照する。
+短縮参照や不正な値は inbox にだけ残す。
+
+PR 一覧の更新に失敗しても完了報告は inbox に残り、再試行可能なエラーを返す。`agent_complete` の再送時は
+`result` を省略しても初回の URL で登録を再試行する。再送で別の URL を登録したり、初回の報告にない PR を
+追加したりすることはできない。現在の run に属さない報告と `agent_fail` は PR 一覧を変更しない。
 
 `result.artifact` に artifacts/ を基準とした掲載ファイルの相対パスを指定すると、完了報告の代表成果として TUI から開ける。省略したときは有効な `result.pr` が代表成果になる。
 
