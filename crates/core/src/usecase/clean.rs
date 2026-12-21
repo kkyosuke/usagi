@@ -832,6 +832,8 @@ mod tests {
 
     #[test]
     fn repository_observation_classifies_managed_git_resources() {
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tip = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let worktrees = "worktree /repo\nHEAD root\nbranch refs/heads/main\n\
                          \nworktree /elsewhere\nHEAD other\nbranch refs/heads/usagi/elsewhere\n\
                          \nworktree /repo/.usagi/sessions/clean\nHEAD clean\nbranch refs/heads/usagi/clean\n\
@@ -845,7 +847,10 @@ mod tests {
             ok(" M changed.rs\n"),
             fail("status unavailable"),
             ok(""),
-            ok("refs/heads/usagi/clean\n\nrefs/heads/usagi/detached\n"),
+            ok(&format!(
+                "{head} refs/heads/usagi/clean\n\n{tip} refs/heads/usagi/detached\n"
+            )),
+            ok(head),
             ok(""),
             fail(""),
         ]);
@@ -909,19 +914,14 @@ mod tests {
                 vec!["status", "--porcelain"],
                 vec!["status", "--porcelain"],
                 vec!["status", "--porcelain"],
-                vec!["for-each-ref", "--format=%(refname)", "refs/heads/usagi/",],
                 vec![
-                    "merge-base",
-                    "--is-ancestor",
-                    "refs/heads/usagi/clean",
-                    "HEAD"
+                    "for-each-ref",
+                    "--format=%(objectname) %(refname)",
+                    "refs/heads/usagi/"
                 ],
-                vec![
-                    "merge-base",
-                    "--is-ancestor",
-                    "refs/heads/usagi/detached",
-                    "HEAD"
-                ],
+                vec!["show-ref", "--verify", "--hash", "--", "HEAD"],
+                vec!["merge-base", "--is-ancestor", head, head],
+                vec!["merge-base", "--is-ancestor", tip, head],
             ]
         );
     }
@@ -947,7 +947,8 @@ mod tests {
                 session.display(),
             )),
             ok(""),
-            ok("refs/heads/usagi/stale\n"),
+            ok("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/usagi/stale\n"),
+            ok("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             ok(""),
             // `group/beta/.git` is not a repository Git accepts, so Git answers
             // for a repository two levels up, outside this workspace.
@@ -984,7 +985,7 @@ mod tests {
                 }],
             }]
         );
-        assert_eq!(git.calls.borrow().len(), 6);
+        assert_eq!(git.calls.borrow().len(), 7);
     }
 
     #[test]
@@ -1000,11 +1001,13 @@ mod tests {
 
         // A branch can disappear after enumeration. It must not become a
         // force-only target that might later name a different branch.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let vanished = FakeGitRunner::new(vec![
             ok("true"),
             ok(""),
-            ok("refs/heads/usagi/gone\n"),
-            fail("fatal: Not a valid object name refs/heads/usagi/gone"),
+            ok(&format!("{head} refs/heads/usagi/gone\n")),
+            ok(head),
+            fail("fatal: missing object"),
             ok(""),
         ]);
         let observed = observe_workspace(&vanished, Path::new("/repo")).unwrap();
@@ -1015,10 +1018,23 @@ mod tests {
             "refs/heads/other",
             "refs/heads/usagi/\u{fffd}",
         ] {
-            let invalid = FakeGitRunner::new(vec![ok("true"), ok(""), ok(reference)]);
+            let invalid = FakeGitRunner::new(vec![
+                ok("true"),
+                ok(""),
+                ok(&format!("{head} {reference}")),
+                ok(head),
+            ]);
             let error = observe_workspace(&invalid, Path::new("/repo")).unwrap_err();
             assert!(error.to_string().contains("exact session branch"));
         }
+        let missing_oid =
+            FakeGitRunner::new(vec![ok("true"), ok(""), ok("refs/heads/usagi/x"), ok(head)]);
+        assert!(observe_workspace(&missing_oid, Path::new("/repo")).is_err());
+        let no_branches = FakeGitRunner::new(vec![ok("true"), ok(""), ok("")]);
+        assert_eq!(
+            observe_workspace(&no_branches, Path::new("/repo")).unwrap()[0].branches,
+            [] as [ObservedBranch; 0]
+        );
 
         let branches_unavailable = FakeGitRunner::new(vec![
             ok("true"),

@@ -136,7 +136,7 @@ impl Fixture {
         SystemGit
             .run(
                 &self.teardown.repository_root,
-                &["rev-parse", "--verify", "refs/heads/usagi/refactor"],
+                &["show-ref", "--verify", "refs/heads/usagi/refactor"],
             )
             .unwrap()
             .success
@@ -384,6 +384,52 @@ fn pushing_a_session_branch_does_not_authorize_ordinary_teardown() {
     git_ok(
         repo,
         &["show-ref", "--verify", "refs/remotes/origin/usagi/refactor"],
+    );
+}
+
+#[test]
+fn an_unborn_workspace_head_cannot_be_replaced_by_a_tag() {
+    let fixture = Fixture::new();
+    let repo = &fixture.teardown.repository_root;
+    let session = &fixture.teardown.session_root;
+    git_ok(session, &["commit", "--allow-empty", "-m", "unmerged work"]);
+    fixture.push_with_upstream();
+    git_ok(
+        repo,
+        &["update-ref", "refs/tags/HEAD", "refs/heads/usagi/refactor"],
+    );
+    git_ok(repo, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+
+    // Git revision lookup can resolve HEAD to the tag without any warning.
+    let inventory = observe_workspace(&SystemGit, repo).unwrap_err();
+    assert!(inventory.to_string().contains("verify HEAD"), "{inventory}");
+    let effect = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported());
+    let error = effect.tear_down(&fixture.teardown).unwrap_err();
+    assert!(error.contains("could not verify"), "{error}");
+    assert!(fixture.branch_exists());
+}
+
+#[test]
+fn a_tag_named_like_the_full_branch_ref_does_not_block_a_retry() {
+    let mut fixture = Fixture::new();
+    let repo = &fixture.teardown.repository_root;
+    let session = &fixture.teardown.session_root;
+    git_ok(session, &["commit", "--allow-empty", "-m", "unmerged work"]);
+    git_ok(session, &["tag", "refs/heads/usagi/refactor", "HEAD"]);
+    fixture.teardown.force = true;
+    fixture.teardown.force_delete_branch = true;
+    fixture.assert_recovered();
+
+    fixture.teardown.force = false;
+    fixture.teardown.force_delete_branch = false;
+    fixture.assert_recovered();
+    git_ok(
+        repo,
+        &[
+            "show-ref",
+            "--verify",
+            "refs/tags/refs/heads/usagi/refactor",
+        ],
     );
 }
 

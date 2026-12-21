@@ -136,15 +136,44 @@ fn observe_repository(
             branch: worktree.branch,
         });
     }
+    Ok(Some(RepositoryInventory {
+        root: root.to_path_buf(),
+        workspace: workspace.to_path_buf(),
+        enclosing_root: (resolution == RepositoryResolution::Enclosed).then_some(toplevel),
+        worktrees,
+        branches: observe_branches(git, root)?,
+    }))
+}
+
+fn observe_branches(git: &dyn GitRunner, root: &Path) -> Result<Vec<ObservedBranch>> {
     let refs = git.run(
         root,
-        &["for-each-ref", "--format=%(refname)", "refs/heads/usagi/"],
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/heads/usagi/",
+        ],
     )?;
     if !refs.success {
         anyhow::bail!("git branch inventory failed: {}", refs.stderr.trim());
     }
     let mut branches = Vec::new();
-    for reference in refs.stdout.lines().filter(|line| !line.is_empty()) {
+    if refs.stdout.is_empty() {
+        return Ok(branches);
+    }
+    // Read the exact checkout HEAD once for this repository. Each branch's
+    // exact object ID is already part of the inventory.
+    let head = git.run(root, &["show-ref", "--verify", "--hash", "--", "HEAD"])?;
+    if !head.success || !head.stderr.trim().is_empty() {
+        anyhow::bail!(
+            "git branch inventory failed to verify HEAD: {}",
+            head.stderr.trim()
+        );
+    }
+    for line in refs.stdout.lines().filter(|line| !line.is_empty()) {
+        let (tip, reference) = line
+            .split_once(' ')
+            .context("git branch inventory failed: missing object ID")?;
         // Git shortens ambiguous names to heads/usagi/..., and lossy UTF-8
         // decoding can substitute a different branch. Keep the exact local ref.
         let name = reference
@@ -153,20 +182,14 @@ fn observe_repository(
                 name.starts_with("usagi/") && !name.contains(char::REPLACEMENT_CHARACTER)
             })
             .context("git branch inventory failed: could not identify an exact session branch")?;
-        if let Some(merged) = merged_into_head(git, root, reference)? {
+        if let Some(merged) = merged_into_head(git, root, reference, tip, head.stdout.trim_end())? {
             branches.push(ObservedBranch {
                 name: name.to_owned(),
                 merged,
             });
         }
     }
-    Ok(Some(RepositoryInventory {
-        root: root.to_path_buf(),
-        workspace: workspace.to_path_buf(),
-        enclosing_root: (resolution == RepositoryResolution::Enclosed).then_some(toplevel),
-        worktrees,
-        branches,
-    }))
+    Ok(branches)
 }
 
 #[cfg(test)]

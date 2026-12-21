@@ -1648,7 +1648,10 @@ client ── session_list ─────▶ deleting 行 → 完了で消滅�
 | generic terminal | Agent と同じ順序で、対象 `SessionId` の generic terminal も worktree 撤去より前に terminate/reap し、終了状態を保存して capacity claim を解放してから record を除去する。session の shell terminal も worktree 内に cwd を持つ child と capacity claim を握るため、残すと `git worktree remove` が使用中で失敗し、claim は daemon の生存中ずっと pool を占有する。reap に失敗した場合は record を残して retry する。`SessionId` を持たない workspace-root terminal は対象外である |
 
 通常の branch 削除では、session branch と一時 branch のそれぞれについて、削除直前に
-`git merge-base --is-ancestor refs/heads/<branch> HEAD` で対象 repository の現在の `HEAD` に統合済みか確認する。
+`git show-ref --verify` で `refs/heads/<branch>` と対象 repository の `HEAD` の OID を取得する。
+この 2 つの OID を `git merge-base --is-ancestor` に渡し、現在の `HEAD` に統合済みか確認する。
+対象 branch が既に消えていれば削除済みとして扱う。branch があっても `HEAD` が未作成なら削除を拒否する。
+どちらの参照が欠けていても、同名の tag を代わりに使わない。
 `git branch -d` は upstream があればそちらへの統合を確認するため、`git push -u` だけで削除を許す場合がある。
 usagi は `HEAD` への統合を確認できた場合だけ `git branch -d` を実行し、Git が拒否した場合も branch を残す。
 

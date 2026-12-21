@@ -298,6 +298,9 @@ impl GitRunner for OrphanGit {
             .lock()
             .unwrap()
             .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+        if let Some(output) = teardown_ref_output(args) {
+            return Ok(output);
+        }
         let stdout = match args {
             ["symbolic-ref", "--quiet", "--short", "HEAD"] => {
                 format!("{}\n", self.branch)
@@ -574,8 +577,20 @@ fn nested_repository_probe_output(args: &[&str]) -> Option<GitOutput> {
     })
 }
 
+const BRANCH_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const WORKSPACE_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn teardown_ref_output(args: &[&str]) -> Option<GitOutput> {
+    matches!(args, ["show-ref", "--verify", "--hash", "--", _, "HEAD"]).then(|| GitOutput {
+        success: true,
+        stdout: format!("{BRANCH_TIP}\n{WORKSPACE_HEAD}\n"),
+        stderr: String::new(),
+    })
+}
+
 fn checkout_validation_output(args: &[&str]) -> Option<GitOutput> {
-    if let Some(probe) = nested_repository_probe_output(args) {
+    if let Some(probe) = nested_repository_probe_output(args).or_else(|| teardown_ref_output(args))
+    {
         return Some(probe);
     }
     if matches!(
@@ -899,18 +914,24 @@ fn a_stored_conventional_branch_is_deleted_only_once() {
     delete_teardown_branch(&git, &SystemSessionWorktreeIo::unreported(), &teardown).unwrap();
 
     let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert!(calls.iter().all(|(repo, _)| repo == Path::new("/repo")));
     assert_eq!(
         calls[0].1,
         [
-            "merge-base",
-            "--is-ancestor",
+            "show-ref",
+            "--verify",
+            "--hash",
+            "--",
             "refs/heads/usagi/one",
             "HEAD"
         ]
     );
-    assert_eq!(calls[1].1, ["branch", "-d", "--", "usagi/one"]);
+    assert_eq!(
+        calls[1].1,
+        ["merge-base", "--is-ancestor", BRANCH_TIP, WORKSPACE_HEAD]
+    );
+    assert_eq!(calls[2].1, ["branch", "-d", "--", "usagi/one"]);
 }
 
 #[test]
@@ -925,6 +946,9 @@ fn an_exact_merged_pr_head_force_deletes_only_that_squash_merged_branch() {
                 .lock()
                 .unwrap()
                 .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+            if let Some(output) = teardown_ref_output(args) {
+                return Ok(output);
+            }
             Ok(GitOutput {
                 success: true,
                 stdout: if args.first() == Some(&"rev-parse") {
@@ -4062,6 +4086,9 @@ fn removing_a_session_with_unmerged_commits_keeps_the_branch_and_failed_name() {
                 .lock()
                 .unwrap()
                 .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+            if let Some(output) = teardown_ref_output(args) {
+                return Ok(output);
+            }
             Ok(if args.get(..2) == Some(["branch", "-d"].as_slice()) {
                 GitOutput {
                     success: false,
@@ -4336,8 +4363,8 @@ fn perform_remove_accepts_without_touching_the_worktree_and_hands_it_to_the_work
     assert_eq!(reports[0].effect_error, None);
     assert_eq!(reports[0].finalize_error, None);
     // Checkout removal, registration removal, temporary branch inventory,
-    // ancestry check and session branch deletion.
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    // exact ref lookup, ancestry check and session branch deletion.
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
     assert!(!session_root.exists());
     assert_eq!(
         runtime.lock().unwrap().snapshot().unwrap()["sessions"]
@@ -4482,10 +4509,10 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
             ),
             &|| false,
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
         let succeeded = perform_remove(&runtime, &signal, &operation, &request).unwrap();
         assert_eq!(succeeded.operation_id, operation);
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
         drop(runtime);
 
         // A terminal successful outcome also survives restart without a
@@ -4504,7 +4531,7 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
         ));
         let after_restart = perform_remove(&restarted, &signal, &operation, &request).unwrap();
         assert_eq!(after_restart.operation_id, operation);
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert_eq!(
             perform_remove(
                 &restarted,
@@ -6513,6 +6540,9 @@ impl GitRunner for TableGit {
             cwd.into(),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
         ));
+        if let Some(output) = teardown_ref_output(args) {
+            return Ok(output);
+        }
         let scripted = self
             .rows
             .iter()
