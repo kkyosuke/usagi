@@ -336,6 +336,9 @@ capture worker の自然な EOF を先に確認するため、通常の完了と
 git 設定は従来どおり効く。この confine が閉じるのは invocation ごとの override であり、daemon 自身の
 設定 discovery ではない。
 
+`confined_git_command` は `GIT_CONFIG_COUNT` 経由で `status.showUntrackedFiles=normal` を指定する。
+`git status` と `git worktree remove` 内部の変更検査に同じ設定を適用し、利用者の設定ファイルは変更しない。
+
 ### repository が指定する helper の無効化
 
 環境変数を落としても command の scope は決まるが、**その repository 自身が「git に実行させる program」を

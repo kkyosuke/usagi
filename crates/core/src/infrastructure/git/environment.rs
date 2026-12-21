@@ -65,6 +65,9 @@ pub const CONFINED_GIT_CONFIG: &[(&str, &str)] = &[
     // Linked worktree admin directories are writable inside a session sandbox;
     // ignore per-worktree config files (`config.worktree`) on every confined run.
     ("extensions.worktreeConfig", "false"),
+    // `git worktree remove` runs its own status check. It must see untracked
+    // work just like our explicit probes, even when the user hides it.
+    ("status.showUntrackedFiles", "normal"),
 ];
 
 /// The values every confined git subprocess is given, whatever the parent held.
