@@ -168,6 +168,7 @@ TUI が開いたら、次の順に進めます。
 3. [File Preview](document/03-tui.md#file-preview)、[Git diff](document/03-tui.md#git-diff) と PR の状態を確認しながら作業する。Git diff は選択先が Git 作業ツリーのルートのときに表示される。
 
 Agent・terminal の出力では、表のセル内で折り返した URL も[クリックしてブラウザで開けます](document/03-tui.md#live-terminal-の出力表示と入力)。
+文章中の GitHub PR リンクは[PR 一覧](document/03-tui.md#pr-modal-と-browser-effect)に追加されます。リンクの前後で出力が分かれても、一覧が自動で開くことはありません。
 濁点やアクセントが別々に届いた「ガ」「じ」「é」も、再接続後まで正しく表示・検索・コピーできます。
 [端末内のアプリ](document/11-keybindings.md#live-terminal)では、矢印や `Home` / `End` のほか、`Insert` と `F1`〜`F12` も使えます。
 
