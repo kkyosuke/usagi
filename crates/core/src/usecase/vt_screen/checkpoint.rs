@@ -122,14 +122,25 @@ pub struct Geometry {
     pub cols: u32,
 }
 
-/// One run-length span of identical cells: `repeat` cells that share `style_id`,
-/// `ch` and `continuation`. Blank padding compresses to a single run.
+/// Remaining marks after canonical composition. A fixed array bounds both
+/// live cells and checkpoint decoding even for an endless stream of accents.
+pub type CombiningMarks = [Option<char>; 2];
+
+fn no_marks(marks: &[Option<char>]) -> bool {
+    marks.iter().all(Option::is_none)
+}
+
+/// One run-length span of identical cells. Blank padding compresses to one run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellRun {
     /// Index into [`ScreenCheckpoint::styles`] for these cells' SGR state.
     pub style_id: u32,
     /// The character in each cell (`'\0'` for wide-glyph continuation cells).
     pub ch: char,
+    /// Uncomposed zero-width marks on the leading cell. Older peers ignore
+    /// this optional field and still see the original base and column count.
+    #[serde(default, skip_serializing_if = "no_marks")]
+    pub marks: CombiningMarks,
     /// Whether these cells are the trailing half of a wide glyph.
     pub continuation: bool,
     /// Whether this cell ends a row continued by terminal auto-wrap.

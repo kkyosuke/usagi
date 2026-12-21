@@ -761,7 +761,8 @@ impl TerminalSession {
             row: found.row,
             column: found.end_column,
         });
-        (selection.text() == query).then_some(selection)
+        (selection.text() == usagi_core::usecase::terminal_search::composed_query(query))
+            .then_some(selection)
     }
 
     /// Drain visual row-coordinate changes accumulated while applying output.
@@ -1757,7 +1758,7 @@ mod tests {
         use usagi_core::usecase::terminal_search::{
             SearchBudget, SearchTerminalKind, TerminalSearchResult,
         };
-        let output = "👍🏽 error";
+        let output = "👍🏽 error q\u{301}し\u{3099}";
         let offset = output.len() as u64;
         let mut port = FakeTerminalPort {
             attach: vec![Ok(attach(1, offset, output.as_bytes(), false))],
@@ -1779,6 +1780,15 @@ mod tests {
         assert_eq!(selection.anchor(), TerminalPoint { row: 0, column: 5 });
         assert_eq!(selection.focus(), TerminalPoint { row: 0, column: 9 });
         assert_eq!(selection.text(), "error");
+        let query = "q\u{301}し\u{3099}";
+        source.matches.clear();
+        source.search(&screen.checkpoint(), query, &mut SearchBudget::default());
+        let selection = session
+            .search_selection(&source, &source.matches[0], query)
+            .unwrap();
+        assert_eq!(selection.anchor(), TerminalPoint { row: 0, column: 11 });
+        assert_eq!(selection.focus(), TerminalPoint { row: 0, column: 13 });
+        assert_eq!(selection.text(), "q\u{301}じ");
     }
 
     #[test]

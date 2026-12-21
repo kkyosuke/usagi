@@ -912,6 +912,10 @@ cursor / saved cursor / scroll region、interned style table、decoder の途中
 checkpoint から screen を復元し、`output_offset` からの raw suffix を同じ parser へ feed する。
 raw tail を blank parser へ流すことに起因する UTF-8 / CSI / OSC の切断は revision 2 では起こらない。
 
+schema v1 の `CellRun` は合成済みの文字を `ch` に格納する。[合成できない結合文字](03-tui.md#live-terminal-の出力表示と入力)が
+ある場合だけ、先頭セルに任意の `marks`（2 要素の配列、未使用要素は `null`）を付ける。旧 client はこのフィールドを
+読み飛ばして基底文字を表示し、旧 checkpoint の読み込みでは記号なしとして扱う。復元時も入力と同じ条件で記号を検査する。
+
 checkpoint 経路の判定は capability を真実源とし、client 側の収束先は次のとおりである。
 
 | client | daemon | capability | 共通 revision | 収束先 |

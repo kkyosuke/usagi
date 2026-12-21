@@ -16,7 +16,7 @@ use std::collections::HashSet;
 
 use usagi_core::usecase::vt_screen::{
     ActiveBuffer, Cell, CheckpointError, MouseProtocolEncoding, RetainedRowMotion,
-    ScreenCheckpoint, VtScreen,
+    ScreenCheckpoint, VtScreen, row_text as unstyled_row,
 };
 
 use super::terminal_link::link_cells;
@@ -429,13 +429,6 @@ impl TerminalScreen {
     }
 }
 
-fn unstyled_row(row: &[Cell]) -> String {
-    row.iter()
-        .filter(|cell| !cell.continuation())
-        .map(Cell::ch)
-        .collect()
-}
-
 fn row_has_content(row: &[Cell]) -> bool {
     row.iter()
         .any(|cell| !cell.continuation() && cell.ch() != ' ')
@@ -542,7 +535,7 @@ fn render_row_selected(
         if cursor == Some(column) {
             rendered.push(TERMINAL_CURSOR_MARKER);
         }
-        rendered.push(cell.ch());
+        rendered.extend(cell.chars());
     }
     if !active.is_empty() {
         rendered.push_str("\u{1b}[0m");
@@ -560,6 +553,26 @@ mod tests {
         let mut screen = TerminalScreen::new(2, 10);
         screen.advance(b"hello");
         assert_eq!(screen.rows(), vec!["hello", ""]);
+    }
+
+    #[test]
+    fn combined_glyphs_keep_their_style_and_selection_after_reattach() {
+        let mut screen = TerminalScreen::new(1, 6);
+        screen.advance("\x1b[32mカ".as_bytes());
+        let mut screen = TerminalScreen::from_checkpoint(&screen.screen.checkpoint()).unwrap();
+        screen.advance("\x1b[0m\u{3099}q\u{301}界\u{301}Z".as_bytes());
+        let screen = TerminalScreen::from_checkpoint(&screen.screen.checkpoint()).unwrap();
+        assert_eq!(screen.rows(), ["\x1b[32mガ\x1b[0mq\u{301}界\u{301}Z"]);
+        let mut selection = TerminalSelection::begin(
+            screen.cells_with_scrollback(),
+            TerminalPoint { row: 0, column: 1 },
+        );
+        selection.extend(TerminalPoint { row: 0, column: 4 });
+        assert_eq!(selection.text(), "ガq\u{301}界\u{301}");
+        assert_eq!(
+            screen.rows_with_scrollback_window_tracked_selection(0, 1, &selection),
+            ["\x1b[32m\x1b[7mガ\x1b[0m\x1b[7mq\u{301}界\u{301}\x1b[0mZ"]
+        );
     }
 
     #[test]

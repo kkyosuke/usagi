@@ -103,6 +103,8 @@ tempfile = "3"
 
 # 端末描画で表示桁数（CJK など全角を 2 桁と数える）を正しく測るため。
 unicode-width = "0.2"
+# VT の文字セルで濁点やアクセントを基底文字と合成する。
+unicode-normalization = "0.1"
 # 1 行入力の移動・選択・削除を Unicode extended grapheme cluster 単位にする。
 unicode-segmentation = "1.13"
 

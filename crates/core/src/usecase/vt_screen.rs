@@ -25,16 +25,17 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use unicode_width::UnicodeWidthChar;
+use unicode_normalization::char::{compose, is_combining_mark};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod checkpoint;
 
 pub use checkpoint::{
     ActiveBuffer, BufferCheckpoint, CELLS_PER_TERMINAL_MAX, CHECKPOINT_BYTES_MAX, COLS_MAX,
-    CellRun, CheckpointError, DecoderCheckpoint, DecoderPhase, Geometry, MouseProtocolEncoding,
-    MouseProtocolMode, PARAMS_MAX, ROWS_MAX, RowCheckpoint, SCHEMA_VERSION, SCROLLBACK_MAX,
-    STYLE_BYTES_MAX, STYLES_MAX, SYNCHRONIZED_OUTPUT_MAX, ScreenCheckpoint, UTF8_NEEDED_MAX,
-    UTF8_PENDING_MAX,
+    CellRun, CheckpointError, CombiningMarks, DecoderCheckpoint, DecoderPhase, Geometry,
+    MouseProtocolEncoding, MouseProtocolMode, PARAMS_MAX, ROWS_MAX, RowCheckpoint, SCHEMA_VERSION,
+    SCROLLBACK_MAX, STYLE_BYTES_MAX, STYLES_MAX, SYNCHRONIZED_OUTPUT_MAX, ScreenCheckpoint,
+    UTF8_NEEDED_MAX, UTF8_PENDING_MAX,
 };
 
 /// A retained-row coordinate change produced by one VT scroll operation.
@@ -100,32 +101,57 @@ enum Phase {
     Charset,
 }
 
+// A thin shared pointer leaves room for two inline marks without increasing
+// the per-cell footprint. Only a change of SGR needs a new style allocation.
+type Style = Option<Arc<String>>;
+
 /// One terminal cell and the SGR state that was active when it was written.
-///
-/// Fields are private; the rendering face reads them through the accessors so
-/// the cell representation (raw SGR string today, interned in a later phase)
-/// stays owned by this parser.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Cell {
     ch: char,
-    style: Option<Arc<str>>,
+    marks: CombiningMarks,
+    style: Style,
     continuation: bool,
     wrapped: bool,
 }
 
 impl Cell {
-    /// The character in this cell. Continuation cells of a wide glyph carry
+    /// The base character of this cell. Continuation cells of a wide glyph carry
     /// `'\0'`; callers filter them via [`Self::continuation`].
     #[must_use]
     pub const fn ch(&self) -> char {
         self.ch
     }
 
+    /// All scalars printed in this cell, including any uncomposed marks.
+    /// Callers skip continuation cells as for [`Self::ch`].
+    pub fn chars(&self) -> impl Iterator<Item = char> {
+        std::iter::once(self.ch).chain(self.marks.into_iter().flatten())
+    }
+
+    // Live input and untrusted checkpoint runs share the same admission rules.
+    // Never let a mark change the grid width, even via a variation selector.
+    fn add_mark(&mut self, mark: char) {
+        if self.continuation || self.ch == ' ' || !is_zero_width_mark(mark) {
+            return;
+        }
+        if self.marks[0].is_none()
+            && let Some(ch) = compose_same_width(self.ch, mark)
+        {
+            self.ch = ch;
+        } else if let Some(index) = self.marks.iter().position(Option::is_none) {
+            let glyph: String = self.chars().chain(std::iter::once(mark)).collect();
+            if Some(glyph.width()) == self.ch.width() {
+                self.marks[index] = Some(mark);
+            }
+        }
+    }
+
     /// The complete SGR state active when this cell was written, as an ANSI
     /// escape string (empty for the default style).
     #[must_use]
     pub fn style(&self) -> &str {
-        self.style.as_deref().unwrap_or("")
+        self.style.as_deref().map_or("", String::as_str)
     }
 
     /// Whether this cell is the trailing half of a wide (double-width) glyph.
@@ -144,6 +170,7 @@ impl Cell {
     fn blank() -> Self {
         Self {
             ch: ' ',
+            marks: CombiningMarks::default(),
             style: None,
             continuation: false,
             wrapped: false,
@@ -151,8 +178,16 @@ impl Cell {
     }
 }
 
-fn intern_style(style: String) -> Option<Arc<str>> {
-    (!style.is_empty()).then(|| Arc::from(style))
+pub(super) fn is_zero_width_mark(ch: char) -> bool {
+    is_combining_mark(ch) && ch.width() == Some(0)
+}
+
+pub(super) fn compose_same_width(base: char, mark: char) -> Option<char> {
+    compose(base, mark).filter(|composed| composed.width() == base.width())
+}
+
+fn intern_style(style: String) -> Style {
+    (!style.is_empty()).then(|| Arc::new(style))
 }
 
 /// The primary screen state saved while a full-screen application owns the
@@ -165,7 +200,7 @@ struct ScreenBuffer {
     scrollback_origin: u64,
     cursor_row: usize,
     cursor_col: usize,
-    style: Option<Arc<str>>,
+    style: Style,
     saved_cursor: Option<(usize, usize)>,
     scroll_top: usize,
     scroll_bottom: usize,
@@ -228,7 +263,7 @@ pub struct VtScreen {
     /// The total length of the multibyte sequence currently being assembled.
     utf8_needed: usize,
     /// The complete SGR state to apply to subsequently printed cells.
-    style: Option<Arc<str>>,
+    style: Style,
     /// Cursor position saved by DECSC (`ESC 7`) or SCP (`CSI s`).
     saved_cursor: Option<(usize, usize)>,
     /// Inclusive DECSTBM scroll region. Codex reserves its composer outside
@@ -756,7 +791,7 @@ impl VtScreen {
     /// empty cursor cell that carries no cell style of its own.
     #[must_use]
     pub fn cursor_style(&self) -> &str {
-        self.style.as_deref().unwrap_or("")
+        self.style.as_deref().map_or("", String::as_str)
     }
 
     /// Returns the complete visible grid without trimming trailing spaces.
@@ -1127,7 +1162,19 @@ impl VtScreen {
 
     fn print(&mut self, ch: char) {
         let width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if !crate::domain::presentation_text::presentation_character_is_safe(ch) || width == 0 {
+        if !crate::domain::presentation_text::presentation_character_is_safe(ch) {
+            return;
+        }
+        // The cursor may be one past the right margin. Attach to the preceding
+        // glyph before processing a pending wrap, skipping its trailing cell.
+        if width == 0 {
+            if let Some(cell) = self.grid[self.cursor_row][..self.cursor_col]
+                .iter_mut()
+                .rev()
+                .find(|cell| !cell.continuation)
+            {
+                cell.add_mark(ch);
+            }
             return;
         }
         // A pane can legitimately shrink to one column. A glyph wider than
@@ -1153,6 +1200,7 @@ impl VtScreen {
         );
         self.grid[self.cursor_row][self.cursor_col] = Cell {
             ch,
+            marks: CombiningMarks::default(),
             style: self.style.clone(),
             continuation: false,
             wrapped: false,
@@ -1160,6 +1208,7 @@ impl VtScreen {
         for column in 1..width {
             self.grid[self.cursor_row][self.cursor_col + column] = Cell {
                 ch: '\0',
+                marks: CombiningMarks::default(),
                 style: self.style.clone(),
                 continuation: true,
                 wrapped: false,
@@ -1496,6 +1545,7 @@ fn encode_row(row: &[Cell], styles: &mut StyleInterner) -> RowCheckpoint {
             Some(last)
                 if last.style_id == style_id
                     && last.ch == cell.ch
+                    && last.marks == cell.marks
                     && last.continuation == cell.continuation
                     && last.wrapped == cell.wrapped =>
             {
@@ -1504,6 +1554,7 @@ fn encode_row(row: &[Cell], styles: &mut StyleInterner) -> RowCheckpoint {
             _ => runs.push(CellRun {
                 style_id,
                 ch: cell.ch,
+                marks: cell.marks,
                 continuation: cell.continuation,
                 wrapped: cell.wrapped,
                 repeat: 1,
@@ -1546,11 +1597,7 @@ fn validate_row(
 /// Expands an already-validated [`RowCheckpoint`] into sanitized cells. Passing
 /// `styles: None` leaves every cell unstyled so plain-text search avoids
 /// allocating or cloning SGR strings.
-fn expand_validated_row(
-    row: &RowCheckpoint,
-    cols: usize,
-    styles: Option<&[Option<Arc<str>>]>,
-) -> Vec<Cell> {
+fn expand_validated_row(row: &RowCheckpoint, cols: usize, styles: Option<&[Style]>) -> Vec<Cell> {
     let mut cells = Vec::with_capacity(cols);
     for run in &row.runs {
         let ch = if run.continuation {
@@ -1563,12 +1610,16 @@ fn expand_validated_row(
             ' '
         };
         let style = styles.and_then(|table| table[run.style_id as usize].clone());
-        let cell = Cell {
+        let mut cell = Cell {
             ch,
+            marks: CombiningMarks::default(),
             style,
             continuation: run.continuation,
             wrapped: run.wrapped,
         };
+        for mark in run.marks.into_iter().flatten() {
+            cell.add_mark(mark);
+        }
         for _ in 0..run.repeat {
             cells.push(cell.clone());
         }
@@ -1588,7 +1639,7 @@ pub(crate) fn decode_validated_row_unstyled(row: &RowCheckpoint, cols: usize) ->
 fn decode_row(
     row: &RowCheckpoint,
     cols: usize,
-    styles: &[Option<Arc<str>>],
+    styles: &[Style],
 ) -> Result<Vec<Cell>, CheckpointError> {
     validate_row(row, cols, styles.len())?;
     Ok(expand_validated_row(row, cols, Some(styles)))
@@ -1613,6 +1664,7 @@ fn sanitize_decoded_row(cells: &mut [Cell]) {
                 col += 2;
             } else {
                 cells[col].ch = '\u{fffd}';
+                cells[col].marks = CombiningMarks::default();
                 col += 1;
             }
         } else {
@@ -1733,7 +1785,7 @@ impl VtScreen {
     pub fn from_checkpoint(cp: &ScreenCheckpoint) -> Result<Self, CheckpointError> {
         let geometry = cp.validated_geometry()?;
         let (rows, cols) = (geometry.rows, geometry.cols);
-        let styles: Vec<Option<Arc<str>>> = cp
+        let styles: Vec<Style> = cp
             .styles
             .iter()
             .map(|style| intern_style(SgrState::from_style(style).canonical()))
@@ -1816,7 +1868,7 @@ struct DecodedBuffer {
     scrollback_origin: u64,
     cursor_row: usize,
     cursor_col: usize,
-    style: Option<Arc<str>>,
+    style: Style,
     saved_cursor: Option<(usize, usize)>,
     scroll_top: usize,
     scroll_bottom: usize,
@@ -1843,7 +1895,7 @@ fn buffer_checkpoint_from(buffer: &ScreenBuffer, styles: &mut StyleInterner) -> 
             .saved_cursor
             .map(|(row, col)| (row as u32, col as u32)),
         scroll_region: (buffer.scroll_top as u32, buffer.scroll_bottom as u32),
-        style_id: styles.intern(buffer.style.as_deref().unwrap_or("")),
+        style_id: styles.intern(buffer.style.as_deref().map_or("", String::as_str)),
     }
 }
 
@@ -1905,7 +1957,7 @@ fn decode_buffer(
     buffer: &BufferCheckpoint,
     rows: usize,
     cols: usize,
-    styles: &[Option<Arc<str>>],
+    styles: &[Style],
 ) -> Result<DecodedBuffer, CheckpointError> {
     validate_buffer_header(buffer, rows, cols, styles.len())?;
     let (top, bottom) = buffer.scroll_region;
@@ -1947,10 +1999,11 @@ fn check_cursor((row, col): (u32, u32), rows: usize, cols: usize) -> Result<(), 
 
 /// Non-continuation characters of a row as a `String` (wide-glyph continuation
 /// cells dropped, trailing spaces kept).
-fn row_text(row: &[Cell]) -> String {
+#[must_use]
+pub fn row_text(row: &[Cell]) -> String {
     row.iter()
         .filter(|cell| !cell.continuation)
-        .map(|cell| cell.ch)
+        .flat_map(Cell::chars)
         .collect()
 }
 
@@ -2011,6 +2064,7 @@ fn resize_row(row: &mut Vec<Cell>, cols: usize) {
                 continue;
             }
             row[column].ch = '\u{fffd}';
+            row[column].marks = CombiningMarks::default();
         }
         column += 1;
     }
@@ -2354,6 +2408,95 @@ mod tests {
     }
 
     #[test]
+    fn combining_marks_survive_every_pty_and_checkpoint_split_including_pending_wrap() {
+        let bytes = "\x1b[31mカ\u{3099}し\u{3099}は\u{309a}e\u{301}q\u{301}カ\u{3099}".as_bytes();
+        let mut live = VtScreen::new(2, 10);
+        for split in 0..=bytes.len() {
+            let mut restored = VtScreen::from_checkpoint(&live.checkpoint()).unwrap();
+            restored.advance(&bytes[split..]);
+            assert_eq!(rows(&restored), ["ガじぱéq\u{301}ガ", ""], "split {split}");
+            assert_eq!(restored.cursor(), (0, 10));
+            assert_eq!(restored.grid()[0][8].ch(), 'ガ');
+            assert_eq!(restored.grid()[0][8].style(), "\x1b[31m");
+            assert!(restored.grid()[0][9].continuation());
+            assert!(!restored.grid()[0][9].wrapped());
+            if split < bytes.len() {
+                live.advance(&bytes[split..=split]);
+            }
+        }
+        live.advance(b"X");
+        assert_eq!(rows(&live), ["ガじぱéq\u{301}ガ", "X"]);
+        assert!(live.grid()[0][9].wrapped());
+        assert_roundtrip(&live);
+    }
+
+    #[test]
+    fn fixed_size_marks_follow_glyphs_through_rle_scrollback_edits_and_clipping() {
+        assert!(std::mem::size_of::<Cell>() <= 24);
+        let mut screen = VtScreen::new(1, 5);
+        screen.advance("q\u{301}q\u{301}q\u{300}界\u{301}".as_bytes());
+        screen.advance("\u{308}".repeat(10_000).as_bytes());
+        assert_eq!(screen.cells(), ["q\u{301}q\u{301}q\u{300}界\u{301}\u{308}"]);
+        let checkpoint = screen.checkpoint();
+        assert_eq!(checkpoint.primary.grid[0].runs[0].repeat, 2);
+        assert_eq!(checkpoint.primary.grid[0].runs[1].repeat, 1);
+        assert_roundtrip(&screen);
+        screen.advance(b"\r\n");
+        assert_eq!(
+            screen.cells_with_scrollback()[0],
+            "q\u{301}q\u{301}q\u{300}界\u{301}\u{308}"
+        );
+        assert_roundtrip(&screen);
+        screen.resize(1, 4);
+        assert_eq!(
+            screen.cells_with_scrollback()[0],
+            "q\u{301}q\u{301}q\u{300}�"
+        );
+        screen.advance("q\u{301}界\u{301}\rX\x1b[3G\x1b[X".as_bytes());
+        assert_eq!(screen.cells(), ["X   "]);
+        assert_roundtrip(&screen);
+    }
+
+    #[test]
+    fn marks_need_a_base_and_must_preserve_width_and_presentation_safety() {
+        let mut screen = VtScreen::new(2, 6);
+        screen
+            .advance("\u{301}e\u{200d}\u{e0001}\u{202e}❤\u{fe0f} \u{301}x\r\n\u{3099}".as_bytes());
+        assert_eq!(rows(&screen), ["e❤ x", ""]);
+        assert_eq!(screen.cursor(), (1, 0));
+        assert_roundtrip(&screen);
+
+        let mut cp = built(1, 4, &["e界q".as_bytes()]).checkpoint();
+        let runs = &mut cp.primary.grid[0].runs;
+        runs[0].marks = [Some('\u{1b}'), Some('\u{202e}')];
+        runs[1].marks = [Some('X'), Some('\u{e0001}')];
+        runs[2].marks = [Some('\u{301}'), None];
+        runs[3].marks = [Some('\u{200d}'), Some('\u{301}')];
+        let restored = VtScreen::from_checkpoint(&cp).unwrap();
+        assert_eq!(restored.cells(), ["e界q\u{301}"]);
+        assert_eq!(restored.grid()[0][2].marks, [None, None]);
+        assert_roundtrip(&restored);
+    }
+
+    #[test]
+    fn marks_are_optional_for_checkpoint_peers_and_have_a_fixed_wire_bound() {
+        #[derive(serde::Deserialize)]
+        struct LegacyRun {
+            ch: char,
+            repeat: u32,
+        }
+        let cp = built(1, 2, &["q\u{301}é".as_bytes()]).checkpoint();
+        let mut json = serde_json::to_value(&cp).unwrap();
+        let runs = &mut json["primary"]["grid"][0]["runs"];
+        assert_eq!(runs[0]["marks"], serde_json::json!(["\u{301}", null]));
+        assert!(runs[1].get("marks").is_none());
+        let legacy: LegacyRun = serde_json::from_value(runs[0].clone()).unwrap();
+        assert_eq!((legacy.ch, legacy.repeat), ('q', 1));
+        runs[0]["marks"] = serde_json::json!(["x", "y", "z"]);
+        assert!(serde_json::from_value::<ScreenCheckpoint>(json).is_err());
+    }
+
+    #[test]
     fn codex_update_notice_does_not_overflow_a_one_column_screen() {
         let mut screen = VtScreen::new(1, 1);
 
@@ -2563,6 +2706,7 @@ mod tests {
         let row = |ch| {
             vec![Cell {
                 ch,
+                marks: CombiningMarks::default(),
                 style: None,
                 continuation: false,
                 wrapped: false,
@@ -3053,7 +3197,7 @@ mod tests {
 
         // Schema-v1 checkpoints may carry the old append-log representation;
         // the next update folds it into the same canonical semantic state.
-        screen.style = Some(Arc::from("\u{1b}[31m\u{1b}[1m"));
+        screen.style = intern_style("\u{1b}[31m\u{1b}[1m".to_owned());
         screen.advance(b"\x1b[4mD");
         assert_eq!(screen.grid()[0][3].style(), "\u{1b}[1;4;31m");
 
@@ -3273,6 +3417,7 @@ mod tests {
                     runs: vec![CellRun {
                         style_id: 0,
                         ch: ' ',
+                        marks: CombiningMarks::default(),
                         continuation: false,
                         wrapped: false,
                         repeat: 1,
@@ -3447,6 +3592,7 @@ mod tests {
             runs: vec![CellRun {
                 style_id: 9,
                 ch: ' ',
+                marks: CombiningMarks::default(),
                 continuation: false,
                 wrapped: false,
                 repeat: 1,
@@ -3465,6 +3611,7 @@ mod tests {
                 CellRun {
                     style_id: 0,
                     ch: ' ',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
                     repeat: u32::MAX,
@@ -3472,6 +3619,7 @@ mod tests {
                 CellRun {
                     style_id: 0,
                     ch: ' ',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
                     repeat: u32::MAX,
@@ -3547,6 +3695,7 @@ mod tests {
                 runs: vec![CellRun {
                     style_id: 0,
                     ch: ' ',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
                     repeat: 1
@@ -3754,12 +3903,12 @@ mod tests {
     }
 
     #[test]
-    fn control_strings_esc_intermediates_and_unsafe_or_zero_width_chars_are_filtered() {
+    fn control_strings_esc_intermediates_and_unsafe_chars_are_filtered_before_composition() {
         let mut screen = VtScreen::new(1, 8);
         screen.advance(
             b"\x1bP1$r0m\x1b\\\x1b_Gi=1;payload\x1b\\\x1b^pm\x07\x1bXsos\x18\x1bXsub\x1a\x1b#8\x1b$B\x1b$(B\x1b(\x1b[32mA\xc2\x9b\xe2\x80\xaee\xcc\x81B",
         );
-        assert_eq!(rows(&screen), vec!["AeB"]);
+        assert_eq!(rows(&screen), vec!["AéB"]);
         assert_eq!(screen.cursor(), (0, 3));
     }
 
@@ -3772,6 +3921,7 @@ mod tests {
                 CellRun {
                     style_id: 0,
                     ch: 'X',
+                    marks: CombiningMarks::default(),
                     continuation: true,
                     wrapped: true,
                     repeat: 1,
@@ -3780,6 +3930,7 @@ mod tests {
                 CellRun {
                     style_id: 0,
                     ch: 'あ',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: true,
                     repeat: 1,
@@ -3787,6 +3938,7 @@ mod tests {
                 CellRun {
                     style_id: 0,
                     ch: 'Y',
+                    marks: CombiningMarks::default(),
                     continuation: true,
                     wrapped: true,
                     repeat: 1,
@@ -3795,6 +3947,7 @@ mod tests {
                 CellRun {
                     style_id: 0,
                     ch: '\u{9b}',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
                     repeat: 1,
@@ -3803,6 +3956,7 @@ mod tests {
                 CellRun {
                     style_id: 0,
                     ch: '\u{301}',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
                     repeat: 1,
@@ -3811,6 +3965,7 @@ mod tests {
                 CellRun {
                     style_id: 0,
                     ch: '漢',
+                    marks: [Some('\u{301}'), None],
                     continuation: false,
                     wrapped: true,
                     repeat: 1,

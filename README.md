@@ -166,6 +166,8 @@ TUI が開いたら、次の順に進めます。
 3. [File Preview](document/03-tui.md#file-preview)、[Git diff](document/03-tui.md#git-diff) と PR の状態を確認しながら作業する。Git diff は選択先が Git 作業ツリーのルートのときに表示される。
 
 Agent・terminal の出力では、表のセル内で折り返した URL も[クリックしてブラウザで開けます](document/03-tui.md#live-terminal-の出力表示と入力)。
+濁点やアクセントが別々に届いた「ガ」「じ」「é」も、再接続後まで正しく表示・検索・コピーできます。
+
 ペインを広げると、[画面の保持上限](document/05-daemon.md#terminal-ownership)に合わせて古い出力から履歴が短くなることがあります。
 主画面と代替画面を同時に保持できない場合は、主画面に出力を続けます。
 

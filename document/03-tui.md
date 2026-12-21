@@ -396,6 +396,7 @@ session 一覧は deck の最新観測、タブはその project を表示した
 `Ctrl-O /` で、開いている project の Agent / Terminal が daemon のメモリに保持する出力を検索する。
 表示済みのタブに加え、開いている別 project のタブも対象になる。ANSI 制御列を除いた表示セルに対する、
 大文字小文字を区別する文字列検索で、物理行ごとに照合する。自動折り返しをまたぐ文字列は一致しない。
+検索語の濁点やアクセントも[画面と同じ規則](#live-terminal-の出力表示と入力)で合成し、セル内の結合文字を途中で分割する一致は除く。
 検索入力は最大 256 文字。結果には project / session / terminal の所属、一致行と前後の文脈を表示する。
 
 検索は画面描画と独立した worker で行う。文字列の変更・閉じ直し後に古い検索結果を適用しない。
@@ -2289,6 +2290,11 @@ scrollback 全体を文字列化・全走査せず、表示行数と必要な折
 残っている frame も全 snapshot を再投影せず、通常表示と同じ viewport window だけを ANSI 付き表示へ投影する。
 live の input cursor は現在セルを反転して表示する。output offset に gap があるとき、または daemon が
 resync を要求したときは local に継ぎ足さず、daemon の atomic snapshot（再 attach）で置き換えて、その後の出力取得を継続する。
+
+幅 0 の結合文字は同じ行でカーソル直前の文字に付ける。例えば「カ」と結合濁点を別々に受信しても、
+表示とコピー結果は「ガ」になる。行末や全角文字の後でも、元の文字の幅・色とカーソル位置を保つ。
+表示幅が変わらない組を順に 1 文字に合成し、合成できない記号は到着順に 1 セルあたり 2 個まで保持する。
+行頭や空白の直後の結合文字、表示幅を変える記号、上限を超える記号は無視する。
 
 checkpoint は `output_offset` 時点の完全な screen state（可視 grid・scrollback とその oldest-row origin・cursor・saved cursor・
 scroll region・SGR・alternate と背景 primary buffer・decoder の途中状態・DEC synchronized output（mode 2026）の bounded な未 commit bytes・application cursor / bracketed paste / mouse protocol）を含むため、retention の先頭が
