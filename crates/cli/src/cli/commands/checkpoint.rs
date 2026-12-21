@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::NamedTempFile;
@@ -159,13 +159,19 @@ fn check_index(path: &Path, index: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+fn private_index_dir() -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
 fn capture(path: &Path, extra: &[String]) -> Result<(String, [Vec<u8>; 2])> {
     let head = value(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     let original = value(
         path,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
     )?;
-    let temp = tempfile::tempdir()?;
+    let temp = private_index_dir()?;
     let copy = temp.path().join("index");
     fs::copy(original, &copy)?;
     let index = Some(copy.as_path());
@@ -175,6 +181,7 @@ fn capture(path: &Path, extra: &[String]) -> Result<(String, [Vec<u8>; 2])> {
             "diff",
             "--binary",
             "--full-index",
+            "--unified=3",
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
@@ -252,7 +259,16 @@ fn clean_target(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn patches(root: &Path, data: &[Vec<u8>; 2]) -> Result<Vec<(bool, NamedTempFile)>> {
+fn checked_patches(
+    root: &Path,
+    head: &str,
+    data: &[Vec<u8>; 2],
+) -> Result<Vec<(bool, NamedTempFile)>> {
+    // Both patches start at the saved HEAD, which can differ from the root
+    // checkout. --check leaves this index unchanged for the second patch.
+    let dir = private_index_dir()?;
+    let index = dir.path().join("index");
+    git(root, Some(&index), &["read-tree", head])?;
     let mut files = Vec::new();
     for (cached, bytes) in [true, false].into_iter().zip(data) {
         if bytes.is_empty() {
@@ -260,17 +276,13 @@ fn patches(root: &Path, data: &[Vec<u8>; 2]) -> Result<Vec<(bool, NamedTempFile)
         }
         let mut temp = NamedTempFile::new()?;
         temp.write_all(bytes)?;
+        let file = temp.path().to_str().context("invalid temporary path")?;
         let items = git(
             root,
-            None,
-            &[
-                "apply",
-                "--numstat",
-                "-z",
-                "--",
-                temp.path().to_str().context("invalid temporary path")?,
-            ],
-        )?;
+            Some(&index),
+            &["apply", "--numstat", "-z", "--", file],
+        )
+        .context("cannot parse checkpoint patch")?;
         for item in items.split(|b| *b == 0).filter(|i| !i.is_empty()) {
             let path = item
                 .splitn(3, |b| *b == b'\t')
@@ -282,6 +294,19 @@ fn patches(root: &Path, data: &[Vec<u8>; 2]) -> Result<Vec<(bool, NamedTempFile)
                 "patch touches managed paths"
             );
         }
+        git(
+            root,
+            Some(&index),
+            &[
+                "apply",
+                "--cached",
+                "--check",
+                "--whitespace=nowarn",
+                "--",
+                file,
+            ],
+        )
+        .context("checkpoint patch does not apply to the saved HEAD")?;
         files.push((cached, temp));
     }
     Ok(files)
@@ -352,7 +377,7 @@ impl Workspace {
             "source changed"
         );
         let (head, data) = first;
-        patches(&self.root, &data)?;
+        checked_patches(&self.root, &head, &data)?;
         let record = Record {
             label: name.to_owned(),
             source: source.to_owned(),
@@ -390,8 +415,9 @@ impl Workspace {
 
     fn restore(&self, snapshot: &Value, record: &Record, name: &str) -> Result<()> {
         let head = &record.head;
-        let files = patches(
+        let files = checked_patches(
             &self.root,
+            head,
             &[
                 STANDARD.decode(&record.patches[0])?,
                 STANDARD.decode(&record.patches[1])?,
