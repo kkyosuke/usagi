@@ -293,7 +293,7 @@ daemon verb を含む process argv は、合成ルートが side effect より�
 | コマンド | 動作 |
 |---|---|
 | `usagi daemon` / `usagi daemon start` | detached `serve` を起動し、`daemon.json` に稼働中の pid が登録されるまで最大 30 秒待つ（[起動窓](#起動窓)）。すでに稼働中なら成功としてその pid を表示し、新しい process を起動しない。稼働中の場合は endpoint へ hello を 1 回だけ送り、[daemon の build](#行頭の-version-は-client-の-build-である)を行末に添える |
-| `usagi daemon status` | lifecycle record と exact process-start identity の観測から running / stale / unverified / absent を表示し、running の場合はさらに [endpoint 観測](#endpoint-が応答するかは-process-の生存とは別の観測である)で応答するかを区別し、応答した hello が名乗る [daemon の build](#行頭の-version-は-client-の-build-である)を行末に添える。running daemon へ unbound な tenant inventory を問い合わせ、保持中 root と session / live-or-ownership-unknown runtime 数を続けて表示する。daemon 不在・stale なら従来の record 状態だけを表示する |
+| `usagi daemon status` | lifecycle record と exact process-start identity の観測から running / stale / unverified / absent を表示し、running の場合はさらに [endpoint 観測](#endpoint-が応答するかは-process-の生存とは別の観測である)で応答するかを区別し、応答した hello が名乗る [daemon の build](#行頭の-version-は-client-の-build-である)を行末に添える。endpoint が応答した場合だけ tenant inventory を 1 回問い合わせ、同じ owner の record を確認できたときに保持中 root と session / live-or-ownership-unknown runtime 数を表示する。停止中は次の起動を待たない |
 | `usagi daemon retire <path>` | 稼働中 daemon の tenant 1 件を明示的に返す。起動 workspace と未完了 lifecycle work は拒否し、live Agent / generic terminal があれば `--force` を要求する |
 | `usagi daemon stop` | exact owner の稼働中 daemon に終了を要求し、endpoint cleanup の完了後に lifecycle record を消去する。live runtime を持つ daemon は `--force` なしでは拒否する（[planned replacement](#planned-replacement)）。stale / unverified recordはprocessにsignalを送らず、singleton lock取得とexact record再照合が成立した場合だけstale endpointを回収してから消去する |
 | `usagi daemon restart` | 稼働中 daemon を入れ替える。live runtime が無ければ cold transition、live runtime があれば standby を起動し、old active へ `rollover` IPC verb を送って gated handoff を行う。発行済み MCP credential を持つ live Agent がいれば handoff 前に拒否する。successor の active runtime が inventory request に応答してから成功を返す。Agent の中断と同じ会話での作業続行は [Agent integration 更新](#daemon-restart-による-agent-integration-更新) の `--restart-agents` を使う |
@@ -302,6 +302,21 @@ daemon verb を含む process argv は、合成ルートが side effect より�
 | `usagi daemon serve --standby` | 前景で daemon を standby role で常駐させる（内部用）。fence を取らず、`daemon.json` も `current.json` も書かず、private endpoint だけを bind して registry に standby として登録する（[standby process の lifecycle](#standby-process-の-lifecycle)） |
 | `usagi daemon install-service` | platform の supervisor（macOS は LaunchAgent、Linux は systemd user unit）を明示的に install し、前景 `serve` を login と異常終了後に supervise する（[service supervision](#service-supervision)） |
 | `usagi daemon uninstall-service` | install 済みの supervisor 定義を停止・無効化して remove する |
+
+### 停止・再起動時の確認手順
+
+`status` と `stop` は呼び出し元の作業ディレクトリを削除した後でも実行できる。
+`status` は endpoint の観測中に owner の交代を検出した場合、異なる世代の PID と build が混在しないよう結果を破棄し、再実行を案内する。
+`stop` 成功後の bootstrap broker の終了要求は、呼び出し元のワークスペースを解決できた場合に行う。
+
+`restart` の cold transition は `--force` の有無を問わず、停止前に起動先を決める。
+接続先の process と generation を検証し、tenant inventory に含まれる起動時のワークスペースを引き継ぐ。
+起動時の root を返さない旧版では、一覧の先頭の root を使う。応答がない場合や daemon 不在時は呼び出し元の作業ディレクトリを使う。
+選んだ起動先を解決できない場合は停止前にエラーを返す。`USAGI_HOME` の相対指定は呼び出し元を基準に解決し、起動先が変わっても保存先と runtime mode を維持する。
+
+`lifecycle.lock` の取得は `--force` 指定時に[待ち時間](04-ipc.md#bootstrap-section-の-bounded-wait)を短縮する。先行する更新・停止・再起動の完了を確認してから再実行する。
+競合時はエラーに表示されたパスを `lsof` で調べる。同じシェルで中断した操作は `jobs` で確認し、該当するジョブを
+`fg` で再開してから再試行する。ロックファイルを削除すると別のプロセスが同時に操作できるため、削除しない。
 
 ### endpoint が応答するかは process の生存とは別の観測である
 
@@ -322,8 +337,8 @@ record を回収していない — は pid も `daemon.lock` も保ったまま
 
 probe を払うのは、稼働中 daemon について主張する verb だけである。`status`（報告する）と
 **planned な** `replace`（その transition が当の daemon への request である）の 2 つで、いずれも record が
-Alive のときだけ払う。cold な `replace`（`--force`）は recorded owner へ何も尋ねずに signal し、refusal を
-読まないため probe しない — 到達できない daemon に残された唯一の経路を遅らせないためでもある。
+Alive のときだけ払う。cold な `replace`（`--force`）は応答の有無で停止の可否を判断しないため、この probe を省く。
+[再起動先を選ぶ](#停止再起動時の確認手順)ための tenant inventory は 1 回だけ問い合わせる。
 `serve` は決して probe しない（自分がこれから publish する endpoint へ接続しにいくことになる）。
 
 **上限は attempt 数で置き、wall clock では置かない。** 1 attempt は connect と hello 全体に

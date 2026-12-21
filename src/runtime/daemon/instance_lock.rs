@@ -478,7 +478,10 @@ pub(super) fn lock_private_exclusive(
     ) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
-            format!("{label} is held by another process"),
+            format!(
+                "{label} is held by another process ({}). Check jobs or lsof for a suspended command, resume it and retry. Do not remove the lock file.",
+                path.display()
+            ),
         ));
     }
     let locked = LockedPrivateFile(file);

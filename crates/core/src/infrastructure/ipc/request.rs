@@ -253,6 +253,9 @@ pub struct TenantSummary {
 /// The source-of-truth live tenant inventory, ordered by canonical root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantInventory {
+    /// Startup workspace when it is still held. Older servers omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_root: Option<String>,
     pub tenants: Vec<TenantSummary>,
 }
 
