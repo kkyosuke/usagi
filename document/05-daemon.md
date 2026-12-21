@@ -1789,7 +1789,8 @@ cell 確保数を新しい列数に合わせる。代替画面の表示中は保
 他の terminal の保持分を除いた残りと端末ごとの上限のどちらかに両画面の可視 grid が収まらない場合は、
 切り替えを見送り、`alternate_screen_refusals` に計上して主画面に出力を続ける。
 このとき、切り替え要求を処理した出力までの journal を破棄する。切り替え前の offset で再開する client は
-`resync_required` を受け取り、最新の checkpoint から表示を再開する。
+`resync_required` を受け取り、snapshot を再取得する。revision 2 以上では最新の checkpoint を返し、
+revision 1 では破棄後の raw tail（直後は空）を返す。
 
 新規登録、resize、viewport を伴う attach の可視 grid が process-local の残りに
 収まらないときは、拒否する前に同じ registry の他の screen から古い scrollback を回収する。回収は次の順で行い、

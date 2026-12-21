@@ -45,6 +45,38 @@ fn match_columns_follow_the_terminal_cells_after_emoji_sequences() {
 }
 
 #[test]
+fn search_accounts_for_marks_without_splitting_a_cell_or_changing_its_columns() {
+    let mut screen = VtScreen::new(1, 6);
+    screen.advance("q\u{301}qカ\u{3099}界\u{301}".as_bytes());
+    let checkpoint = screen.checkpoint();
+    for (query, start, end) in [
+        ("q\u{301}", 0, 0),
+        ("q", 1, 1),
+        ("カ\u{3099}", 2, 3),
+        ("ガ", 2, 3),
+        ("界\u{301}", 4, 5),
+    ] {
+        let mut found = result();
+        found.search(&checkpoint, query, &mut SearchBudget::default());
+        assert_eq!(found.matches.len(), 1);
+        let hit = &found.matches[0];
+        assert_eq!((hit.column, hit.end_column), (start, end));
+        assert_eq!(hit.text, "q\u{301}qガ界\u{301}");
+    }
+    let mut partial = result();
+    partial.search(&checkpoint, "\u{301}", &mut SearchBudget::default());
+    assert_eq!(partial.matches, [] as [OutputMatch; 0]);
+    let mut budget = SearchBudget {
+        bytes: BYTES_MAX - 12,
+        ..SearchBudget::default()
+    };
+    let mut limited = result();
+    limited.search(&checkpoint, "ガ", &mut budget);
+    assert!(limited.limited);
+    assert_eq!(limited.scanned_rows, 0);
+}
+
+#[test]
 fn invalid_queries_and_checkpoints_are_not_empty_successes() {
     for query in ["", "\n", &"a".repeat(QUERY_MAX + 1)] {
         assert!(!valid_query(query));
