@@ -845,9 +845,9 @@ mod tests {
             ok(" M changed.rs\n"),
             fail("status unavailable"),
             ok(""),
-            ok("usagi/clean\n\nusagi/detached\n"),
+            ok("refs/heads/usagi/clean\n\nrefs/heads/usagi/detached\n"),
             ok(""),
-            fail("not merged"),
+            fail(""),
         ]);
 
         assert_eq!(
@@ -909,13 +909,19 @@ mod tests {
                 vec!["status", "--porcelain"],
                 vec!["status", "--porcelain"],
                 vec!["status", "--porcelain"],
+                vec!["for-each-ref", "--format=%(refname)", "refs/heads/usagi/",],
                 vec![
-                    "for-each-ref",
-                    "--format=%(refname:short)",
-                    "refs/heads/usagi/",
+                    "merge-base",
+                    "--is-ancestor",
+                    "refs/heads/usagi/clean",
+                    "HEAD"
                 ],
-                vec!["merge-base", "--is-ancestor", "usagi/clean", "HEAD"],
-                vec!["merge-base", "--is-ancestor", "usagi/detached", "HEAD",],
+                vec![
+                    "merge-base",
+                    "--is-ancestor",
+                    "refs/heads/usagi/detached",
+                    "HEAD"
+                ],
             ]
         );
     }
@@ -941,7 +947,7 @@ mod tests {
                 session.display(),
             )),
             ok(""),
-            ok("usagi/stale\n"),
+            ok("refs/heads/usagi/stale\n"),
             ok(""),
             // `group/beta/.git` is not a repository Git accepts, so Git answers
             // for a repository two levels up, outside this workspace.
@@ -991,6 +997,28 @@ mod tests {
 
         let worktrees_unavailable = FakeGitRunner::new(vec![ok("true"), fail("broken worktrees")]);
         assert!(observe_workspace(&worktrees_unavailable, Path::new("/repo")).is_err());
+
+        // A branch can disappear after enumeration. It must not become a
+        // force-only target that might later name a different branch.
+        let vanished = FakeGitRunner::new(vec![
+            ok("true"),
+            ok(""),
+            ok("refs/heads/usagi/gone\n"),
+            fail("fatal: Not a valid object name refs/heads/usagi/gone"),
+            ok(""),
+        ]);
+        let observed = observe_workspace(&vanished, Path::new("/repo")).unwrap();
+        assert_eq!(observed[0].branches, [] as [ObservedBranch; 0]);
+
+        for reference in [
+            "refs/tags/usagi/x",
+            "refs/heads/other",
+            "refs/heads/usagi/\u{fffd}",
+        ] {
+            let invalid = FakeGitRunner::new(vec![ok("true"), ok(""), ok(reference)]);
+            let error = observe_workspace(&invalid, Path::new("/repo")).unwrap_err();
+            assert!(error.to_string().contains("exact session branch"));
+        }
 
         let branches_unavailable = FakeGitRunner::new(vec![
             ok("true"),

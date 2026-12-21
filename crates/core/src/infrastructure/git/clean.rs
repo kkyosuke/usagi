@@ -4,8 +4,9 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
+use super::worktree::merged_into_head;
 use super::{
     GitRunner, RepositoryResolution, join_repository, list_worktrees, repository_anchor,
     workspace_repositories,
@@ -137,29 +138,27 @@ fn observe_repository(
     }
     let refs = git.run(
         root,
-        &[
-            "for-each-ref",
-            "--format=%(refname:short)",
-            "refs/heads/usagi/",
-        ],
+        &["for-each-ref", "--format=%(refname)", "refs/heads/usagi/"],
     )?;
     if !refs.success {
         anyhow::bail!("git branch inventory failed: {}", refs.stderr.trim());
     }
     let mut branches = Vec::new();
-    for name in refs
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        let merged = git
-            .run(root, &["merge-base", "--is-ancestor", name, "HEAD"])?
-            .success;
-        branches.push(ObservedBranch {
-            name: name.to_owned(),
-            merged,
-        });
+    for reference in refs.stdout.lines().filter(|line| !line.is_empty()) {
+        // Git shortens ambiguous names to heads/usagi/..., and lossy UTF-8
+        // decoding can substitute a different branch. Keep the exact local ref.
+        let name = reference
+            .strip_prefix("refs/heads/")
+            .filter(|name| {
+                name.starts_with("usagi/") && !name.contains(char::REPLACEMENT_CHARACTER)
+            })
+            .context("git branch inventory failed: could not identify an exact session branch")?;
+        if let Some(merged) = merged_into_head(git, root, reference)? {
+            branches.push(ObservedBranch {
+                name: name.to_owned(),
+                merged,
+            });
+        }
     }
     Ok(Some(RepositoryInventory {
         root: root.to_path_buf(),

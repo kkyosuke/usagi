@@ -649,7 +649,7 @@ impl GitRunner for FakeSessionGit {
         Ok(GitOutput {
             success: self.0,
             stdout: String::new(),
-            stderr: "no".into(),
+            stderr: if self.0 { "" } else { "no" }.into(),
         })
     }
 }
@@ -898,18 +898,19 @@ fn a_stored_conventional_branch_is_deleted_only_once() {
 
     delete_teardown_branch(&git, &SystemSessionWorktreeIo::unreported(), &teardown).unwrap();
 
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|(repo, _)| repo == Path::new("/repo")));
     assert_eq!(
-        calls.lock().unwrap().as_slice(),
-        &[(
-            PathBuf::from("/repo"),
-            vec![
-                "branch".into(),
-                "-d".into(),
-                "--".into(),
-                "usagi/one".into()
-            ],
-        )]
+        calls[0].1,
+        [
+            "merge-base",
+            "--is-ancestor",
+            "refs/heads/usagi/one",
+            "HEAD"
+        ]
     );
+    assert_eq!(calls[1].1, ["branch", "-d", "--", "usagi/one"]);
 }
 
 #[test]
@@ -1816,6 +1817,12 @@ fn synchronous_failed_session_removal_records_a_branch_deletion_failure() {
             },
             ScriptedGitResult::Output {
                 // The stable repository released the worktree registration.
+                success: true,
+                stdout: "",
+                stderr: "",
+            },
+            ScriptedGitResult::Output {
+                // The branch is merged into the workspace HEAD.
                 success: true,
                 stdout: "",
                 stderr: "",
@@ -4263,6 +4270,8 @@ fn a_failed_branch_deletion_fails_the_compensating_teardown() {
     std::fs::create_dir_all(&data_home).unwrap();
     let error = WorktreeTeardown::new(BranchLockedGit, SystemSessionWorktreeIo::unreported())
         .tear_down(&PendingTeardown {
+            force: true,
+            force_delete_branch: true,
             delete_branch: true,
             branch_scope: SessionBranchScope::SessionOnly,
             repository_root: tmp.path().to_path_buf(),
@@ -4326,8 +4335,9 @@ fn perform_remove_accepts_without_touching_the_worktree_and_hands_it_to_the_work
     .reports;
     assert_eq!(reports[0].effect_error, None);
     assert_eq!(reports[0].finalize_error, None);
-    // Checkout removal, registration removal, temporary branch inventory, session branch deletion.
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    // Checkout removal, registration removal, temporary branch inventory,
+    // ancestry check and session branch deletion.
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
     assert!(!session_root.exists());
     assert_eq!(
         runtime.lock().unwrap().snapshot().unwrap()["sessions"]
@@ -4472,10 +4482,10 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
             ),
             &|| false,
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
         let succeeded = perform_remove(&runtime, &signal, &operation, &request).unwrap();
         assert_eq!(succeeded.operation_id, operation);
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
         drop(runtime);
 
         // A terminal successful outcome also survives restart without a
@@ -4494,7 +4504,7 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
         ));
         let after_restart = perform_remove(&restarted, &signal, &operation, &request).unwrap();
         assert_eq!(after_restart.operation_id, operation);
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
         assert_eq!(
             perform_remove(
                 &restarted,
@@ -6817,12 +6827,13 @@ fn temporary_branch_inventory_deletes_each_exact_ref_and_propagates_git_refusals
         stdout: "refs/heads/usagi-tmp/one/a\nrefs/heads/usagi-tmp/one/b\n",
         stderr: "",
     };
-    let deleted = || ScriptedGitResult::Output {
+    let success = || ScriptedGitResult::Output {
         success: true,
         stdout: "",
         stderr: "",
     };
-    let ok = ScriptedGit::new([listed(), deleted(), deleted()]);
+    // Each ordinary deletion checks ancestry before running branch -d.
+    let ok = ScriptedGit::new([listed(), success(), success(), success(), success()]);
     delete_temporary_branches(&ok, repo, "one", false).unwrap();
     assert!(ok.results.lock().unwrap().is_empty());
 
@@ -6831,7 +6842,7 @@ fn temporary_branch_inventory_deletes_each_exact_ref_and_propagates_git_refusals
         stdout: "",
         stderr: "branch is checked out",
     };
-    let git = ScriptedGit::new([listed(), deleted(), busy]);
+    let git = ScriptedGit::new([listed(), success(), busy]);
     let error = delete_temporary_branches(&git, repo, "one", true).unwrap_err();
     assert!(error.contains("branch is checked out"));
 
