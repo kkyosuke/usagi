@@ -55,8 +55,8 @@ use crate::presentation::widgets;
 pub use crate::presentation::widgets::live_terminal::TerminalViewProjection;
 use crate::usecase::application::controller::{
     AppState, CreateSessionForm, DiffOverlay, Feedback, GardenClick, HomeMode, Notice, Overlay,
-    PrOverlay, PreviewOverlay, RestoreItemStatus, Selection, SessionRoleProjection, Target,
-    TargetPhase,
+    PrOverlay, PreviewOverlay, RestoreItemStatus, Selection, SessionOverviewOverlay,
+    SessionRoleProjection, Target, TargetPhase,
 };
 use crate::usecase::application::interrupted_tab::InterruptedScreenHistory;
 use crate::usecase::application::metrics::{ArtifactCount, GitDiff};
@@ -69,6 +69,7 @@ use usagi_core::domain::id::{
     AgentContinuationRef, AgentRuntimeId, SessionId, TerminalRef, WorkspaceId,
 };
 
+mod session_overview;
 mod sidebar;
 use sidebar::SidebarLayout;
 pub use sidebar::sidebar_pointer_target;
@@ -89,7 +90,7 @@ const _: () = assert!(
 );
 /// Nerd Font glyphs used by Home's compact chrome.
 const CPU_ICON: &str = "\u{f2db}";
-const MEMORY_ICON: &str = "\u{f233}";
+const PEAK_RSS_LABEL: &str = "\u{f233} peak RSS";
 const AGENT_ICON: &str = "\u{f085}";
 const DECISION_NOTICE_ICON: &str = "\u{f0f3}";
 const PR_ICON: &str = "\u{ea64}";
@@ -117,7 +118,7 @@ const fn icon_set(mode: IconMode) -> IconSet {
     match mode {
         IconMode::NerdFont => IconSet {
             cpu: CPU_ICON,
-            memory: MEMORY_ICON,
+            memory: PEAK_RSS_LABEL,
             agents: AGENT_ICON,
             decision: DECISION_NOTICE_ICON,
             pull_request: PR_ICON,
@@ -127,7 +128,7 @@ const fn icon_set(mode: IconMode) -> IconSet {
         },
         IconMode::Text => IconSet {
             cpu: "CPU",
-            memory: "MEM",
+            memory: "peak RSS",
             agents: "Agents",
             decision: "!",
             pull_request: "PR",
@@ -445,6 +446,7 @@ pub struct HomeProjection {
     /// Persisted Overview command-palette input, when its overlay is open. The
     /// runtime owns this so the caret and filter survive across frames.
     overview_modal: Option<OverviewModal>,
+    session_overview: Option<SessionOverviewOverlay>,
     /// Overview の `daemon` command が開く status / lifecycle control surface。
     daemon_overlay: Option<crate::usecase::application::controller::DaemonControlState>,
     /// session ごとの Agent 群。sidebar の agent 行と Garden の plot が読む唯一の
@@ -948,6 +950,7 @@ impl HomeProjection {
             remove_queue,
             restore_plan,
             overview_modal: None,
+            session_overview: state.session_overview().cloned(),
             daemon_overlay: (state.overlay()
                 == Some(crate::usecase::application::controller::Overlay::Daemon))
             .then(|| state.daemon_control().clone()),
@@ -2344,11 +2347,7 @@ fn mascot_metrics_with_icon_mode(
             vec![waiting]
         },
         |metrics| {
-            let cpu_label = format!(
-                "{} {:<4}",
-                icons.cpu,
-                format!("{}%", metrics.cpu_percent_hundredths / 100)
-            );
+            let cpu_label = format!("{} {}%", icons.cpu, metrics.cpu_percent_hundredths / 100);
             let cpu = load_style(u64::from(metrics.cpu_percent_hundredths), 3_000, 12_000)
                 .paint(&cpu_label);
             let memory = load_style(metrics.resident_memory_bytes, 512 * MEBIBYTE, 2 * GIBIBYTE)
@@ -2363,7 +2362,7 @@ fn mascot_metrics_with_icon_mode(
             // and the session-state summary stays the topmost line.
             vec![
                 agent_concurrency_row_with_icon_mode(metrics.agent_concurrency, icon_mode),
-                format!("{cpu}  {memory}"),
+                format!("{cpu} {memory}"),
             ]
         },
     )
@@ -2509,10 +2508,10 @@ fn load_style(value: u64, busy: u64, hot: u64) -> Style {
 fn format_memory(bytes: u64) -> String {
     if bytes >= GIBIBYTE {
         let gibibytes = bytes / GIBIBYTE;
-        let tenths = bytes % GIBIBYTE / 107_374_183;
-        format!("{gibibytes}.{tenths}GB")
+        let tenths = bytes % GIBIBYTE * 10 / GIBIBYTE;
+        format!("{gibibytes}.{tenths}GiB")
     } else {
-        format!("{}MB", bytes / MEBIBYTE)
+        format!("{}MiB", bytes / MEBIBYTE)
     }
 }
 
@@ -2894,6 +2893,8 @@ fn render_home_modals(
 ) -> Vec<String> {
     if let Some(modal) = &home.overview_modal {
         overview_modal::render_over(height, width, &frame, modal)
+    } else if let Some(overview) = &home.session_overview {
+        session_overview::render_over(height, width, &frame, overview)
     } else if let Some(modal) = &home.remove_queue {
         remove_modal::render_over(height, width, &frame, modal)
     } else if let Some(modal) = &home.cleanup_queue {
@@ -4216,7 +4217,7 @@ mod tests {
     use super::{
         AGENT_ICON, AgentConcurrency, CHROME_ROWS, CPU_ICON, CREATE_SKELETON_ROWS, CreateDraft,
         DECISION_NOTICE_ICON, DaemonMetrics, GIBIBYTE, GitDiff, HEALTH_GLYPH, HomeHeaderAction,
-        HomeProjection, IconMode, LEFT_WIDTH, MEBIBYTE, MEMORY_ICON, PR_ICON, PR_RESERVE_WIDTH,
+        HomeProjection, IconMode, LEFT_WIDTH, MEBIBYTE, PR_ICON, PR_RESERVE_WIDTH,
         ProjectedSession, SESSION_CURSOR_ICON, SESSION_ROW_LINES, SIDECAR_GUTTER,
         SidebarDiffColumns, TerminalViewProjection, UNREPORTED, Workspace, abnormal_daemon_speech,
         create_skeleton_lines, feedback_label, format_memory, garden_click_at, garden_fits,
@@ -8025,7 +8026,7 @@ mod tests {
         assert_eq!(super::pr_summary(2, IconMode::Text).as_deref(), Some("PR2"));
         assert_eq!(text.agents, "Agents");
         assert_eq!(text.cpu, "CPU");
-        assert_eq!(text.memory, "MEM");
+        assert_eq!(text.memory, "peak RSS");
         assert_eq!(text.decision, "!");
         assert_eq!(text.session_cursor, ">");
         assert_eq!(nerd.session_cursor, super::SESSION_CURSOR_ICON);
@@ -8641,7 +8642,7 @@ mod tests {
             .expect("daemon metric row beside usagi");
 
         // The row carries both glyphs and the CPU/memory summary text.
-        assert!(strip(controller_row).contains(&format!("{CPU_ICON} 1%    {MEMORY_ICON} 45MB")));
+        assert!(strip(controller_row).contains(&format!("{CPU_ICON} 1% \u{f233} peak RSS 45MiB")));
 
         // The Agent concurrency the daemon admits from sits on its own row below,
         // as `in use / limit`.
@@ -8650,6 +8651,26 @@ mod tests {
             .find(|line| line.contains(AGENT_ICON))
             .expect("agent concurrency row beside usagi");
         assert!(strip(concurrency_row).contains(&format!("{AGENT_ICON} 3/16")));
+    }
+
+    #[test]
+    fn peak_rss_and_cpu_fit_the_sidebar_in_both_icon_modes() {
+        let mut metrics = daemon_metrics();
+        metrics.cpu_percent_hundredths = 12_345;
+        metrics.resident_memory_bytes = 1023 * MEBIBYTE;
+        let state = AppState::home(WorkspaceId::new(), Vec::new());
+        for mode in [IconMode::Text, IconMode::NerdFont] {
+            let home = HomeProjection::from_state(&state, "work", &[])
+                .with_icon_mode(mode)
+                .with_metrics(Some(metrics.clone()));
+            let rows = home_left_pane(30, LEFT_WIDTH, &home, now());
+            let row = rows
+                .iter()
+                .find(|line| strip(line).contains("123%"))
+                .unwrap();
+            assert_eq!(widgets::display_width(row), LEFT_WIDTH);
+            assert!(strip(row).contains("peak RSS 1023MiB"), "{row:?}");
+        }
     }
 
     /// The concurrency row reports the daemon's own admission level, so the three
@@ -8737,7 +8758,7 @@ mod tests {
         assert!(
             unreported
                 .iter()
-                .any(|line| strip(line).contains(&format!("{CPU_ICON} 1%    {MEMORY_ICON} 45MB")))
+                .any(|line| strip(line).contains(&format!("{CPU_ICON} 1% \u{f233} peak RSS 45MiB")))
         );
 
         // Reporting a level changes only that row's content, not the frame's shape.
@@ -8766,7 +8787,7 @@ mod tests {
                 in_use: 16,
                 limit: 16,
             })),
-            format!("{CPU_ICON} 1%    {MEMORY_ICON} 45MB"),
+            format!("{CPU_ICON} 1% \u{f233} peak RSS 45MiB"),
         ];
         let block = sidebar_block_with_sidecar(SIDEBAR_MASCOT_MIN_LEFT, 0, None, &sidecar)
             .expect("the rabbit fits its minimum width");
@@ -8958,7 +8979,7 @@ mod tests {
         assert_eq!(both.len(), 3);
         assert!(strip(&both[0]).contains("PR scan partial"));
         assert!(strip(&both[1]).contains("2/16"));
-        assert!(strip(&both[2]).contains("45MB"));
+        assert!(strip(&both[2]).contains("45MiB"));
 
         // 供給元が 4 つとも語るときは Agent concurrency 行が譲り、sidecar の上限
         // （うさぎの 3 行）に収まる。順序は health → session 件数 → metrics であり、
@@ -8976,7 +8997,7 @@ mod tests {
         assert_eq!(full.len(), 3);
         assert!(strip(&full[0]).contains("output backed up"));
         assert!(strip(&full[1]).contains("run 2"));
-        assert!(strip(&full[2]).contains("45MB"));
+        assert!(strip(&full[2]).contains("45MiB"));
         // 落ちるのは concurrency 行だけで、widget の `take(3)` に最下段を捨てさせない。
         assert!(full.iter().all(|row| !strip(row).contains(AGENT_ICON)));
 
@@ -8994,7 +9015,7 @@ mod tests {
         assert_eq!(calm.len(), 3);
         assert!(strip(&calm[0]).contains("run 2"));
         assert!(strip(&calm[1]).contains("2/16"));
-        assert!(strip(&calm[2]).contains("45MB"));
+        assert!(strip(&calm[2]).contains("45MiB"));
 
         // 正常時の sidecar は health 導入前とバイト単位で同じ 1 行である。
         assert_eq!(
@@ -10005,11 +10026,12 @@ mod tests {
     #[test]
     fn format_memory_switches_from_mebibytes_to_gibibytes() {
         // Below one gibibyte the footprint reads in whole mebibytes.
-        assert_eq!(format_memory(45 * MEBIBYTE), "45MB");
+        assert_eq!(format_memory(45 * MEBIBYTE), "45MiB");
         // At a whole gibibyte the tenths digit is zero.
-        assert_eq!(format_memory(2 * GIBIBYTE), "2.0GB");
+        assert_eq!(format_memory(2 * GIBIBYTE), "2.0GiB");
+        assert_eq!(format_memory(2 * GIBIBYTE - 1), "1.9GiB");
         // A fractional gibibyte renders a single tenths digit.
-        assert_eq!(format_memory(GIBIBYTE + 5 * 107_374_183), "1.5GB");
+        assert_eq!(format_memory(GIBIBYTE + 5 * 107_374_183), "1.5GiB");
     }
 
     #[test]

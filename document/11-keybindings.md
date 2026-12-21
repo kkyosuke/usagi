@@ -229,6 +229,8 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | 横断コマンドパレット | `Enter` / `Esc` | 対象を開く（コマンドは既存入力画面へ引き継ぐ） / 閉じる |
 | Overview palette | `←` / `→` | caret移動 |
 | Overview palette | `Tab` / `Enter` / `Esc` | complete / run / close |
+| Session overview | `↑↓` / `k`・`j`、`PgUp` / `PgDn`、`Home` / `End` | 1 行移動、10 行移動、先頭 / 末尾行 |
+| Session overview | `Esc` / `q` | 閉じる |
 | Closeup Action | `↑` / `↓` | action選択 |
 | Closeup Action | `←` / `→` | collapse / expand |
 | Closeup Action | `Tab` / `Enter` / `Esc` | complete / run / close |

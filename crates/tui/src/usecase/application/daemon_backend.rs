@@ -289,6 +289,20 @@ pub trait WorkspaceCommandPort {
         completions: Completions,
     );
 
+    /// Fetch change counts and shared paths without refreshing the session inventory.
+    fn load_session_overview(
+        &mut self,
+        workspace: WorkspaceId,
+        request_id: RequestId,
+        completions: Completions,
+    ) {
+        completions.emit(AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+            workspace,
+            request_id,
+            report: None,
+        }));
+    }
+
     /// Fetch the read-only post-restart restore plan for `workspace`.
     fn load_restore_plan(&mut self, workspace: WorkspaceId, completions: Completions) {
         completions.emit(AppEvent::Backend(BackendEvent::RestorePlanError {
@@ -783,6 +797,16 @@ impl DaemonBackend {
             Effect::WorkspaceCommand { workspace, command } => {
                 self.workspace_commands
                     .execute(workspace, command, self.completions());
+            }
+            Effect::LoadSessionOverview {
+                workspace,
+                request_id,
+            } => {
+                self.workspace_commands.load_session_overview(
+                    workspace,
+                    request_id,
+                    self.completions(),
+                );
             }
             Effect::LoadRestorePlan { workspace } => {
                 self.workspace_commands
@@ -1853,6 +1877,28 @@ mod tests {
                 ..
             })]
         ));
+    }
+
+    #[test]
+    fn unavailable_session_overview_port_finishes_the_request() {
+        let mut backend = backend();
+        let workspace = WorkspaceId::new();
+        let request_id = RequestId::new();
+        assert_eq!(
+            backend.dispatch(Effect::LoadSessionOverview {
+                workspace,
+                request_id
+            }),
+            Flow::Continue
+        );
+        assert_eq!(
+            backend.drain_events(),
+            [AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                workspace,
+                request_id,
+                report: None,
+            })]
+        );
     }
 
     #[test]

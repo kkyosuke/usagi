@@ -5,6 +5,7 @@
 //! ここには持ち込まない。だからこの層は fake の payload だけで単体テストできる。
 
 use usagi_core::domain::id::{OperationId, SessionId, TerminalRef, WorkspaceId};
+use usagi_core::domain::presentation_text::sanitize_presentation_line;
 use usagi_core::domain::restore_plan::WorkspaceRestorePlan;
 use usagi_core::domain::session_lifecycle::ManagedSession;
 use usagi_core::domain::terminal_launch::{
@@ -12,13 +13,15 @@ use usagi_core::domain::terminal_launch::{
 };
 use usagi_core::infrastructure::ipc::{
     AgentLaunchIntent, ClientError, DaemonReply, DaemonRequest, HistorySnapshotReply, PrSnapshot,
-    TerminalAction, TerminalGeometry, TerminalRequest, TerminalSnapshotMode,
+    SessionAction, TerminalAction, TerminalGeometry, TerminalRequest, TerminalSnapshotMode,
 };
+use usagi_core::infrastructure::session_snapshot::SessionOverview;
 use usagi_core::usecase::vt_screen::ScreenCheckpoint;
 
 use crate::usecase::application::agent_runtime_ports::{AgentPaneAdmission, ExactAgentResume};
 use crate::usecase::application::controller::{
-    AppEvent, BackendEvent, SafeError, SafeMessage, Target,
+    AppEvent, BackendEvent, SafeError, SafeMessage, SessionOverviewEntry, SessionOverviewReport,
+    Target,
 };
 use crate::usecase::application::terminal_session::Geometry;
 use crate::usecase::application::terminal_session::{
@@ -523,6 +526,55 @@ pub fn daemon_error_reason(error: ClientError) -> String {
             "another usagi process is establishing the daemon connection; retrying".to_owned()
         }
     }
+}
+
+/// Only the explicit overview requests the daemon's bounded Git scan.
+#[must_use]
+pub fn session_overview_request() -> DaemonRequest {
+    DaemonRequest::Session {
+        action: SessionAction::Overview,
+        operation_id: OperationId::new().to_string(),
+        payload: serde_json::json!({"change_summary": true}),
+    }
+}
+
+/// Reject legacy list snapshots and replies for another workspace. Flatten the
+/// sorted path map once so scrolling to the last path costs one indexed lookup.
+#[must_use]
+pub fn decode_session_overview(
+    reply: DaemonReply,
+    workspace: WorkspaceId,
+) -> Option<SessionOverviewReport> {
+    let DaemonReply::Ok(body) = reply else {
+        return None;
+    };
+    let overview: SessionOverview = serde_json::from_value(body).ok()?;
+    if overview.workspace_id != workspace {
+        return None;
+    }
+    let sessions = overview.sessions.len();
+    let mut rows = Vec::with_capacity(sessions + overview.overlaps.len());
+    let mut unavailable = 0;
+    for row in overview.sessions {
+        unavailable += usize::from(row.changed_files.is_none());
+        rows.push(SessionOverviewEntry::Session {
+            name: sanitize_presentation_line(&row.name),
+            lifecycle: row.lifecycle,
+            phase: row.agent_phase,
+            changed_files: row.changed_files,
+        });
+    }
+    for (path, owners) in overview.overlaps {
+        rows.push(SessionOverviewEntry::Overlap {
+            path: sanitize_presentation_line(&path),
+            owners: sanitize_presentation_line(&owners.join(", ")),
+        });
+    }
+    Some(SessionOverviewReport {
+        sessions,
+        unavailable,
+        rows,
+    })
 }
 
 /// Build a read-only workspace restore plan request.

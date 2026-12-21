@@ -20,6 +20,7 @@ use usagi_core::domain::settings::{ModalSelectionMode, Settings};
 use usagi_core::domain::terminal_launch::{
     TerminalLaunchRequest, TerminalLaunchScope, TerminalProfileId,
 };
+use usagi_core::domain::workspace_layout::{SESSIONS_DIR, STATE_DIR};
 use usagi_core::infrastructure::client::{ClientPolicy, DaemonClient, IpcClient};
 use usagi_core::infrastructure::ipc::{
     AgentLaunchIntent, DaemonReply, DaemonRequest, SessionAction, TerminalAction, TerminalGeometry,
@@ -3690,6 +3691,46 @@ fn real_pty_git_diff_modal_opens_switches_mode_and_closes() {
     send(&mut master, b"q");
     wait_for_screen_absent_since(&captured, baseline, "Tab focus");
     assert!(quit_from_switch(&mut master, &mut child, &captured, baseline).success());
+    drop(slave);
+    drop(master);
+    reader.join().unwrap();
+    stop_daemon(&home);
+}
+
+#[test]
+fn real_pty_session_overview_shows_the_shared_change_and_closes() {
+    let _serial = serial();
+    let home = short_home();
+    let workspace = home.workspace();
+    git(workspace, &["config", "user.name", "Test"]);
+    git(workspace, &["config", "user.email", "test@example.com"]);
+    fs::write(workspace.join("tracked.txt"), "base\n").unwrap();
+    git(workspace, &["add", "tracked.txt"]);
+    git(workspace, &["commit", "-qm", "initial"]);
+    let registered = home.run(&["open".as_ref(), workspace.as_os_str()]);
+    assert!(registered.status.success());
+    for name in ["alpha", "beta"] {
+        create_session_in(home.path(), workspace, name);
+        let checkout = workspace.join(STATE_DIR).join(SESSIONS_DIR).join(name);
+        fs::write(checkout.join("tracked.txt"), name).unwrap();
+    }
+
+    let (mut master, slave) = open_pty().unwrap();
+    let reader_master = master.try_clone().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let reader_capture = Arc::clone(&captured);
+    let reader = thread::spawn(move || read_pty_shared(reader_master, &reader_capture));
+    let mut child = spawn_hop(&home, workspace, &slave).expect("TUI starts on the PTY");
+    open_registered_workspace(&mut master, &captured, 0);
+    wait_for_screen_since(&captured, 0, "peak RSS");
+    send(&mut master, b":");
+    wait_for_screen_since(&captured, 0, "Overview");
+    send(&mut master, b"session overview\r");
+    wait_for_screen_since(&captured, 0, "Overlapping paths (scanned) 1");
+    wait_for_screen_since(&captured, 0, "tracked.txt  ·  alpha, beta");
+    send(&mut master, b"\x1b");
+    wait_for_screen_absent_since(&captured, 0, "Session overview");
+    assert!(quit_from_switch(&mut master, &mut child, &captured, 0).success());
     drop(slave);
     drop(master);
     reader.join().unwrap();

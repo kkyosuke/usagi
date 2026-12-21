@@ -1136,6 +1136,7 @@ fn workspace_help_resolver_covers_every_frontmost_surface() {
 
     for (overlay, expected) in [
         (Overlay::Overview, HelpContext::Overview),
+        (Overlay::SessionOverview, HelpContext::SessionOverview),
         (Overlay::Daemon, HelpContext::Daemon),
         (Overlay::Closeup, HelpContext::CloseupActions),
         (Overlay::QuitConfirmation, HelpContext::ExitConfirmation),

@@ -62,12 +62,12 @@ use usagi_daemon::infrastructure::session_worktree::SystemGit;
 use usagi_tui::infrastructure::daemon_reply::{
     PrObservations, agent_inventory_request, agent_launch_request, correlate_agent_launch,
     daemon_error_reason, decode_attach_screen, decode_exact_agent_resume, decode_history_snapshot,
-    decode_restore_plan, decode_resume_terminal, decode_terminal_input_ack,
-    decode_terminal_input_ack_value, decode_terminal_inventory, decode_terminal_poll,
-    exact_agent_resume_request, history_snapshot_request, map_terminal_error,
+    decode_restore_plan, decode_resume_terminal, decode_session_overview,
+    decode_terminal_input_ack, decode_terminal_input_ack_value, decode_terminal_inventory,
+    decode_terminal_poll, exact_agent_resume_request, history_snapshot_request, map_terminal_error,
     owner_of_terminal_request, pr_snapshot_events, remove_session_payload, reply_geometry,
-    restore_plan_request, resume_terminal_request, terminal_inventory_matches_scope,
-    validate_unique_session_ids,
+    restore_plan_request, resume_terminal_request, session_overview_request,
+    terminal_inventory_matches_scope, validate_unique_session_ids,
 };
 use usagi_tui::infrastructure::live_input::classify_terminal_input;
 use usagi_tui::presentation::frame::{Frame, FrameRenderer};
@@ -992,6 +992,61 @@ impl BackendOverlayPort for ProductionOverlayPort {
 struct ProductionWorkspaceCommands {
     workspace: WorkspaceId,
     root: PathBuf,
+    /// Repeated open/close must not start concurrent scans of the same worktrees.
+    overview_worker: Option<thread::JoinHandle<()>>,
+}
+
+type OverviewFetch =
+    Box<dyn FnOnce(ClientPolicy, &Path, DaemonRequest) -> Result<DaemonReply, ClientError> + Send>;
+
+impl ProductionWorkspaceCommands {
+    fn start_overview(
+        &mut self,
+        workspace: WorkspaceId,
+        request_id: RequestId,
+        completions: Completions,
+        fetch: OverviewFetch,
+    ) {
+        let completions = Arc::new(completions);
+        let started = if workspace == self.workspace
+            && self
+                .overview_worker
+                .as_ref()
+                .is_none_or(thread::JoinHandle::is_finished)
+        {
+            let root = self.root.clone();
+            let worker = Arc::clone(&completions);
+            self.overview_worker = thread::Builder::new()
+                .spawn(move || {
+                    // The daemon's full scan may take six seconds. Use one bounded
+                    // attempt, independent of both the frame loop and list refresh.
+                    let policy = ClientPolicy {
+                        timeout_ms: ClientPolicy::cli().timeout_ms,
+                        reconnect_attempts: 0,
+                        ..ClientPolicy::tui()
+                    };
+                    let report = fetch(policy, &root, session_overview_request())
+                        .ok()
+                        .and_then(|reply| decode_session_overview(reply, workspace));
+                    worker.emit(AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                        workspace,
+                        request_id,
+                        report,
+                    }));
+                })
+                .ok();
+            self.overview_worker.is_some()
+        } else {
+            false
+        };
+        if !started {
+            completions.emit(AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                workspace,
+                request_id,
+                report: None,
+            }));
+        }
+    }
 }
 
 struct ProductionDaemonControl {
@@ -1193,6 +1248,23 @@ impl BackendWorkspaceCommandPort for ProductionWorkspaceCommands {
                 },
             ))));
         });
+    }
+
+    fn load_session_overview(
+        &mut self,
+        workspace: WorkspaceId,
+        request_id: RequestId,
+        completions: Completions,
+    ) {
+        self.start_overview(
+            workspace,
+            request_id,
+            completions,
+            Box::new(|policy, root, request| {
+                crate::runtime::daemon::policy_client_for_selected_workspace(policy, root)?
+                    .request(request)
+            }),
+        );
     }
 
     fn load_restore_plan(&mut self, workspace: WorkspaceId, completions: Completions) {
@@ -1596,6 +1668,7 @@ impl ControllerBackendFactory for ProductionBackendFactory {
             Box::new(ProductionWorkspaceCommands {
                 workspace: snapshot.workspace_id,
                 root: snapshot.workspace.path.clone(),
+                overview_worker: None,
             }),
         )
         .with_daemon_control(Box::new(ProductionDaemonControl {
@@ -3955,7 +4028,10 @@ fn build_session_command_wire(
             ),
         )),
         SessionCommand::List => Ok((SessionAction::List, serde_json::json!({}))),
-        SessionCommand::Overview => Ok((SessionAction::Overview, serde_json::json!({}))),
+        // A change summary cannot be decoded as a lifecycle snapshot.
+        SessionCommand::Overview => {
+            Err("session overview requires the TUI overview port".to_owned())
+        }
         SessionCommand::Resume { .. } => {
             // Resume spawns a runtime the caller must attach to. Only the
             // controller's `ResumeAgent` effect owns that pending pane, so
@@ -11050,6 +11126,78 @@ mod tests {
     }
 
     #[test]
+    fn session_overview_limits_background_scans_and_reports_the_exact_request() {
+        use super::{
+            BackendEvent, BackendWorkspaceCommandPort, ProductionWorkspaceCommands, RequestId,
+            SessionAction, WorkspaceId,
+        };
+
+        let workspace = WorkspaceId::new();
+        let mut port = ProductionWorkspaceCommands {
+            root: "/selected".into(),
+            workspace,
+            overview_worker: None,
+        };
+        let request_id = RequestId::new();
+        let (release, waiting) = mpsc::channel();
+        let (worker, result) = Completions::channel();
+        let fetch: super::OverviewFetch = Box::new(move |policy, root, request| {
+            assert_eq!(root, std::path::Path::new("/selected"));
+            assert_eq!(policy.surface, ClientPolicy::tui().surface);
+            assert_eq!(policy.reconnect_attempts, 0);
+            assert_eq!(policy.timeout_ms, 10_000);
+            assert!(
+                matches!(request, DaemonRequest::Session {action: SessionAction::Overview, payload, ..} if payload == serde_json::json!({"change_summary": true}))
+            );
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(DaemonReply::Ok(serde_json::json!({
+                "workspace_id": workspace, "revision": 12, "sessions": [], "overlaps": {}
+            })))
+        });
+        port.start_overview(workspace, request_id, worker, fetch);
+        assert!(result.try_recv().is_err());
+        for target in [workspace, WorkspaceId::new()] {
+            let (sink, events) = Completions::channel();
+            let next = RequestId::new();
+            port.load_session_overview(target, next, sink);
+            assert_eq!(
+                events.try_recv().unwrap(),
+                AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                    workspace: target,
+                    request_id: next,
+                    report: None,
+                })
+            );
+        }
+        release.send(()).unwrap();
+        let response = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(response, AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+            workspace: ws, request_id: id, report: Some(_),
+        }) if ws == workspace && id == request_id)
+        );
+        port.overview_worker.take().unwrap().join().unwrap();
+
+        let retry = RequestId::new();
+        let (sink, events) = Completions::channel();
+        port.start_overview(
+            workspace,
+            retry,
+            sink,
+            Box::new(|_, _, _| Err(ClientError::Unavailable("offline".into()))),
+        );
+        port.overview_worker.take().unwrap().join().unwrap();
+        assert_eq!(
+            events.try_recv().unwrap(),
+            AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                workspace,
+                request_id: retry,
+                report: None,
+            })
+        );
+    }
+
+    #[test]
     fn session_command_wire_and_message_formatters_cover_keep_alive_sleep_and_cache() {
         use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
         use usagi_core::infrastructure::ipc::SessionAction;
@@ -11086,17 +11234,10 @@ mod tests {
             serde_json::json!({"role": null})
         );
         assert_eq!(
-            super::build_session_command_wire(SessionCommand::List)
-                .unwrap()
-                .0,
-            SessionAction::List
+            super::build_session_command_wire(SessionCommand::List).unwrap(),
+            (SessionAction::List, serde_json::json!({}))
         );
-        assert_eq!(
-            super::build_session_command_wire(SessionCommand::Overview)
-                .unwrap()
-                .0,
-            SessionAction::Overview
-        );
+        assert!(super::build_session_command_wire(SessionCommand::Overview).is_err());
         assert!(
             super::build_session_command_wire(SessionCommand::Resume { name: "a".into() }).is_err()
         );

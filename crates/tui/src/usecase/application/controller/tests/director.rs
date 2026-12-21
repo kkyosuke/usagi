@@ -620,6 +620,7 @@ fn every_existing_modal_blocks_director_drawer_entry() {
     let (workspace, first, _) = ids();
     for overlay in [
         Overlay::Overview,
+        Overlay::SessionOverview,
         Overlay::Daemon,
         Overlay::Closeup,
         Overlay::QuitConfirmation,
@@ -698,6 +699,9 @@ fn every_existing_modal_blocks_director_drawer_entry() {
             }
             Overlay::RemoveSessions => {
                 state.remove_queue = Some(RemoveQueueState::new(Vec::new(), 0, false));
+            }
+            Overlay::SessionOverview => {
+                state.session_overview = Some(SessionOverviewOverlay::Loading(RequestId::new()));
             }
             Overlay::RestorePlan => {
                 state.restore_plan = Some(RestorePlanOverlayState::loading());

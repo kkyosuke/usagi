@@ -15,6 +15,7 @@ mod pull_requests;
 mod rename;
 mod restore_plan;
 mod roles;
+mod session_overview;
 pub use diff::{
     DiffDocument, DiffFile, DiffFileStatus, DiffLine, DiffLineKind, DiffMode, DiffOverlay,
     DiffPaneFocus,
@@ -22,6 +23,7 @@ pub use diff::{
 pub use rename::RenameSessionForm;
 pub use restore_plan::{RestoreItemStatus, RestorePlanEntry, RestorePlanOverlayState};
 pub use roles::{ROLE_EDITOR_VIEWPORT_LINES, RoleEditor, RoleEditorScope};
+pub use session_overview::{SessionOverviewEntry, SessionOverviewOverlay, SessionOverviewReport};
 
 use chrono::{DateTime, Utc};
 
@@ -86,6 +88,8 @@ pub enum Route {
 pub enum Overlay {
     /// workspace scope の command surface。
     Overview,
+    /// Read-only change counts and shared paths from a single workspace scan.
+    SessionOverview,
     /// daemon health / Agent capacity と安全な lifecycle 操作の surface。
     Daemon,
     /// active target scope の action surface。
@@ -1199,6 +1203,7 @@ pub struct AppState {
     cleanup_queue: Option<CleanupQueueState>,
     remove_queue: Option<RemoveQueueState>,
     restore_plan: Option<RestorePlanOverlayState>,
+    session_overview: Option<SessionOverviewOverlay>,
     preview_overlay: Option<PreviewOverlay>,
     diff_overlay: Option<DiffOverlay>,
     /// Recently opened preview files per target, newest first. The finder shows
@@ -1428,6 +1433,7 @@ impl AppState {
             cleanup_queue: None,
             remove_queue: None,
             restore_plan: None,
+            session_overview: None,
             preview_overlay: None,
             diff_overlay: None,
             preview_recent: Vec::new(),
@@ -1675,6 +1681,10 @@ impl AppState {
     #[must_use]
     pub fn restore_plan(&self) -> Option<&RestorePlanOverlayState> {
         self.restore_plan.as_ref()
+    }
+    #[must_use]
+    pub fn session_overview(&self) -> Option<&SessionOverviewOverlay> {
+        self.session_overview.as_ref()
     }
     /// Open file preview overlay state, including finder and document state.
     #[must_use]
@@ -2639,6 +2649,12 @@ pub enum BackendEvent {
         filter: PreviewFileFilter,
         result: Result<ArtifactOpenOutcome, SafeError>,
     },
+    /// A missing report is a failed scan, distinct from a successful empty workspace.
+    SessionOverviewFinished {
+        workspace: WorkspaceId,
+        request_id: RequestId,
+        report: Option<SessionOverviewReport>,
+    },
     /// Daemon-authoritative workspace restore plan loaded for the restore modal.
     RestorePlanLoaded {
         workspace: WorkspaceId,
@@ -2709,6 +2725,11 @@ pub enum Effect {
     /// 次の snapshot を要求する。
     RefreshSessions {
         workspace: WorkspaceId,
+    },
+    /// Opt in to a single background comparison across managed worktrees.
+    LoadSessionOverview {
+        workspace: WorkspaceId,
+        request_id: RequestId,
     },
     /// workspace scope command を backend adapter に依頼する。
     WorkspaceCommand {
@@ -2929,6 +2950,9 @@ pub fn update(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
 /// the foreground (notes, environment) are deliberately left alone; the
 /// projection is what stops drawing them.
 fn reconcile_modal_surfaces(state: &mut AppState) -> Vec<Effect> {
+    if state.overlay != Some(Overlay::SessionOverview) {
+        state.session_overview = None;
+    }
     if state.overlay != Some(Overlay::Prs) {
         state.pr_overlay = None;
     }
@@ -3269,9 +3293,7 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
     match event {
         BackendEvent::DecisionsUnavailable { workspace } => decision::unavailable(state, workspace),
         BackendEvent::SessionFavorites(favorites) => update_session_favorites(state, favorites),
-        BackendEvent::SessionKeepAlives(keep_alives) => {
-            update_session_keep_alives(state, keep_alives)
-        }
+        BackendEvent::SessionKeepAlives(flags) => update_session_keep_alives(state, flags),
         BackendEvent::Decisions {
             workspace,
             decisions,
@@ -3343,6 +3365,11 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
         BackendEvent::RuntimePhase { runtime, phase } => {
             update_runtime_phase(state, runtime, phase)
         }
+        BackendEvent::SessionOverviewFinished {
+            workspace,
+            request_id,
+            report,
+        } => session_overview::complete(state, workspace, request_id, report),
         BackendEvent::RestorePlanLoaded { workspace, plan } => {
             restore_plan::apply_restore_plan_loaded(state, workspace, plan)
         }
@@ -4456,6 +4483,7 @@ fn update_overlay(state: &mut AppState, overlay: Overlay, key: AppKey) -> Vec<Ef
         Overlay::Decisions => update_decisions_overlay(state, key),
         Overlay::CleanupQueue => update_cleanup_queue(state, &key),
         Overlay::RemoveSessions => update_remove_queue(state, &key),
+        Overlay::SessionOverview => session_overview::key(state, &key),
         Overlay::RestorePlan => restore_plan::update_restore_plan(state, &key),
         Overlay::QuitConfirmation => match key {
             // Each answer has its own letter so leaving and quitting are never
@@ -5702,7 +5730,8 @@ fn submit_overview_session(state: &mut AppState, arguments: &str) -> Vec<Effect>
                 },
             )
         }
-        overview::SessionCommand::List | overview::SessionCommand::Overview => {
+        overview::SessionCommand::Overview => session_overview::open(state),
+        overview::SessionCommand::List => {
             state.overlay = None;
             state.notice = Some(Notice::new("Refreshing sessions"));
             vec![Effect::RefreshSessions {

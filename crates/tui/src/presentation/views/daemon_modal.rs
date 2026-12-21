@@ -353,10 +353,10 @@ fn build_line(metrics: Option<&DaemonMetrics>, client: Option<&BuildIdentity>) -
 
 fn metric_line(metrics: Option<&DaemonMetrics>) -> String {
     let text = metrics.map_or_else(
-        || "CPU —   memory —   clients —".to_owned(),
+        || "CPU —   peak RSS —   clients —".to_owned(),
         |metrics| {
             format!(
-                "CPU {}%   memory {}MB   clients {}",
+                "CPU {}%   peak RSS {} MiB   clients {}",
                 metrics.cpu_percent_hundredths / 100,
                 metrics.resident_memory_bytes / MEBIBYTE,
                 metrics.active_subscribers
@@ -474,6 +474,15 @@ mod tests {
             out.push(ch);
         }
         out
+    }
+
+    #[test]
+    fn daemon_metrics_label_peak_resident_memory_in_binary_units() {
+        assert!(
+            strip(&super::metric_line(Some(&metrics(1))))
+                .contains("CPU 2%   peak RSS 64 MiB   clients 2")
+        );
+        assert!(strip(&super::metric_line(None)).contains("peak RSS —"));
     }
 
     #[test]

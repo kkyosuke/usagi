@@ -493,7 +493,7 @@ Home の対応は次のとおりで、Nerd Font glyph は Private Use Area の c
 | Artifacts 件数 | package variant `U+F03D6` | `Artifacts` |
 | session cursor | rabbit `U+F0907` | `>` |
 | Agents / Agent concurrency | `U+F085` | `Agents`（狭幅は `A`） |
-| CPU / resident memory | `U+F2DB` / `U+F233` | `CPU` / `MEM` |
+| CPU / peak RSS | `U+F2DB` / `U+F233` と `peak RSS` | `CPU` / `peak RSS` |
 | pending decision | bell `U+F0F3` | `!` |
 | Switch / Closeup mode | `U+F0EC` / `U+F00E` と mode 名 | mode 名 |
 
@@ -1370,8 +1370,13 @@ daemon の snapshot revision を workspace 間で持ち越さない。remove の
 現在選択中の session record や root を暗黙に使わない。daemon が request を受理できない場合は、
 modal に安全な error を表示する。
 
+`session list` は Home の一覧を更新する。`session overview` は作業中の workspace の変更をバックグラウンドで一度集計し、
+session ごとの変更パス数・lifecycle・Agent の状態と、複数の session が変更したパス・該当する session 名を表示する。
+変更数を取得できなかった session は `unavailable` と表示し、[重複パスの集計](04-ipc.md#managed-session-request)から除く。
+読み込み中も `Esc` で閉じられる。閉じた後に届く結果は破棄し、Home の一覧と選択を維持する。
+
 Overview の `daemon` は workspace の daemon status modal を開く。modal は最新の metrics observation と
-daemon-authoritative な session projection を使い、health、CPU / memory、接続 client 数、managed session の
+daemon-authoritative な session projection を使い、health、CPU / peak RSS、接続 client 数、managed session の
 running / waiting / failed 件数、Agent concurrency の使用中 / 上限、workspace 全体の Agent runtime inventory を
 一画面に表示する。health の次の行は daemon process の build（`daemon v<version> (<commit>)`。commit を持たない build は
 `daemon v<version>`、version を持たない build は `daemon unknown build`）で、metrics の `build` を正本にする。この TUI の build と異なれば warning 色で `≠ client v<version> (<commit>)` を続け、更新後に旧 daemon が
@@ -2058,15 +2063,18 @@ message の既定の供給元は**正常系以外の daemon 状態**である。
 
 mascot の右には最大 3 行の観測 status（sidecar）を並べる。sidecar は rabbit 自身の行に重ねて描くため、
 mascot block の予約行数を増やさず session viewport の容量を奪わない。各行は rabbit の幅に揃えた同じ列から
-始まり、sidebar 幅に合わせて clip する。現在の供給元は上から
+始まり、幅が足りないときは rabbit との間隔を詰めてから sidebar 幅に合わせて clip する。現在の供給元は上から
 [daemon health indicator](#daemon-health-indicator)（異常時だけ）、[session 状態別件数](#session-状態別件数)、
-[Agent concurrency](#agent-concurrency)、daemon metrics（CPU / resident memory）の 4 つで、表示 prefix は Icons 設定に従い、mascot block ごと
+[Agent concurrency](#agent-concurrency)、daemon metrics（CPU / peak RSS）の 4 つで、表示 prefix は Icons 設定に従い、mascot block ごと
 省略される狭幅ではいずれも表示しない。後ろ 2 つは同じ metrics snapshot から来るため、snapshot が無ければ
 どちらも出ない。
 
+`peak RSS` は [daemon 起動後の最大常駐メモリ量](04-ipc.md#daemon-metrics) を示す。
+daemon status modal では MiB、sidebar では 1 GiB 未満を MiB、1 GiB 以上を GiB で表示する。
+
 **供給元は 4 つだが枠は 3 行しかない**。4 つとも語ることがあるときは **Agent concurrency 行が譲る**
-（異常な daemon の方が急を要する報せであり、常設の件数・CPU/memory 行の位置も動かさないため）。この取捨は
-合成側で明示的に行う。widget の上限に任せると、代わりに最下段の CPU / memory 行が無言で消えるからである。
+（異常な daemon の方が急を要する報せであり、常設の件数・CPU / peak RSS 行の位置も動かさないため）。この取捨は
+合成側で明示的に行う。widget の上限に任せると、代わりに最下段の CPU / peak RSS 行が無言で消えるからである。
 
 ### daemon health indicator
 
