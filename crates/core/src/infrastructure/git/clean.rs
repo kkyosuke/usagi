@@ -298,6 +298,25 @@ mod tests {
         assert!(data.root_exists && !data.unreadable && data.sessions.is_none());
     }
 
+    #[test]
+    fn branch_inventory_stops_when_head_cannot_be_verified() {
+        use crate::infrastructure::git::testkit::{FakeGitRunner, fail, ok};
+
+        let tip = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut warned = ok(tip);
+        warned.stderr = "warning: ambiguous HEAD\n".into();
+        for head in [fail(""), warned] {
+            let git = FakeGitRunner::new(vec![ok(&format!("{tip} refs/heads/usagi/x\n")), head]);
+            let error = super::observe_branches(&git, Path::new("/repo"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("failed to verify HEAD"), "{error}");
+            let calls = git.calls.borrow();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1], ["show-ref", "--verify", "--hash", "--", "HEAD"]);
+        }
+    }
+
     struct RealGit;
 
     impl crate::infrastructure::git::GitRunner for RealGit {
