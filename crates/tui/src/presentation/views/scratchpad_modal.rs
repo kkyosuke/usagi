@@ -453,8 +453,8 @@ mod tests {
     use super::{render_environment_over, render_notes_for_over, render_roles_over};
     use crate::presentation::widgets::{display_width, strip_ansi};
     use crate::usecase::application::controller::{
-        AppEvent, AppKey, AppState, BackendEvent, EnvironmentEntry, NoteSection, RoleEditorScope,
-        SafeError, SafeMessage, Target, update,
+        AppEvent, AppKey, AppState, BackendEvent, Effect, EnvironmentEntry, NoteSection,
+        RoleEditorScope, SafeError, SafeMessage, Target, update,
     };
     use chrono::{TimeZone, Utc};
     use usagi_core::domain::id::{SessionId, WorkspaceId};
@@ -517,8 +517,7 @@ mod tests {
         assert_eq!(editor.draft(), draft);
     }
 
-    #[test]
-    fn memo_conflict_previews_the_stored_version_safely_and_defaults_to_keep_editing() {
+    fn memo_with_draft() -> (AppState, Target) {
         let session = SessionId::new();
         let target = Target::Session(session);
         let mut state = AppState::home(WorkspaceId::new(), vec![session]);
@@ -533,9 +532,16 @@ mod tests {
             }),
         );
         let _ = update(&mut state, AppEvent::Key(AppKey::Paste("draft".into())));
+        (state, target)
+    }
+
+    #[test]
+    fn memo_conflict_previews_the_stored_version_safely_and_defaults_to_keep_editing() {
+        let (mut state, target) = memo_with_draft();
         for (current, expected) in [
             (Some("Agent\u{1b} edit\r\nnext\nthird".into()), "Agent edit"),
             (Some("short update".into()), "short update"),
+            (Some("\u{1b}\u{202e}".into()), "\u{fffd}"),
             (None, "Memo cleared elsewhere"),
         ] {
             let _ = update(&mut state, AppEvent::Key(AppKey::SaveNotes));
@@ -561,6 +567,36 @@ mod tests {
             assert!(strip_ansi(&tiny.join("\n")).contains("[Keep editing]"));
             let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
         }
+    }
+
+    #[test]
+    fn memo_overwrite_after_session_removal_shows_the_error_and_keeps_the_draft() {
+        let (mut state, target) = memo_with_draft();
+        let _ = update(&mut state, AppEvent::Key(AppKey::SaveNotes));
+        let request_id = state.note_editor().unwrap().request_id();
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::NotesConflict {
+                request_id,
+                target,
+                current: Some("Agent edit".into()),
+            }),
+        );
+        let _ = update(&mut state, AppEvent::Key(AppKey::Right));
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::Sessions(vec![])),
+        );
+        assert_eq!(
+            update(&mut state, AppEvent::Key(AppKey::Enter)),
+            [] as [Effect; 0]
+        );
+        let editor = state.note_editor().unwrap();
+        assert_eq!(editor.draft(), "draft");
+        let card = super::memo_card(editor, 60, 10, "memo");
+        let rendered = strip_ansi(&card.join("\n"));
+        assert!(rendered.contains("no longer available"), "{rendered}");
+        assert!(rendered.contains("draft"), "{rendered}");
     }
 
     #[test]

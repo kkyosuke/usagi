@@ -130,7 +130,13 @@ impl NoteEditor {
     pub fn conflict_preview(&self) -> Option<String> {
         match &self.confirmation {
             Some(Confirmation::Conflict(current)) => {
-                Some(safe_text(current.as_deref().unwrap_or_default()))
+                let raw = current.as_deref().unwrap_or_default();
+                let mut preview = safe_text(raw);
+                if !raw.is_empty() && preview.is_empty() {
+                    // A memo made only of filtered controls is still present.
+                    preview.push(char::REPLACEMENT_CHARACTER);
+                }
+                Some(preview)
             }
             _ => None,
         }
@@ -305,6 +311,7 @@ fn save(state: &mut AppState) -> Vec<Effect> {
         return Vec::new();
     };
     if !available {
+        editor.confirmation = None;
         editor.error = Some(SafeError {
             message: super::SafeMessage::new("This session is no longer available."),
             error_id: "note-target-unavailable".to_owned(),
