@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use usagi_core::domain::agent::{CallerRef, ProviderResumeReason};
 use usagi_core::domain::id::{
@@ -27,17 +27,14 @@ use usagi_core::infrastructure::git::worktree::repository_unresolved;
 use usagi_core::infrastructure::git::{
     GitRunner, delete_branch, nested_repository_refusal, remove_locked_worktree, remove_worktree,
 };
-use usagi_core::infrastructure::gitignore::migrate_usagi_ignore_rules;
 use usagi_core::infrastructure::ipc::ErrorCode;
 use usagi_core::infrastructure::ipc::SessionAction;
-use usagi_core::infrastructure::paths::{SESSIONS_DIR, STATE_DIR, project_data_dir};
-use usagi_core::infrastructure::persistence::json_file;
+use usagi_core::infrastructure::paths::{SESSIONS_DIR, STATE_DIR};
 use usagi_core::infrastructure::runtime_model::WorkspaceSessionConfig;
 use usagi_core::infrastructure::session_snapshot::{
     SessionListItem, SessionListLifecycle, SessionListSnapshot, SessionRuntimeObservation,
     SessionStatusItem, SessionStatusSnapshot, SessionWorktreeStatus,
 };
-use usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore;
 
 use crate::usecase::session_teardown::{
     PendingTeardown, TeardownEffect, TeardownJournal, TeardownSignal,
@@ -240,13 +237,64 @@ pub struct SessionScope {
     pub path: PathBuf,
 }
 
+/// The durable lifecycle boundary for one workspace. The root binding and its
+/// state form a single snapshot. Each mutation must lock and validate the
+/// current state, then publish the complete replacement atomically.
+pub trait SessionLifecycleRepository: Send + Sync {
+    /// Read without initializing or adopting a workspace, including before fencing.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot is unreadable or invalid.
+    fn load_with_workspace(&self) -> anyhow::Result<Option<(PathBuf, WorkspaceLifecycleState)>>;
+
+    /// Bind a fresh workspace, importing any prior state before first use.
+    ///
+    /// # Errors
+    /// Returns an error if prior state is invalid or the binding cannot be committed.
+    fn initialize(&self, repository_root: &Path, now: DateTime<Utc>) -> anyhow::Result<()>;
+
+    /// Return the stable root identity, backfilling it under the write lock if absent.
+    ///
+    /// # Errors
+    /// Returns an error if the identity cannot be verified or committed.
+    fn ensure_root_worktree_id(&self) -> anyhow::Result<WorktreeId>;
+
+    /// Commit recovery only against the exact revision that was inspected.
+    ///
+    /// # Errors
+    /// Returns an error on concurrent change or failed commit.
+    fn replace_if_revision(
+        &self,
+        expected_revision: u64,
+        state: &WorkspaceLifecycleState,
+    ) -> anyhow::Result<()>;
+
+    /// Validate ownership, then apply a fenced event under the repository lock.
+    ///
+    /// # Errors
+    /// Returns an error on rejection or failed commit.
+    fn apply(
+        &self,
+        daemon: DaemonGeneration,
+        event: LifecycleEvent,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<WorkspaceLifecycleState>;
+}
+
 /// Filesystem/worktree effects required by the session lifecycle usecase.
 ///
 /// The production implementation lives in `infrastructure`; unit tests inject
 /// deterministic fakes so validation, reconciliation, parsing, and error
 /// mapping remain measurable without touching the host filesystem.
 pub trait SessionWorktreeIo {
-    fn remove_file_best_effort(&self, path: &Path);
+    /// Prepare ignore rules for a repository before reconciling its worktrees.
+    ///
+    /// # Errors
+    /// Returns an error if repository metadata cannot be prepared.
+    fn prepare_repository(&self, _path: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     fn path_occupied(&self, path: &Path) -> bool;
     fn canonical_path(&self, path: &Path) -> Option<PathBuf>;
     fn is_repo_root(&self, path: &Path) -> bool;
@@ -330,7 +378,7 @@ pub struct SessionRuntime {
     data_home: PathBuf,
     root_worktree_id: WorktreeId,
     generation: DaemonGeneration,
-    store: DaemonLifecycleStore,
+    store: Box<dyn SessionLifecycleRepository>,
     create_locks: BTreeMap<OperationId, Weak<Mutex<()>>>,
     git: SharedGit,
     io: Arc<dyn SessionWorktreeIo + Send + Sync>,
@@ -1338,80 +1386,35 @@ impl SessionRuntime {
         Ok(self.repo_root.clone())
     }
 
-    /// The workspace root a later [`Self::open`] on `state_dir` will bind.
-    ///
-    /// The daemon must fence the workspace it is about to own *before* it opens
-    /// the runtime and publishes an endpoint, so the fence cannot read the root
-    /// off an opened runtime. This applies the same rule `open` does — a durable
-    /// `repository_root` wins over the startup candidate — so the fenced
-    /// workspace and the owned workspace are always the same one.
+    /// Predict the workspace root before taking its daemon fence. As in
+    /// [`Self::open_at`], an existing durable binding wins over the candidate.
+    /// This lookup never initializes a repository or migrates state.
     ///
     /// # Errors
-    ///
-    /// Returns [`SessionRuntimeError::Storage`] when the durable lifecycle state
-    /// cannot be read.
+    /// Returns [`SessionRuntimeError::Storage`] when the binding cannot be read.
     pub fn bound_workspace_root(
-        state_dir: &Path,
+        store: &dyn SessionLifecycleRepository,
         candidate_repo_root: PathBuf,
     ) -> Result<PathBuf, SessionRuntimeError> {
-        Ok(DaemonLifecycleStore::new(state_dir)
+        Ok(store
             .load_with_workspace()
             .map_err(|_| SessionRuntimeError::Storage)?
             .map_or(candidate_repo_root, |(repository_root, _)| repository_root))
     }
 
-    /// # Errors
-    ///
-    /// Returns an error when the lifecycle state cannot be loaded or initialized.
-    ///
-    /// The root this binds is the one [`Self::bound_workspace_root`] predicts for
-    /// the same `state_dir`; a fixture test pins the two together.
-    ///
-    /// The data home is taken to be the parent of `state_dir`, which holds while
-    /// the state directory is `<data-dir>/daemon`. A workspace state subtree sits
-    /// deeper than that, so a daemon that owns several workspaces opens each one
-    /// through [`Self::open_at`] with the data home spelled out.
-    pub fn open<G: GitRunner + Send + 'static, I: SessionWorktreeIo + Send + Sync + 'static>(
-        candidate_repo_root: PathBuf,
-        state_dir: &Path,
-        generation: DaemonGeneration,
-        git: G,
-        io: I,
-    ) -> Result<Self, SessionRuntimeError> {
-        let data_home = state_dir
-            .parent()
-            .ok_or(SessionRuntimeError::Storage)?
-            .to_path_buf();
-        Self::open_at(
-            candidate_repo_root,
-            state_dir,
-            &data_home,
-            generation,
-            git,
-            io,
-        )
-    }
-
-    /// Open the runtime whose lifecycle document lives in `state_dir`, reading
-    /// the role catalog and teardown guards from `data_home`.
-    ///
-    /// The two are separate because the workspace's state subtree is not a child
-    /// of the data home: `<data-dir>/daemon/w/<digest>` holds the document while
-    /// `<data-dir>` still holds the settings, catalogs, and stores every
-    /// workspace shares.
+    /// Open a fenced workspace using its lifecycle repository. The role catalog
+    /// and teardown guards in `data_home` are shared across workspaces.
     ///
     /// # Errors
-    ///
-    /// Returns an error when the lifecycle state cannot be loaded or initialized.
+    /// Returns an error when lifecycle state cannot be loaded or initialized.
     pub fn open_at<G: GitRunner + Send + 'static, I: SessionWorktreeIo + Send + Sync + 'static>(
         candidate_repo_root: PathBuf,
-        state_dir: &Path,
+        store: impl SessionLifecycleRepository + 'static,
         data_home: &Path,
         generation: DaemonGeneration,
         git: G,
         io: I,
     ) -> Result<Self, SessionRuntimeError> {
-        let store = DaemonLifecycleStore::new(state_dir);
         let data_home = data_home.to_path_buf();
         let repo_root = if let Some((repository_root, mut state)) = store
             .load_with_workspace()
@@ -1425,19 +1428,9 @@ impl SessionRuntime {
             }
             repository_root
         } else {
-            let legacy_lifecycle =
-                project_data_dir(&candidate_repo_root).join("lifecycle-state.json");
-            let state = json_file::read(&legacy_lifecycle)
-                .map_err(|_| SessionRuntimeError::Storage)?
-                .unwrap_or_else(|| WorkspaceLifecycleState::new(WorkspaceId::new(), Utc::now()));
             store
-                .initialize(&state, &candidate_repo_root)
+                .initialize(&candidate_repo_root, Utc::now())
                 .map_err(|_| SessionRuntimeError::Storage)?;
-            // The migrated state is already durable in `sessions.json`; from now
-            // on the `Some(..)` branch wins and the legacy file is never read
-            // again. Removing it is best-effort cleanup, so a failure here must
-            // not fail daemon startup over an otherwise-ignored stale file.
-            io.remove_file_best_effort(&legacy_lifecycle);
             candidate_repo_root
         };
         let root_worktree_id = store
@@ -1448,13 +1441,15 @@ impl SessionRuntime {
             data_home,
             root_worktree_id,
             generation,
-            store,
+            store: Box::new(store),
             create_locks: BTreeMap::new(),
             git: SharedGit(Arc::new(Mutex::new(Box::new(git)))),
             io: Arc::new(io),
         };
         if runtime.io.is_repo_root(&runtime.repo_root) {
-            migrate_usagi_ignore_rules(&runtime.repo_root)
+            runtime
+                .io
+                .prepare_repository(&runtime.repo_root)
                 .map_err(|_| SessionRuntimeError::Storage)?;
         }
         runtime.reconcile()?;
@@ -2749,8 +2744,9 @@ impl SessionRuntime {
 
     fn state(&self) -> Result<WorkspaceLifecycleState, SessionRuntimeError> {
         self.store
-            .load()
+            .load_with_workspace()
             .map_err(|_| SessionRuntimeError::Storage)?
+            .map(|(_, state)| state)
             .ok_or(SessionRuntimeError::Storage)
     }
 

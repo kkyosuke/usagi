@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "total": 531,
+  "total": 530,
   "owners": {
     "core": 16,
-    "daemon": 365,
+    "daemon": 364,
     "root-cli": 37,
     "tui": 113
   },
@@ -18,7 +18,7 @@
     "crates/daemon/src/infrastructure/os_user.rs": 1,
     "crates/daemon/src/infrastructure/pty.rs": 5,
     "crates/daemon/src/infrastructure/resource_store.rs": 14,
-    "crates/daemon/src/infrastructure/session_worktree.rs": 11,
+    "crates/daemon/src/infrastructure/session_worktree.rs": 10,
     "crates/daemon/src/infrastructure/unix_transport.rs": 36,
     "crates/daemon/src/usecase/lock_watch.rs": 1,
     "crates/daemon/src/usecase/resources/mod.rs": 4,

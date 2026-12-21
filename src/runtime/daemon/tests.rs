@@ -7364,9 +7364,10 @@ fn launch_environment_preparation_uses_no_agent_owner_and_requires_an_available_
     let root = temporary.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             root.clone(),
-            &temporary.path().join("sessions"),
+            FileSessionLifecycle::new(&temporary.path().join("sessions")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -7458,9 +7459,10 @@ fn terminal_launch_replay_survives_invalid_current_environment_settings() {
     let root = temporary.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             root.clone(),
-            &temporary.path().join("sessions"),
+            FileSessionLifecycle::new(&temporary.path().join("sessions")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -7783,9 +7785,10 @@ fn non_git_tenant_has_no_orphan_git_candidates() {
     let root = temporary.path().join("plain-workspace");
     std::fs::create_dir(&root).unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             root.clone(),
-            &temporary.path().join("session-daemon"),
+            FileSessionLifecycle::new(&temporary.path().join("session-daemon")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -7876,9 +7879,10 @@ fn orphan_cleanup_keeps_a_branch_another_workspace_of_the_repository_registers()
     store.apply(generation, reserve, now).unwrap();
 
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             alpha.clone(),
-            &base.join("session-daemon"),
+            FileSessionLifecycle::new(&base.join("session-daemon")),
+            &base,
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -11224,7 +11228,6 @@ fn root_composition_resolves_an_available_session_by_stable_id() {
 
     struct NoopSessionWorktreeIo;
     impl usagi_daemon::usecase::session_runtime::SessionWorktreeIo for NoopSessionWorktreeIo {
-        fn remove_file_best_effort(&self, _: &Path) {}
         fn path_occupied(&self, _: &Path) -> bool {
             false
         }
@@ -11262,9 +11265,10 @@ fn root_composition_resolves_an_available_session_by_stable_id() {
 
     let temporary = tempfile::tempdir().unwrap();
     let runtime = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             temporary.path().join("repository"),
-            &temporary.path().join("daemon"),
+            FileSessionLifecycle::new(&temporary.path().join("daemon")),
+            temporary.path(),
             DaemonGeneration::new(),
             SuccessfulGit,
             NoopSessionWorktreeIo,
@@ -11373,9 +11377,10 @@ fn root_dispatch_admission_does_not_reparent_existing_session() {
 fn startup_compensates_only_delegated_creates_with_nothing_dispatched() {
     let temporary = tempfile::tempdir().unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             temporary.path().join("repository"),
-            &temporary.path().join("daemon"),
+            FileSessionLifecycle::new(&temporary.path().join("daemon")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -11480,9 +11485,10 @@ fn a_failed_delegated_setup_is_compensated_before_dispatch() {
     )
     .unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             repository,
-            &temporary.path().join("daemon"),
+            FileSessionLifecycle::new(&temporary.path().join("daemon")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             FailingSetupSessionWorktreeIo,
@@ -11572,9 +11578,10 @@ fn an_unknown_spawn_outcome_keeps_the_delegated_session_and_a_definite_one_rolls
 
     let temporary = tempfile::tempdir().unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             temporary.path().join("repository"),
-            &temporary.path().join("daemon"),
+            FileSessionLifecycle::new(&temporary.path().join("daemon")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -11758,7 +11765,6 @@ impl usagi_core::infrastructure::git::GitRunner for AlwaysSuccessfulGit {
 /// delegated-create compensation path before worker dispatch.
 struct FailingSetupSessionWorktreeIo;
 impl usagi_daemon::usecase::session_runtime::SessionWorktreeIo for FailingSetupSessionWorktreeIo {
-    fn remove_file_best_effort(&self, _: &Path) {}
     fn path_occupied(&self, _: &Path) -> bool {
         false
     }
@@ -11797,7 +11803,6 @@ impl usagi_daemon::usecase::session_runtime::SessionWorktreeIo for FailingSetupS
 /// Worktree IO that accepts every managed path and performs no effect.
 struct PermissiveSessionWorktreeIo;
 impl usagi_daemon::usecase::session_runtime::SessionWorktreeIo for PermissiveSessionWorktreeIo {
-    fn remove_file_best_effort(&self, _: &Path) {}
     fn path_occupied(&self, _: &Path) -> bool {
         false
     }
@@ -13581,9 +13586,10 @@ fn workspace_attention_is_read_only_and_rejects_agent_credentials_and_unknown_te
     let root = temporary.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             root.clone(),
-            &temporary.path().join("sessions"),
+            FileSessionLifecycle::new(&temporary.path().join("sessions")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -13682,9 +13688,10 @@ fn terminal_output_search_enforces_human_scope_and_bounded_partial_snapshots() {
     std::fs::create_dir(&root).unwrap();
     let generation = DaemonGeneration::new();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             root.clone(),
-            &temporary.path().join("sessions"),
+            FileSessionLifecycle::new(&temporary.path().join("sessions")),
+            temporary.path(),
             generation,
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,

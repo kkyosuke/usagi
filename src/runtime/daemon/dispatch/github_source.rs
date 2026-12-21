@@ -722,6 +722,7 @@ mod tests {
     use serde_json::json;
     use usagi_core::domain::id::{DaemonGeneration, OperationId};
     use usagi_core::usecase::note;
+    use usagi_daemon::infrastructure::session_lifecycle::FileSessionLifecycle;
     use usagi_daemon::infrastructure::session_worktree::SystemSessionWorktreeIo;
 
     use super::*;
@@ -871,7 +872,7 @@ mod tests {
         let runtime = Mutex::new(
             SessionRuntime::open_at(
                 repo.clone(),
-                &state_dir,
+                FileSessionLifecycle::new(&state_dir),
                 &data_home,
                 DaemonGeneration::new(),
                 super::super::SystemGit,

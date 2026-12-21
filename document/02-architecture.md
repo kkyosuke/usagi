@@ -97,6 +97,7 @@ dispatch を参照する。画面上の挙動、IPC wire、daemon lifecycle の�
 │   │           ├── child_identity.rs # spawn した child の OS process-start / process-group identity 観測
 │   │           ├── generation_registry.rs # generation registry document と current locator の実 IO adapter
 │   │           ├── resource_store.rs # owner shard と global allocator document の実 IO adapter
+│   │           ├── session_lifecycle.rs # セッションの永続化と旧形式の移行
 │   │           └── unix_transport.rs # generation locator と peer credential を検証する Unix transport
 │   └── tui/              # usagi-tui: TUI 面
 │       └── src/
@@ -384,9 +385,9 @@ session の Git effect（create、mirror した tree の nested worktree、remov
   `usagi-core` に置く。Unix domain socket の bind/connect、owner・symlink・peer UID
   検証、generation locator は `usagi-daemon` の infrastructure adapter に置く。これにより
   TUI の attach 状態機械は socket 実装を参照せず、実 socket を束ねるのは合成ルートだけである。
-- managed session の lifecycle state は `usagi-core::domain::session_lifecycle` の pure reducer と
-  `infrastructure::store::lifecycle::DaemonLifecycleStore` に分ける。後者を保持して reducer 結果を永続化するのは daemon の command handler
-  だけであり、TUI / CLI / MCP は IPC command を通じて要求する。repository-local な `state.json` の session record は
+- managed session の更新は daemon が所有し、TUI / CLI / MCP は IPC command を通じて要求する。
+  `usagi-core::domain::session_lifecycle` の reducer が状態遷移を決める。永続化は
+  [daemon のセッション用ポート](#クリーンアーキテクチャとの対応)を介する。repository-local な `state.json` の session record は
   managed state として解釈・採用せず、daemon lifecycle store だけを権威にする。notes 等の UI metadata は lifecycle とは独立して扱う。
 - `usagi-core` の `domain/` は他層（`usecase` / `infrastructure`）にも依存しない。外部クレートは
   エンティティの基盤語彙に限る — 時刻を表す `chrono`、JSON インデックス表現を導出する
@@ -417,6 +418,12 @@ read-modify-write の原子性は transaction callback の契約として port �
 Git を使う cleanup inventory も infrastructure adapter、観測結果から候補を決める処理は usecase とする。
 これにより保存方式と application policy を明確に分離し、fake port で usecase を検証できる。
 
+daemon の `session_runtime` は `SessionLifecycleRepository` を定義する。合成ルートは
+workspace fence 取得前の読み取りと取得後の初期化に同じ保存先を指定し、daemon の
+`infrastructure::session_lifecycle::FileSessionLifecycle` を注入する。旧形式の読み込みと
+移行後の削除はこの adapter が担う。`DaemonLifecycleStore` は新規操作の所有世代を照合し、
+ロック下で状態を更新する。復旧時にはロック下で読み取り時の revision との一致を確認する。
+
 IPC client の wire 語彙、接続 state machine、generation routing は
 `usagi-core/infrastructure` に置く。core usecase から concrete infrastructure への依存は
 architecture test で例外なく拒否する。
@@ -437,6 +444,9 @@ domain は常に内側に留まる。
 全クレートへ依存して実 IO を合成する。この行列は [`tests/architecture.rs`](../tests/architecture.rs) が、
 全 manifest の usagi dependency と `domain` / `usecase` / `infrastructure` の production Rust AST を走査して強制する。
 コメントや `#[cfg(test)]` の fake は production 依存として数えない。
+daemon と TUI の usecase から `usagi_core::infrastructure::store::lifecycle` への直接参照を禁止する。
+`session_runtime` とその子 module では同じ core の `store`・`persistence` 全体を禁止し、
+IPC の型やセッションのスナップショットは引き続き共有する。
 
 ルート合成 adapter が TUI の application port（`WorkspaceLoader`、workspace create effect など）を
 実装するときは `usagi_tui::usecase::application` の定義元を直接 import する。`presentation` はこれらを互換 re-export
