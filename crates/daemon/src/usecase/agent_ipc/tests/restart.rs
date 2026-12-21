@@ -1025,7 +1025,7 @@ fn restart_reconciles_prepared_admission_without_spawning_a_replacement() {
     assert_eq!(spawns.load(Ordering::SeqCst), 0);
     drop(first);
 
-    let mut second = AgentRuntime::hydrate_with_dispatch_and_locator(
+    let mut second = AgentRuntime::hydrate_with_retention(
         DaemonGeneration::new(),
         claude_registry(),
         Store::default(),
@@ -1039,6 +1039,7 @@ fn restart_reconciles_prepared_admission_without_spawning_a_replacement() {
         DispatchStore::new(&dispatch_dir),
         PathExecutableLocator,
         RuntimeStoreSnapshot::default(),
+        SharedTerminalRetention::new(),
     )
     .unwrap();
     assert_eq!(

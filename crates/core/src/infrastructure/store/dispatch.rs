@@ -842,40 +842,6 @@ impl DispatchStore {
         PathBuf::from(value)
     }
 
-    /// Upserts an agent by its never-reused incarnation ID.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the registry cannot be locked, read, or written.
-    pub fn upsert_agent(&self, workspace_id: WorkspaceId, agent: Agent) -> Result<Agent> {
-        let _lock = StoreLock::acquire(&self.dir)?;
-        let mut workspace_registry = self.load_workspace_registry()?;
-        if workspace_registry
-            .agent_workspaces
-            .get(&agent.agent_id)
-            .is_some_and(|owner| *owner != workspace_id)
-        {
-            anyhow::bail!("agent workspace ownership cannot be reassigned");
-        }
-        let mut registry = self.load_registry()?;
-        if let Some(existing) = registry
-            .agents
-            .iter_mut()
-            .find(|item| item.agent_id == agent.agent_id)
-        {
-            *existing = agent.clone();
-        } else {
-            registry.agents.push(agent.clone());
-        }
-        workspace_registry
-            .agent_workspaces
-            .insert(agent.agent_id, workspace_id);
-        self.prepare_registry(&mut registry)?;
-        self.write_workspace_registry(&mut workspace_registry, Some(&registry))?;
-        json_file::write_atomic(&self.dir, &self.registry_path(), &registry)?;
-        Ok(agent)
-    }
-
     /// Reuses the agent for this session/runtime/model tuple or creates an idle one.
     ///
     /// # Errors
@@ -2374,6 +2340,20 @@ mod tests {
             current_run: None,
         }
     }
+
+    fn register_agent(
+        store: &DispatchStore,
+        workspace: WorkspaceId,
+        session: SessionId,
+    ) -> Result<Agent> {
+        store.upsert_agent_by_runtime_model(
+            workspace,
+            Some(session),
+            AgentProfileId::new("codex").unwrap(),
+            ModelSelector::new("gpt-5").unwrap(),
+        )
+    }
+
     fn message(run_id: OperationId, worker: WorkerRef) -> InboxMessage {
         InboxMessage {
             run_id,
@@ -2397,26 +2377,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = DispatchStore::new(tmp.path());
         let workspace = WorkspaceId::new();
-        let (session, agent_id, caller) = ids();
-        let first = agent(session, agent_id);
-        assert_eq!(store.upsert_agent(workspace, first.clone()).unwrap(), first);
-        let replacement = Agent {
-            status: AgentStatus::Exited,
-            ..first.clone()
+        let session = SessionId::new();
+        let first = register_agent(&store, workspace, session).unwrap();
+        let agent_id = first.agent_id;
+        let caller = CallerRef {
+            session_id: first.session_id,
+            agent_id,
         };
+        assert_eq!(first.status, AgentStatus::Idle);
+        let replacement = store
+            .transition_agent(agent_id, AgentStatus::Exited, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replacement.status, AgentStatus::Exited);
         assert_eq!(
-            store.upsert_agent(workspace, replacement.clone()).unwrap(),
+            register_agent(&store, workspace, session).unwrap(),
             replacement
         );
-        let reused = store
-            .upsert_agent_by_runtime_model(
-                workspace,
-                Some(session),
-                first.runtime.clone(),
-                first.model.clone(),
-            )
-            .unwrap();
-        assert_eq!(reused.agent_id, agent_id);
         let created = store
             .upsert_agent_by_runtime_model(
                 workspace,
@@ -2644,20 +2621,22 @@ mod tests {
     }
 
     #[test]
-    fn agent_workspace_ownership_cannot_be_reassigned() {
+    fn registering_the_same_runtime_model_in_another_workspace_preserves_ownership() {
         let tmp = tempfile::tempdir().unwrap();
         let store = DispatchStore::new(tmp.path());
-        let (session, agent_id, _) = ids();
-        let agent = agent(session, agent_id);
-        store
-            .upsert_agent(WorkspaceId::new(), agent.clone())
-            .unwrap();
-        assert!(
-            store
-                .upsert_agent(WorkspaceId::new(), agent)
-                .unwrap_err()
-                .to_string()
-                .contains("ownership cannot be reassigned")
+        let session = SessionId::new();
+        let owner = WorkspaceId::new();
+        let other = WorkspaceId::new();
+        let original = register_agent(&store, owner, session).unwrap();
+        let separate = register_agent(&store, other, session).unwrap();
+        assert_ne!(original.agent_id, separate.agent_id);
+        assert_eq!(
+            store.workspace_for_agent(original.agent_id).unwrap(),
+            Some(owner)
+        );
+        assert_eq!(
+            store.workspace_for_agent(separate.agent_id).unwrap(),
+            Some(other)
         );
     }
 
@@ -2665,14 +2644,15 @@ mod tests {
     fn report_reconciliation_is_atomic_and_preserves_a_successor_run() {
         let tmp = tempfile::tempdir().unwrap();
         let store = DispatchStore::new(tmp.path());
-        let (session, agent_id, _) = ids();
         let first_run = OperationId::new();
         let second_run = OperationId::new();
-        let workspace = WorkspaceId::new();
-        let mut worker = agent(session, agent_id);
-        worker.status = AgentStatus::Running;
-        worker.current_run = Some(first_run);
-        store.upsert_agent(workspace, worker).unwrap();
+        let agent_id = register_agent(&store, WorkspaceId::new(), SessionId::new())
+            .unwrap()
+            .agent_id;
+        store
+            .transition_agent(agent_id, AgentStatus::Running, Some(first_run))
+            .unwrap()
+            .unwrap();
         store
             .upsert_run(DispatchRun {
                 run_id: first_run,
@@ -3592,9 +3572,6 @@ mod tests {
         let mut worker = agent(session, agent_id);
         worker.status = AgentStatus::Starting;
         worker.current_run = Some(operation);
-        store
-            .upsert_agent(WorkspaceId::new(), worker.clone())
-            .unwrap();
         let run = DispatchRun {
             run_id: operation,
             agent_id,
@@ -3619,7 +3596,13 @@ mod tests {
 
         assert_eq!(
             store
-                .reserve_admission(worker, run, binding.clone(), reservation.clone())
+                .reserve_admission_for_workspace(
+                    WorkspaceId::new(),
+                    worker,
+                    run,
+                    binding.clone(),
+                    reservation.clone()
+                )
                 .unwrap(),
             reservation
         );
@@ -3789,13 +3772,12 @@ mod tests {
                 worker.clone(),
                 run.clone(),
                 binding.clone(),
-                reservation,
+                reservation.clone(),
             )
             .unwrap();
         let conflicting = AgentAdmissionReservation {
-            operation_id: operation,
             semantic_key: "different-intent".into(),
-            credential_provenance: CredentialProvenance::DaemonMintedEphemeral,
+            ..reservation.clone()
         };
         assert!(
             store
@@ -3821,39 +3803,43 @@ mod tests {
                     worker.clone(),
                     run.clone(),
                     binding.clone(),
-                    AgentAdmissionReservation {
-                        operation_id: operation,
-                        semantic_key: "intent".into(),
-                        credential_provenance: CredentialProvenance::DaemonMintedEphemeral,
-                    },
+                    reservation.clone(),
                 )
                 .unwrap_err()
                 .to_string()
                 .contains("incomplete existing reservation")
         );
 
-        let ownership_tmp = tempfile::tempdir().unwrap();
-        let ownership = DispatchStore::new(ownership_tmp.path());
-        ownership
-            .upsert_agent(WorkspaceId::new(), worker.clone())
-            .unwrap();
+        // A new operation cannot claim an already registered worker for
+        // another workspace. Reusing the same operation would test replay.
+        let other_operation = OperationId::new();
         assert!(
-            ownership
+            store
                 .reserve_admission_for_workspace(
-                    workspace,
+                    WorkspaceId::new(),
                     worker,
-                    run,
-                    binding,
+                    DispatchRun {
+                        run_id: other_operation,
+                        ..run
+                    },
+                    DispatchBinding {
+                        run_id: other_operation,
+                        ..binding
+                    },
                     AgentAdmissionReservation {
-                        operation_id: operation,
-                        semantic_key: "intent".into(),
-                        credential_provenance: CredentialProvenance::DaemonMintedEphemeral,
+                        operation_id: other_operation,
+                        ..reservation
                     },
                 )
                 .unwrap_err()
                 .to_string()
                 .contains("workspace ownership cannot be reassigned")
         );
+        assert_eq!(
+            store.workspace_for_agent(agent_id).unwrap(),
+            Some(workspace)
+        );
+        assert!(store.run(other_operation).unwrap().is_none());
     }
 
     #[test]
@@ -4458,10 +4444,9 @@ mod tests {
     fn finished_runs_are_bounded_while_live_ones_are_never_dropped() {
         let tmp = tempfile::tempdir().unwrap();
         let store = DispatchStore::new(tmp.path());
-        let (session, agent_id, _) = ids();
-        store
-            .upsert_agent(WorkspaceId::new(), agent(session, agent_id))
-            .unwrap();
+        let agent_id = register_agent(&store, WorkspaceId::new(), SessionId::new())
+            .unwrap()
+            .agent_id;
 
         // Two operations still in flight, recorded before the flood.
         let mut live = Vec::new();
@@ -4523,14 +4508,11 @@ mod tests {
             session_id: Some(session),
             agent_id,
         };
-        let owned_worker = agent(session, agent_id);
-        store
-            .upsert_agent(WorkspaceId::new(), owned_worker.clone())
-            .unwrap();
         let reserved = OperationId::new();
         store
-            .reserve_admission(
-                owned_worker,
+            .reserve_admission_for_workspace(
+                WorkspaceId::new(),
+                agent(session, agent_id),
                 DispatchRun {
                     run_id: reserved,
                     agent_id,
@@ -4727,10 +4709,12 @@ mod tests {
         };
         let store = DispatchStore::with_limits(registry_tmp.path(), limits);
         let workspace = WorkspaceId::new();
-        let (session, agent_id, caller) = ids();
-        store
-            .upsert_agent(workspace, agent(session, agent_id))
-            .unwrap();
+        let session = SessionId::new();
+        let agent_id = register_agent(&store, workspace, session).unwrap().agent_id;
+        let caller = CallerRef {
+            session_id: Some(session),
+            agent_id,
+        };
         for _ in 0..128 {
             store
                 .upsert_run(DispatchRun {
@@ -4837,11 +4821,7 @@ mod tests {
         limits.inbox_bytes = 1;
         let empty = tempfile::tempdir().unwrap();
         let store = DispatchStore::with_limits(empty.path(), limits);
-        assert!(
-            store
-                .upsert_agent(WorkspaceId::new(), agent(session, AgentId::new()))
-                .is_err()
-        );
+        assert!(register_agent(&store, WorkspaceId::new(), session).is_err());
         assert!(!store.registry_path().exists());
         assert!(!store.workspace_registry_path().exists());
 
@@ -4960,8 +4940,7 @@ mod tests {
             },
         );
         assert!(
-            workspace_limited
-                .upsert_agent(WorkspaceId::new(), agent(session, AgentId::new()))
+            register_agent(&workspace_limited, WorkspaceId::new(), session)
                 .unwrap_err()
                 .to_string()
                 .contains("workspace registry capacity is exhausted")
@@ -5522,19 +5501,8 @@ mod tests {
         let workspace = WorkspaceId::new();
         let child_session = SessionId::new();
 
-        let make_agent = |session_id, runtime| Agent {
-            agent_id: AgentId::new(),
-            session_id,
-            runtime: AgentProfileId::new(runtime).unwrap(),
-            model: ModelSelector::new("default").unwrap(),
-            status: AgentStatus::Running,
-            current_run: None,
-        };
-        let dir_a = make_agent(None, "claude");
-        let worker = make_agent(Some(child_session), "codex");
-        for agent in [&dir_a, &worker] {
-            store.upsert_agent(workspace, agent.clone()).unwrap();
-        }
+        let dir_a = register_running_agent(&store, workspace, None, "claude");
+        let worker = register_running_agent(&store, workspace, Some(child_session), "codex");
         let caller_a = CallerRef {
             session_id: None,
             agent_id: dir_a.agent_id,
@@ -5598,22 +5566,24 @@ mod tests {
         }
     }
 
-    fn register_test_agent(
+    fn register_running_agent(
         store: &DispatchStore,
         workspace: WorkspaceId,
         session_id: Option<SessionId>,
         runtime: &str,
     ) -> Agent {
-        let agent = Agent {
-            agent_id: AgentId::new(),
-            session_id,
-            runtime: AgentProfileId::new(runtime).unwrap(),
-            model: ModelSelector::new("default").unwrap(),
-            status: AgentStatus::Running,
-            current_run: None,
-        };
-        store.upsert_agent(workspace, agent.clone()).unwrap();
-        agent
+        let agent = store
+            .upsert_agent_by_runtime_model(
+                workspace,
+                session_id,
+                AgentProfileId::new(runtime).unwrap(),
+                ModelSelector::new("default").unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_agent(agent.agent_id, AgentStatus::Running, None)
+            .unwrap()
+            .unwrap()
     }
 
     #[test]
@@ -5623,9 +5593,10 @@ mod tests {
         let workspace = WorkspaceId::new();
         let child_session = SessionId::new();
 
-        let dir_a = register_test_agent(&store, workspace, None, "claude");
-        let dir_b = register_test_agent(&store, workspace, None, "claude");
-        let worker = register_test_agent(&store, workspace, Some(child_session), "codex");
+        let dir_a = register_running_agent(&store, workspace, None, "claude");
+        let dir_b = register_running_agent(&store, workspace, None, "codex");
+        assert_ne!(dir_a.agent_id, dir_b.agent_id);
+        let worker = register_running_agent(&store, workspace, Some(child_session), "codex");
         let caller_a = CallerRef {
             session_id: None,
             agent_id: dir_a.agent_id,
@@ -5672,7 +5643,7 @@ mod tests {
         );
 
         // Another workspace's reservation must not consume `workspace`'s concurrency slots.
-        let other_dir = register_test_agent(&store, WorkspaceId::new(), None, "claude");
+        let other_dir = register_running_agent(&store, WorkspaceId::new(), None, "claude");
         let other_caller = CallerRef {
             session_id: None,
             agent_id: other_dir.agent_id,

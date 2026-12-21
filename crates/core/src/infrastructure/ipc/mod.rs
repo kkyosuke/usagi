@@ -1181,18 +1181,6 @@ pub fn supports_owner_generation_routing(capabilities: &[String]) -> bool {
         .any(|capability| capability == OWNER_GENERATION_ROUTING_CAPABILITY)
 }
 
-/// Whether a peer advertises `terminal.history-checkpoint.v1`.
-#[must_use]
-pub fn supports_terminal_history_checkpoint(capabilities: &[String]) -> bool {
-    Capability::TerminalHistoryCheckpoint.is_advertised_by(capabilities)
-}
-
-/// Whether a peer advertises `workspace.restore-plan.v1`.
-#[must_use]
-pub fn supports_workspace_restore_plan(capabilities: &[String]) -> bool {
-    Capability::WorkspaceRestorePlan.is_advertised_by(capabilities)
-}
-
 /// The semantic digest of one terminal input operation.
 ///
 /// A durable operation identity alone cannot prove that a resend means the same

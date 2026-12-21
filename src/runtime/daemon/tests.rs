@@ -11287,7 +11287,7 @@ fn root_composition_resolves_an_available_session_by_stable_id() {
 #[test]
 fn root_dispatch_admission_does_not_reparent_existing_session() {
     use usagi_core::domain::agent::{
-        Agent, AgentStatus, CallerRef, DispatchBinding, DispatchRun, RunStatus, WorkerRef,
+        AgentStatus, CallerRef, DispatchBinding, DispatchRun, ModelSelector, RunStatus, WorkerRef,
     };
     use usagi_core::domain::id::{AgentId, OperationId as DispatchOperationId};
     use usagi_core::infrastructure::store::dispatch::{
@@ -11298,16 +11298,16 @@ fn root_dispatch_admission_does_not_reparent_existing_session() {
     let dispatch = DispatchStore::new(temporary.path());
     let workspace = WorkspaceId::new();
     let session = SessionId::new();
-    let agent_id = AgentId::new();
-    let worker = Agent {
-        agent_id,
-        session_id: Some(session),
-        runtime: AgentProfileId::new("claude").unwrap(),
-        model: usagi_core::domain::agent::ModelSelector::new("test").unwrap(),
-        status: AgentStatus::Starting,
-        current_run: None,
-    };
-    dispatch.upsert_agent(workspace, worker.clone()).unwrap();
+    let mut worker = dispatch
+        .upsert_agent_by_runtime_model(
+            workspace,
+            Some(session),
+            AgentProfileId::new("claude").unwrap(),
+            ModelSelector::new("test").unwrap(),
+        )
+        .unwrap();
+    let agent_id = worker.agent_id;
+    worker.status = AgentStatus::Starting;
     let initial_parent = SessionId::new();
     dispatch
         .record_session_parent(workspace, session, Some(initial_parent))

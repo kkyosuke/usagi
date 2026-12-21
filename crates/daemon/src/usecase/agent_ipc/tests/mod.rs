@@ -652,8 +652,27 @@ fn resume_source_diagnosis_is_shared_by_normal_and_repair_resume() {
     }
 }
 
+// Simulate retention of the Agent and its ownership after a completed
+// operation and its associated binding and admission have been collected.
+fn forget_dispatch_history(store: &DispatchStore, operation: OperationId) {
+    let path = store.registry_path();
+    let mut registry: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let operation = json!(operation);
+    for (field, id) in [
+        ("runs", "run_id"),
+        ("bindings", "run_id"),
+        ("admissions", "operation_id"),
+    ] {
+        registry[field]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry[id] != operation);
+    }
+    std::fs::write(path, serde_json::to_vec(&registry).unwrap()).unwrap();
+}
+
 fn hydrate_restart_runtime(snapshot: RuntimeStoreSnapshot) -> AgentRuntime {
-    AgentRuntime::hydrate_with_dispatch_and_locator(
+    AgentRuntime::hydrate_with_retention(
         DaemonGeneration::new(),
         claude_registry(),
         Store::default(),
@@ -664,6 +683,7 @@ fn hydrate_restart_runtime(snapshot: RuntimeStoreSnapshot) -> AgentRuntime {
         DispatchStore::new(tempfile::tempdir().unwrap().keep()),
         PathExecutableLocator,
         snapshot,
+        SharedTerminalRetention::new(),
     )
     .unwrap()
 }
