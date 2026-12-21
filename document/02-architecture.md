@@ -459,6 +459,8 @@ domain は常に内側に留まる。
 全クレートへ依存して実 IO を合成する。この行列は [`tests/architecture.rs`](../tests/architecture.rs) が、
 全 manifest の usagi dependency と `domain` / `usecase` / `infrastructure` の production Rust AST を走査して強制する。
 コメントや `#[cfg(test)]` の fake は production 依存として数えない。
+Home controller のテストは `#[cfg(test)] mod tests;` で外部モジュールに分離する。
+このテスト群では、[coverage の除外一覧](08-coverage.md#基準値) にないファイルを丸ごと計測対象から外す変更を拒否する。
 daemon と TUI の usecase から `usagi_core::infrastructure::store::lifecycle` への直接参照を禁止する。
 `session_runtime` とその子 module では同じ core の `store`・`persistence` 全体を禁止し、
 IPC の型やセッションのスナップショットは引き続き共有する。

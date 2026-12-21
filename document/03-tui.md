@@ -1460,7 +1460,7 @@ Closeup は**引数を取らず workspace スコープだけ**を編集し、Wor
 操作だけを述べる。
 
 Global / Workspace Config は Theme や Modal mode と同じラベル列にある `Env  [ N variables ]` を選んで Enter を押すと、
-その Config scope の editor を開く。
+その Config scope の editor を開く。`N` はその scope に保存した変数の数で、Workspace Config では global から継承する変数を含めない。
 開く直前に対象 scope の最新 binding を読み、`NAME=value` を 1 行 1 binding とする複数行 textarea に表示する。
 textarea は背景色で入力領域を示し、空行には placeholder を表示しない。Enter は textarea 内で改行する。
 Global / Workspace いずれの editor でも `Ctrl-S`、または `Tab` / `Shift-Tab` で Save action へ移動して Enter を押すと、編集中 scope の
@@ -1490,10 +1490,11 @@ Overview と Closeup は保存完了の `EnvironmentSaved` を受けると edito
   保存時も global settings を変更しない。
 - 保存は差分ではなく編集中スコープの全置換で、消した変数は取り除かれる。相手スコープの binding は
   変わらない。
-- 読み込み中と保存中はその状態を表示し、保存中の再保存・編集・スコープ切り替えは受け付けない
-  （二重送信の防止）。
-- 入力行が `NAME=value` の形でない、または名前が移植可能な識別子でない場合は、入力を保持したまま
-  安全な error を表示する。読み込みや保存の失敗も editor に留まり、入力を失わずに再試行できる。
+- 読み込みに失敗した場合や、[保存済みの変数をそのまま表示・保存できない場合](09-env.md#binding-の書式と検証)は編集・保存を受け付けない。
+  Config では `Env` 行に留まり、Overview と Closeup ではエラーを表示する。後者は `Esc` で閉じ、原因を解消してから開き直す。
+- Overview と Closeup は読み込み中と保存中にその状態を表示する。保存結果を受け取るまで `Esc` で閉じず、再保存・編集・スコープ切り替えを受け付けない。
+- 入力行が `NAME=value` の形でない場合や、名前が移植可能な識別子でない場合は、安全なエラーを表示する。
+  入力の検証や保存に失敗しても下書きを保持し、editor 内で再試行できる。
 
 ### session setup editor
 

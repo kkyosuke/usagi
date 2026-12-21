@@ -5,7 +5,7 @@ use std::time::Duration;
 use usagi_core::domain::session_cache::SessionCachePolicy;
 use usagi_core::domain::settings::{
     AgentIdleSleepHours, DefaultModel, EnvBindings, IconMode, ModalSelectionMode, PrAutoOpen,
-    Settings, TerminalIdleCloseHours, Theme, format_env_bindings,
+    Settings, TerminalIdleCloseHours, Theme,
 };
 use usagi_core::usecase::settings::{SettingsPort, SettingsScope};
 
@@ -480,16 +480,19 @@ impl Config {
         if self.field != Field::Environment {
             return false;
         }
-        match port.read(self.scope) {
-            Ok(settings) => {
-                let editor = EnvironmentSourceEditor::new(format_env_bindings(&settings.env));
+        let source = port
+            .read(self.scope)
+            .map_err(|error| safe_error_notice("Load failed", &error))
+            .and_then(|settings| EnvironmentSourceEditor::from_bindings(&settings.env));
+        match source {
+            Ok(editor) => {
                 editor.value().clone_into(&mut self.environment_initial);
                 self.environment_editor = Some(editor);
                 self.environment_error = None;
                 self.close_confirm = None;
                 self.notice = None;
             }
-            Err(error) => self.notice = Some(safe_error_notice("Load failed", &error)),
+            Err(message) => self.notice = Some(message),
         }
         true
     }
@@ -2180,6 +2183,25 @@ mod tests {
         assert!(config.open_environment(&mut port));
         assert!(!config.is_editing_environment());
         assert_eq!(config.notice(), Some("Load failed: settings unavailable"));
+    }
+
+    #[test]
+    fn config_refuses_to_rewrite_environment_values_it_cannot_display_losslessly() {
+        let mut port = FakeSettingsPort::default();
+        let mut config = Config::load(&mut port);
+        move_to_field(&mut config, Field::Environment);
+        for value in ["first\nOTHER=second", "first\u{7}second"] {
+            port.global
+                .env
+                .insert("PRIVATE".to_owned(), value.to_owned());
+            assert!(config.open_environment(&mut port));
+            assert!(!config.is_editing_environment());
+            assert!(!config.save_environment(&mut port));
+            assert_eq!(port.global.env["PRIVATE"], value);
+            let frame = render(24, 80, &config).join("\n");
+            assert!(frame.contains("settings.json"));
+            assert!(!frame.contains("PRIVATE") && !frame.contains("first"));
+        }
     }
 
     #[test]

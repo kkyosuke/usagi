@@ -774,8 +774,56 @@ fn tui_presentation_keeps_tests_and_observation_policy_out_of_its_composition_mo
     );
 }
 
+fn coverage_off(attributes: &[Attribute]) -> bool {
+    attributes.iter().any(|attr| {
+        attr.path().is_ident("coverage")
+            && attr
+                .parse_args::<syn::Ident>()
+                .is_ok_and(|mode| mode == "off")
+    })
+}
+
+fn has_external_test_module(source: &str) -> bool {
+    let syntax = syn::parse_file(source).expect("controller source parses");
+    let modules = syntax
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Mod(module) if module.ident == "tests" => Some(module),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    matches!(
+        modules.as_slice(),
+        [module] if module.content.is_none()
+            && cfg_test(&module.attrs)
+            && !coverage_off(&module.attrs)
+            && !module.attrs.iter().any(|attr| attr.path().is_ident("path"))
+    )
+}
+
+#[test]
+fn controller_test_module_guard_requires_one_external_test_only_declaration() {
+    assert!(has_external_test_module("#[cfg(test)] mod tests;"));
+    for invalid in [
+        "// #[cfg(test)] mod tests;",
+        "mod tests;",
+        "#[cfg(test)] mod tests {}",
+        "#[cfg(test)] #[coverage(off)] mod tests;",
+        "#[cfg(test)] mod tests; #[cfg(not(test))] mod tests;",
+        r#"#[cfg(test)] #[path = "other.rs"] mod tests;"#,
+    ] {
+        assert!(!has_external_test_module(invalid), "{invalid}");
+    }
+}
+
 #[test]
 fn tui_controller_keeps_its_bounded_contexts_and_tests_out_of_the_home_reducer() {
+    #[derive(serde::Deserialize)]
+    struct CoverageBudget {
+        paths: BTreeMap<PathBuf, usize>,
+    }
+
     let root = workspace_root();
     let controller =
         fs::read_to_string(root.join("crates/tui/src/usecase/application/controller.rs"))
@@ -796,25 +844,31 @@ fn tui_controller_keeps_its_bounded_contexts_and_tests_out_of_the_home_reducer()
     )
     .expect("TUI pull request controller is readable");
 
-    for module in [
-        "mod new;",
-        "mod preview;",
-        "mod pull_requests;",
-        "mod tests;",
-    ] {
+    for module in ["mod new;", "mod preview;", "mod pull_requests;"] {
         assert!(controller.contains(module));
     }
-    assert!(!controller.contains("mod tests {"));
+    assert!(
+        has_external_test_module(&controller),
+        "the Home reducer must declare its tests with #[cfg(test)] mod tests;"
+    );
     assert!(!controller.contains("pub struct PrOverlay"));
     assert!(!controller.contains("pub struct PreviewOverlay"));
     assert!(pull_requests.contains("pub struct PrOverlay"));
     assert!(new.contains("pub fn validate_new_form("));
+    // The lint checks exact counts, including item-level exclusions. A budget
+    // entry never requires us to exclude a whole module.
+    let budget: CoverageBudget = serde_json::from_str(include_str!("../coverage-off-budget.json"))
+        .expect("coverage budget has a path inventory");
     for path in &controller_test_sources {
         let source = fs::read_to_string(path).expect("TUI controller tests are readable");
+        let syntax = syn::parse_file(&source).expect("TUI controller tests parse");
+        let relative = path
+            .strip_prefix(&root)
+            .expect("controller tests are in the workspace");
         assert!(
-            source.contains("#![coverage(off)]"),
-            "{} must keep the module-level coverage exclusion",
-            path.display()
+            !coverage_off(&syntax.attrs) || budget.paths.contains_key(relative),
+            "{} has an unregistered module-wide coverage exclusion",
+            relative.display()
         );
     }
     assert!(
