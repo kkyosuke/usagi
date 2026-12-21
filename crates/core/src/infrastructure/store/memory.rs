@@ -489,20 +489,28 @@ pub fn memory_fingerprint(memory: &Memory) -> String {
     format!("sha256:{digest}")
 }
 
-fn create_private_dir_all(dir: &Path) -> Result<()> {
+fn create_migration_staging(primary_usagi: &Path) -> Result<PathBuf> {
+    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder
-            .create(dir)
-            .context(format!("failed to create {}", dir.display()))
+        builder.mode(0o700);
     }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir).context(format!("failed to create {}", dir.display()))
-    }
+    builder
+        .recursive(true)
+        .create(primary_usagi)
+        .context(format!("failed to create {}", primary_usagi.display()))?;
+    let staging = primary_usagi.join(format!(
+        ".memory-migrating-{}-{}",
+        std::process::id(),
+        crate::domain::id::OperationId::new()
+    ));
+    // Only clean up a staging directory we created exclusively.
+    builder
+        .recursive(false)
+        .create(&staging)
+        .context(format!("failed to create {}", staging.display()))?;
+    Ok(staging)
 }
 
 fn path_is_symlink(path: &Path) -> bool {
@@ -517,27 +525,16 @@ fn path_present(path: &Path) -> bool {
 }
 
 fn read_legacy_memory_candidate(path: &Path) -> Option<(String, String)> {
-    use std::io::Read as _;
-
     if !is_memory_file(path) {
         return None;
     }
-    let name = path.file_name()?.to_str()?.to_owned();
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > crate::domain::memory::MAX_MEMORY_FILE_BYTES {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_MEMORY_FILE_BYTES {
         return None;
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
-    Some((name, text))
+    // The file can grow after the metadata check. Bound the actual read too.
+    let text = history::read_source(path, MAX_MEMORY_FILE_BYTES).ok()??;
+    Some((path.file_name()?.to_str()?.to_owned(), text))
 }
 
 fn check_migration_cancelled(cancelled: &AtomicBool) -> Result<()> {
@@ -548,43 +545,56 @@ fn check_migration_cancelled(cancelled: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn migrate_candidates_under_lock(
-    _migration_lock: &StoreLock,
+fn migrate_legacy_entries(
     primary_root: &Path,
     primary_usagi: &Path,
     primary_memory: &Path,
-    candidates: &[(String, String)],
+    entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<bool> {
-    if path_present(primary_memory) {
-        return Ok(false);
-    }
-    let staging = primary_usagi.join(format!(
-        ".memory-migrating-{}-{}",
-        std::process::id(),
-        crate::domain::id::OperationId::new()
-    ));
-    create_private_dir_all(&staging)?;
-    let commit = (|| -> Result<()> {
-        for (file_name, text) in candidates {
+    let mut staging = None;
+    let result = (|| {
+        for entry in entries {
             check_migration_cancelled(&cancelled)?;
-            let target = staging.join(file_name);
-            crate::infrastructure::persistence::json_file::write_text_atomic(&target, text)?;
+            let Some((file_name, text)) = read_legacy_memory_candidate(&entry?.path()) else {
+                continue;
+            };
+            check_migration_cancelled(&cancelled)?;
+            let dir = match &staging {
+                Some(dir) => dir,
+                None => staging.insert(create_migration_staging(primary_usagi)?),
+            };
+            crate::infrastructure::persistence::json_file::write_text_atomic(
+                &dir.join(file_name),
+                &text,
+            )?;
+        }
+        let Some(dir) = &staging else {
+            return Ok(false);
+        };
+
+        // Another migration may have published while we staged our private copy.
+        let _migration_lock =
+            StoreLock::acquire_cancellable(primary_usagi, || cancelled.load(Ordering::Acquire))?;
+        if path_present(primary_memory) {
+            return Ok(false);
         }
         check_migration_cancelled(&cancelled)?;
-        fs::rename(&staging, primary_memory).context(format!(
+        fs::rename(dir, primary_memory).context(format!(
             "failed to commit migrated memory directory {}",
             primary_memory.display()
-        ))
+        ))?;
+        staging = None;
+
+        let store = MemoryStore::new(primary_root).with_lock_cancellation(cancelled);
+        let _store_lock = store.lock()?;
+        let _ = store.inner.rebuild_derived();
+        Ok(true)
     })();
-    if let Err(error) = commit {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(error);
+    if let Some(dir) = staging {
+        let _ = fs::remove_dir_all(dir);
     }
-    let store = MemoryStore::new(primary_root).with_lock_cancellation(cancelled);
-    let _store_lock = store.lock()?;
-    let _ = store.inner.rebuild_derived();
-    Ok(true)
+    result
 }
 
 /// One-time atomic migration from legacy repository `<repo>/.usagi/memory/` to
@@ -640,26 +650,11 @@ pub fn migrate_repo_memory_cancellable(
         Err(error) => return Err(error.into()),
     }
 
-    let mut candidates = Vec::new();
-    for entry in fs::read_dir(&repo_memory)? {
-        check_migration_cancelled(&cancelled)?;
-        if let Some(candidate) = read_legacy_memory_candidate(&entry?.path()) {
-            candidates.push(candidate);
-        }
-    }
-    if candidates.is_empty() {
-        return Ok(false);
-    }
-
-    create_private_dir_all(&primary_usagi)?;
-    let migration_lock =
-        StoreLock::acquire_cancellable(&primary_usagi, || cancelled.load(Ordering::Acquire))?;
-    migrate_candidates_under_lock(
-        &migration_lock,
+    migrate_legacy_entries(
         primary_root,
         &primary_usagi,
         &primary_memory,
-        &candidates,
+        fs::read_dir(repo_memory)?,
         cancelled,
     )
 }
@@ -1721,24 +1716,87 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_migration_cleans_staging_and_keeps_the_destination_uninitialized() {
+    fn migration_stages_each_file_before_reading_the_next_and_retries_after_write_failure() {
         let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = repo.join(".usagi/memory");
+        fs::create_dir_all(&source).unwrap();
+        for name in ["one", "two"] {
+            fs::write(
+                source.join(format!("{name}.md")),
+                memory(name, name).to_markdown(),
+            )
+            .unwrap();
+        }
         let primary = tmp.path().join("primary");
         let state = primary.join(STATE_DIR);
-        let lock = StoreLock::acquire(&state).unwrap();
-        let cancelled = Arc::new(AtomicBool::new(true));
-        assert!(
-            migrate_candidates_under_lock(
-                &lock,
+        let destination = state.join(MEMORY_DIR_NAME);
+
+        let mut entries = fs::read_dir(&source).unwrap();
+        let first = entries.next().unwrap().unwrap();
+        let first_path = first.path();
+        let remaining = entries.inspect(|entry| {
+            // Enumeration must pause until the previous file is staged, before
+            // the migration lock or the destination becomes visible.
+            assert!(!destination.exists());
+            let mut dirs = fs::read_dir(&state).unwrap();
+            let staging = dirs.next().unwrap().unwrap().path();
+            assert!(dirs.next().is_none());
+            assert_eq!(
+                fs::read(staging.join(first_path.file_name().unwrap())).unwrap(),
+                fs::read(&first_path).unwrap()
+            );
+            let next = staging.join(entry.as_ref().unwrap().file_name());
+            fail_next_atomic_write(&next, AtomicWriteStage::Rename);
+        });
+        let entries = std::iter::once(Ok(first)).chain(remaining);
+        let error = migrate_legacy_entries(&primary, &state, &destination, entries, Arc::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("injected atomic rename failure"));
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+
+        assert!(migrate_repo_memory_if_uninitialized(&repo, &primary).unwrap());
+        for file in ["one.md", "two.md"] {
+            assert_eq!(
+                fs::read(source.join(file)).unwrap(),
+                fs::read(destination.join(file)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_or_failed_migration_scan_cleans_staging_without_initializing_the_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("note.md"), "content").unwrap();
+        let primary = tmp.path().join("primary");
+        let state = primary.join(STATE_DIR);
+        for cancel in [false, true] {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let entries = fs::read_dir(&source)
+                .unwrap()
+                .chain(std::iter::once_with(|| {
+                    assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+                    cancelled.store(cancel, Ordering::Release);
+                    Err(std::io::Error::other("scan failed"))
+                }));
+            let error = migrate_legacy_entries(
                 &primary,
                 &state,
                 &state.join(MEMORY_DIR_NAME),
-                &[("note.md".into(), "content".into())],
-                cancelled,
+                entries,
+                Arc::clone(&cancelled),
             )
-            .is_err()
-        );
-        assert_eq!(fs::read_dir(&state).unwrap().count(), 1); // only .lock
+            .unwrap_err();
+            let expected = if cancel {
+                "memory migration cancelled"
+            } else {
+                "scan failed"
+            };
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+        }
     }
 
     #[test]
@@ -1775,11 +1833,13 @@ mod tests {
         assert!(!migrate_repo_memory_if_uninitialized(&repo, &repo).unwrap());
         assert!(!migrate_repo_memory_if_uninitialized(&repo, &primary).unwrap());
 
-        // Repo with .usagi/memory containing only non-memory files -> no-op (candidates.is_empty()).
+        // No eligible files means no staging, lock or destination directory.
         let non_md_repo = tmp.path().join("non-md-repo");
         fs::create_dir_all(non_md_repo.join(".usagi/memory")).unwrap();
         fs::write(non_md_repo.join(".usagi/memory/notes.txt"), "ignored").unwrap();
+        fs::write(non_md_repo.join(".usagi/memory/invalid.md"), [0xff]).unwrap();
         assert!(!migrate_repo_memory_if_uninitialized(&non_md_repo, &primary).unwrap());
+        assert!(!primary.join(STATE_DIR).exists());
 
         // Populate repo with healthy memory, symlink, directory, oversized file, non-md file, and unreadable file.
         let repo_store = MemoryStore::new(&repo);
@@ -1798,36 +1858,17 @@ mod tests {
         fs::write(&unreadable, memory("unreadable", "No perm").to_markdown()).unwrap();
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
 
-        // Partial write failure during migration cleans up staging without creating
-        // primary/.usagi/memory so a subsequent retry migrates everything cleanly.
-        let primary_usagi = primary.join(STATE_DIR);
-        create_private_dir_all(&primary_usagi).unwrap();
-        let failed_lock = StoreLock::acquire(&primary_usagi).unwrap();
-        assert!(
-            migrate_candidates_under_lock(
-                &failed_lock,
-                &primary,
-                &primary_usagi,
-                &primary_usagi.join(MEMORY_DIR_NAME),
-                &[("missing-subdir/bad.md".into(), "body".into())],
-                Arc::default()
-            )
-            .is_err()
-        );
-        drop(failed_lock);
-        assert!(!primary.join(".usagi/memory").exists());
-        assert!(
-            fs::read_dir(primary.join(".usagi"))
-                .unwrap()
-                .flatten()
-                .all(|entry| !entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".memory-migrating-"))
-        );
-
         assert!(migrate_repo_memory_if_uninitialized(&repo, &primary).unwrap());
         let primary_store = MemoryStore::new(&primary);
+        for file in [
+            "link.md",
+            "nested.md",
+            "huge.md",
+            "notes.txt",
+            "unreadable.md",
+        ] {
+            assert!(!path_present(&primary_store.dir().join(file)));
+        }
         assert_eq!(primary_store.summaries().unwrap().len(), 1);
         assert_eq!(
             primary_store.read_unlocked("keep").unwrap().unwrap().title,
@@ -1838,21 +1879,24 @@ mod tests {
                 .starts_with("sha256:")
         );
 
-        // Double-checked lock guard returns Ok(false) if primary/.usagi/memory appeared before lock acquisition.
+        // A concurrent winner initializes the destination after our initial check.
         let primary_usagi = primary.join(STATE_DIR);
-        let migration_lock = StoreLock::acquire(&primary_usagi).unwrap();
+        fs::write(repo_store.dir().join("keep.md"), "ignored").unwrap();
         assert!(
-            !migrate_candidates_under_lock(
-                &migration_lock,
+            !migrate_legacy_entries(
                 &primary,
                 &primary_usagi,
-                &primary_usagi.join(MEMORY_DIR_NAME),
-                &[("keep.md".into(), "ignored".into())],
-                Arc::default()
+                primary_store.dir(),
+                fs::read_dir(repo_store.dir()).unwrap(),
+                Arc::default(),
             )
             .unwrap()
         );
-        drop(migration_lock);
+        assert_eq!(fs::read_dir(&primary_usagi).unwrap().count(), 2); // .lock and memory
+        assert_eq!(
+            primary_store.read_unlocked("keep").unwrap().unwrap().title,
+            "Keep me"
+        );
 
         // Deleting the last migrated memory leaves primary/.usagi/memory present
         // (empty), so subsequent migration calls must NOT resurrect legacy repo memories.
