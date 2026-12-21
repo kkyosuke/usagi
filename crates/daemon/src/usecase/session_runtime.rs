@@ -19,8 +19,8 @@ use usagi_core::domain::id::{
 use usagi_core::domain::role::{EffectiveRoleCatalog, RoleId, SessionRoleTarget};
 use usagi_core::domain::session_lifecycle::{
     AgentPhase, DeletePlan, Failure, FailureStage, LifecycleEvent, ManagedSession,
-    OperationJournal, OperationStatus, SessionBranchScope, SessionRemovalTarget, SetupPlan,
-    WorkspaceLifecycleState, join_merged_heads, merged_heads, validate_session_name,
+    OperationJournal, OperationStatus, SessionBranchScope, SessionLifecycle, SessionRemovalTarget,
+    SetupPlan, WorkspaceLifecycleState, join_merged_heads, merged_heads, validate_session_name,
 };
 use usagi_core::domain::workspace_layout::session_temporary_branch_directory;
 use usagi_core::infrastructure::git::worktree::repository_unresolved;
@@ -1024,10 +1024,12 @@ fn pre_inspect_remove_orphan(
     let name = session_name(payload)?;
     let target = {
         let guard = lock_runtime(runtime)?;
-        let is_integrity_orphan = guard.state()?.sessions.iter().any(|session| {
-            session.name == name && removal_target(session) == SessionRemovalTarget::Orphan
+        let needs_inspection = guard.state()?.sessions.iter().any(|session| {
+            session.name == name
+                && session.lifecycle == SessionLifecycle::Failed
+                && removal_target(session) == SessionRemovalTarget::Orphan
         });
-        is_integrity_orphan.then(|| {
+        needs_inspection.then(|| {
             (
                 guard.git.clone(),
                 guard.repo_root.clone(),
@@ -2878,14 +2880,17 @@ impl SessionRuntime {
         // refused the branch deletion. Keep its exact target across retries,
         // but never extend a retry to a different checkout's branch.
         if let Some(plan) = &session.delete_plan {
-            if plan
-                .branch_name
-                .as_deref()
-                .is_some_and(|branch| !valid_orphan_branch(branch))
-                || (diagnosis.path_present && diagnosis.branch != plan.branch_name)
-            {
+            let original = plan.branch_name.as_deref();
+            let current = diagnosis.branch.as_deref();
+            let invalid = original.is_some_and(|branch| !valid_orphan_branch(branch));
+            if invalid || (diagnosis.path_present && current != original) {
+                let reason = if !invalid && original.is_some() && current.is_some() {
+                    "the checked-out branch changed"
+                } else {
+                    "could not verify the original branch"
+                };
                 return Err(SessionRuntimeError::OrphanRecoveryBlocked(format!(
-                    "orphan session \"{name}\": cleanup blocked: inspect the changed branch before retrying"
+                    "orphan session \"{name}\": cleanup blocked: {reason}; inspect the session manually before retrying"
                 )));
             }
             return Ok(plan.branch_name.clone());
@@ -3005,12 +3010,15 @@ fn inspect_orphan_worktree(
     (branch, dirty, unmerged_commits)
 }
 
-/// A failed removal replaces the original integrity failure. Older plans
+/// Admission clears the integrity failure. The plan identifies the orphan
+/// both while deletion is in flight and after a failed attempt. Older plans
 /// identify an orphan only by the exact branch they saved for recovery.
 fn removal_target(session: &ManagedSession) -> SessionRemovalTarget {
-    match session.failure.as_ref().map(|failure| &failure.stage) {
-        Some(FailureStage::Integrity) => SessionRemovalTarget::Orphan,
-        Some(FailureStage::Delete) => match &session.delete_plan {
+    let stage = session.failure.as_ref().map(|failure| &failure.stage);
+    match (session.lifecycle, stage) {
+        (SessionLifecycle::Failed, Some(FailureStage::Integrity)) => SessionRemovalTarget::Orphan,
+        (SessionLifecycle::Deleting, _)
+        | (SessionLifecycle::Failed, Some(FailureStage::Delete)) => match &session.delete_plan {
             Some(plan) if plan.branch_name.is_some() => SessionRemovalTarget::Orphan,
             Some(plan) => plan.target_kind,
             None => SessionRemovalTarget::Managed,

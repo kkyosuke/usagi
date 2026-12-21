@@ -1659,10 +1659,13 @@ worktree `force` 単独でも保護する。利用者は変更を commit/stash �
 `force: true, purge_orphan: true`、または TUI で exact integrity row を選択して `Ctrl-X` を押すことで
 exact session target を回収できる。
 
-`purge_orphan` は `force` との対が必須で、対象は `failed/integrity` の orphan と、その削除に失敗して
-`failed/delete` になった同じ orphan に限る。再試行時も残っている worktree を再診断し、前回の破棄許可は引き継がない。
-記録した branch と現在の branch が異なる場合、破棄を指定しても削除を拒否する。
-worktree だけが撤去済みの場合は、記録した branch を再び回収対象にする。
+`purge_orphan` は `force` との対が必須で、新たに削除を受理する対象は `failed/integrity` の orphan と、
+その削除に失敗して `failed/delete` になった同じ orphan に限る。削除中の orphan に新しい `operation_id` で
+再度要求すると、進行中の operation を返し、破棄許可は変更しない。
+削除失敗後の再試行では、残っている worktree を再診断し、前回の破棄許可は引き継がない。
+記録した branch と現在の branch が異なる場合や、worktree の一部だけが残って記録した branch を確認できない場合は、
+破棄を指定しても削除を拒否する。残ったファイルと Git の登録を手動で確認してから再試行する。
+worktree が撤去済みの場合は、記録した branch を再び回収対象にする。
 
 mirror 構成の orphan は nested repository ごとに診断する。全 repository の linked worktree が session tree に揃い、
 その actual branch が同じ `usagi/` namespace の local branch で、すべて clean、各 repository の `HEAD` に対する

@@ -160,10 +160,23 @@ fn failed_orphan_removal_rechecks_local_work_and_never_targets_a_replacement_bra
     git_ok(repo, &["worktree", "unlock", path]);
 
     let purge = json!({"name":"refactor", "force":true, "purge_orphan":true});
+    // A partial teardown can leave files after removing the Git marker.
+    // Uncertainty must not be presented as evidence of a branch switch.
+    let marker = session.join(".git");
+    let saved_marker = session.join("saved-gitfile");
+    fs::rename(&marker, &saved_marker).unwrap();
+    assert!(matches!(
+        fixture.remove_orphan(&purge),
+        Err(SessionRuntimeError::OrphanRecoveryBlocked(message))
+            if message.contains("could not verify the original branch")
+    ));
+    fs::rename(saved_marker, marker).unwrap();
+
     git_ok(session, &["switch", "-c", "usagi/replacement"]);
     assert!(matches!(
         fixture.remove_orphan(&purge),
-        Err(SessionRuntimeError::OrphanRecoveryBlocked(_))
+        Err(SessionRuntimeError::OrphanRecoveryBlocked(message))
+            if message.contains("branch changed")
     ));
     git_ok(session, &["switch", "usagi/retained"]);
     let notes = session.join("notes");

@@ -1392,6 +1392,16 @@ fn a_failed_branchless_purge_preserves_orphan_protection_without_reusing_consent
         .unwrap();
     let pending = runtime.pending_teardowns().unwrap().pop().unwrap();
     assert!(pending.branch_name.is_none());
+    // The integrity failure is cleared while this orphan is Deleting.
+    // A fresh operation ID must still return the original admission.
+    let again = runtime
+        .handle(SessionAction::Remove, &operation(), &purge)
+        .unwrap();
+    assert_eq!(again.operation_id, pending.operation_id.to_string());
+    assert_eq!(
+        runtime.pending_teardowns().unwrap(),
+        std::slice::from_ref(&pending)
+    );
     assert!(matches!(
         runtime.finish_teardown(&pending, Err("busy".into())),
         Err(SessionRuntimeError::DurableFailure(_))
@@ -4346,6 +4356,16 @@ fn a_second_remove_of_a_deleting_session_returns_the_operation_already_in_flight
     let signal = TeardownSignal::new();
     let accepted = perform_remove(&runtime, &signal, &operation(), &json!({"name":"one"})).unwrap();
 
+    // An in-flight managed removal never authorizes orphan purge.
+    assert_eq!(
+        perform_remove(
+            &runtime,
+            &signal,
+            &operation(),
+            &json!({"name":"one", "force":true, "purge_orphan":true}),
+        ),
+        Err(SessionRuntimeError::InvalidRequest)
+    );
     // A retry with a fresh operation ID must not admit a second teardown.
     let again = perform_remove(&runtime, &signal, &operation(), &json!({"name":"one"})).unwrap();
 
