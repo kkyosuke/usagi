@@ -2390,6 +2390,7 @@ fn resolve_workspace_help_context(state: WorkspaceHelpState) -> KeyHelpContext {
     if let Some(overlay) = state.overlay {
         return match overlay {
             Overlay::Overview => KeyHelpContext::Overview,
+            Overlay::SessionOverview => KeyHelpContext::SessionOverview,
             Overlay::Daemon => KeyHelpContext::Daemon,
             Overlay::Closeup => KeyHelpContext::CloseupActions,
             Overlay::QuitConfirmation => KeyHelpContext::ExitConfirmation,
