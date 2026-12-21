@@ -264,8 +264,8 @@ Wrangler は YAML を直接読めないため、[変換スクリプト](website/
 配信対象は `website/dist/` のみです。
 
 1. Cloudflare で `kyosuke.dev` ゾーンを有効にします。初回は `usagi.kyosuke.dev` に既存の DNS レコードや他の Worker の割り当てがないことを確認してください。Wrangler が確認なしで上書きする場合があります。
-2. GitHub の **Settings → Secrets and variables → Actions** で、アカウント ID を `CLOUDFLARE_ACCOUNT_ID`、下表の権限を持つ API トークンを `CLOUDFLARE_API_TOKEN` としてリポジトリシークレットに登録します。
-3. **Actions → [Deploy website](.github/workflows/deploy-website.yml) → Run workflow** で `main` を選択します。手動実行で検証に成功した場合のみ公開します。ホームページ関連の PR ではシークレットを使わずにビルドと検証を行います。
+2. GitHub の **Settings → Environments → web → Environment secrets** で、アカウント ID を `CLOUDFLARE_ACCOUNT_ID`、下表の権限を持つ API トークンを `CLOUDFLARE_API_TOKEN` として登録します。
+3. **Actions → [Deploy website](.github/workflows/deploy-website.yml) → Run workflow** で `main` を選択します。検証に成功すると、公開ジョブだけが `web` 環境を使って `usagi.kyosuke.dev` に公開します。ホームページ関連の PR では、環境やシークレットを使わずにビルドと検証を行います。
 
 | 操作 | API トークンに必要な権限 |
 |---|---|
