@@ -2389,6 +2389,9 @@ Home の inventory（decision / session / PR / metrics）を観測する 4 lane 
   read-only に読む。
 - inventory が `live: false` として列挙した tracked terminal だけを exit として扱う。reply から単に欠落している entry は exit とみなさず、
   次の観測へ持ち越す（partial / 誤 routing な inventory で tab を閉じないため）。要求した scope 外の entry を含む reply は失敗として backoff する。
+  exit の適用待ちの間は同じ `TerminalRef` を再登録しない。同じ scope に新しい terminal が加わればすぐに観測する。
+- background lane は各 scope への送信前にも watch の世代を確認し、対象が変わった古い要求を省く。
+  workspace を閉じるときは処理中の scope の観測を終えた時点で停止し、残りの scope への要求を送らない。
 - 各 lane は完了を **exact `TerminalRef` / scope + connection epoch + 要求時の cursor / watch generation** で fence する。focus 切替、resync、
   [epoch 変化](#connection-epoch-と-subscription-無効化)、tab の開閉で in-flight だった応答は新しい cursor へ適用せず捨てる。
 - 1 つの ref / scope につき in-flight request は高々 1 件で、遅い owner に対しては request を積まず round を coalesce する。read-ahead バッファ、
