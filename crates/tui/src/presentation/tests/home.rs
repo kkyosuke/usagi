@@ -25,6 +25,7 @@ impl crate::presentation::BackendTargetStorePort for MemoFavorites {
     fn save_notes(
         &mut self,
         target: Target,
+        _: Option<String>,
         scratchpad: Scratchpad,
         request_id: RequestId,
         completions: Completions,
@@ -506,6 +507,7 @@ fn backend_host_and_explicit_error_adapters_cover_the_full_route_matrix() {
         Effect::SaveNotes {
             request_id: usagi_core::domain::id::RequestId::new(),
             target,
+            expected_note: None,
             scratchpad: Scratchpad::default(),
         },
         Effect::LoadEnvironment {

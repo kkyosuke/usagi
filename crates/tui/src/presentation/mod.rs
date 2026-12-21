@@ -580,6 +580,7 @@ impl BackendTargetStorePort for UnavailableBackendPort {
     fn save_notes(
         &mut self,
         _: Target,
+        _: Option<String>,
         _: usagi_core::domain::note::Scratchpad,
         _: usagi_core::domain::id::RequestId,
         completions: Completions,

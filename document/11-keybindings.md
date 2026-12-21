@@ -286,6 +286,7 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Scratchpad | `Esc` | 閉じる。未保存なら保存 / 破棄 / 編集継続を選択 |
 | Scratchpad close confirmation | `←` / `→` / `Tab` / `Shift-Tab` / `Enter` / `Esc` | 選択 / 決定 / 編集継続 |
 | Scratchpad close confirmation | `s` / `d` / `k` / `c` | 保存 / 破棄 / 編集継続を直接選択 |
+| Scratchpad 保存競合 | `←` / `→` / `Tab` / `Shift-Tab`、`Enter`、`Esc` | 上書き / 破棄 / 編集継続を選択、決定、編集継続。`Ctrl-S` の再押下では上書きしない |
 | Daemon control | `↑` / `↓` / `←` / `→` / `Tab` / `Shift-Tab` | Start / Restart / Stopを選択 |
 | Daemon control | `s` / `r` / `x` | Start / Restart を直接実行、Stop は確認モーダル（既定 `[ no ]`）を開く |
 | Daemon control | `Enter` / `Esc` | 選択actionを実行（Stop は確認モーダルを開く） / close |

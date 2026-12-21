@@ -55,7 +55,7 @@ use usagi_core::infrastructure::store::settings::WorkspaceSettingsStore;
 use usagi_core::infrastructure::store::state::WorkspaceStateStore;
 use usagi_core::infrastructure::store::workspace::Storage;
 use usagi_core::usecase::env::EnvScope;
-use usagi_core::usecase::note::Target as StoreTarget;
+use usagi_core::usecase::note::{NoteEditOutcome, Target as StoreTarget, save_note_edit};
 use usagi_core::usecase::settings::{SettingsPort, SettingsScope};
 use usagi_core::usecase::workspace as workspace_usecase;
 use usagi_daemon::infrastructure::session_worktree::SystemGit;
@@ -301,6 +301,41 @@ impl RepoEnvironmentStore {
             error_id: "target-store-error".to_owned(),
         }
     }
+
+    fn save_memo(
+        &self,
+        target: Target,
+        expected_note: Option<&str>,
+        note: Option<String>,
+        request_id: RequestId,
+    ) -> BackendEvent {
+        let now = Utc::now();
+        let result = save_note_edit(&self.store, Self::resolve(target), expected_note, note, now);
+        let error = match result {
+            Ok(NoteEditOutcome::Saved(scratchpad)) => {
+                return BackendEvent::NotesSaved {
+                    request_id,
+                    target,
+                    scratchpad,
+                    updated_at: Some(now),
+                };
+            }
+            Ok(NoteEditOutcome::Conflict { current }) => {
+                return BackendEvent::NotesConflict {
+                    request_id,
+                    target,
+                    current,
+                };
+            }
+            Ok(NoteEditOutcome::MissingTarget) => Self::stale_target(),
+            Err(error) => Self::safe_error(error),
+        };
+        BackendEvent::NotesError {
+            request_id,
+            target,
+            error,
+        }
+    }
 }
 
 fn emit_session_favorites(
@@ -503,47 +538,17 @@ impl BackendTargetStorePort for RepoEnvironmentStore {
     fn save_notes(
         &mut self,
         target: Target,
+        expected_note: Option<String>,
         scratchpad: Scratchpad,
         request_id: usagi_core::domain::id::RequestId,
         completions: Completions,
     ) {
-        let event = (|| -> Result<BackendEvent, SafeError> {
-            let scope = Self::resolve(target);
-            if !usagi_core::usecase::note::set_note(
-                &self.store,
-                scope,
-                scratchpad.note.as_deref().unwrap_or(""),
-                Utc::now(),
-            )
-            .map_err(Self::safe_error)?
-            {
-                return Err(Self::stale_target());
-            }
-            let stored = self
-                .store
-                .load()
-                .map_err(Self::safe_error)?
-                .ok_or_else(Self::stale_target)?;
-            let scratchpad = match target {
-                Target::Root(_) => stored.root_notes,
-                Target::Session(id) => stored
-                    .session_notes
-                    .get(&id)
-                    .cloned()
-                    .ok_or_else(Self::stale_target)?,
-            };
-            Ok(BackendEvent::NotesSaved {
-                request_id,
-                target,
-                scratchpad,
-                updated_at: Some(stored.updated_at),
-            })
-        })()
-        .unwrap_or_else(|error| BackendEvent::NotesError {
-            request_id,
+        let event = self.save_memo(
             target,
-            error,
-        });
+            expected_note.as_deref(),
+            scratchpad.note,
+            request_id,
+        );
         completions.emit(usagi_tui::usecase::application::controller::AppEvent::Backend(event));
     }
 
@@ -10149,6 +10154,7 @@ mod tests {
         BackendTargetStorePort::save_notes(
             &mut store,
             Target::Session(id),
+            None,
             Scratchpad {
                 note: Some("日本語\n次の行".into()),
                 ..Default::default()
@@ -10167,7 +10173,10 @@ mod tests {
         };
         assert_eq!(target, Target::Session(id));
         assert_eq!(response_id, request_id);
-        assert!(updated_at.is_some());
+        assert_eq!(
+            updated_at,
+            Some(store.store.load().unwrap().unwrap().updated_at)
+        );
         assert_eq!(scratchpad.note.as_deref(), Some("日本語\n次の行"));
         assert_eq!(scratchpad.todos[0].text, "MCP-added todo");
         let (load, receiver) = Completions::channel();
@@ -10184,6 +10193,7 @@ mod tests {
         BackendTargetStorePort::save_notes(
             &mut store,
             Target::Session(SessionId::new()),
+            None,
             Scratchpad::default(),
             request_id,
             save,
@@ -10191,6 +10201,54 @@ mod tests {
         assert!(
             matches!(receiver.recv().unwrap(), AppEvent::Backend(BackendEvent::NotesError { request_id: response_id, .. }) if response_id == request_id)
         );
+    }
+
+    #[test]
+    fn repo_notes_overwrite_conflicts_again_when_the_previewed_version_changes() {
+        use usagi_core::usecase::note;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let store = RepoEnvironmentStore::new(
+            workspace.path(),
+            SettingsEnvironmentStore::new(workspace.path().to_path_buf(), workspace.path()),
+            workspace.path().to_path_buf(),
+        );
+        let id = SessionId::new();
+        let scope = StoreTarget::Managed(id);
+        let target = Target::Session(id);
+        let request_id = RequestId::new();
+        note::initialize_session(&store.store, id, "memo", &Scratchpad::default()).unwrap();
+        let save = |expected: Option<&str>| {
+            store.save_memo(target, expected, Some("draft".into()), request_id)
+        };
+        let mut expected = None;
+        for text in ["Agent edit", "third writer", ""] {
+            assert!(note::set_note(&store.store, scope, text, Utc::now()).unwrap());
+            let current = note::note(&store.store, scope).unwrap();
+            assert_eq!(
+                save(expected.as_deref()),
+                BackendEvent::NotesConflict {
+                    request_id,
+                    target,
+                    current: current.clone()
+                }
+            );
+            assert_eq!(note::note(&store.store, scope).unwrap(), current);
+            expected = current;
+        }
+        assert!(matches!(
+            save(expected.as_deref()),
+            BackendEvent::NotesSaved { .. }
+        ));
+        assert_eq!(
+            note::note(&store.store, scope).unwrap().as_deref(),
+            Some("draft")
+        );
+        std::fs::write(store.store.state_path(), "unreadable").unwrap();
+        assert!(matches!(
+            save(Some("draft")),
+            BackendEvent::NotesError { .. }
+        ));
     }
 
     #[test]

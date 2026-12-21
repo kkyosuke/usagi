@@ -246,10 +246,11 @@ pub trait TargetStorePort {
         request_id: usagi_core::domain::id::RequestId,
         completions: Completions,
     );
-    /// Persist an edited scratchpad.
+    /// Persist only the memo, reporting a conflict if its stored text no longer matches.
     fn save_notes(
         &mut self,
         target: Target,
+        expected_note: Option<String>,
         scratchpad: Scratchpad,
         request_id: usagi_core::domain::id::RequestId,
         completions: Completions,
@@ -777,11 +778,17 @@ impl DaemonBackend {
             }
             Effect::SaveNotes {
                 target,
+                expected_note,
                 scratchpad,
                 request_id,
             } => {
-                self.store
-                    .save_notes(target, scratchpad, request_id, self.completions());
+                self.store.save_notes(
+                    target,
+                    expected_note,
+                    scratchpad,
+                    request_id,
+                    self.completions(),
+                );
             }
             Effect::LoadEnvironment { scope } => {
                 self.store.load_environment(scope, self.completions());
@@ -1110,6 +1117,7 @@ mod tests {
         fn save_notes(
             &mut self,
             target: Target,
+            _: Option<String>,
             scratchpad: Scratchpad,
             request_id: usagi_core::domain::id::RequestId,
             completions: Completions,
@@ -1495,6 +1503,7 @@ mod tests {
         backend.dispatch(Effect::SaveNotes {
             request_id: usagi_core::domain::id::RequestId::new(),
             target,
+            expected_note: None,
             scratchpad: Scratchpad::default(),
         });
         assert!(matches!(
