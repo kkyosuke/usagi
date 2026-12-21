@@ -1338,13 +1338,16 @@ projection worker が所有する。したがって runtime lock の保持時間
 
 ### 増分検出と carry
 
-scan は「最後の candidate terminator（空白・制御文字・`'"<>`）まで」を対象とし、未終端の残りを次の chunk へ
-carry する。**未終端の token を canonicalize しない**ため、chunk が `pull/423` を `pull/42` で切っても誤った PR を
-記録しない。carry は canonical PR URL の prefix 長から導いた上限を持ち、超える run は捨てる（その長さの token は
-carry で救えない）。carry を保持する terminal 数にも上限がある。
+端末ごとに空白・制御文字・`'"<>` で token を区切り、未終端の部分を次の chunk へ持ち越す。
+`pull/423` が `pull/42` で分割されても、番号が確定するまで記録しない。
+保持する token の長さと terminal 数には上限があり、上限を超えた分は持ち越さない。
 
-terminal が exit すると carry を flush して回収する。これにより、出力の最後の行が terminator を伴わない場合でも
-検出される。
+文章中の URL は token が確定し次第、一覧に追加する。行頭から空白と URL だけが続く間は判定を保留し、
+改行（LF・CR・CRLF）で[自動表示候補](03-tui.md#pr-modal-と-browser-effect)とする。
+続けて文章が届いた場合はその時点で参考リンクとして記録する。terminal の終了時は改行のない末尾の URL も
+参考リンクとして記録する。出力に欠落が生じた行の保留分は破棄する。
+全体の reset や terminal 数の上限でどの行が欠けたか分からなくなると、以後、状態を保持していない terminal では
+最初の改行を確認してから自動表示候補の判定を再開する。
 
 ### bounded queue
 

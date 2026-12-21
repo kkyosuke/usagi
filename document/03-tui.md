@@ -1784,7 +1784,9 @@ snapshot はその操作を奪わずに request を捨てる。modal の枠タ�
 開き直した modal は同じ cache を即時利用する。表示用 cache は target（workspace root と各 session）ごとに
 1 つで、sidebar badge・modal・status tab はすべてこの同じ行を読む。target ごとの初回 snapshot は baseline として
 cache にだけ保存し、後続 revision で新しい URL を初めて検知したときは、他の modal や Director drawer が前面に
-ない場合に、その target の PR modal を検知した行を選択して自動で開く。ただし行全体が PR URL の出力だけを自動表示候補とし、文章中の参考リンクは一覧に追加しても自動表示しない。title / state だけの更新、重複・古い revision、
+ない場合に、その target の PR modal を検知した行を選択して自動で開く。[端末出力からの検出](05-daemon.md#増分検出と-carry)では、
+改行までに PR URL とその前後の空白だけが出力された行を自動表示候補とする。文章中の参考リンクは一覧にだけ追加する。
+title / state だけの更新、重複・古い revision、
 dismissed PR は自動表示せず、前面の操作を奪わない。古い revision の snapshot は modal の行も error 表示も
 書き換えない。別 target の値は対象 target の cache にだけ反映する。
 

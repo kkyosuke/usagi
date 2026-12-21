@@ -1,9 +1,6 @@
 //! Incremental projection of committed PTY output into durable PR inventories.
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 use usagi_core::{
     domain::{
         clock::MonotonicClock,
@@ -19,8 +16,8 @@ use usagi_core::{
 /// How many terminals may hold a carry buffer at once.
 ///
 /// [`OutputPrProjector::release_terminal`] reclaims eagerly on exit, so this only
-/// backstops a terminal whose exit this projector never observes. Each carry is
-/// at most [`CANDIDATE_PREFIX_MAX`] bytes.
+/// backstops a terminal whose exit this projector never observes. Each carry
+/// holds at most one bounded token or one canonical identity.
 const CARRY_TERMINALS_MAX: usize = 256;
 
 /// GitHub titles are at most 256 Unicode characters. Four bytes per character
@@ -33,15 +30,101 @@ const GH_PR_TITLE_MAX_BYTES: usize = 1_024;
 /// chunk performs no read. A chunk that mentions no PR at all — nearly every
 /// chunk — does not touch the store in either direction.
 ///
-/// Detection is incremental: only the region up to the last candidate terminator
-/// is extracted, and the unterminated remainder is carried into the next chunk.
-/// A truncated token is therefore never canonicalized, so a chunk that cuts
-/// `pull/423` after `pull/42` cannot record the wrong PR.
+/// Detection is incremental. A token terminator makes a PR discoverable, but
+/// only a line ending can confirm a standalone announcement. Neither boundary
+/// depends on how the PTY or projection queue split the output.
 pub struct OutputPrProjector<P> {
     store: P,
     hydrated: bool,
     sessions: BTreeMap<SessionId, PrInventory>,
-    carries: BTreeMap<TerminalId, Vec<u8>>,
+    carries: BTreeMap<TerminalId, Carry>,
+    // A queue reset loses the identities of the affected terminals. Once that
+    // happens, only an observed line ending proves a fresh line on a stream.
+    require_line_start: bool,
+}
+
+#[derive(Default)]
+struct Carry {
+    token: Vec<u8>,
+    line: Line,
+}
+
+#[derive(Default)]
+enum Line {
+    #[default]
+    Empty,
+    // A URL followed only by whitespace could still be followed by prose.
+    Pending(PrIdentity),
+    Prose,
+}
+
+impl Line {
+    fn token(&mut self, token: &[u8], found: &mut Vec<(PrIdentity, bool)>) {
+        if token.is_empty() {
+            return;
+        }
+        if matches!(self, Self::Empty)
+            && let Ok(candidate) = std::str::from_utf8(token)
+            && let Some(identity) = standalone_url(candidate)
+        {
+            *self = Self::Pending(identity);
+        } else {
+            self.resolve(false, found);
+            // A token contains no terminator, so extract visits at most one URL.
+            found.extend(extract(token).into_iter().map(|id| (id, false)));
+        }
+    }
+
+    fn resolve(&mut self, line_end: bool, found: &mut Vec<(PrIdentity, bool)>) {
+        let next = if line_end { Self::Empty } else { Self::Prose };
+        if let Self::Pending(identity) = std::mem::replace(self, next) {
+            found.push((identity, line_end));
+        }
+    }
+}
+
+fn standalone_url(candidate: &str) -> Option<PrIdentity> {
+    let candidate = candidate.trim();
+    // Canonicalization ignores path suffixes, query and fragment. Prose there
+    // must not accidentally turn a reference into an announcement.
+    let identity = canonicalize(candidate)?;
+    (!candidate.bytes().any(is_candidate_terminator) && !candidate.contains(char::is_whitespace))
+        .then_some(identity)
+}
+
+impl Carry {
+    fn scan(&mut self, mut bytes: &[u8]) -> Vec<(PrIdentity, bool)> {
+        let mut found = Vec::new();
+        while let Some(end) = bytes.iter().position(|byte| is_candidate_terminator(*byte)) {
+            let part = &bytes[..end];
+            if self.token.is_empty() {
+                self.line.token(part, &mut found);
+            } else {
+                let mut token = std::mem::take(&mut self.token);
+                token.extend_from_slice(part);
+                self.line.token(&token, &mut found);
+            }
+            match bytes[end] {
+                b'\n' | b'\r' => self.line.resolve(true, &mut found),
+                b' ' | b'\t' => {}
+                _ => self.line.resolve(false, &mut found),
+            }
+            bytes = &bytes[end + 1..];
+        }
+
+        // The first byte of another token already disproves standalone intent.
+        // Do not wait for that token (or the line) to end to publish a reference.
+        if !bytes.is_empty() && matches!(self.line, Line::Pending(_)) {
+            self.line.resolve(false, &mut found);
+        }
+        if self.token.len().saturating_add(bytes.len()) > CANDIDATE_PREFIX_MAX {
+            self.token = Vec::new();
+            self.line = Line::Prose;
+        } else {
+            self.token.extend_from_slice(bytes);
+        }
+        found
+    }
 }
 
 /// The only process boundary needed by PR refresh. Implementations must spawn
@@ -401,6 +484,7 @@ impl<P: PrInventoryPort> OutputPrProjector<P> {
             hydrated: false,
             sessions: BTreeMap::new(),
             carries: BTreeMap::new(),
+            require_line_start: false,
         }
     }
 
@@ -456,52 +540,28 @@ impl<P: PrInventoryPort> OutputPrProjector<P> {
         Ok(changed)
     }
 
-    /// Extracts from the terminated region of `carry + bytes` and carries the
-    /// unterminated remainder into the next chunk.
     fn scan(&mut self, terminal: TerminalId, bytes: &[u8]) -> Vec<(PrIdentity, bool)> {
-        let carry = self.carries.remove(&terminal).unwrap_or_default();
-        let scanned: Cow<'_, [u8]> = if carry.is_empty() {
-            Cow::Borrowed(bytes)
-        } else {
-            let mut combined = carry;
-            combined.extend_from_slice(bytes);
-            Cow::Owned(combined)
-        };
-        let boundary = scanned
-            .iter()
-            .rposition(|byte| is_candidate_terminator(*byte))
-            .map_or(0, |index| index + 1);
-        let complete = &scanned[..boundary];
-        let identities = extract(complete)
-            .into_iter()
-            .map(|identity| {
-                let standalone = complete
-                    .split(|byte| matches!(byte, b'\n' | b'\r'))
-                    .any(|line| {
-                        std::str::from_utf8(line)
-                            .ok()
-                            .map(str::trim)
-                            .and_then(canonicalize)
-                            .is_some_and(|candidate| candidate == identity)
-                    });
-                (identity, standalone)
-            })
-            .collect();
-        self.remember_carry(terminal, &scanned[boundary..]);
-        identities
-    }
-
-    /// Retains an unterminated trailing token so the next chunk can complete it.
-    fn remember_carry(&mut self, terminal: TerminalId, carry: &[u8]) {
-        // A run longer than the longest prefix a detection can need cannot become
-        // a candidate this carry would rescue, so it is dropped rather than grown.
-        if carry.is_empty() || carry.len() > CANDIDATE_PREFIX_MAX {
-            return;
+        let previous = self.carries.remove(&terminal);
+        let full = self.carries.len() >= CARRY_TERMINALS_MAX;
+        self.require_line_start |= full;
+        let mut carry = previous.unwrap_or_else(|| Carry {
+            token: Vec::new(),
+            line: if self.require_line_start {
+                Line::Prose
+            } else {
+                Line::Empty
+            },
+        });
+        let found = carry.scan(bytes);
+        // After a reset even an empty carry is evidence of a known line start.
+        if !full
+            && (self.require_line_start
+                || !carry.token.is_empty()
+                || !matches!(carry.line, Line::Empty))
+        {
+            self.carries.insert(terminal, carry);
         }
-        if self.carries.len() >= CARRY_TERMINALS_MAX && !self.carries.contains_key(&terminal) {
-            return;
-        }
-        self.carries.insert(terminal, carry.to_vec());
+        found
     }
 
     /// Projects a committed terminal segment. Root terminals have no session inventory.
@@ -537,7 +597,7 @@ impl<P: PrInventoryPort> OutputPrProjector<P> {
         session: SessionId,
         candidate: &str,
     ) -> Result<bool, P::Error> {
-        let Some(identity) = canonicalize(candidate.trim()) else {
+        let Some(identity) = standalone_url(candidate) else {
             return Ok(false);
         };
         self.discover(session, vec![(identity, true)])
@@ -550,12 +610,17 @@ impl<P: PrInventoryPort> OutputPrProjector<P> {
     /// output, so a gap discards the carry instead of completing it.
     pub fn mark_gap(&mut self, terminal: TerminalId) {
         self.carries.remove(&terminal);
+        self.require_line_start |= self.carries.len() >= CARRY_TERMINALS_MAX;
+        if !self.require_line_start {
+            self.carries.entry(terminal).or_default().line = Line::Prose;
+        }
     }
 
     /// Discards partial URLs when the projection queue loses pending work.
     /// Already discovered PRs remain in the durable inventory.
     pub fn reset_carries(&mut self) {
         self.carries.clear();
+        self.require_line_start = true;
     }
 
     /// Reclaims the carry for an exited terminal, crediting a candidate that the
@@ -569,25 +634,24 @@ impl<P: PrInventoryPort> OutputPrProjector<P> {
         terminal: TerminalId,
         session: Option<SessionId>,
     ) -> Result<bool, P::Error> {
-        let carry = self.carries.remove(&terminal).unwrap_or_default();
+        let mut carry = self.carries.remove(&terminal).unwrap_or_default();
         let Some(session) = session else {
             return Ok(false);
         };
-        self.discover(
-            session,
-            extract(&carry)
-                .into_iter()
-                // The scan boundary may already have discarded prose preceding
-                // this unterminated suffix, so it cannot prove standalone intent.
-                .map(|identity| (identity, false))
-                .collect(),
-        )
+        // Exit can complete a token, but does not prove a standalone line.
+        let mut found = Vec::new();
+        carry.line.resolve(false, &mut found);
+        carry.line.token(&carry.token, &mut found);
+        self.discover(session, found)
     }
 
-    /// How many terminals currently hold a carry buffer. Tests assert the bound.
+    /// Terminals holding a token or pending URL, excluding prose-only markers.
     #[must_use]
     pub fn carried_terminals(&self) -> usize {
-        self.carries.len()
+        self.carries
+            .values()
+            .filter(|carry| !carry.token.is_empty() || matches!(carry.line, Line::Pending(_)))
+            .count()
     }
 
     #[must_use]
@@ -940,6 +1004,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(projector.carried_terminals(), 0);
+        // A lost long prefix cannot make the rest of its line standalone.
+        projector
+            .observe_committed(terminal, Some(session), b" https://github.com/o/r/pull/1\n")
+            .unwrap();
+        assert!(!projector.snapshot(session).unwrap().entries[0].auto_open);
         // A short unterminated run is carried.
         projector
             .observe_committed(terminal, Some(session), b" short")
@@ -958,6 +1027,13 @@ mod tests {
                     .unwrap()
             );
         }
+        // A long line of small tokens must not accumulate prior chunks.
+        for _ in 0..64 {
+            projector
+                .observe_committed(terminal, Some(session), b"long line without a link ")
+                .unwrap();
+        }
+        assert_eq!(projector.carried_terminals(), 0);
         let store = projector.into_store();
         assert_eq!(store.loads.get(), 0, "a chunk with no PR must not read");
         assert_eq!(store.saves.get(), 0);
@@ -1116,6 +1192,23 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(projector.carried_terminals(), CARRY_TERMINALS_MAX);
+        // Reset may also lose the exit for every one of these terminals.
+        projector.reset_carries();
+        let terminal = TerminalId::new();
+        projector.mark_gap(terminal);
+        projector
+            .observe_committed(terminal, Some(session), b"https://github.com/o/r/pu")
+            .unwrap();
+        assert_eq!(projector.carried_terminals(), 1);
+        projector
+            .observe_committed(terminal, Some(session), b"ll/1\n")
+            .unwrap();
+        projector
+            .observe_committed(terminal, Some(session), b"https://github.com/o/r/pull/2\n")
+            .unwrap();
+        let snapshot = projector.snapshot(session).unwrap();
+        assert!(!snapshot.entries[0].auto_open);
+        assert!(snapshot.entries[1].auto_open);
     }
     #[test]
     fn a_failed_read_is_retried_and_a_failed_write_forgets_the_cache() {
@@ -1653,6 +1746,146 @@ mod tests {
     }
 
     #[test]
+    fn auto_open_depends_on_the_complete_line_at_every_chunk_boundary() {
+        for (line, expected) in [
+            ("review https://github.com/o/r/pull/7\n", false),
+            ("https://github.com/o/r/pull/7 please\n", false),
+            ("https://github.com/o/r/pull/7/files please\n", false),
+            ("https://github.com/o/r/pull/7?x=1\tplease\r\n", false),
+            ("https://github.com/o/r/pull/7#diff 確認\n", false),
+            (
+                "https://github.com/o/r/pull/7 https://github.com/o/r/pull/7\n",
+                false,
+            ),
+            ("<https://github.com/o/r/pull/7>\n", false),
+            ("https://github.com/o/r/pull/7.\n", false),
+            ("\t https://github.com/o/r/pull/7   \t\r\n", true),
+            ("text\rhttp://github.com/o/r/pull/7/files?x=1#diff\r", true),
+        ] {
+            let bytes = line.as_bytes();
+            for split in 0..=bytes.len() {
+                let mut projector = OutputPrProjector::new(Store::default());
+                let terminal = TerminalId::new();
+                let session = SessionId::new();
+                for chunk in [&bytes[..split], &bytes[split..]] {
+                    projector
+                        .observe_committed(terminal, Some(session), chunk)
+                        .unwrap();
+                }
+                let snapshot = projector.snapshot(session).unwrap();
+                assert_eq!(snapshot.entries.len(), 1, "{line:?} split at {split}");
+                assert_eq!(
+                    snapshot.entries[0].auto_open, expected,
+                    "{line:?} split at {split}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn references_are_published_as_soon_as_prose_is_known() {
+        let mut projector = OutputPrProjector::new(Store::default());
+        let terminal = TerminalId::new();
+        let session = SessionId::new();
+        for (chunk, changed) in [
+            ("review ", false),
+            ("https://github.com/o/r/pull/1 ", true),
+            ("\nhttps://github.com/o/r/pull/2/files  ", false),
+            ("\t", false),
+            ("p", true),
+            ("lease\n", false),
+        ] {
+            assert_eq!(
+                projector
+                    .observe_committed(terminal, Some(session), chunk.as_bytes())
+                    .unwrap(),
+                changed
+            );
+        }
+        let snapshot = projector.snapshot(session).unwrap();
+        assert_eq!(snapshot.entries.len(), 2);
+        assert!(snapshot.entries.iter().all(|entry| !entry.auto_open));
+
+        // A later announcement promotes a reference once. A repeated reference
+        // to the same canonical identity cannot demote it or trigger a rewrite.
+        for changed in [true, false] {
+            assert_eq!(
+                projector
+                    .observe_committed(
+                        terminal,
+                        Some(session),
+                        b"https://github.com/o/r/pull/2\nsee https://github.com/o/r/pull/2\n"
+                    )
+                    .unwrap(),
+                changed
+            );
+        }
+        let snapshot = projector.snapshot(session).unwrap();
+        assert!(snapshot.entries[1].auto_open);
+        assert_eq!(snapshot.revision, 3);
+    }
+
+    #[test]
+    fn pending_announcements_wait_for_their_own_line_ending() {
+        let mut projector = OutputPrProjector::new(Store::default());
+        let session = SessionId::new();
+        let first = TerminalId::new();
+        let second = TerminalId::new();
+        for &byte in b"https://github.com/o/r/pull/1 " {
+            assert!(
+                !projector
+                    .observe_committed(first, Some(session), &[byte])
+                    .unwrap()
+            );
+        }
+        assert_eq!(projector.store.loads.get(), 0);
+        projector
+            .observe_committed(second, Some(session), b"\nhttps://github.com/o/r/pull/2 ")
+            .unwrap();
+        assert_eq!(projector.carried_terminals(), 2);
+        assert!(
+            projector
+                .observe_committed(first, Some(session), b"  \r")
+                .unwrap()
+        );
+        assert!(projector.release_terminal(second, Some(session)).unwrap());
+        assert_eq!(projector.carried_terminals(), 0);
+        let snapshot = projector.snapshot(session).unwrap();
+        assert!(snapshot.entries[0].auto_open);
+        assert!(!snapshot.entries[1].auto_open);
+    }
+
+    #[test]
+    fn missing_output_never_confirms_a_pending_or_truncated_announcement() {
+        for reset in [false, true] {
+            let mut projector = OutputPrProjector::new(Store::default());
+            let session = SessionId::new();
+            let terminal = TerminalId::new();
+            projector
+                .observe_committed(terminal, Some(session), b"https://github.com/o/r/pull/1 ")
+                .unwrap();
+            if reset {
+                projector.reset_carries();
+            } else {
+                projector.mark_gap(terminal);
+            }
+            assert_eq!(projector.carried_terminals(), 0);
+            projector
+                .observe_committed(
+                    terminal,
+                    Some(session),
+                    b"https://github.com/o/r/pull/2\nhttps://github.com/o/r/pull/3\n",
+                )
+                .unwrap();
+            let snapshot = projector.snapshot(session).unwrap();
+            assert_eq!(snapshot.entries.len(), 2);
+            assert_eq!(snapshot.entries[0].number(), 2);
+            assert!(!snapshot.entries[0].auto_open);
+            assert!(snapshot.entries[1].auto_open);
+        }
+    }
+
+    #[test]
     fn references_do_not_auto_open_but_standalone_urls_do_and_user_can_dismiss() {
         let session = SessionId::new();
         let terminal = TerminalId::new();
@@ -1686,6 +1919,11 @@ mod tests {
 
         assert!(!projector.observe_reported(session, "#42").unwrap());
         assert!(!projector.observe_reported(session, "not a PR").unwrap());
+        assert!(
+            !projector
+                .observe_reported(session, "https://github.com/o/r/pull/42/files please")
+                .unwrap()
+        );
         assert!(
             projector
                 .observe_reported(session, " https://github.com/o/r/pull/42 ")
