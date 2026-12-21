@@ -4638,7 +4638,7 @@ fn app_event_from_key_live_input_terminal_io_and_narrow_director_occlusion_work(
         Key::BackTab
     );
     assert_eq!(
-        key_to_terminal_bytes_for_mode(Key::BackTab, false),
+        key_to_terminal_bytes_for_mode(Key::BackTab, None),
         Some(b"\x1b[Z".to_vec())
     );
 

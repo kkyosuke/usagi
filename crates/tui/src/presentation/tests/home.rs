@@ -1459,6 +1459,82 @@ fn a_background_exit_observed_by_scope_inventory_closes_that_tab_only() {
 }
 
 #[test]
+fn focused_terminal_uses_the_attached_programs_cursor_mode_only_for_plain_cursor_keys() {
+    use crate::infrastructure::live_input::classify_terminal_input;
+    use crate::usecase::terminal_input::{
+        KeyCode, KeyEvent, KeyEventKind, LiveInput, LiveInputClassifier, Modifiers,
+    };
+
+    for (replay, application) in [
+        (b"\x1b[?1h".as_slice(), true),
+        (b"\x1b[?1049h".as_slice(), false),
+        (b"\x1b[?1049h\x1b[?1h\x1b[?2004h".as_slice(), true),
+        (b"\x1b[?1h\x1b[?1l".as_slice(), false),
+    ] {
+        let workspace = WorkspaceId::new();
+        let session = SessionId::new();
+        let terminal = live_terminal_ref(workspace, session);
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let (mut ui, runtime) = focused_live_pane(
+            workspace,
+            session,
+            terminal.clone(),
+            Box::new(WheelRecordingPort {
+                terminal,
+                replay: replay.to_vec(),
+                inputs: Arc::clone(&inputs),
+                input_error: false,
+            }),
+        );
+        let mut classifier = LiveInputClassifier::default();
+        let mut controls = LiveTerminalControls::default();
+        let mut term = FakeTerminal::default();
+        let mut check = |input, expected: &[u8]| {
+            let key = classify_terminal_input(&mut classifier, std::time::Duration::ZERO, &input)
+                .expect("ordinary terminal input");
+            assert!(
+                forward_live_terminal_input(&mut ui, &runtime, &mut controls, &mut term, &key),
+                "{key:?}"
+            );
+            assert_eq!(
+                std::mem::take(&mut *inputs.lock().unwrap()),
+                [expected],
+                "{key:?}"
+            );
+        };
+        let press =
+            |code, modifiers| LiveInput::Key(KeyEvent::new(code, modifiers, KeyEventKind::Press));
+        for (code, normal, app) in [
+            (KeyCode::Up, b"\x1b[A".as_slice(), b"\x1bOA"),
+            (KeyCode::Down, b"\x1b[B", b"\x1bOB"),
+            (KeyCode::Right, b"\x1b[C", b"\x1bOC"),
+            (KeyCode::Left, b"\x1b[D", b"\x1bOD"),
+            (KeyCode::Home, b"\x01", b"\x1bOH"),
+            (KeyCode::End, b"\x05", b"\x1bOF"),
+        ] {
+            check(
+                press(code, Modifiers::default()),
+                if application { app } else { normal },
+            );
+        }
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        check(press(KeyCode::Char('a'), ctrl), b"\x01");
+        check(press(KeyCode::Char('e'), ctrl), b"\x05");
+        check(press(KeyCode::Left, ctrl), b"\x1b[1;5D");
+        check(LiveInput::Raw(b"\x1b[A".to_vec()), b"\x1b[A");
+        check(press(KeyCode::Insert, Modifiers::default()), b"\x1b[2~");
+        check(press(KeyCode::Function(1), Modifiers::default()), b"\x1bOP");
+        check(
+            press(KeyCode::Function(12), Modifiers::default()),
+            b"\x1b[24~",
+        );
+    }
+}
+
+#[test]
 fn paste_markers_follow_the_focused_programs_bracketed_paste_mode() {
     for (replay, expected) in [
         (b"agent".as_slice(), b"one\ntwo".to_vec()),

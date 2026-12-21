@@ -3880,8 +3880,10 @@ fn key_to_terminal_bytes_encodes_input_and_forwards_control_chords() {
         key_to_terminal_bytes(Key::Paste("a\nb".to_owned())),
         Some(b"a\nb".to_vec())
     );
+    let mut screen = crate::usecase::application::terminal_screen::TerminalScreen::new(1, 1);
+    screen.advance(b"\x1b[?2004h");
     assert_eq!(
-        key_to_terminal_bytes_for_mode(Key::Paste("a\nb".to_owned()), true),
+        key_to_terminal_bytes_for_mode(Key::Paste("a\nb".to_owned()), Some(screen.input_modes())),
         Some(b"\x1b[200~a\nb\x1b[201~".to_vec())
     );
     assert_eq!(key_to_terminal_bytes(Key::Paste(String::new())), None);

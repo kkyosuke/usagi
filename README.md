@@ -169,6 +169,7 @@ TUI が開いたら、次の順に進めます。
 
 Agent・terminal の出力では、表のセル内で折り返した URL も[クリックしてブラウザで開けます](document/03-tui.md#live-terminal-の出力表示と入力)。
 濁点やアクセントが別々に届いた「ガ」「じ」「é」も、再接続後まで正しく表示・検索・コピーできます。
+[端末内のアプリ](document/11-keybindings.md#live-terminal)では、矢印や `Home` / `End` のほか、`Insert` と `F1`〜`F12` も使えます。
 
 ペインを広げると、[画面の保持上限](document/05-daemon.md#terminal-ownership)に合わせて古い出力から履歴が短くなることがあります。
 主画面と代替画面を同時に保持できない場合は、主画面に出力を続けます。
