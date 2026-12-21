@@ -30,6 +30,14 @@ fn new_and_default_are_empty() {
 }
 
 #[test]
+fn the_last_representable_annotation_time_does_not_overflow() {
+    let last = chrono::DateTime::<Utc>::MAX_UTC;
+    let state = WorkspaceState::for_update(None, last);
+    let updated = WorkspaceState::for_update(Some(state), chrono::DateTime::UNIX_EPOCH);
+    assert_eq!(updated.updated_at, last);
+}
+
+#[test]
 fn empty_state_omits_sessions_and_root_notes() {
     let state = WorkspaceState::new();
     let json = serde_json::to_string(&state).unwrap();

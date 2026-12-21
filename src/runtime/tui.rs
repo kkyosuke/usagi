@@ -309,15 +309,23 @@ impl RepoEnvironmentStore {
         note: Option<String>,
         request_id: RequestId,
     ) -> BackendEvent {
-        let now = Utc::now();
-        let result = save_note_edit(&self.store, Self::resolve(target), expected_note, note, now);
+        let result = save_note_edit(
+            &self.store,
+            Self::resolve(target),
+            expected_note,
+            note,
+            Utc::now(),
+        );
         let error = match result {
-            Ok(NoteEditOutcome::Saved(scratchpad)) => {
+            Ok(NoteEditOutcome::Saved {
+                scratchpad,
+                updated_at,
+            }) => {
                 return BackendEvent::NotesSaved {
                     request_id,
                     target,
                     scratchpad,
-                    updated_at: Some(now),
+                    updated_at: Some(updated_at),
                 };
             }
             Ok(NoteEditOutcome::Conflict { current }) => {
@@ -10147,8 +10155,8 @@ mod tests {
         )
         .unwrap();
         let scope = StoreTarget::Managed(id);
-        usagi_core::usecase::note::add_todo(&store.store, scope, "MCP-added todo", Utc::now())
-            .unwrap();
+        let future = chrono::DateTime::<Utc>::MAX_UTC - chrono::Duration::seconds(1);
+        usagi_core::usecase::note::add_todo(&store.store, scope, "MCP-added todo", future).unwrap();
         let request_id = RequestId::new();
         let (save, receiver) = Completions::channel();
         BackendTargetStorePort::save_notes(
@@ -10173,6 +10181,7 @@ mod tests {
         };
         assert_eq!(target, Target::Session(id));
         assert_eq!(response_id, request_id);
+        assert!(updated_at.unwrap() > future);
         assert_eq!(
             updated_at,
             Some(store.store.load().unwrap().unwrap().updated_at)
