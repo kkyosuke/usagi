@@ -129,10 +129,21 @@ pub fn get(store: &impl MemoryRepository, name: &str) -> Result<Option<Memory>> 
     {
         return Ok(Some(found));
     }
-    let found = store.sources()?.into_iter().find(|source| {
-        source.memory.name == name || slug.as_deref() == Some(source.memory.name.as_str())
-    });
-    Ok(found.map(|source| source.memory))
+    let matches = store.filter_map_sources(|source| {
+        (source.memory.name == name || slug.as_deref() == Some(source.memory.name.as_str()))
+            .then_some(source)
+    })?;
+    // Preserve the original source ordering when hand-authored files share
+    // a declared name or both the exact and normalized names occur.
+    Ok(matches
+        .into_iter()
+        .min_by(|a, b| {
+            a.memory
+                .name
+                .cmp(&b.memory.name)
+                .then_with(|| a.file.cmp(&b.file))
+        })
+        .map(|source| source.memory))
 }
 
 /// Metadata summaries for every memory, in name order.
@@ -212,19 +223,20 @@ pub fn search(
     let mut summaries = if needle.is_empty() {
         store.summaries()?
     } else {
-        store
-            .sources()?
-            .into_iter()
-            .filter(|source| {
-                source.memory.name.to_lowercase().contains(&needle)
-                    || source.memory.title.to_lowercase().contains(&needle)
-                    || source.memory.body.to_lowercase().contains(&needle)
-            })
-            .map(|source| source.memory.summary(&source.file))
-            .collect()
+        store.filter_map_sources(|source| {
+            (source.memory.name.to_lowercase().contains(&needle)
+                || source.memory.title.to_lowercase().contains(&needle)
+                || source.memory.body.to_lowercase().contains(&needle))
+            .then(|| source.memory.summary(&source.file))
+        })?
     };
     summaries.retain(|summary| filter.kind.is_none_or(|kind| summary.kind == kind));
-    summaries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.name.cmp(&b.name)));
+    summaries.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.file.cmp(&b.file))
+    });
     Ok(summaries)
 }
 
@@ -245,7 +257,7 @@ mod tests {
     use super::{
         MemoryFilter, MemoryPatch, NewMemory, delete, get, list, save, save_partial, search,
     };
-    use crate::domain::memory::MemoryType;
+    use crate::domain::memory::{MemoryType, ParseMemoryError};
     use crate::infrastructure::store::memory::MemoryStore;
     use chrono::{DateTime, TimeZone, Utc};
 
@@ -300,6 +312,48 @@ mod tests {
     fn get_is_none_for_a_missing_memory() {
         let (_tmp, store) = store();
         assert!(get(&store, "nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn get_reports_parse_errors_in_the_fallback_slug_file() {
+        let (_tmp, store) = store();
+        save(&store, spec("my-fact", "Hand-authored"), ts(20)).unwrap();
+        let slug = store.dir().join("my-fact.md");
+        std::fs::rename(&slug, store.dir().join("other.md")).unwrap();
+        std::fs::write(&slug, "invalid memory").unwrap();
+
+        let error = get(&store, "My Fact!").unwrap_err();
+        assert!(error.is::<ParseMemoryError>());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_and_search_propagate_directory_scan_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::{fs, io};
+
+        let (_tmp, store) = store();
+        let saved = save(&store, spec("fact", "A fact"), ts(20)).unwrap();
+        let dir = store.dir();
+        let original = fs::metadata(dir).unwrap().permissions();
+        // Execute permission allows direct lookups, but listing the directory
+        // requires read permission even when the cached index is available.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o100)).unwrap();
+        // Privileged users may still be able to list the directory.
+        let scan_error = fs::read_dir(dir).err().map(|error| error.kind());
+        let known = get(&store, "fact");
+        let missing = get(&store, "Missing Fact!");
+        let [all, matches] =
+            ["", "fact"].map(|query| search(&store, query, &MemoryFilter::default()));
+        fs::set_permissions(dir, original).unwrap();
+
+        assert_eq!(known.unwrap(), Some(saved));
+        for error in [missing.err(), all.err(), matches.err()] {
+            assert_eq!(
+                error.map(|err| err.downcast::<io::Error>().unwrap().kind()),
+                scan_error
+            );
+        }
     }
 
     #[test]
@@ -387,6 +441,31 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].file, "renamed-by-hand.md");
         assert!(store.dir().join(&found[0].file).is_file());
+    }
+
+    #[test]
+    fn search_keeps_full_body_matches_and_orders_ties_by_name_then_filename() {
+        let (_tmp, store) = store();
+        let mut beta = spec("beta", "Project notes");
+        let suffix = "Été";
+        beta.body = "x".repeat(crate::domain::memory::MAX_MEMORY_BODY_BYTES - suffix.len());
+        beta.body.push_str(suffix);
+        save(&store, beta, ts(20)).unwrap();
+        std::fs::copy(store.dir().join("beta.md"), store.dir().join("a.md")).unwrap();
+        save(&store, spec("alpha", "Été"), ts(20)).unwrap();
+
+        let results = search(&store, "ÉTÉ", &MemoryFilter::default()).unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|item| item.file.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha.md", "a.md", "beta.md"]
+        );
+        assert_eq!(
+            results,
+            search(&store, "", &MemoryFilter::default()).unwrap()
+        );
     }
 
     #[test]
@@ -579,10 +658,28 @@ mod tests {
             "From hand-authored file"
         );
 
+        // The exact spelling sorts before the slug, even though its source
+        // files sort after hand-authored.md. Ties use the real file name.
+        for (file, title) in [("z.md", "Last"), ("y.md", "First")] {
+            std::fs::write(
+                dir.join(file),
+                format!("---\nname: Declared Note!\ntitle: {title}\ncreated_at: 2026-06-01T00:00:00Z\nupdated_at: 2026-06-01T00:00:00Z\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            get(&store, "Declared Note!").unwrap().unwrap().title,
+            "First"
+        );
+
         // Once a canonical file exists for the same name, canonical lookup takes precedence.
         save(&store, spec("declared-note", "Canonical winner"), ts(5)).unwrap();
         assert_eq!(
             get(&store, "declared-note").unwrap().unwrap().title,
+            "Canonical winner"
+        );
+        assert_eq!(
+            get(&store, "Declared Note!").unwrap().unwrap().title,
             "Canonical winner"
         );
     }

@@ -193,17 +193,6 @@ impl MemoryStore {
         self.inner.lock()
     }
 
-    /// Read parseable memories paired with their exact source filenames so
-    /// callers building summaries name a source that exists.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the directory cannot be read or a source filename
-    /// is not UTF-8.
-    pub(crate) fn scan_sources_lenient(&self) -> Result<Vec<MarkdownSource<Memory>>> {
-        self.inner.scan_sources_lenient()
-    }
-
     /// Read a single memory by name without attempting a write-locking derived
     /// repair. Used by interactive TUI opens so reading never blocks on a held
     /// writer lock just to rebuild derived indexes.
@@ -392,15 +381,16 @@ impl MemoryRepository for MemoryStore {
         MemoryStore::summaries(self)
     }
 
-    fn sources(&self) -> Result<Vec<MemorySource>> {
-        Ok(self
-            .scan_sources_lenient()?
-            .into_iter()
-            .map(|source| MemorySource {
+    fn filter_map_sources<T: Send>(
+        &self,
+        project: impl Fn(MemorySource) -> Option<T> + Sync,
+    ) -> Result<Vec<T>> {
+        self.inner.filter_map_sources_lenient(|source| {
+            project(MemorySource {
                 memory: source.entry,
                 file: source.file,
             })
-            .collect())
+        })
     }
 
     fn delete(&self, name: &str) -> Result<bool> {
@@ -688,14 +678,14 @@ mod tests {
 
     fn source_memories(store: &MemoryStore) -> Vec<Memory> {
         let sources = store
-            .scan_sources_lenient()
+            .filter_map_sources(Some)
             .expect("source entries remain readable");
         assert_eq!(
             sources.len(),
             store.inner.entry_files().unwrap().len(),
             "a durability assertion must not hide an unreadable source"
         );
-        sources.into_iter().map(|source| source.entry).collect()
+        sources.into_iter().map(|source| source.memory).collect()
     }
 
     fn memory(name: &str, title: &str) -> Memory {
@@ -1056,9 +1046,8 @@ mod tests {
 
         assert!(
             store
-                .scan_sources_lenient()
-                .err()
-                .expect("a file cannot serve as the source directory")
+                .filter_map_sources(Some)
+                .expect_err("a file cannot serve as the source directory")
                 .to_string()
                 .contains("failed to read")
         );
@@ -1149,10 +1138,33 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = MemoryStore::new(tmp.path());
         store.write(&memory("one", "One")).unwrap();
-        let sources = store.scan_sources_lenient().unwrap();
+        let sources = store.filter_map_sources(Some).unwrap();
         assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].entry, memory("one", "One"));
+        assert_eq!(sources[0].memory, memory("one", "One"));
         assert_eq!(sources[0].file, "one.md");
+    }
+
+    #[test]
+    fn cancelling_during_matching_stops_the_scan_and_discards_partial_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let store = MemoryStore::new(tmp.path()).with_lock_cancellation(Arc::clone(&cancelled));
+        store.write(&memory("one", "One")).unwrap();
+        store.write(&memory("two", "Two")).unwrap();
+
+        // A single worker must run the predicate before reading the next file.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let results = pool.install(|| {
+            store.filter_map_sources(|source| {
+                assert!(!cancelled.swap(true, Ordering::AcqRel));
+                Some(source.file)
+            })
+        });
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(results.unwrap(), [] as [String; 0]);
     }
 
     #[test]
@@ -1589,7 +1601,7 @@ mod tests {
             .map(|summary| summary.name)
             .collect();
         assert_eq!(lenient_names, vec!["keep"]);
-        assert_eq!(store.scan_sources_lenient().unwrap().len(), 1);
+        assert_eq!(store.filter_map_sources(Some).unwrap().len(), 1);
         unsafe {
             std::env::remove_var(crate::infrastructure::paths::DATA_DIR_ENV);
         }
@@ -1907,12 +1919,17 @@ mod tests {
         let cached = store.summaries().unwrap();
         assert_eq!(cached, summaries);
         // Lenient source scan also skips unreadable/unparseable sibling files cleanly.
-        assert_eq!(store.scan_sources_lenient().unwrap().len(), 1);
+        assert_eq!(store.filter_map_sources(Some).unwrap().len(), 1);
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
 
-        // Cancelled scan_sources_lenient skips parsing files and returns empty.
+        // Cancelled scans skip parsing files and return no results.
         let cancelled = Arc::new(AtomicBool::new(true));
         let cancelling_store = MemoryStore::new(tmp.path()).with_lock_cancellation(cancelled);
-        assert!(cancelling_store.scan_sources_lenient().unwrap().is_empty());
+        assert!(
+            cancelling_store
+                .filter_map_sources(Some)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

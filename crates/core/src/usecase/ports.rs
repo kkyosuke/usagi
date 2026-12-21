@@ -62,12 +62,16 @@ pub trait MemoryRepository {
     /// Returns an error when neither the derived index nor sources can be read.
     fn summaries(&self) -> Result<Vec<MemorySummary>>;
 
-    /// Read source-backed memories while preserving their filenames.
+    /// Project each source and its filename as it is read. Only returned values
+    /// are collected. The caller determines the result order.
     ///
     /// # Errors
     ///
-    /// Returns an error when the source directory cannot be observed.
-    fn sources(&self) -> Result<Vec<MemorySource>>;
+    /// Returns an error when the source directory or filenames cannot be read.
+    fn filter_map_sources<T: Send>(
+        &self,
+        project: impl Fn(MemorySource) -> Option<T> + Sync,
+    ) -> Result<Vec<T>>;
 
     /// Delete one memory.
     ///
