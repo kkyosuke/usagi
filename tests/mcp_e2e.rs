@@ -3452,6 +3452,75 @@ fn production_same_session_handoff_and_messages_preserve_creator_authority() {
     );
 }
 
+fn completion_fixture() -> McpHarness {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut mcp = McpHarness::start();
+    // Keep automatic PR refresh local to this fixture.
+    let gh = mcp.fixture_bin().join("gh");
+    fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(mcp.launch_caller());
+    mcp
+}
+
+#[test]
+fn production_completion_retry_repairs_only_the_committed_pr() {
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = completion_fixture();
+    let original = "https://github.com/fixture/report/pull/1";
+    let replacement = "https://github.com/fixture/report/pull/2";
+
+    // Refuse just the inventory write after the report has reached the inbox.
+    let inventory = mcp.data_dir().join("daemon/pr-inventory.json");
+    fs::create_dir(&inventory).unwrap();
+    let failed = mcp.tool(
+        "agent_complete",
+        &json!({"summary":"done", "result":{"pr":original}}),
+    );
+    assert!(failed.get("error").is_some(), "{failed}");
+    fs::remove_dir(&inventory).unwrap();
+
+    // A conflicting failure must neither replace the outcome nor publish a PR.
+    let conflict = tool_text(&mcp.tool("agent_fail", &json!({"summary":"conflict"})));
+    assert_eq!(conflict["already_reported"], true);
+    assert_eq!(
+        tool_text(&mcp.tool("session_pr", &json!({})))["pr"],
+        json!([])
+    );
+
+    for retry in [
+        json!({"summary":"retry without result"}),
+        json!({"summary":"retry with different PR", "result":{"pr":replacement}}),
+    ] {
+        let response = tool_text(&mcp.tool("agent_complete", &retry));
+        assert_eq!(response["already_reported"], true);
+        let session = tool_text(&mcp.tool("session_pr", &json!({})));
+        assert_eq!(session["pr"].as_array().unwrap().len(), 1, "{session}");
+        assert_eq!(session["pr"][0]["identity"], original);
+    }
+    let inbox = tool_text(&mcp.tool("agent_inbox", &json!({})));
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["messages"][0]["result"]["pr"], original);
+}
+
+#[test]
+fn production_completion_retry_cannot_add_a_pr_to_a_report_without_one() {
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = completion_fixture();
+    let first = tool_text(&mcp.tool("agent_complete", &json!({"summary":"done"})));
+    assert_eq!(first["already_reported"], false);
+    let retry = tool_text(&mcp.tool(
+        "agent_complete",
+        &json!({"summary":"retry", "result":{"pr":"https://github.com/fixture/report/pull/2"}}),
+    ));
+    assert_eq!(retry["already_reported"], true);
+    assert_eq!(
+        tool_text(&mcp.tool("session_pr", &json!({})))["pr"],
+        json!([])
+    );
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // One process-spanning dispatch keeps completion and argv assertions together.
 fn production_dispatch_worker_complete_reaches_the_caller_inbox() {
