@@ -170,6 +170,8 @@ TUI が開いたら、次の順に進めます。
 
 Agent・terminal の出力では、表のセル内で折り返した URL も[クリックしてブラウザで開けます](document/03-tui.md#live-terminal-の出力表示と入力)。
 文章中の GitHub PR リンクは[PR 一覧](document/03-tui.md#pr-modal-と-browser-effect)に追加されます。リンクの前後で出力が分かれても、一覧が自動で開くことはありません。
+
+行末まで文字が埋まっても、カーソルは右端に表示されます。改行やカーソル移動で余分な空行が入らず、上書き位置もずれません。
 濁点やアクセントが別々に届いた「ガ」「じ」「é」も、再接続後まで正しく表示・検索・コピーできます。
 [端末内のアプリ](document/11-keybindings.md#live-terminal)では、矢印や `Home` / `End` のほか、`Insert` と `F1`〜`F12` も使えます。
 

@@ -831,7 +831,8 @@ impl VtScreen {
             .collect()
     }
 
-    /// The zero-based cursor position, clamped inside the grid.
+    /// The zero-based cursor position. A column equal to the screen width
+    /// denotes a pending wrap at the last visible cell.
     #[must_use]
     pub const fn cursor(&self) -> (usize, usize) {
         (self.cursor_row, self.cursor_col)
@@ -897,7 +898,7 @@ impl VtScreen {
             0x1b => self.phase = Phase::Escape,
             b'\r' => self.cursor_col = 0,
             b'\n' => self.line_feed(),
-            0x08 => self.cursor_col = self.cursor_col.saturating_sub(1),
+            0x08 => self.cursor_back(1),
             b'\t' => self.tab(),
             0x20..=0x7e => self.print(byte as char),
             // BEL, DEL and other C0 controls have no grid effect here.
@@ -1011,8 +1012,12 @@ impl VtScreen {
                 .params
                 .bytes()
                 .any(|byte| matches!(byte, 0x20..=0x2f | b'<'..=b'?')) => {}
-            'A' => self.cursor_row = self.cursor_row.saturating_sub(self.nonzero_param(0, 1)),
+            'A' => {
+                self.cancel_pending_wrap();
+                self.cursor_row = self.cursor_row.saturating_sub(self.nonzero_param(0, 1));
+            }
             'B' => {
+                self.cancel_pending_wrap();
                 self.cursor_row = self
                     .cursor_row
                     .saturating_add(self.nonzero_param(0, 1))
@@ -1024,7 +1029,7 @@ impl VtScreen {
                     .saturating_add(self.nonzero_param(0, 1))
                     .min(self.cols - 1);
             }
-            'D' => self.cursor_col = self.cursor_col.saturating_sub(self.nonzero_param(0, 1)),
+            'D' => self.cursor_back(self.nonzero_param(0, 1)),
             'G' => {
                 self.cursor_col = self
                     .nonzero_param(0, 1)
@@ -1032,6 +1037,7 @@ impl VtScreen {
                     .min(self.cols - 1);
             }
             'd' => {
+                self.cancel_pending_wrap();
                 self.cursor_row = self
                     .nonzero_param(0, 1)
                     .saturating_sub(1)
@@ -1217,7 +1223,20 @@ impl VtScreen {
         self.cursor_col += width;
     }
 
+    /// Explicit movement starts at the visible cursor, even after printing
+    /// into the last column. Non-moving sequences such as SGR and DSR keep
+    /// the pending wrap for the next printable character.
+    fn cancel_pending_wrap(&mut self) {
+        self.cursor_col = self.cursor_col.min(self.cols - 1);
+    }
+
+    fn cursor_back(&mut self, count: usize) {
+        self.cancel_pending_wrap();
+        self.cursor_col = self.cursor_col.saturating_sub(count);
+    }
+
     fn line_feed(&mut self) {
+        self.cancel_pending_wrap();
         if self.cursor_row == self.scroll_bottom {
             self.scroll_region_up(1);
         } else if self.cursor_row + 1 < self.rows {
@@ -1327,6 +1346,7 @@ impl VtScreen {
     /// DECSTBM to insert transcript history without moving its composer/status
     /// rows outside the active region.
     fn reverse_index(&mut self) {
+        self.cancel_pending_wrap();
         if self.cursor_row == self.scroll_top {
             self.scroll_down(1);
         } else {
@@ -2393,6 +2413,52 @@ mod tests {
     }
 
     #[test]
+    fn explicit_motion_after_a_full_row_starts_at_the_last_visible_cell() {
+        let mut screen = VtScreen::new(3, 4);
+        screen.advance(b"\x1b[2;1Habcd");
+        let checkpoint = screen.checkpoint();
+        for (motion, expected) in [
+            ("\n", ["", "abcd", "   X"]),
+            ("\x1b[B", ["", "abcd", "   X"]),
+            ("\x1b[A", ["   X", "abcd", ""]),
+            ("\x1b[1d", ["   X", "abcd", ""]),
+            ("\x1bM", ["   X", "abcd", ""]),
+            ("\x08", ["", "abXd", ""]),
+            ("\x1b[D", ["", "abXd", ""]),
+            ("\x1b[2D", ["", "aXcd", ""]),
+        ] {
+            let mut restored = VtScreen::from_checkpoint(&checkpoint).unwrap();
+            restored.advance(motion.as_bytes());
+            restored.advance(b"X");
+            assert_eq!(rows(&restored), expected, "{motion:?}");
+            assert_eq!(restored.soft_wraps_with_scrollback(), [false; 3]);
+        }
+    }
+
+    #[test]
+    fn full_width_glyphs_keep_their_marks_and_only_printing_causes_a_soft_wrap() {
+        let mut full = VtScreen::new(1, 4);
+        full.advance("abカ".as_bytes());
+        full.advance("\u{3099}".as_bytes());
+        assert_eq!(full.advance_with_replies(b"\x1b[6n"), b"\x1b[1;4R");
+
+        let mut newline = full.clone();
+        newline.advance(b"\nX");
+        assert_eq!(newline.cells_with_scrollback(), ["abガ", "   X"]);
+        assert_eq!(newline.soft_wraps_with_scrollback(), [false, false]);
+
+        let mut overwrite = full.clone();
+        overwrite.advance(b"\x08X");
+        assert_eq!(overwrite.cells(), ["abX "]);
+        assert!(!overwrite.grid()[0][3].continuation());
+
+        full.advance(b"\x1b[31mX");
+        assert_eq!(full.cells_with_scrollback(), ["abガ", "X   "]);
+        assert_eq!(full.soft_wraps_with_scrollback(), [true, false]);
+        assert_eq!(full.grid()[0][0].style(), "\x1b[31m");
+    }
+
+    #[test]
     fn wide_characters_occupy_terminal_columns_and_advance_the_cursor() {
         let mut screen = VtScreen::new(2, 4);
         screen.advance("AあB".as_bytes());
@@ -2903,14 +2969,18 @@ mod tests {
         // terminal advertises DCH: BS moves over the final character and CSI P
         // removes it. psql's input buffer was correct, but ignoring CSI P left
         // the old character visible in the TUI checkpoint.
-        let mut screen = VtScreen::new(1, 12);
-        screen.advance(b"demo=> abc\x08\x1b[P");
-        assert_eq!(rows(&screen), vec!["demo=> ab"]);
-        assert_eq!(screen.cursor(), (0, 9));
+        // With 12 columns the final 'e' fills the last cell. CUB then
+        // starts one column earlier than it does with space after 'e'.
+        for (cols, expected, column) in [(12, "demo=> ade", 8), (13, "demo=> abe", 9)] {
+            let mut screen = VtScreen::new(1, cols);
+            screen.advance(b"demo=> abc\x08\x1b[P");
+            assert_eq!(rows(&screen), vec!["demo=> ab"]);
+            assert_eq!(screen.cursor(), (0, 9));
 
-        screen.advance(b"cde\x1b[3D\x1b[2P");
-        assert_eq!(rows(&screen), vec!["demo=> abe"]);
-        assert_eq!(screen.cursor(), (0, 9));
+            screen.advance(b"cde\x1b[3D\x1b[2P");
+            assert_eq!(rows(&screen), vec![expected]);
+            assert_eq!(screen.cursor(), (0, column));
+        }
     }
 
     #[test]

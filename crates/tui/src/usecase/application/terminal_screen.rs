@@ -476,7 +476,13 @@ fn render_row_selected(
     let is_link = |column: usize| {
         links.is_some_and(|(row, set)| set.contains(&TerminalPoint { row, column }))
     };
-    let cursor = cursor.filter(|column| *column < row.len());
+    // A pending wrap rests on the last cell, and a cursor on the trailing
+    // cell of a wide glyph must be drawn with its leader. Only project the
+    // position here so the next write still uses the parser's exact column.
+    let cursor = cursor.and_then(|column| {
+        let end = column.saturating_add(1).min(row.len());
+        row[..end].iter().rposition(|cell| !cell.continuation())
+    });
     // A selection extends the rendered extent past the row's trailing blanks so
     // selected padding — and fully blank lines that fall inside a multi-row
     // selection — are highlighted instead of being trimmed away. Without this,
@@ -571,7 +577,7 @@ mod tests {
         assert_eq!(selection.text(), "ガq\u{301}界\u{301}");
         assert_eq!(
             screen.rows_with_scrollback_window_tracked_selection(0, 1, &selection),
-            ["\x1b[32m\x1b[7mガ\x1b[0m\x1b[7mq\u{301}界\u{301}\x1b[0mZ"]
+            ["\x1b[32m\x1b[7mガ\x1b[0m\x1b[7mq\u{301}界\u{301}\u{e0001}Z\x1b[0m"]
         );
     }
 
@@ -630,6 +636,46 @@ mod tests {
                 "\x1b[32m\x1b[7m{TERMINAL_CURSOR_MARKER}g\x1b[0m\x1b[32mo\x1b[0m"
             )]
         );
+    }
+
+    #[test]
+    fn cursor_stays_visible_on_the_right_edge_and_on_wide_glyphs_after_motion() {
+        let mut screen = TerminalScreen::new(2, 4);
+        screen.advance("a界b".as_bytes());
+        let mut screen = TerminalScreen::from_checkpoint(&screen.screen.checkpoint()).unwrap();
+        assert_eq!(
+            screen.rows_with_scrollback_and_cursor(),
+            [format!("a界\x1b[7m{TERMINAL_CURSOR_MARKER}b\x1b[0m")]
+        );
+
+        screen.advance(b"\x08");
+        assert_eq!(
+            screen.rows_with_scrollback_and_cursor(),
+            [format!("a\x1b[7m{TERMINAL_CURSOR_MARKER}界\x1b[0mb")]
+        );
+        // The visible marker starts the glyph, but the parser still writes
+        // at its second cell and clears the entire old glyph.
+        screen.advance(b"X");
+        assert_eq!(screen.cells()[0], "a Xb");
+    }
+
+    #[test]
+    fn pending_wrap_cursor_highlights_the_last_glyph_even_on_a_one_cell_screen() {
+        for (cols, text, prefix, glyph) in [
+            (0, "X", "", "X"),
+            (1, "界", "", "\u{fffd}"),
+            (4, "abカ\u{3099}", "ab", "ガ"),
+        ] {
+            let mut screen = TerminalScreen::new(0, cols);
+            screen.advance(text.as_bytes());
+            assert_eq!(
+                screen.rows_with_scrollback_and_cursor(),
+                [format!(
+                    "{prefix}\x1b[7m{TERMINAL_CURSOR_MARKER}{glyph}\x1b[0m"
+                )]
+            );
+            assert_eq!(screen.rows_with_scrollback(), [format!("{prefix}{glyph}")]);
+        }
     }
 
     #[test]
@@ -780,7 +826,7 @@ mod tests {
         screen.advance("AあB".as_bytes());
         assert_eq!(
             screen.rows_with_scrollback_and_cursor_selection((0, 1), (0, 2)),
-            vec!["A\u{1b}[7mあ\u{1b}[0mB"]
+            vec!["A\u{1b}[7mあ\u{e0001}B\u{1b}[0m"]
         );
     }
 
@@ -885,12 +931,12 @@ mod tests {
     #[test]
     fn selection_ending_within_content_does_not_add_trailing_highlight() {
         // Regression guard: a selection that stops inside the text must not
-        // extend reverse-video into the trailing padding.
+        // extend to the live cursor on the last cell.
         let mut screen = TerminalScreen::new(1, 6);
         screen.advance(b"abcdef");
         assert_eq!(
             screen.rows_with_scrollback_and_cursor_selection((0, 0), (0, 2)),
-            vec!["\u{1b}[7mabc\u{1b}[0mdef"]
+            vec!["\u{1b}[7mabc\u{1b}[0mde\u{1b}[7m\u{e0001}f\u{1b}[0m"]
         );
     }
 
