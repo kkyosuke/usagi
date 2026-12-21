@@ -26,7 +26,8 @@ header.addEventListener('focusout', (event) => {
 });
 
 const steps = [...document.querySelectorAll('.step button')];
-const marks = document.querySelectorAll('.marks span');
+const previous = select('#previous');
+const count = select('#step-count');
 const next = select('#next');
 let current = 0;
 function showStep(index) {
@@ -35,12 +36,31 @@ function showStep(index) {
     const active = i === current;
     step.setAttribute('aria-pressed', String(active));
     step.parentElement.classList.toggle('active', active);
-    marks[i].classList.toggle('current', active);
     document.getElementById(step.getAttribute('aria-controls')).hidden = !active;
   });
-  next.textContent = current === steps.length - 1 ? '最初に戻る' : '次の操作';
+  count.textContent = (current + 1) + ' / ' + steps.length;
+  previous.disabled = current === 0;
+  next.querySelector('span').textContent = current === steps.length - 1 ? '最初に戻る' : '次の操作';
 }
-steps.forEach((step, index) => step.addEventListener('click', () => showStep(index)));
+function bindChoices(buttons, choose) {
+  buttons.forEach((button, index) => {
+    button.addEventListener('click', () => choose(index));
+    button.addEventListener('keydown', (event) => {
+      if (event.altKey || event.metaKey || event.ctrlKey) return;
+      const offset = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+      if (!offset) return;
+      event.preventDefault();
+      const target = (index + offset + buttons.length) % buttons.length;
+      choose(target);
+      buttons[target].focus({ preventScroll: true });
+    });
+  });
+}
+bindChoices(steps, showStep);
+previous.addEventListener('click', () => {
+  showStep(current - 1);
+  if (previous.disabled) next.focus({ preventScroll: true });
+});
 next.addEventListener('click', () => showStep((current + 1) % steps.length));
 select('.watch').addEventListener('click', () => showStep(0));
 showStep(0);
@@ -50,6 +70,8 @@ const zoom = select('#zoom');
 const zoomImage = zoom.querySelector('img');
 const views = [...document.querySelectorAll('[data-view]')];
 const motion = select('#motion');
+const zoomMotion = select('#zoom-motion');
+const pan = select('#zoom .pan');
 const caption = select('#caption');
 const quiet = matchMedia('(prefers-reduced-motion: reduce)');
 const gallery = {
@@ -65,47 +87,76 @@ const gallery = {
     label: '文字絵のうさぎも、作業中と入力待ちで動きが変わります。'
   }
 };
-let animated = false;
-function setMotion(play) {
-  animated = play;
-  gardenImage.src = play ? gallery.ascii.src : './assets/session-garden.png';
-  if (zoom.open) zoomImage.src = gardenImage.src;
-  motion.textContent = play ? '静止画に切り替え' : 'アニメーションを再生';
+let viewIndex = 0;
+let animated = !quiet.matches;
+
+function syncZoom() {
+  zoomImage.src = gardenImage.src;
+  zoomImage.alt = gardenImage.alt;
+  select('#zoom-name').textContent = views[viewIndex].textContent;
+  zoomMotion.hidden = motion.hidden;
+  zoomMotion.textContent = motion.textContent;
 }
-motion.addEventListener('click', () => setMotion(!animated));
-views.forEach((button) => button.addEventListener('click', () => {
-  views.forEach((item) => item.setAttribute('aria-pressed', String(item === button)));
-  const name = button.dataset.view;
+
+function showGarden(index) {
+  viewIndex = index;
+  views.forEach((button, i) => button.setAttribute('aria-pressed', String(i === index)));
+  const name = views[index].dataset.view;
   const item = gallery[name];
   gardenImage.alt = item.alt;
+  gardenImage.src = name === 'ascii' && !animated ? './assets/session-garden.png' : item.src;
   caption.textContent = item.label;
   motion.hidden = name !== 'ascii';
-  if (motion.hidden) gardenImage.src = item.src;
-  else setMotion(!quiet.matches);
-}));
+  motion.textContent = animated ? '静止画に切り替え' : 'アニメーションを再生';
+  if (zoom.open) syncZoom();
+}
+
+bindChoices(views, showGarden);
+for (const button of [motion, zoomMotion]) {
+  button.addEventListener('click', () => {
+    animated = !animated;
+    showGarden(viewIndex);
+  });
+}
 quiet.addEventListener('change', () => {
-  if (quiet.matches && !motion.hidden) setMotion(false);
+  animated = !quiet.matches;
+  if (!motion.hidden) showGarden(viewIndex);
 });
 
 function expand() {
-  zoomImage.src = gardenImage.src;
-  zoomImage.alt = gardenImage.alt;
+  syncZoom();
   zoom.showModal();
+  pan.scrollLeft = 0;
+}
+function changeView(delta) {
+  showGarden((viewIndex + delta + views.length) % views.length);
+  pan.scrollLeft = 0;
 }
 select('#expand-garden').addEventListener('click', expand);
 select('.shot').addEventListener('click', expand);
-zoom.querySelector('button').addEventListener('click', () => zoom.close());
+select('#last-view').addEventListener('click', () => changeView(-1));
+select('#next-view').addEventListener('click', () => changeView(1));
+select('#close-zoom').addEventListener('click', () => zoom.close());
+zoom.addEventListener('keydown', (event) => {
+  // Keep native horizontal scrolling when viewing a wide screenshot.
+  if (event.target === pan || event.altKey || event.metaKey || event.ctrlKey) return;
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    event.preventDefault();
+    changeView(event.key === 'ArrowRight' ? 1 : -1);
+    if (event.target.hidden) select('#next-view').focus();
+  }
+});
 zoom.addEventListener('click', (event) => {
   if (event.target === zoom) zoom.close();
 });
 zoom.addEventListener('close', () => zoomImage.removeAttribute('src'));
 
-const status = select('#status');
+const copyStatus = select('#status');
 let timer;
 function notify(message) {
   clearTimeout(timer);
-  status.textContent = message;
-  timer = setTimeout(() => { status.textContent = ''; }, 2700);
+  copyStatus.textContent = message;
+  timer = setTimeout(() => { copyStatus.textContent = ''; }, 2700);
 }
 document.querySelectorAll('.cmd').forEach((row) => {
   const code = row.querySelector('code');
