@@ -189,6 +189,18 @@ mod tests {
     }
 
     #[test]
+    fn a_height_change_before_a_wide_glyph_preserves_the_original_spacing() {
+        for first in ["abc", "abc "] {
+            let mut screen = VtScreen::new(2, 4);
+            screen.advance(first.as_bytes());
+            screen.resize(3, 4);
+            screen.advance("界".as_bytes());
+            let observed = inspect_terminal(snapshot(&screen, None), 2).unwrap();
+            assert_eq!(observed.content, format!("{first}界"));
+        }
+    }
+
+    #[test]
     fn invalid_limits_and_checkpoints_fail_closed() {
         let screen = VtScreen::new(1, 1);
         assert_eq!(

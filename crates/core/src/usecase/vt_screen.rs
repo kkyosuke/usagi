@@ -175,7 +175,9 @@ impl Cell {
             style: None,
             continuation: false,
             wrapped: false,
-            wrap_padding: false,
+            // Keep generated blanks distinct from printed spaces even before
+            // the next glyph decides whether this row will wrap.
+            wrap_padding: true,
         }
     }
 }
@@ -1163,8 +1165,12 @@ impl VtScreen {
         if end < row.len() && row[end].continuation {
             clear_glyph_at(row, end);
         }
+        // A surviving wrap belongs to the margin, not to the cell DCH
+        // shifts left. Checkpoint restore discards interior wrap markers.
+        let wrapped = end < self.cols && std::mem::take(&mut row[self.cols - 1].wrapped);
         row.drain(start..end);
         row.extend(std::iter::repeat_with(Cell::blank).take(count));
+        row[self.cols - 1].wrapped = wrapped;
     }
 
     /// Applies ECH: replace cells at the cursor with blanks without moving the
@@ -1208,11 +1214,16 @@ impl VtScreen {
             (ch, width)
         };
         if self.cursor_col >= self.cols || self.cursor_col + width > self.cols {
-            let last = &mut self.grid[self.cursor_row][self.cols - 1];
-            last.wrapped = true;
-            // A pending wrap already consumed the last column, including
-            // a literal space. A wide glyph can instead skip a blank cell.
-            last.wrap_padding = self.cursor_col < self.cols && last.ch == ' ';
+            let row = &mut self.grid[self.cursor_row];
+            let edge = self.cols - 1;
+            if !row[edge].wrapped && row[edge].wrap_padding {
+                // Only the final blank is skipped by a wide glyph. Keep
+                // gaps to its left created by tabs or cursor positioning.
+                for gap in row[..edge].iter_mut().rev().take_while(|c| c.wrap_padding) {
+                    gap.wrap_padding = false;
+                }
+            }
+            row[edge].wrapped = true;
             self.cursor_col = 0;
             self.line_feed();
         }
@@ -1657,7 +1668,7 @@ fn expand_validated_row(row: &RowCheckpoint, cols: usize, styles: Option<&[Style
             style,
             continuation: run.continuation,
             wrapped: run.wrapped,
-            wrap_padding: run.wrap_padding && ch == ' ',
+            wrap_padding: run.wrap_padding && run.ch == ' ' && !run.continuation,
         };
         for mark in run.marks.into_iter().flatten() {
             cell.add_mark(mark);
@@ -2080,13 +2091,7 @@ fn resize_row(row: &mut Vec<Cell>, cols: usize) {
     // one-column growth and give clipped cells back on shrink.
     row.truncate(cols);
     row.reserve_exact(cols - row.len());
-    row.resize(
-        cols,
-        Cell {
-            wrap_padding: wrapped,
-            ..Cell::blank()
-        },
-    );
+    row.resize(cols, Cell::blank());
     row.shrink_to_fit();
     for cell in row.iter_mut() {
         cell.wrapped = false;
@@ -2447,10 +2452,19 @@ mod tests {
         let mut legacy = serde_json::to_value(screen.checkpoint()).unwrap();
         let runs = legacy["primary"]["grid"][0]["runs"].as_array_mut().unwrap();
         assert!(runs[2].get("wrap_padding").is_none());
+        assert!(runs[2].get("wrapped").is_none());
         assert_eq!(runs[3]["wrap_padding"], true);
         assert_eq!(runs[3]["repeat"], 5);
+        assert_eq!(runs[4]["wrapped"], true);
+        runs[3]["wrapped"] = false.into();
+        let mixed: CellRun = serde_json::from_value(runs[3].clone()).unwrap();
+        assert!(mixed.wrap_padding && !mixed.wrapped);
+
+        // Earlier checkpoints wrote an explicit false on every other run.
         for run in runs {
-            run.as_object_mut().unwrap().remove("wrap_padding");
+            let fields = run.as_object_mut().unwrap();
+            fields.remove("wrap_padding");
+            fields.entry("wrapped").or_insert(false.into());
         }
         let legacy = VtScreen::from_checkpoint(&serde_json::from_value(legacy).unwrap()).unwrap();
         assert_eq!(first_end(&legacy), Some(9));
@@ -2461,6 +2475,43 @@ mod tests {
         last.ch = 'X';
         let restored = VtScreen::from_checkpoint(&checkpoint).unwrap();
         assert_eq!(first_end(&restored), Some(9));
+    }
+
+    #[test]
+    fn a_wide_wrap_keeps_printed_spaces_after_cursor_motion_or_resize() {
+        for (width, prefix, height, expected) in [
+            (4, "abc ", 3, 4),
+            (4, "abc", 3, 3),
+            (4, "abc \x1b[4G", 2, 4),
+            (4, "a\x1b[4G", 2, 3),
+            (6, "abc ", 2, 4),
+            (6, "abc", 2, 3),
+        ] {
+            let mut screen = built(2, width, &[prefix.as_bytes()]);
+            screen.resize(height, 4);
+            assert_eq!(screen.cursor(), (0, 3));
+            assert_roundtrip(&screen);
+            let mut restored = VtScreen::from_checkpoint(&screen.checkpoint()).unwrap();
+            restored.advance("界".as_bytes());
+            assert_eq!(restored.cursor(), (1, 2));
+            assert_eq!(
+                restored.rows_with_wrap_ends().next().unwrap().1,
+                Some(expected),
+                "{width} columns, {prefix:?}"
+            );
+            assert_roundtrip(&restored);
+        }
+    }
+
+    #[test]
+    fn deleting_before_wrap_padding_keeps_the_boundary_at_the_right_edge() {
+        let mut screen = built(2, 4, &["ab 界".as_bytes()]);
+        screen.resize(2, 7);
+        screen.advance(b"\x1b[1;2H\x1b[P");
+        assert_eq!(screen.cells()[0], "a      ");
+        assert!(screen.grid()[0][6].wrapped());
+        assert_eq!(screen.rows_with_wrap_ends().next().unwrap().1, Some(2));
+        assert_roundtrip(&screen);
     }
 
     #[test]

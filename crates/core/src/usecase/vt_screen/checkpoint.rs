@@ -147,9 +147,10 @@ pub struct CellRun {
     ///
     /// Older revision-2 checkpoints did not carry this bit and decode it as a
     /// hard row boundary.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrapped: bool,
-    /// A blank skipped by auto-wrap or added by widening a wrapped row.
+    /// A grid blank eligible for removal at a soft boundary. Tracked before
+    /// wrapping so later output can distinguish a blank from a printed space.
     /// Older checkpoints preserve all spaces at a soft boundary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrap_padding: bool,

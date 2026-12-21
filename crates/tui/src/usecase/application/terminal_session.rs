@@ -3668,6 +3668,8 @@ mod tests {
             ("abc def", 3, "abc def "),
             ("abc\r\n界", 3, "abc\n界  "),
             ("abcd\x1b[4G界", 1, "abcd界"),
+            ("abc \x1b[4G界", 1, "abc 界"),
+            ("a\x1b[4G界", 1, "a  界"),
         ] {
             // One visible row forces the first half into scrollback.
             let mut port = FakeTerminalPort {

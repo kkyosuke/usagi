@@ -2530,8 +2530,9 @@ daemon の cell / checkpoint frame budget で oldest row の eviction と追記�
 
 出力は mouse drag により選択でき、drag 開始時の press cell から終点までを含めて、drag を離すと選択した ANSI を含まない表示テキストを OS clipboard にコピーする。
 複数の物理行を選択すると、PTY の明示改行の直前にある行末の空白を除いて改行する。自動折り返しは改行を挿入せず、
-全角文字が収まらずに空いた右端のセルと、端末幅を広げてできた行末の余白だけを除いて連結する。
-幅 4 桁で折り返した `abc界` と `abc 界` は再接続後もそれぞれ元の文字列になる。選択の終点までに明示的に選んだ空白は残す。
+全角文字が収まらずに空いた右端のセルや、端末幅の拡大や文字の削除でできた行末の余白を除いて連結する。
+幅 4 桁で折り返した `abc界` と `abc 界` は再接続後もそれぞれ元の文字列になる。右端に空白を出力した後で
+カーソルがその桁に戻っても、折り返しの手前の空白は残る。選択の終点までに明示的に選んだ空白も残す。
 
 drag 中も drag を離した後も、選択範囲は右ペインに reverse-video で示し続ける。Agent の返信描画が primary / alternate screen の
 DECSTBM scroll region を動かした場合は、VT parser が報告する retained-row motion を同じ buffer の選択表示へ適用する。
