@@ -159,9 +159,8 @@ impl SystemSessionWorktreeIo {
 fn drop_report(_message: &str) {}
 
 impl SessionWorktreeIo for SystemSessionWorktreeIo {
-    #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=session_runtime_fake_fs_contract
-    fn remove_file_best_effort(&self, path: &Path) {
-        let _ = std::fs::remove_file(path);
+    fn prepare_repository(&self, path: &Path) -> anyhow::Result<()> {
+        usagi_core::infrastructure::gitignore::migrate_usagi_ignore_rules(path)
     }
 
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=session_runtime_fake_fs_contract

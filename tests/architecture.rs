@@ -129,15 +129,23 @@ fn cfg_test(attributes: &[Attribute]) -> bool {
     })
 }
 
+type ForbiddenPaths = &'static [&'static [&'static str]];
+
 struct DependencyVisitor<'a> {
     forbidden: &'a BTreeSet<&'a str>,
     required_root: Option<&'a str>,
+    forbidden_paths: ForbiddenPaths,
     violations: BTreeSet<String>,
 }
 
 impl DependencyVisitor<'_> {
     fn inspect<'a>(&mut self, segments: impl IntoIterator<Item = &'a str>) {
         let segments = segments.into_iter().collect::<Vec<_>>();
+        for path in self.forbidden_paths {
+            if segments.starts_with(path) {
+                self.violations.insert(path.join("::"));
+            }
+        }
         let in_scope = self.required_root.map_or_else(
             || {
                 segments
@@ -225,6 +233,29 @@ impl<'ast> Visit<'ast> for DependencyVisitor<'_> {
 }
 
 fn layer_violations(root: &Path, forbidden: &[&str]) -> BTreeMap<PathBuf, BTreeSet<String>> {
+    source_violations(root, forbidden, |_| &[])
+}
+
+fn face_usecase_violations(root: &Path) -> BTreeMap<PathBuf, BTreeSet<String>> {
+    source_violations(root, &["infrastructure", "presentation"], |relative| {
+        // Session lifecycle storage belongs to adapters. Other usecases still
+        // share core's IPC vocabulary and unrelated technical boundaries.
+        if relative == Path::new("session_runtime.rs") || relative.starts_with("session_runtime") {
+            &[
+                &["usagi_core", "infrastructure", "store"],
+                &["usagi_core", "infrastructure", "persistence"],
+            ]
+        } else {
+            &[&["usagi_core", "infrastructure", "store", "lifecycle"]]
+        }
+    })
+}
+
+fn source_violations(
+    root: &Path,
+    forbidden: &[&str],
+    forbidden_paths: fn(&Path) -> ForbiddenPaths,
+) -> BTreeMap<PathBuf, BTreeSet<String>> {
     let forbidden = forbidden.iter().copied().collect::<BTreeSet<_>>();
     let mut sources = Vec::new();
     rust_sources(root, &mut sources);
@@ -236,6 +267,7 @@ fn layer_violations(root: &Path, forbidden: &[&str]) -> BTreeMap<PathBuf, BTreeS
             let mut visitor = DependencyVisitor {
                 forbidden: &forbidden,
                 required_root: None,
+                forbidden_paths: forbidden_paths(path.strip_prefix(root).unwrap()),
                 violations: BTreeSet::new(),
             };
             visitor.visit_file(&syntax);
@@ -277,6 +309,7 @@ fn tui_infrastructure_translates_without_owning_real_io() {
             let mut visitor = DependencyVisitor {
                 forbidden: &forbidden,
                 required_root: Some("std"),
+                forbidden_paths: &[],
                 violations: BTreeSet::new(),
             };
             visitor.visit_file(&syntax);
@@ -286,6 +319,7 @@ fn tui_infrastructure_translates_without_owning_real_io() {
                 let mut visitor = DependencyVisitor {
                     forbidden: &forbidden,
                     required_root: Some(name),
+                    forbidden_paths: &[],
                     violations: BTreeSet::new(),
                 };
                 visitor.visit_file(&syntax);
@@ -315,6 +349,7 @@ fn tui_views_are_pure_projections_without_filesystem_or_process_io() {
             let mut visitor = DependencyVisitor {
                 forbidden: &forbidden,
                 required_root: Some("std"),
+                forbidden_paths: &[],
                 violations: BTreeSet::new(),
             };
             visitor.visit_file(&syntax);
@@ -368,6 +403,62 @@ fn call_adapter() {
 }
 
 #[test]
+fn face_usecases_reject_concrete_lifecycle_storage_in_imports_and_expressions() {
+    let fixture = tempfile::tempdir().unwrap();
+    let runtime = fixture.path().join("session_runtime.rs");
+    let recovery = fixture.path().join("session_runtime/recovery.rs");
+    let other = fixture.path().join("another_usecase.rs");
+    fs::create_dir(recovery.parent().unwrap()).unwrap();
+    fs::write(
+        &runtime,
+        "use usagi_core::{infrastructure::{store::lifecycle::DaemonLifecycleStore as Store,
+                                             persistence::{json_file as json, store_lock::*}}};",
+    )
+    .unwrap();
+    fs::write(
+        &recovery,
+        "fn read() { usagi_core::infrastructure::persistence::json_file::read(path); }",
+    )
+    .unwrap();
+    fs::write(
+        &other,
+        "use usagi_core::infrastructure::store::{lifecycle::*, dispatch::DispatchStore};",
+    )
+    .unwrap();
+    let store = "usagi_core::infrastructure::store".to_owned();
+    let persistence = "usagi_core::infrastructure::persistence".to_owned();
+    assert_eq!(
+        face_usecase_violations(fixture.path()),
+        BTreeMap::from([
+            (runtime, BTreeSet::from([store, persistence.clone()])),
+            (recovery, BTreeSet::from([persistence])),
+            (
+                other,
+                BTreeSet::from(["usagi_core::infrastructure::store::lifecycle".to_owned()])
+            ),
+        ])
+    );
+}
+
+#[test]
+fn session_runtime_accepts_shared_protocol_types_and_test_fixtures() {
+    let fixture = tempfile::tempdir().unwrap();
+    fs::write(
+        fixture.path().join("session_runtime.rs"),
+        r"
+use usagi_core::{domain::session_lifecycle::LifecycleEvent,
+                 infrastructure::{ipc::SessionAction, session_snapshot::SessionListItem}};
+#[cfg(test)]
+mod tests {
+    use usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore;
+}
+",
+    )
+    .unwrap();
+    assert!(face_usecase_violations(fixture.path()).is_empty());
+}
+
+#[test]
 fn source_layers_follow_the_documented_dependency_matrix() {
     let root = workspace_root();
     let mut violations = BTreeMap::new();
@@ -385,9 +476,8 @@ fn source_layers_follow_the_documented_dependency_matrix() {
         &["infrastructure", "presentation"],
     ));
     for face in ["daemon", "tui"] {
-        violations.extend(layer_violations(
+        violations.extend(face_usecase_violations(
             &root.join("crates").join(face).join("src/usecase"),
-            &["infrastructure", "presentation"],
         ));
         violations.extend(layer_violations(
             &root.join("crates").join(face).join("src/infrastructure"),

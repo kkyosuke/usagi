@@ -237,6 +237,7 @@ use usagi_daemon::infrastructure::pty::PtyTerminal;
 use usagi_daemon::infrastructure::resource_store::{
     AllocatorFile, ShardArchiveFiles, read_allocator_document, read_shard_documents,
 };
+use usagi_daemon::infrastructure::session_lifecycle::FileSessionLifecycle;
 use usagi_daemon::infrastructure::session_worktree::{SystemGit, SystemSessionWorktreeIo};
 use usagi_daemon::infrastructure::unix_transport::{
     EndpointCleanup, EndpointLocator, SecureUnixListener, connect_generation, ensure_private_dir,
@@ -1446,7 +1447,7 @@ fn open_session_runtime(
 ) -> std::io::Result<SharedSessionRuntime> {
     SessionRuntime::open_at(
         repo_root,
-        state_dir,
+        FileSessionLifecycle::new(state_dir),
         data_home,
         generation,
         SystemGit,
@@ -3160,8 +3161,11 @@ fn bound_workspace_root(daemon_dir: &Path, candidate: &Path) -> std::io::Result<
     };
     // Within an adopted subtree the durable document still has the last word: it
     // is the root the runtime will adopt.
-    SessionRuntime::bound_workspace_root(owner.dir(), owner.root().to_path_buf())
-        .map_err(|error| std::io::Error::other(format!("{error:?}")))
+    SessionRuntime::bound_workspace_root(
+        &FileSessionLifecycle::new(owner.dir()),
+        owner.root().to_path_buf(),
+    )
+    .map_err(|error| std::io::Error::other(format!("{error:?}")))
 }
 
 /// Whether an adopted subtree has the lifecycle document a read-only standby
