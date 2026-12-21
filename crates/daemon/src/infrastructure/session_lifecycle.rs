@@ -6,14 +6,11 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use usagi_core::domain::id::{DaemonGeneration, WorkspaceId, WorktreeId};
 use usagi_core::domain::session_lifecycle::{LifecycleEvent, WorkspaceLifecycleState};
-use usagi_core::infrastructure::git::GitRunner;
 use usagi_core::infrastructure::paths::project_data_dir;
 use usagi_core::infrastructure::persistence::json_file;
 use usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore;
 
-use crate::usecase::session_runtime::{
-    SessionLifecycleRepository, SessionRuntime, SessionRuntimeError, SessionWorktreeIo,
-};
+use crate::usecase::session_runtime::SessionLifecycleRepository;
 
 /// A single workspace's durable lifecycle document, bound by the composition root.
 pub struct FileSessionLifecycle(DaemonLifecycleStore);
@@ -22,33 +19,6 @@ impl FileSessionLifecycle {
     #[must_use]
     pub fn new(state_dir: &Path) -> Self {
         Self(DaemonLifecycleStore::new(state_dir))
-    }
-
-    /// Open the single-workspace layout where the state directory is a direct
-    /// child of the data home. Multi-workspace callers supply the shared data
-    /// home explicitly to [`SessionRuntime::open_at`].
-    ///
-    /// # Errors
-    /// Returns an error if the location is invalid or the runtime cannot open.
-    pub fn open_runtime<
-        G: GitRunner + Send + 'static,
-        I: SessionWorktreeIo + Send + Sync + 'static,
-    >(
-        candidate_repo_root: PathBuf,
-        state_dir: &Path,
-        generation: DaemonGeneration,
-        git: G,
-        io: I,
-    ) -> Result<SessionRuntime, SessionRuntimeError> {
-        let data_home = state_dir.parent().ok_or(SessionRuntimeError::Storage)?;
-        SessionRuntime::open_at(
-            candidate_repo_root,
-            Self::new(state_dir),
-            data_home,
-            generation,
-            git,
-            io,
-        )
     }
 }
 

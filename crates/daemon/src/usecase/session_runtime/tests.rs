@@ -65,7 +65,7 @@ fn director_membership_survives_removing_ancestors_and_restart_for_old_and_new_r
             )
             .unwrap();
         drop(runtime);
-        let mut restored = FileSessionLifecycle::open_runtime(
+        let mut restored = open_fixture_runtime(
             tmp.path().to_path_buf(),
             &tmp.path().join("daemon"),
             DaemonGeneration::new(),
@@ -774,6 +774,24 @@ impl TeardownEffect for FailingTeardown {
     }
 }
 
+// Single-workspace fixtures place their state directly under the data home.
+fn open_fixture_runtime(
+    candidate_repo_root: PathBuf,
+    state_dir: &Path,
+    generation: DaemonGeneration,
+    git: impl GitRunner + Send + 'static,
+    io: impl SessionWorktreeIo + Send + Sync + 'static,
+) -> Result<SessionRuntime, SessionRuntimeError> {
+    SessionRuntime::open_at(
+        candidate_repo_root,
+        FileSessionLifecycle::new(state_dir),
+        state_dir.parent().expect("fixture data home"),
+        generation,
+        git,
+        io,
+    )
+}
+
 fn fixture_state_path(runtime: &SessionRuntime) -> PathBuf {
     DaemonLifecycleStore::new(&runtime.data_home.join("daemon")).state_path()
 }
@@ -781,7 +799,7 @@ fn fixture_state_path(runtime: &SessionRuntime) -> PathBuf {
 fn runtime(git: FakeSessionGit) -> (TempDir, SessionRuntime) {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir(tmp.path().join(".git")).unwrap();
-    let runtime = FileSessionLifecycle::open_runtime(
+    let runtime = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -973,7 +991,7 @@ fn merged_pr_head_is_durable_across_teardown_worker_handoff() {
         SessionBranchScope::IncludeTemporary
     );
     assert_eq!(pending[0].merged_head_oid.as_deref(), Some(head.as_str()));
-    let reopened = FileSessionLifecycle::open_runtime(
+    let reopened = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -1026,7 +1044,7 @@ fn removal_identity_treats_a_missing_branch_as_absent_and_rejects_unknown_names(
 fn session_runtime_fake_git_contract() {
     let tmp = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().join("repository"),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -1056,7 +1074,7 @@ fn session_runtime_fake_git_contract() {
 fn session_runtime_fake_fs_contract() {
     let tmp = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().join("repository"),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -1091,7 +1109,7 @@ fn startup_adopts_a_clean_merged_orphan_and_safe_remove_deletes_actual_branch() 
     let tmp = tempfile::tempdir().unwrap();
     let remove_calls = Arc::new(AtomicUsize::new(0));
     let git_calls = Arc::new(Mutex::new(Vec::new()));
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().join("repository"),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -1202,7 +1220,7 @@ fn dirty_or_unmerged_orphans_refuse_ordinary_force_with_guidance() {
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let remove_calls = Arc::new(AtomicUsize::new(0));
-        let mut runtime = FileSessionLifecycle::open_runtime(
+        let mut runtime = open_fixture_runtime(
             tmp.path().join("repository"),
             &tmp.path().join("daemon"),
             DaemonGeneration::new(),
@@ -1247,7 +1265,7 @@ fn explicit_orphan_purge_removes_unregistered_files_and_unmerged_work() {
         let tmp = tempfile::tempdir().unwrap();
         let remove_calls = Arc::new(AtomicUsize::new(0));
         let git_calls = Arc::new(Mutex::new(Vec::new()));
-        let mut runtime = FileSessionLifecycle::open_runtime(
+        let mut runtime = open_fixture_runtime(
             tmp.path().join("repository"),
             &tmp.path().join("daemon"),
             DaemonGeneration::new(),
@@ -1473,7 +1491,7 @@ fn role_errors_preserve_their_derived_value_contract() {
 fn reports_a_reusable_session_name_when_its_branch_already_exists() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir(tmp.path().join(".git")).unwrap();
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -1516,7 +1534,7 @@ fn reports_a_reusable_session_name_when_its_branch_already_exists() {
 fn reports_a_reusable_session_name_when_its_workspace_already_exists() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir(tmp.path().join(".git")).unwrap();
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -1624,7 +1642,7 @@ fn lists_a_failed_session_but_refuses_to_resolve_it_then_removes_it_to_free_the_
 fn synchronous_failed_session_removal_records_a_branch_deletion_failure() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir(tmp.path().join(".git")).unwrap();
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -1696,7 +1714,7 @@ fn adopts_a_non_worktree_stale_workspace_before_create_without_invoking_git() {
     let stale = tmp.path().join(STATE_DIR).join(SESSIONS_DIR).join("test");
     std::fs::create_dir_all(&stale).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -1737,7 +1755,7 @@ fn adopts_a_non_worktree_stale_workspace_before_create_without_invoking_git() {
 fn remove_forwards_force_to_the_worktree_removal() {
     let tmp = tempfile::tempdir().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -1889,7 +1907,7 @@ fn creator_conversation_survives_agent_reuse_restart_and_history_retention() {
         .unwrap();
     assert_eq!(runtime.session_conversations().unwrap(), expected);
     drop(runtime);
-    let restored = FileSessionLifecycle::open_runtime(
+    let restored = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -2384,7 +2402,7 @@ fn malformed_catalog_fails_create_before_git_effect() {
     std::fs::create_dir_all(tmp.path().join(".usagi")).unwrap();
     std::fs::write(tmp.path().join(".usagi/roles.toml"), "version = 99\n").unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -2475,7 +2493,7 @@ fn replaying_a_successful_create_after_daemon_restart_does_not_create_twice() {
     std::fs::create_dir(tmp.path().join(".git")).unwrap();
     let operation = operation();
     let first_calls = Arc::new(AtomicUsize::new(0));
-    let mut first = FileSessionLifecycle::open_runtime(
+    let mut first = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -2495,7 +2513,7 @@ fn replaying_a_successful_create_after_daemon_restart_does_not_create_twice() {
     drop(first);
 
     let replay_calls = Arc::new(AtomicUsize::new(0));
-    let mut restarted = FileSessionLifecycle::open_runtime(
+    let mut restarted = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -2521,7 +2539,7 @@ fn failed_create_replays_the_same_failure_without_repeating_the_effect() {
     let state_dir = tmp.path().join("daemon");
     let operation = operation();
     let first_calls = Arc::new(AtomicUsize::new(0));
-    let mut first = FileSessionLifecycle::open_runtime(
+    let mut first = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &state_dir,
         DaemonGeneration::new(),
@@ -2556,7 +2574,7 @@ fn failed_create_replays_the_same_failure_without_repeating_the_effect() {
     drop(first);
 
     let restart_calls = Arc::new(AtomicUsize::new(0));
-    let mut restarted = FileSessionLifecycle::open_runtime(
+    let mut restarted = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &state_dir,
         DaemonGeneration::new(),
@@ -2599,7 +2617,7 @@ fn failed_remove_replays_the_same_failure_without_repeating_the_effect() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("daemon");
     let create_calls = Arc::new(AtomicUsize::new(0));
-    let mut creator = FileSessionLifecycle::open_runtime(
+    let mut creator = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &state_dir,
         DaemonGeneration::new(),
@@ -2621,7 +2639,7 @@ fn failed_remove_replays_the_same_failure_without_repeating_the_effect() {
     let operation = operation();
     let first_calls = Arc::new(AtomicUsize::new(0));
     let (io, reports) = recording_worktree_io();
-    let mut first = FileSessionLifecycle::open_runtime(
+    let mut first = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &state_dir,
         DaemonGeneration::new(),
@@ -2673,7 +2691,7 @@ fn failed_remove_replays_the_same_failure_without_repeating_the_effect() {
     drop(first);
 
     let restart_calls = Arc::new(AtomicUsize::new(0));
-    let mut restarted = FileSessionLifecycle::open_runtime(
+    let mut restarted = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &state_dir,
         DaemonGeneration::new(),
@@ -2747,7 +2765,7 @@ fn resolver_requires_complete_available_scope_and_restart_reconciles_interrupted
             Utc::now(),
         )
         .unwrap();
-    let mut restarted = FileSessionLifecycle::open_runtime(
+    let mut restarted = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -2815,7 +2833,7 @@ fn open_repairs_a_legacy_failed_session_and_replays_failure() {
         .replace_if_revision(revision, &legacy)
         .unwrap();
     let error = with_lifecycle_writes_blocked(&mut runtime, |_| {
-        FileSessionLifecycle::open_runtime(
+        open_fixture_runtime(
             tmp.path().to_path_buf(),
             &tmp.path().join("daemon"),
             DaemonGeneration::new(),
@@ -2828,7 +2846,7 @@ fn open_repairs_a_legacy_failed_session_and_replays_failure() {
     assert_eq!(error, SessionRuntimeError::Storage);
     drop(runtime);
 
-    let mut reopened = FileSessionLifecycle::open_runtime(
+    let mut reopened = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -2860,7 +2878,7 @@ fn restart_from_another_directory_uses_the_shared_session_state_and_root() {
     std::fs::create_dir_all(&original_root).unwrap();
     std::fs::create_dir_all(&another_directory).unwrap();
 
-    let mut first = FileSessionLifecycle::open_runtime(
+    let mut first = open_fixture_runtime(
         original_root.clone(),
         &state_dir,
         DaemonGeneration::new(),
@@ -2873,7 +2891,7 @@ fn restart_from_another_directory_uses_the_shared_session_state_and_root() {
         .unwrap();
     drop(first);
 
-    let restarted = FileSessionLifecycle::open_runtime(
+    let restarted = open_fixture_runtime(
         another_directory,
         &state_dir,
         DaemonGeneration::new(),
@@ -2952,7 +2970,7 @@ fn first_shared_start_migrates_legacy_repository_session_state() {
     let state = migrated.state().unwrap();
     drop(migrated);
     std::fs::write(&original, "stale").unwrap();
-    let reopened = FileSessionLifecycle::open_runtime(
+    let reopened = open_fixture_runtime(
         repository,
         &state_dir,
         DaemonGeneration::new(),
@@ -3038,7 +3056,7 @@ fn opening_a_repository_migrates_v1_usagi_ignore_rules() {
     )
     .unwrap();
 
-    let _runtime = FileSessionLifecycle::open_runtime(
+    let _runtime = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -3060,32 +3078,35 @@ fn opening_a_repository_migrates_v1_usagi_ignore_rules() {
 #[test]
 fn bound_workspace_root_predicts_the_root_open_binds() {
     let tmp = tempfile::tempdir().unwrap();
-    let state_dir = tmp.path().join("daemon");
+    let data_home = tmp.path().join("data");
+    let state_dir = data_home.join("daemon/w/tenant");
     let first = tmp.path().join("first");
     let second = tmp.path().join("second");
     std::fs::create_dir_all(&first).unwrap();
     std::fs::create_dir_all(&second).unwrap();
 
-    // Fresh state: the prediction is the startup candidate, and `open` binds
-    // exactly that.
+    // A fresh workspace binds the predicted candidate. Its shared data home
+    // sits above the workspace subtrees.
     assert_eq!(
         SessionRuntime::bound_workspace_root(&FileSessionLifecycle::new(&state_dir), first.clone())
             .unwrap(),
         first
     );
-    let runtime = FileSessionLifecycle::open_runtime(
+    let runtime = SessionRuntime::open_at(
         first.clone(),
-        &state_dir,
+        FileSessionLifecycle::new(&state_dir),
+        &data_home,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
         SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     assert_eq!(runtime.repository_root(), first);
+    assert_eq!(runtime.data_home, data_home);
     drop(runtime);
 
     // Durable state: the stored root wins over a different candidate for the
-    // prediction and for `open` alike, so the fence cannot key a workspace
+    // prediction and for `open_at` alike, so the fence cannot key a workspace
     // the runtime will not own.
     assert_eq!(
         SessionRuntime::bound_workspace_root(
@@ -3095,15 +3116,17 @@ fn bound_workspace_root_predicts_the_root_open_binds() {
         .unwrap(),
         first
     );
-    let reopened = FileSessionLifecycle::open_runtime(
+    let reopened = SessionRuntime::open_at(
         second,
-        &state_dir,
+        FileSessionLifecycle::new(&state_dir),
+        &data_home,
         DaemonGeneration::new(),
         FakeSessionGit::ok(),
         SystemSessionWorktreeIo::unreported(),
     )
     .unwrap();
     assert_eq!(reopened.repository_root(), first);
+    assert_eq!(reopened.data_home, data_home);
 }
 
 #[test]
@@ -3364,7 +3387,7 @@ fn configured_setup_commands_run_in_order_without_holding_the_session_lock() {
     let runtime_probe = Arc::new(Mutex::new(None));
     let observed_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let runtime = Arc::new(Mutex::new(
-        FileSessionLifecycle::open_runtime(
+        open_fixture_runtime(
             repository.clone(),
             &temporary.path().join("daemon"),
             DaemonGeneration::new(),
@@ -3426,7 +3449,7 @@ fn create_and_setup_completion_refresh_the_fence_after_unrelated_mutations() {
         "[session]\nsetup_commands = [\"configured\"]\n",
     )
     .unwrap();
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         repository,
         &temporary.path().join("daemon"),
         DaemonGeneration::new(),
@@ -3489,7 +3512,7 @@ fn create_and_setup_completion_rejects_a_different_workspace_identity() {
         "[session]\nsetup_commands = [\"configured\"]\n",
     )
     .unwrap();
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         repository,
         &temporary.path().join("daemon"),
         DaemonGeneration::new(),
@@ -3560,7 +3583,7 @@ fn setup_failure_is_durable_and_does_not_skip_later_commands_or_replay() {
     .unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let runtime = Arc::new(Mutex::new(
-        FileSessionLifecycle::open_runtime(
+        open_fixture_runtime(
             repository,
             &temporary.path().join("daemon"),
             DaemonGeneration::new(),
@@ -3641,7 +3664,7 @@ fn restart_marks_an_interrupted_setup_as_an_initialize_failure() {
     )
     .unwrap();
     let daemon = temporary.path().join("daemon");
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         repository.clone(),
         &daemon,
         DaemonGeneration::new(),
@@ -3671,7 +3694,7 @@ fn restart_marks_an_interrupted_setup_as_an_initialize_failure() {
     ));
     drop(runtime);
 
-    let reopened = FileSessionLifecycle::open_runtime(
+    let reopened = open_fixture_runtime(
         repository,
         &daemon,
         DaemonGeneration::new(),
@@ -4203,7 +4226,7 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
         std::fs::create_dir(tmp.path().join(".git")).unwrap();
         let state_dir = tmp.path().join("daemon");
         let runtime = Arc::new(Mutex::new(
-            FileSessionLifecycle::open_runtime(
+            open_fixture_runtime(
                 tmp.path().to_path_buf(),
                 &state_dir,
                 DaemonGeneration::new(),
@@ -4249,7 +4272,7 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
         // the durable plan is still the only queued effect.
         drop(runtime);
         let runtime = Arc::new(Mutex::new(
-            FileSessionLifecycle::open_runtime(
+            open_fixture_runtime(
                 tmp.path().to_path_buf(),
                 &state_dir,
                 DaemonGeneration::new(),
@@ -4295,7 +4318,7 @@ fn remove_force_is_part_of_the_durable_identity_before_and_after_restart() {
         // A terminal successful outcome also survives restart without a
         // replacement worktree effect.
         let restarted = Arc::new(Mutex::new(
-            FileSessionLifecycle::open_runtime(
+            open_fixture_runtime(
                 tmp.path().to_path_buf(),
                 &state_dir,
                 DaemonGeneration::new(),
@@ -4364,7 +4387,7 @@ fn legacy_remove_keys_replay_only_while_the_delete_plan_proves_the_intent() {
     let state_dir = tmp.path().join("daemon");
     drop(runtime);
     let restarted = Arc::new(Mutex::new(
-        FileSessionLifecycle::open_runtime(
+        open_fixture_runtime(
             tmp.path().to_path_buf(),
             &state_dir,
             DaemonGeneration::new(),
@@ -4591,7 +4614,7 @@ fn an_interrupted_teardown_is_resumed_after_restart_instead_of_failing() {
     let state_dir = tmp.path().join("daemon");
     let session_root = tmp.path().join(STATE_DIR).join(SESSIONS_DIR).join("one");
     let first = Arc::new(Mutex::new(
-        FileSessionLifecycle::open_runtime(
+        open_fixture_runtime(
             tmp.path().to_path_buf(),
             &state_dir,
             DaemonGeneration::new(),
@@ -4636,7 +4659,7 @@ fn an_interrupted_teardown_is_resumed_after_restart_instead_of_failing() {
     drop(first);
 
     let restarted = Arc::new(Mutex::new(
-        FileSessionLifecycle::open_runtime(
+        open_fixture_runtime(
             tmp.path().to_path_buf(),
             &state_dir,
             DaemonGeneration::new(),
@@ -4681,7 +4704,7 @@ fn restart_rejects_persisted_path_names_without_touching_a_sentinel() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir(tmp.path().join(".git")).unwrap();
         let state_dir = tmp.path().join("daemon");
-        let mut runtime = FileSessionLifecycle::open_runtime(
+        let mut runtime = open_fixture_runtime(
             tmp.path().to_path_buf(),
             &state_dir,
             DaemonGeneration::new(),
@@ -4706,7 +4729,7 @@ fn restart_rejects_persisted_path_names_without_touching_a_sentinel() {
         drop(runtime);
 
         let git_calls = Arc::new(AtomicUsize::new(0));
-        let reopened = FileSessionLifecycle::open_runtime(
+        let reopened = open_fixture_runtime(
             tmp.path().to_path_buf(),
             &state_dir,
             DaemonGeneration::new(),
@@ -5338,7 +5361,7 @@ fn status_projects_each_git_state_and_failure() {
             stderr: "",
         },
     ]);
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().join("repository"),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -5366,7 +5389,7 @@ fn status_projects_each_git_state_and_failure() {
     assert_eq!(reply.body["sessions"][2]["worktrees"][0]["status"], "local");
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().join("repository"),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -5387,7 +5410,7 @@ fn status_projects_each_git_state_and_failure() {
     );
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().join("repository"),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -5433,7 +5456,7 @@ fn status_projects_each_git_state_and_failure() {
     );
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         tmp.path().join("repository"),
         &tmp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -5463,7 +5486,7 @@ fn unowned_reconcile_is_a_noop() {
     let tmp = tempfile::tempdir().unwrap();
     let repository = tmp.path().join("repository");
     let state_dir = tmp.path().join("daemon");
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         repository,
         &state_dir,
         DaemonGeneration::new(),
@@ -5527,7 +5550,7 @@ fn status_git_observations_run_without_the_session_owner_lock() {
         }
     }
     let temp = tempfile::tempdir().unwrap();
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         temp.path().join("repository"),
         &temp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -5749,7 +5772,7 @@ fn startup_refuses_corrupt_current_state_without_replacing_its_bytes() {
     drop(runtime);
     std::fs::write(&state, "corrupt current lifecycle").unwrap();
 
-    let error = FileSessionLifecycle::open_runtime(
+    let error = open_fixture_runtime(
         temp.path().into(),
         &temp.path().join("daemon"),
         DaemonGeneration::new(),
@@ -5807,7 +5830,7 @@ fn startup_refuses_corrupt_legacy_state_without_creating_a_replacement() {
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     std::fs::write(&legacy, "corrupt legacy lifecycle").unwrap();
     let daemon = temp.path().join("daemon");
-    let error = FileSessionLifecycle::open_runtime(
+    let error = open_fixture_runtime(
         root,
         &daemon,
         DaemonGeneration::new(),
@@ -5839,7 +5862,7 @@ fn startup_refuses_unreadable_repository_metadata_without_rewriting_sessions() {
         } else {
             std::fs::write(&path, "occupied session container").unwrap();
         }
-        let error = FileSessionLifecycle::open_runtime(
+        let error = open_fixture_runtime(
             temp.path().into(),
             &temp.path().join("daemon"),
             DaemonGeneration::new(),
@@ -5860,7 +5883,7 @@ fn startup_requires_a_writable_lock_for_initialization_and_root_identity() {
     std::fs::create_dir_all(repository.join(".git")).unwrap();
     let daemon = temp.path().join("daemon");
     std::fs::create_dir_all(daemon.join(".lock")).unwrap();
-    let error = FileSessionLifecycle::open_runtime(
+    let error = open_fixture_runtime(
         repository.clone(),
         &daemon,
         DaemonGeneration::new(),
@@ -5872,7 +5895,7 @@ fn startup_requires_a_writable_lock_for_initialization_and_root_identity() {
     assert_eq!(error, SessionRuntimeError::Storage);
     assert!(!daemon.join("sessions.json").exists());
     std::fs::remove_dir(daemon.join(".lock")).unwrap();
-    let mut runtime = FileSessionLifecycle::open_runtime(
+    let mut runtime = open_fixture_runtime(
         repository.clone(),
         &daemon,
         DaemonGeneration::new(),
@@ -5881,7 +5904,7 @@ fn startup_requires_a_writable_lock_for_initialization_and_root_identity() {
     )
     .unwrap();
     let error = with_lifecycle_writes_blocked(&mut runtime, |_| {
-        FileSessionLifecycle::open_runtime(
+        open_fixture_runtime(
             repository,
             &daemon,
             DaemonGeneration::new(),
@@ -6159,7 +6182,7 @@ fn a_forced_teardown_overrides_a_locked_registration() {
 fn multi_repo_workspace_status_and_teardown_cover_all_nested_repositories() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("daemon");
-    let rt = FileSessionLifecycle::open_runtime(
+    let rt = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &state_dir,
         DaemonGeneration::new(),
@@ -6228,7 +6251,7 @@ fn multi_repo_workspace_status_and_teardown_cover_all_nested_repositories() {
         .is_err()
     );
 
-    let failing_rt = FileSessionLifecycle::open_runtime(
+    let failing_rt = open_fixture_runtime(
         tmp.path().to_path_buf(),
         &state_dir,
         DaemonGeneration::new(),
