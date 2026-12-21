@@ -429,6 +429,7 @@ pre-commit は、**リポジトリルートのチェックアウト（`.usagi/se
 | `.github/workflows/release-build-check.yml` | ルート `Cargo.toml` / `Cargo.lock`、またはリリース経路の workflow / `scripts/ci/*release*` / `scripts/install.sh` / `rust-toolchain.toml` を変更する PR | リリースと同じ 3 プラットフォーム・同じ `--features production` で `cargo build --locked --release` し、リリースビルドが成功することをマージ前に検証する。host target では installer の version 出力契約も検証する。workflow 自身も trigger に含めるのは、リリース経路を変更する PR では version が動かず、version だけを trigger にすると経路の変更が無検証でマージされるためである |
 | `.github/workflows/coverage.yml` | `main` への push / PR | Rust gate 対象差分では `coverage(off)` registry lint、カバレッジ計測・未達レポート（PR ではコメント + Job Summary、push では Job Summary）・100% 未満で失敗し、全差分で `coverage` aggregate を報告 |
 | `.github/workflows/markdown-link-check.yml` | `main` への push / PR | Markdown 対象差分ではリンク切れ（相対リンク・アンカー・外部 URL）を [lychee](https://github.com/lycheeverse/lychee) で検証し、全差分で `markdown-link-check` aggregate を報告 |
+| `.github/workflows/deploy-website.yml` | ホームページ関連の PR / `main` での手動実行 | [ホームページ](../README.md#ホームページの確認と公開)をビルドし、Wrangler の dry run で検証する。手動実行時のみ検証後に Cloudflare Workers へ公開する |
 | `.github/workflows/security-audit.yml` | 毎週 / 手動 | `Cargo.lock` を RustSec advisory database と照合する。PR / `main` push では `test.yml` の policy check として同じ audit を実行し、required `test` aggregate が結果を伝播する |
 
 - Rust 依存は Dependabot が毎週更新 PR を作り、GitHub Actions の参照も同じ周期で更新する。RustSec audit は

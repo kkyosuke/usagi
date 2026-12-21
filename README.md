@@ -243,10 +243,6 @@ Codex Cloud で開発する場合は、[初期セットアップ](document/13-co
 toolchain は `rust-toolchain.toml` に固定されています。環境構築、開発フロー、品質 gate、PR の手順は
 [開発規約](document/06-conventions.md) を参照してください。
 
-ホームページは、リポジトリのルートで [`./website/build.sh`](website/build.sh) を実行すると
-`website/dist/` に生成されます。ローカルでは `website/dist/index.html` をブラウザで開けます。
-公開時は `website/dist/` の中身を静的サイトの公開ディレクトリに配置します。
-
 複数のセッションで開発を進めるときは、次のコマンドが使えます。
 
 | やりたいこと | コマンドと手順 |
@@ -257,6 +253,25 @@ toolchain は `rust-toolchain.toml` に固定されています。環境構築�
 
 クラウド環境の親ディレクトリの所有権が通常と異なる場合は、
 [`USAGI_TRUST_ROOT` で検査の起点を指定](document/05-daemon.md#private-directory-の検査起点)できます。
+
+### ホームページの確認と公開
+
+リポジトリのルートで [`./website/build.sh`](website/build.sh) を実行し、`website/dist/index.html` をブラウザで開きます。
+Ruby 3.1 以降と Wrangler CLI があれば、`ruby website/wrangler.rb deploy --dry-run` で公開前の検証もできます。
+
+Cloudflare Workers の設定は [`website/wrangler.yaml`](website/wrangler.yaml) で管理します。
+Wrangler は YAML を直接読めないため、[変換スクリプト](website/wrangler.rb) が同じディレクトリに一時的な JSON を生成して渡します。
+配信対象は `website/dist/` のみです。
+
+1. Cloudflare で `kyosuke.dev` ゾーンを有効にします。初回は `usagi.kyosuke.dev` に既存の DNS レコードや他の Worker の割り当てがないことを確認してください。Wrangler が確認なしで上書きする場合があります。
+2. GitHub の **Settings → Secrets and variables → Actions** で、アカウント ID を `CLOUDFLARE_ACCOUNT_ID`、下表の権限を持つ API トークンを `CLOUDFLARE_API_TOKEN` としてリポジトリシークレットに登録します。
+3. **Actions → [Deploy website](.github/workflows/deploy-website.yml) → Run workflow** で `main` を選択します。手動実行で検証に成功した場合のみ公開します。ホームページ関連の PR ではシークレットを使わずにビルドと検証を行います。
+
+| 操作 | API トークンに必要な権限 |
+|---|---|
+| `usagi-homepage` の新規作成 | 対象アカウントの Workers 製品全体に `Admin` |
+| 作成済みの Worker の更新 | 対象アカウントの Workers 製品全体に `Editor` |
+| カスタムドメインの初回設定・変更・解除 | 上記に加えて `kyosuke.dev` ゾーンに `Zone → Workers Routes → Write` |
 
 ## ライセンス
 
