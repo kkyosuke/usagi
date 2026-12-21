@@ -40,6 +40,11 @@ usagi session-checkpoint save dev with-tests --include tests/case.py --include t
 削除をステージした後に同名のファイルを作り直した場合も、作り直した内容は `--include` で指定した場合だけ保存する。
 復元後も削除はステージ済みで、作り直したファイルは未追跡のままになる。
 
+`save` は Git の `diff.context` 設定にかかわらず、変更の前後に最大 3 行の文脈を含める。
+保存前に、その時点の HEAD を一時インデックスに読み込み、ステージ内容と作業ツリーの
+パッチをそれぞれ同じ HEAD に適用できるか検査する。どちらかが検査に失敗すると、
+保存ファイルも Git 参照も作成しない。
+
 ## 新しいセッションへの復元
 
 ```bash
@@ -49,7 +54,10 @@ git -C .usagi/sessions/retry diff --cached
 git -C .usagi/sessions/retry diff
 ```
 
-復元は保存済み HEAD に一時ブランチを作り、`usagi session create` の `--base` に渡す。
+`restore` は保存済み HEAD に対して[保存時と同じ検査](#保存と一覧)を行う。
+旧版で文脈のないパッチを保存した場合など、パッチを適用できないときは
+一時ブランチやセッションを作成する前に停止する。
+検査を通過すると保存済み HEAD に一時ブランチを作り、`usagi session create` の `--base` に渡す。
 新規作成時の [setup command](../document/05-daemon.md#session-作成後の-setup-command) も通常どおり実行される。
 副作用の有無を事前に確認し、復元中は同名セッションを作成したり Agent を起動したりしない。
 
@@ -59,7 +67,7 @@ git -C .usagi/sessions/retry diff
 `git status` が変更を見落とす可能性のあるファイルがある場合は処理を止める。
 daemon が初期化した無視対象の `.work/.gitignore`、`artifacts/.gitignore`、`artifacts/.index.json` は初期内容を照合して保持する。
 その他の無視対象やセットアップによる変更が残る場合、またはパッチが `.work`・`artifacts` 配下を変更する場合は停止する。
-両パッチを事前検査してから適用するが、途中で I/O エラーなどが起きると、作成したセッションに
+作成したセッションでも両パッチを再検査してから適用する。途中で I/O エラーなどが起きると、セッションに
 一部の変更が残り得る。自動削除はしない。失敗時は `usagi session list` と対象の Git 状態を確認し、
 原因を解決してから別の未使用名で復元する。
 

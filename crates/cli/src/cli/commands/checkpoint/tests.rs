@@ -52,6 +52,25 @@ struct Fixture {
     store: PathBuf,
 }
 
+fn commit(path: &Path) {
+    git(
+        path,
+        None,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qam",
+            "base",
+        ],
+    )
+    .unwrap();
+}
+
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
@@ -67,22 +86,7 @@ impl Fixture {
         }
         fs::write(root.join(".gitignore"), "*.secret\n").unwrap();
         git(&root, None, &["add", "."]).unwrap();
-        git(
-            &root,
-            None,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.org",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-qm",
-                "base",
-            ],
-        )
-        .unwrap();
+        commit(&root);
         git(
             &root,
             None,
@@ -116,6 +120,20 @@ impl Fixture {
         }
     }
 
+    fn edit_middle_line(&self) -> (String, String) {
+        // The source HEAD differs from the workspace root's HEAD and index.
+        let base = format!("{}middle\n{}", "before\n".repeat(14), "after\n".repeat(15));
+        let file = self.dev.join("a");
+        fs::write(&file, &base).unwrap();
+        commit(&self.dev);
+        let staged = base.replace("middle", "staged");
+        let working = base.replace("middle", "working");
+        fs::write(&file, &staged).unwrap();
+        git(&self.dev, None, &["add", "a"]).unwrap();
+        fs::write(file, &working).unwrap();
+        (staged, working)
+    }
+
     fn invoke(&self, args: &[&str]) -> Result<String> {
         let options = Args::try_parse_from(
             std::iter::once("session-checkpoint").chain(args.iter().copied()),
@@ -124,6 +142,50 @@ impl Fixture {
         let mut out = Vec::new();
         self.ws.execute(&options.action, &mut out)?;
         Ok(String::from_utf8(out)?)
+    }
+}
+
+#[test]
+fn checkpoint_roundtrips_middle_edits_even_with_zero_diff_context() {
+    let f = Fixture::new();
+    let (staged, working) = f.edit_middle_line();
+    let index = f.ws.root.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    git(&f.dev, None, &["config", "diff.context", "0"]).unwrap();
+    f.invoke(&["save", "dev", "point"]).unwrap();
+    git(&f.dev, None, &["config", "diff.context", "3"]).unwrap();
+    f.invoke(&["restore", "point", "--into", "copy"]).unwrap();
+    let copy = f.dev.with_file_name("copy");
+    assert_eq!(
+        git(&copy, None, &["show", ":a"]).unwrap(),
+        staged.as_bytes()
+    );
+    assert_eq!(fs::read_to_string(copy.join("a")).unwrap(), working);
+    assert_eq!(fs::read(index).unwrap(), before);
+}
+
+#[test]
+fn checkpoint_rejects_old_inapplicable_patches_before_creating_a_session() {
+    let f = Fixture::new();
+    f.edit_middle_line();
+    f.invoke(&["save", "dev", "old"]).unwrap();
+    let file = f.store.join("old.json");
+    let valid = fs::read(&file).unwrap();
+    let zero_context = git(&f.dev, None, &["diff", "-U0", "HEAD", "--"]).unwrap();
+    for patch in 0..2 {
+        let mut record: Record = serde_json::from_slice(&valid).unwrap();
+        record.patches[patch] = STANDARD.encode(&zero_context);
+        let bytes = serde_json::to_vec(&record).unwrap();
+        pin(&f.ws.root, &reference(WORKSPACE, &bytes), &record.head).unwrap();
+        fs::write(&file, bytes).unwrap();
+        let refs = value(&f.ws.root, &["show-ref"]).unwrap();
+        let error = f.invoke(&["restore", "old", "--into", "copy"]).unwrap_err();
+        assert!(!f.dev.with_file_name("copy").exists());
+        assert_eq!(value(&f.ws.root, &["show-ref"]).unwrap(), refs);
+        assert_eq!(
+            diagnostic(error).to_string(),
+            "checkpoint patch does not apply to the saved HEAD"
+        );
     }
 }
 
@@ -266,7 +328,11 @@ fn checkpoint_reads_original_bytes_and_checks_ref_before_creation() {
     assert!(f.invoke(&["list"]).is_err());
     let mut record = f.ws.read(&file, WORKSPACE).unwrap();
     record.patches[0] = STANDARD.encode("malformed");
-    assert!(f.ws.restore(&Value::Null, &record, "anything").is_err());
+    let error = f.ws.restore(&Value::Null, &record, "anything").unwrap_err();
+    assert_eq!(
+        diagnostic(error).to_string(),
+        "cannot parse checkpoint patch"
+    );
     git(
         &f.ws.root,
         None,
