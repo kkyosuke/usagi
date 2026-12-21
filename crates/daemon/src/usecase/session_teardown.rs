@@ -58,6 +58,14 @@ pub struct PendingTeardown {
     pub merged_head_oid: Option<String>,
 }
 
+/// A failed workspace read does not invalidate other workspaces' removals.
+/// It does mean an empty list cannot put the worker back to sleep indefinitely.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PendingTeardowns {
+    pub items: Vec<PendingTeardown>,
+    pub incomplete: bool,
+}
+
 /// The durable side of a teardown: which teardowns are unfinished, and how one
 /// is finalized.
 ///
@@ -65,8 +73,8 @@ pub struct PendingTeardown {
 /// concurrent readers (session list, terminal poll, user-decision list) keep
 /// making progress while a removal runs.
 pub trait TeardownJournal {
-    /// Every unfinished teardown, in durable record order.
-    fn pending(&self) -> Vec<PendingTeardown>;
+    /// Every readable unfinished teardown, in durable record order.
+    fn pending(&self) -> PendingTeardowns;
     /// Records the teardown outcome durably: completion removes the record,
     /// failure leaves a diagnosable `Failed` row that still owns the name.
     ///
@@ -102,6 +110,15 @@ pub struct TeardownReport {
     pub finalize_error: Option<String>,
 }
 
+/// Outcome of one durable scan and its worktree effects.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TeardownDrain {
+    pub reports: Vec<TeardownReport>,
+    /// Retry a failed journal read or write. A durably recorded effect
+    /// failure needs explicit recovery and does not keep the worker polling.
+    pub retry_required: bool,
+}
+
 /// Drains the teardowns that are pending right now, one at a time.
 ///
 /// The pending set is re-derived on every call, which is what makes crash
@@ -114,9 +131,13 @@ pub fn drain_pending_teardowns(
     journal: &dyn TeardownJournal,
     effect: &dyn TeardownEffect,
     cancelled: &dyn Fn() -> bool,
-) -> Vec<TeardownReport> {
-    let mut reports = Vec::new();
-    for teardown in journal.pending() {
+) -> TeardownDrain {
+    let pending = journal.pending();
+    let mut drain = TeardownDrain {
+        reports: Vec::new(),
+        retry_required: pending.incomplete,
+    };
+    for teardown in pending.items {
         if cancelled() {
             break;
         }
@@ -126,13 +147,14 @@ pub fn drain_pending_teardowns(
         }
         let effect_error = outcome.as_ref().err().cloned();
         let finalize_error = journal.finish(&teardown, outcome).err();
-        reports.push(TeardownReport {
+        drain.retry_required |= finalize_error.is_some();
+        drain.reports.push(TeardownReport {
             name: teardown.name,
             effect_error,
             finalize_error,
         });
     }
-    reports
+    drain
 }
 
 /// Wakes the teardown worker as soon as a removal is admitted.
@@ -207,8 +229,11 @@ mod tests {
         finalize_error: Option<String>,
     }
     impl TeardownJournal for FakeJournal {
-        fn pending(&self) -> Vec<PendingTeardown> {
-            self.pending.lock().unwrap().clone()
+        fn pending(&self) -> PendingTeardowns {
+            PendingTeardowns {
+                items: self.pending.lock().unwrap().clone(),
+                incomplete: false,
+            }
         }
         fn finish(
             &self,
@@ -255,11 +280,11 @@ mod tests {
             error: None,
         };
 
-        let reports = drain_pending_teardowns(&journal, &effect, &|| false);
+        let drain = drain_pending_teardowns(&journal, &effect, &|| false);
 
         assert_eq!(calls.lock().unwrap().as_slice(), ["one", "two"]);
         assert_eq!(
-            reports,
+            drain.reports,
             vec![
                 TeardownReport {
                     name: "one".into(),
@@ -273,15 +298,13 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(
-            journal.pending(),
-            [] as [crate::usecase::session_teardown::PendingTeardown; 0]
-        );
+        assert!(!drain.retry_required);
+        assert_eq!(journal.pending(), PendingTeardowns::default());
         // A second drain re-derives the (now empty) pending set: a completed
         // teardown is never re-run.
         assert_eq!(
             drain_pending_teardowns(&journal, &effect, &|| false),
-            [] as [crate::usecase::session_teardown::TeardownReport; 0]
+            TeardownDrain::default()
         );
         assert_eq!(calls.lock().unwrap().len(), 2);
     }
@@ -297,10 +320,14 @@ mod tests {
             error: Some("worktree is busy".into()),
         };
 
-        let reports = drain_pending_teardowns(&journal, &effect, &|| false);
+        let drain = drain_pending_teardowns(&journal, &effect, &|| false);
 
-        assert_eq!(reports[0].effect_error.as_deref(), Some("worktree is busy"));
-        assert_eq!(reports[0].finalize_error, None);
+        assert!(!drain.retry_required);
+        assert_eq!(
+            drain.reports[0].effect_error.as_deref(),
+            Some("worktree is busy")
+        );
+        assert_eq!(drain.reports[0].finalize_error, None);
         assert_eq!(
             journal.finished.lock().unwrap()[0],
             ("one".to_owned(), Err("worktree is busy".to_owned()))
@@ -320,9 +347,10 @@ mod tests {
             error: None,
         };
 
-        let reports = drain_pending_teardowns(&journal, &effect, &|| false);
+        let drain = drain_pending_teardowns(&journal, &effect, &|| false);
+        assert!(drain.retry_required);
         assert_eq!(
-            reports[0].finalize_error.as_deref(),
+            drain.reports[0].finalize_error.as_deref(),
             Some("session owner is unavailable")
         );
 
@@ -345,14 +373,14 @@ mod tests {
         };
         let cancelled = AtomicBool::new(false);
 
-        let reports = drain_pending_teardowns(&journal, &effect, &|| {
+        let drain = drain_pending_teardowns(&journal, &effect, &|| {
             // Cancel only after the first teardown has been taken.
             cancelled.swap(true, Ordering::SeqCst)
         });
 
         assert_eq!(calls.lock().unwrap().as_slice(), ["one"]);
-        assert_eq!(reports.len(), 1);
-        assert_eq!(journal.pending().len(), 1);
+        assert_eq!(drain.reports.len(), 1);
+        assert_eq!(journal.pending().items.len(), 1);
     }
 
     #[test]

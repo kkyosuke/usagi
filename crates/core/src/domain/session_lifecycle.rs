@@ -234,6 +234,22 @@ pub enum SessionBranchScope {
     IncludeTemporary,
 }
 
+/// The checkout a removal was admitted for, independent of discard permission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRemovalTarget {
+    #[default]
+    Managed,
+    Orphan,
+}
+
+impl SessionRemovalTarget {
+    #[must_use]
+    pub fn is_managed(&self) -> bool {
+        matches!(self, Self::Managed)
+    }
+}
+
 /// Immutable delete targets captured before deletion begins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletePlan {
@@ -248,6 +264,10 @@ pub struct DeletePlan {
     /// Older plans cover only their original session branch targets.
     #[serde(default)]
     pub branch_scope: SessionBranchScope,
+    /// Keep orphan identity when a teardown failure replaces the integrity
+    /// failure, even when the checkout had no identifiable branch.
+    #[serde(default, skip_serializing_if = "SessionRemovalTarget::is_managed")]
+    pub target_kind: SessionRemovalTarget,
     /// Exact local branch checked out by an adopted orphan worktree.
     ///
     /// Ordinary managed sessions omit this and derive `usagi/<name>`. An
@@ -1146,6 +1166,7 @@ mod tests {
                     force: false,
                     delete_branch: false,
                     branch_scope: SessionBranchScope::SessionOnly,
+                    target_kind: SessionRemovalTarget::Managed,
                     branch_name: None,
                     force_delete_branch: false,
                     merged_head_oid: None,
@@ -1222,6 +1243,13 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(plan.branch_scope, SessionBranchScope::SessionOnly);
+        assert_eq!(plan.target_kind, SessionRemovalTarget::Managed);
+        assert!(
+            serde_json::to_value(plan)
+                .unwrap()
+                .get("target_kind")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1421,6 +1449,7 @@ mod tests {
                     force: false,
                     delete_branch: false,
                     branch_scope: SessionBranchScope::SessionOnly,
+                    target_kind: SessionRemovalTarget::Managed,
                     branch_name: None,
                     force_delete_branch: false,
                     merged_head_oid: None,
@@ -1756,6 +1785,7 @@ mod tests {
                         force: false,
                         delete_branch: false,
                         branch_scope: SessionBranchScope::SessionOnly,
+                        target_kind: SessionRemovalTarget::Managed,
                         branch_name: None,
                         force_delete_branch: false,
                         merged_head_oid: None,
@@ -1776,6 +1806,7 @@ mod tests {
                         force: false,
                         delete_branch: false,
                         branch_scope: SessionBranchScope::SessionOnly,
+                        target_kind: SessionRemovalTarget::Managed,
                         branch_name: None,
                         force_delete_branch: false,
                         merged_head_oid: None,
@@ -1860,6 +1891,7 @@ mod tests {
                     force: true,
                     delete_branch: false,
                     branch_scope: SessionBranchScope::SessionOnly,
+                    target_kind: SessionRemovalTarget::Managed,
                     branch_name: None,
                     force_delete_branch: false,
                     merged_head_oid: None,
@@ -1944,6 +1976,7 @@ mod tests {
                     force: false,
                     delete_branch: false,
                     branch_scope: SessionBranchScope::SessionOnly,
+                    target_kind: SessionRemovalTarget::Managed,
                     branch_name: None,
                     force_delete_branch: false,
                     merged_head_oid: None,

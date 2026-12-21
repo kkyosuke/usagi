@@ -3,13 +3,21 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use usagi_core::domain::id::{OperationId, SessionId};
+use serde_json::{Value, json};
+use usagi_core::domain::id::{DaemonGeneration, OperationId, SessionId};
 use usagi_core::domain::session_lifecycle::SessionBranchScope;
 use usagi_core::infrastructure::git::{GitRunner, list_worktrees};
+use usagi_daemon::infrastructure::session_lifecycle::FileSessionLifecycle;
 use usagi_daemon::infrastructure::session_worktree::{SystemGit, SystemSessionWorktreeIo};
-use usagi_daemon::usecase::session_runtime::{SessionWorktreeIo, WorktreeTeardown};
-use usagi_daemon::usecase::session_teardown::{PendingTeardown, TeardownEffect};
+use usagi_daemon::usecase::session_runtime::{
+    SessionRuntime, SessionRuntimeError, SessionWorktreeIo, SharedSessionTeardown,
+    WorktreeTeardown, perform_remove_with_merged_head,
+};
+use usagi_daemon::usecase::session_teardown::{
+    PendingTeardown, TeardownEffect, TeardownSignal, drain_pending_teardowns,
+};
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -72,6 +80,35 @@ impl Fixture {
         }
     }
 
+    // Reopen the durable state on every request, including after a failed
+    // effect. Only the first open adopts the unowned checkout.
+    fn remove_orphan(&self, payload: &Value) -> Result<Option<String>, SessionRuntimeError> {
+        let runtime = Arc::new(Mutex::new(SessionRuntime::open_at(
+            self.teardown.repository_root.clone(),
+            FileSessionLifecycle::new(&self.teardown.data_home.join("state")),
+            &self.teardown.data_home,
+            DaemonGeneration::new(),
+            SystemGit,
+            SystemSessionWorktreeIo::unreported(),
+        )?));
+        perform_remove_with_merged_head(
+            &runtime,
+            &TeardownSignal::new(),
+            &OperationId::new().to_string(),
+            payload,
+            None,
+        )?;
+        let drain = drain_pending_teardowns(
+            &SharedSessionTeardown::new(runtime),
+            &WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported()),
+            &|| false,
+        );
+        assert!(!drain.retry_required);
+        assert_eq!(drain.reports.len(), 1);
+        assert_eq!(drain.reports[0].finalize_error, None);
+        Ok(drain.reports[0].effect_error.clone())
+    }
+
     fn paths(&self) -> BTreeSet<PathBuf> {
         list_worktrees(&SystemGit, &self.teardown.repository_root)
             .unwrap()
@@ -104,6 +141,99 @@ impl Fixture {
 fn git_ok(repository: &Path, args: &[&str]) {
     let output = SystemGit.run(repository, args).unwrap();
     assert!(output.success, "git {args:?}: {}", output.stderr);
+}
+
+#[test]
+fn failed_orphan_removal_rechecks_local_work_and_never_targets_a_replacement_branch() {
+    let fixture = Fixture::new();
+    let repo = &fixture.teardown.repository_root;
+    let session = &fixture.teardown.session_root;
+    let path = session.to_str().unwrap();
+    git_ok(session, &["switch", "-c", "usagi/retained"]);
+    git_ok(repo, &["worktree", "lock", path]);
+    assert!(
+        fixture
+            .remove_orphan(&json!({"name":"refactor"}))
+            .unwrap()
+            .is_some()
+    );
+    git_ok(repo, &["worktree", "unlock", path]);
+
+    let purge = json!({"name":"refactor", "force":true, "purge_orphan":true});
+    // A partial teardown can leave files after removing the Git marker.
+    // Uncertainty must not be presented as evidence of a branch switch.
+    let marker = session.join(".git");
+    let saved_marker = session.join("saved-gitfile");
+    fs::rename(&marker, &saved_marker).unwrap();
+    assert!(matches!(
+        fixture.remove_orphan(&purge),
+        Err(SessionRuntimeError::OrphanRecoveryBlocked(message))
+            if message.contains("could not verify the original branch")
+    ));
+    fs::rename(saved_marker, marker).unwrap();
+
+    git_ok(session, &["switch", "-c", "usagi/replacement"]);
+    assert!(matches!(
+        fixture.remove_orphan(&purge),
+        Err(SessionRuntimeError::OrphanRecoveryBlocked(message))
+            if message.contains("branch changed")
+    ));
+    git_ok(session, &["switch", "usagi/retained"]);
+    let notes = session.join("notes");
+    fs::write(&notes, "new local work").unwrap();
+    assert!(matches!(
+        fixture.remove_orphan(&json!({"name":"refactor", "force":true})),
+        Err(SessionRuntimeError::OrphanRecoveryBlocked(_))
+    ));
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "new local work");
+
+    assert_eq!(fixture.remove_orphan(&purge).unwrap(), None);
+    assert_eq!(fixture.paths(), fixture.retained);
+    git_ok(
+        repo,
+        &["show-ref", "--verify", "refs/heads/usagi/replacement"],
+    );
+    assert!(!fixture.branch_exists());
+    assert!(
+        !SystemGit
+            .run(repo, &["show-ref", "--verify", "refs/heads/usagi/retained"])
+            .unwrap()
+            .success
+    );
+}
+
+#[test]
+fn retry_after_checkout_removal_keeps_the_orphan_branch_but_requires_fresh_confirmation() {
+    let fixture = Fixture::new();
+    let repo = &fixture.teardown.repository_root;
+    let session = &fixture.teardown.session_root;
+    git_ok(session, &["switch", "-c", "usagi/retained"]);
+    git_ok(session, &["commit", "--allow-empty", "-m", "unmerged"]);
+    let lock = repo.join(".git/refs/heads/usagi/retained.lock");
+    fs::write(&lock, "").unwrap();
+    let purge = json!({"name":"refactor", "force":true, "purge_orphan":true});
+    assert!(fixture.remove_orphan(&purge).unwrap().is_some());
+    assert!(!session.exists());
+    fs::remove_file(lock).unwrap();
+
+    // Plain worktree force must use Git's safe -d for the original branch.
+    let error = fixture
+        .remove_orphan(&json!({"name":"refactor","force":true}))
+        .unwrap()
+        .unwrap();
+    assert!(error.contains("not fully merged"), "{error}");
+    git_ok(repo, &["show-ref", "--verify", "refs/heads/usagi/retained"]);
+
+    let confirmed = json!({"name":"refactor","force":true,"force_delete_branch":true});
+    assert_eq!(fixture.remove_orphan(&confirmed).unwrap(), None);
+    assert_eq!(fixture.paths(), fixture.retained);
+    assert!(!fixture.branch_exists());
+    assert!(
+        !SystemGit
+            .run(repo, &["show-ref", "--verify", "refs/heads/usagi/retained"])
+            .unwrap()
+            .success
+    );
 }
 
 #[test]
