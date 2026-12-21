@@ -634,7 +634,11 @@ pub(crate) fn repair_non_lifecycle_doctor_state(data_dir: &Path) {
             PrivateLockModePolicy::OwnerLegacy0644,
             PrivateLockWait::BOOTSTRAP,
         )
+        && let Ok(_lifecycle) = acquire_lifecycle_lock_io_within(data_dir, PrivateLockWait::RECORD)
     {
+        if super::recovery::repair_registry(data_dir).is_err() {
+            return;
+        }
         let _ = recover_stale_client_endpoint(data_dir);
         let absence = FileInstanceLock {
             path: daemon_dir.join("daemon.lock"),
@@ -660,6 +664,7 @@ pub(crate) fn repair_non_lifecycle_doctor_state(data_dir: &Path) {
                 )
             });
             if !retained {
+                let _ = super::recovery::quarantine_broken_plan(data_dir);
                 if read_locator(&daemon_dir).is_err() {
                     let _ = usagi_daemon::infrastructure::unix_transport::remove_current_locator(
                         data_dir,

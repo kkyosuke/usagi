@@ -1747,6 +1747,7 @@ fn a_bound_client_adopts_the_repository_it_is_running_inside() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir.clone(),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -1969,6 +1970,7 @@ fn a_closed_workspace_still_counts_as_owning_its_sessions() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir.clone(),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2043,6 +2045,7 @@ fn an_idle_workspace_is_released_and_a_working_one_is_kept() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir,
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2131,6 +2134,7 @@ fn a_replaced_generation_gives_its_startup_workspace_back() {
     let tenants = Arc::new(TenantRegistry::new(
         data.join("daemon"),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2230,6 +2234,7 @@ fn a_replaced_generation_keeps_a_startup_workspace_that_is_still_working() {
     let tenants = Arc::new(TenantRegistry::new(
         data.join("daemon"),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2316,6 +2321,7 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir.clone(),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2413,6 +2419,7 @@ fn an_unreadable_runtime_keeps_its_workspace() {
     let tenants = Arc::new(TenantRegistry::new(
         data.join("daemon"),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2454,6 +2461,7 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir.clone(),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2572,7 +2580,10 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
 fn the_fence_factory_owns_one_workspace_per_root() {
     let first = tempfile::tempdir_in("/tmp").unwrap();
     let second = tempfile::tempdir_in("/tmp").unwrap();
-    let fences = FileWorkspaceFences { pid: 4242 };
+    let fences = FileWorkspaceFences {
+        singleton: None,
+        pid: 4242,
+    };
 
     // Each root gets its own fence node, so owning one workspace never
     // implies owning another.
@@ -2587,7 +2598,14 @@ fn the_fence_factory_owns_one_workspace_per_root() {
     // is what lets one workspace be refused without disturbing the rest.
     let contender = std::thread::spawn({
         let root = first.path().to_path_buf();
-        move || FileWorkspaceFences { pid: 5252 }.fence_for(&root).acquire()
+        move || {
+            FileWorkspaceFences {
+                singleton: None,
+                pid: 5252,
+            }
+            .fence_for(&root)
+            .acquire()
+        }
     })
     .join()
     .unwrap()
@@ -5348,6 +5366,7 @@ fn the_idle_close_pass_follows_its_own_global_threshold_and_logs_each_close() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir,
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -5473,6 +5492,7 @@ fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir,
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -5567,6 +5587,7 @@ fn workspace_idle_reapers_honor_keep_alive_and_fail_closed_safely() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir,
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -7726,6 +7747,7 @@ fn one_workspace(
     let registry = Arc::new(TenantRegistry::new(
         daemon_dir.to_path_buf(),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         FixedOpener {
@@ -14348,6 +14370,7 @@ fn restore_plan_dispatch_and_screen_checkpoint_runtime_cover_live_and_error_path
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir,
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -15204,4 +15227,37 @@ fn validate_claude_sandbox_policy_for_platform_rejects_missing_non_canonical_and
         ),
         Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor)
     );
+}
+
+#[test]
+fn a_later_home_tenant_reuses_only_the_exact_held_singleton() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let path = paths::workspace_fence_path(home.path());
+    std::fs::create_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+    let held = Arc::new(OnceLock::new());
+    let fences = FileWorkspaceFences {
+        pid: std::process::id(),
+        singleton: Some((path.clone(), Arc::clone(&held))),
+    };
+    let lock = FileInstanceLock {
+        path: path.clone(),
+        held: RefCell::new(None),
+    };
+    assert!(lock.acquire().unwrap());
+    let tenant = fences.fence_for(home.path());
+    assert_eq!(
+        tenant.acquire().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    held.set(lock.locked_inode().unwrap()).unwrap();
+    assert_eq!(tenant.acquire().unwrap(), WorkspaceFenceOutcome::Acquired);
+    drop(tenant);
+    let other = FileInstanceLock {
+        path: path.clone(),
+        held: RefCell::new(None),
+    };
+    assert!(!other.acquire().unwrap());
+    std::fs::rename(&path, path.with_extension("old")).unwrap();
+    assert!(other.acquire().unwrap());
+    assert!(fences.fence_for(home.path()).acquire().is_err());
 }

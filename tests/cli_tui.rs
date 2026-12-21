@@ -430,6 +430,99 @@ fn daemon_status_discards_the_original_probe_if_the_owner_changes() {
 }
 
 #[test]
+fn daemon_start_waits_for_publication_and_a_usable_endpoint() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    let state = home.data_dir().join("daemon");
+    ensure_private_dir_all(&state).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(state.join("generations.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let start = ["daemon".as_ref(), "start".as_ref()];
+    let result = home.run(&start);
+    assert!(!result.status.success(), "{result:?}");
+    assert!(!stdout(&result).contains("daemon started"));
+    assert!(!state.join("current.json").exists());
+    drop(lock);
+    let result = home.run(&start);
+    assert!(result.status.success(), "{result:?}");
+    assert!(
+        home.run(&["session".as_ref(), "list".as_ref()])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn forced_restart_preserves_corrupt_bytes_and_restores_the_registered_generation() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    let state = home.data_dir().join("daemon");
+    let result = home.run(&["daemon".as_ref(), "start".as_ref()]);
+    assert!(result.status.success(), "{result:?}");
+    let plan = state.join("agent-restart.json");
+    std::fs::write(&plan, "{").unwrap();
+    std::fs::set_permissions(&plan, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let result = home.run(&["daemon".as_ref(), "restart".as_ref()]);
+    assert!(!result.status.success(), "{result:?}");
+    assert_eq!(std::fs::read(&plan).unwrap(), b"{");
+    let previous = daemon_record(&home.data_dir()).unwrap();
+    std::fs::write(state.join("generations.json"), "{").unwrap();
+    let result = home.run(&["daemon".as_ref(), "restart".as_ref(), "--force".as_ref()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_ne!(daemon_record(&home.data_dir()).unwrap(), previous);
+    assert!(!plan.exists());
+    for prefix in ["agent-restart.json.corrupt-", "generations.json.corrupt-"] {
+        let original = std::fs::read_dir(&state)
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+            .unwrap();
+        assert_eq!(std::fs::read(original.path()).unwrap(), b"{");
+    }
+    assert!(
+        home.run(&["session".as_ref(), "list".as_ref()])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn later_home_tenant_uses_the_daemons_existing_instance_lock() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let home = short_home();
+    git(home.path(), &["init", "-q"]);
+    let data = home.path().join(".usagi");
+    let run = |cwd: &Path, args: &[&OsStr]| {
+        daemon_fixture::usagi_command(&data, Channel::Production, cwd, args)
+            .output()
+            .unwrap()
+    };
+    let started = run(home.workspace(), &["daemon".as_ref(), "start".as_ref()]);
+    let listed = run(home.path(), &["session".as_ref(), "list".as_ref()]);
+    let status = run(home.path(), &["daemon".as_ref(), "status".as_ref()]);
+    daemon_fixture::reap(&data);
+    assert!(started.status.success(), "{started:?}");
+    assert!(listed.status.success(), "{listed:?}");
+    for tenant in [home.path(), home.workspace()] {
+        assert!(
+            stdout(&status).contains(&format!(
+                "tenant: {}",
+                tenant.canonicalize().unwrap().display()
+            )),
+            "{status:?}"
+        );
+    }
+}
+
+#[test]
 fn cold_restart_keeps_the_initial_workspace_across_channels() {
     let _guard = daemon_fixture::heavy_e2e_lock();
     let home = short_home();
@@ -448,10 +541,21 @@ fn cold_restart_keeps_the_initial_workspace_across_channels() {
             other.workspace(),
             &["daemon".as_ref(), "restart".as_ref()],
         );
-        if force {
+        let resume = force.then(|| {
             command.arg("--force");
-        }
+            // Outlast the inventory probe. Only suspend this fixture's original
+            // process, and resume that same incarnation even on a failed launch.
+            let incumbent = owner.clone();
+            daemon_fixture::signal_exact(&incumbent, libc::SIGSTOP);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1_600));
+                daemon_fixture::signal_exact(&incumbent, libc::SIGCONT);
+            })
+        });
         let result = command.output().unwrap();
+        if let Some(resume) = resume {
+            resume.join().unwrap();
+        }
         assert!(result.status.success(), "{}", stderr(&result));
         let successor = daemon_record(&home.production_data_dir()).unwrap();
         assert_ne!(owner, successor);

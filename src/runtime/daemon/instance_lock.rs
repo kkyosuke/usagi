@@ -730,13 +730,45 @@ impl InstanceLock for ProcessInstanceLock<'_> {
 /// registry asks for by root.
 pub(super) struct FileWorkspaceFences {
     pub(super) pid: u32,
+    pub(super) singleton: Option<(PathBuf, Arc<std::sync::OnceLock<NodeIdentity>>)>,
+}
+
+/// A later tenant can name the very inode the process already holds. Its
+/// retirement must never unlock the process-wide guard. The promoted standby
+/// may still be waiting for its predecessor to release that guard.
+struct SingletonWorkspaceFence {
+    path: PathBuf,
+    held: Arc<std::sync::OnceLock<NodeIdentity>>,
+}
+
+impl WorkspaceFence for SingletonWorkspaceFence {
+    fn acquire(&self) -> std::io::Result<WorkspaceFenceOutcome> {
+        let meta = std::fs::symlink_metadata(&self.path)?;
+        verify_private_lock_metadata(&meta, "aliased workspace fence", None)?;
+        if self.held.get() != Some(&node_identity(&meta)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "daemon does not hold this workspace's instance lock; retry after handoff",
+            ));
+        }
+        Ok(WorkspaceFenceOutcome::Acquired)
+    }
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=workspace_fence_refuses_through_a_symlinked_or_relative_spelling
 impl WorkspaceFenceFactory for FileWorkspaceFences {
     fn fence_for(&self, workspace_root: &Path) -> Box<dyn WorkspaceFence + Send> {
+        let path = paths::workspace_fence_path(workspace_root);
+        if let Some((singleton, held)) = &self.singleton
+            && lock_paths_alias(singleton, &path)
+        {
+            return Box::new(SingletonWorkspaceFence {
+                path,
+                held: Arc::clone(held),
+            });
+        }
         Box::new(FileWorkspaceFence {
-            path: paths::workspace_fence_path(workspace_root),
+            path,
             workspace: workspace_root.to_path_buf(),
             pid: self.pid,
             patience: WORKSPACE_ADOPTION_PATIENCE,
