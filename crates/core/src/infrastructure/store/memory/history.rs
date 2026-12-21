@@ -50,7 +50,7 @@ pub(super) fn managed_root(root: &Path, data_dir: Option<&Path>) -> bool {
 }
 
 // Do not follow a final symlink or block a writer on a special file.
-fn read_source(path: &Path, limit: u64) -> Result<Option<String>> {
+pub(super) fn read_source(path: &Path, limit: u64) -> Result<Option<String>> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

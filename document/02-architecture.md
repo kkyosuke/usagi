@@ -265,6 +265,11 @@ durable source migration は行わない。
 `agent-memory/<workspace-id>` にする。この root は Git 追跡外かつ同じ workspace の root/session Agent 間で共有されるため、コーディネータの運用知見を
 session をまたいで再利用できる。
 
+リポジトリ内の旧 `.usagi/memory/` から未初期化の共有ストアへ移行するときは、対象の Markdown を
+1 ファイルずつ読み、非公開の一時ディレクトリに書き出すたびに本文を解放する。対象がなければ保存先を
+初期化しない。書き出し後に移行ロックを取得し、保存先がまだ存在しない場合だけディレクトリを
+一度の rename で公開する。公開前の失敗やキャンセル、他の処理による先行初期化では一時ディレクトリを破棄する。
+
 `index.json` の schema version は `2` で、sorted source file name（key identity）と source
 Markdown の全 byte を長さ区切りで SHA-256 に入力した `source_fingerprint` を保持する。list は
 current source set を同じ方法で fingerprint し、一致した index だけを採用する。このため rename、
