@@ -2528,8 +2528,13 @@ daemon の cell / checkpoint frame budget で oldest row の eviction と追記�
 一方の origin を他方の追記量へ混ぜない。保持している間は live bottom までの距離が会話とともに伸びるため、
 `Ctrl-O End`（ScrollBottom）が 1 手で live bottom へ戻して追従を再開する。
 
-出力は mouse drag により選択でき、drag 開始時の press cell から終点までを含めて、drag を離すと選択した ANSI を含まない表示テキストを OS clipboard にコピーする。複数の物理行にまたがる選択では、PTY の明示改行だけを改行としてコピーし、その直前にある端末 grid の空白 padding は除く。端末幅による自動折り返し境界は改行を挿入せず、語間の空白を保って連結する。drag 中も
-drag を離した後も、選択範囲は右ペインに reverse-video で示し続ける。Agent の返信描画が primary / alternate screen の
+出力は mouse drag により選択でき、drag 開始時の press cell から終点までを含めて、drag を離すと選択した ANSI を含まない表示テキストを OS clipboard にコピーする。
+複数の物理行を選択すると、PTY の明示改行の直前にある行末の空白を除いて改行する。自動折り返しは改行を挿入せず、
+全角文字が収まらずに空いた右端のセルや、端末幅の拡大や文字の削除でできた行末の余白を除いて連結する。
+幅 4 桁で折り返した `abc界` と `abc 界` は再接続後もそれぞれ元の文字列になる。右端に空白を出力した後で
+カーソルがその桁に戻っても、折り返しの手前の空白は残る。選択の終点までに明示的に選んだ空白も残す。
+
+drag 中も drag を離した後も、選択範囲は右ペインに reverse-video で示し続ける。Agent の返信描画が primary / alternate screen の
 DECSTBM scroll region を動かした場合は、VT parser が報告する retained-row motion を同じ buffer の選択表示へ適用する。
 したがってコピー対象は drag 開始時の snapshot のまま変えず、ハイライトだけが選択した行と一緒に自動スクロールする。
 scroll region から完全に押し出された行はハイライトから外す。選択は右ペイン content 内の通常左クリック、次の drag が

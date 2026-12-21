@@ -9,7 +9,7 @@ use usagi_core::{
     domain::id::TerminalId,
     usecase::{
         terminal_observation::{TERMINAL_READ_MAX_BYTES, TERMINAL_READ_MAX_LINES},
-        vt_screen::{CheckpointError, VtScreen},
+        vt_screen::{CheckpointError, VtScreen, row_text},
     },
 };
 
@@ -57,23 +57,24 @@ pub fn inspect_terminal(
     let screen =
         VtScreen::from_checkpoint(&screen).map_err(TerminalInspectionError::InvalidCheckpoint)?;
     let mut rows = screen
-        .cells_with_scrollback()
-        .into_iter()
-        // A restored checkpoint materializes every grid cell, including the
-        // blank padding to the right edge. Observation is plain terminal text,
-        // not a rectangular selection, so that padding is not content.
-        .map(|row| row.trim_end_matches(' ').to_owned())
+        .rows_with_wrap_ends()
+        .map(|(cells, wrap_end)| {
+            let mut line = row_text(&cells[..wrap_end.unwrap_or(cells.len())]);
+            if wrap_end.is_none() {
+                line.truncate(line.trim_end_matches(' ').len());
+            }
+            (line, wrap_end.is_some())
+        })
         .collect::<Vec<_>>();
-    while rows.last().is_some_and(String::is_empty) {
+    while rows.last().is_some_and(|(line, _)| line.is_empty()) {
         rows.pop();
     }
-    let wraps = screen.soft_wraps_with_scrollback();
     let row_truncated = rows.len() > line_limit || screen.scrollback_origin() > 0;
     let start = rows.len().saturating_sub(line_limit);
     let mut content = String::new();
-    for (index, row) in rows.iter().enumerate().skip(start) {
+    for (index, (row, wrapped)) in rows.iter().enumerate().skip(start) {
         content.push_str(row);
-        if index + 1 < rows.len() && !wraps[index] {
+        if index + 1 < rows.len() && !wrapped {
             content.push('\n');
         }
     }
@@ -175,11 +176,28 @@ mod tests {
 
     #[test]
     fn soft_wrapped_rows_are_returned_as_one_plain_text_line() {
-        let mut screen = VtScreen::new(2, 4);
-        screen.advance(b"abcdef");
-        let observed = inspect_terminal(snapshot(&screen, None), 2).unwrap();
-        assert_eq!(observed.content, "abcdef");
-        assert_eq!(observed.returned_lines, 1);
+        for text in ["abcdef", "abc def", "abc界", "abc 界", "ab 界"] {
+            let mut screen = VtScreen::new(2, 4);
+            screen.advance(text.as_bytes());
+            for width in [4, 8] {
+                screen.resize(2, width);
+                let observed = inspect_terminal(snapshot(&screen, None), 2).unwrap();
+                assert_eq!(observed.content, text, "width {width}");
+                assert_eq!(observed.returned_lines, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_height_change_before_a_wide_glyph_preserves_the_original_spacing() {
+        for first in ["abc", "abc "] {
+            let mut screen = VtScreen::new(2, 4);
+            screen.advance(first.as_bytes());
+            screen.resize(3, 4);
+            screen.advance("界".as_bytes());
+            let observed = inspect_terminal(snapshot(&screen, None), 2).unwrap();
+            assert_eq!(observed.content, format!("{first}界"));
+        }
     }
 
     #[test]

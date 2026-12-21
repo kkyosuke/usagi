@@ -916,6 +916,12 @@ schema v1 の `CellRun` は合成済みの文字を `ch` に格納する。[合�
 ある場合だけ、先頭セルに任意の `marks`（2 要素の配列、未使用要素は `null`）を付ける。旧 client はこのフィールドを
 読み飛ばして基底文字を表示し、旧 checkpoint の読み込みでは記号なしとして扱う。復元時も入力と同じ条件で記号を検査する。
 
+自動折り返しで次の行へ続く場合だけ、右端の `CellRun` に `wrapped` を `true` として付ける。
+省略時は旧 checkpoint の明示的な `false` と同じ扱いになる。端末が補った[余白](03-tui.md#live-terminal-の出力表示と入力)には
+折り返し前から `wrap_padding` を `true` として付け、再接続後も出力された空白と区別する。旧 checkpoint で
+このフィールドがない場合は通常の空白として扱う。復元時は空白以外の文字に付いた指定を無視し、
+自動折り返しの行を連結するときだけ末尾に連続する余白を除く。
+
 checkpoint 経路の判定は capability を真実源とし、client 側の収束先は次のとおりである。
 
 | client | daemon | capability | 共通 revision | 収束先 |

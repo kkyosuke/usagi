@@ -729,11 +729,7 @@ impl TerminalSession {
     /// the returned selection's copy text.
     #[must_use]
     pub fn begin_selection(&self, anchor: TerminalPoint) -> TerminalSelection {
-        TerminalSelection::begin_with_wraps(
-            self.cells(),
-            self.screen.soft_wraps_with_scrollback(),
-            anchor,
-        )
+        TerminalSelection::begin_with_wrap_ends(self.cells(), self.screen.soft_wrap_ends(), anchor)
     }
 
     /// Validate the exact searched snapshot before revealing its cells.
@@ -3657,5 +3653,76 @@ mod tests {
         assert_eq!(selection.anchor(), point);
         assert_eq!(selection.focus(), TerminalPoint { row: 1, column: 0 });
         assert_eq!(selection.text(), "abcde");
+    }
+
+    #[test]
+    fn copy_skips_only_soft_wrap_padding_before_and_after_resize_and_reattach() {
+        let narrow = Geometry { rows: 1, cols: 4 };
+        let wide = Geometry { rows: 1, cols: 8 };
+        for (input, column, expected) in [
+            ("abc界", 1, "abc界"),
+            ("abc 界", 1, "abc 界"),
+            ("ab 界", 1, "ab 界"),
+            ("abcdefgh", 3, "abcdefgh"),
+            ("abc def", 2, "abc def"),
+            ("abc def", 3, "abc def "),
+            ("abc\r\n界", 3, "abc\n界  "),
+            ("abcd\x1b[4G界", 1, "abcd界"),
+            ("abc \x1b[4G界", 1, "abc 界"),
+            ("a\x1b[4G界", 1, "a  界"),
+        ] {
+            // One visible row forces the first half into scrollback.
+            let mut port = FakeTerminalPort {
+                attach: vec![Ok(TerminalAttach {
+                    screen: checkpoint_of(b"", narrow),
+                    ..attach(1, 0, b"", false)
+                })],
+                polls: vec![Ok(vec![chunk(0, input.as_bytes())])],
+                ..FakeTerminalPort::default()
+            };
+            let mut session = TerminalSession::new(terminal(), narrow);
+            session.connect(&mut port);
+            session.poll(&mut port);
+            let copy = |session: &TerminalSession| {
+                let mut selection = session.begin_selection(TerminalPoint { row: 0, column: 0 });
+                selection.extend(TerminalPoint { row: 1, column });
+                selection.text()
+            };
+            assert_eq!(copy(&session), expected, "live {input:?}");
+            session.resize(&mut port, wide);
+            assert_eq!(copy(&session), expected, "widened {input:?}");
+
+            let mut daemon = VtScreen::new(1, 4);
+            daemon.advance(input.as_bytes());
+            daemon.resize(1, 8);
+            let bytes = serde_json::to_vec(&daemon.checkpoint()).unwrap();
+            port.attach.push(Ok(TerminalAttach {
+                revision: 2,
+                screen: TerminalAttachScreen::Checkpoint(serde_json::from_slice(&bytes).unwrap()),
+                ..attach(2, input.len() as u64, b"", false)
+            }));
+            session.connect(&mut port);
+            assert_eq!(copy(&session), expected, "restored {input:?}");
+        }
+    }
+
+    #[test]
+    fn soft_wrap_only_skips_padding_when_crossing_the_snapshotted_boundary() {
+        let mut session = TerminalSession::new(terminal(), Geometry { rows: 2, cols: 4 });
+        session.screen.advance("abc界".as_bytes());
+        session.screen.resize(2, 8);
+        assert_eq!(session.screen.soft_wraps_with_scrollback(), [true, false]);
+        let start = TerminalPoint { row: 0, column: 0 };
+        let end = TerminalPoint { row: 1, column: 1 };
+        let mut selection = session.begin_selection(start);
+        selection.extend(TerminalPoint { row: 0, column: 7 });
+        assert_eq!(selection.text(), "abc     ");
+
+        session.screen.advance(b"\x1b[1;6HX");
+        selection.extend(end);
+        assert_eq!(selection.text(), "abc界");
+        let mut reverse = session.begin_selection(end);
+        reverse.extend(start);
+        assert_eq!(reverse.text(), "abc  X界");
     }
 }
