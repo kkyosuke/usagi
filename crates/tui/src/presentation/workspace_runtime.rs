@@ -3098,6 +3098,46 @@ mod tests {
     }
 
     #[test]
+    fn environment_draft_survives_the_memo_shortcut_until_discard() {
+        use crate::usecase::application::controller::NoteCloseChoice;
+        use usagi_core::usecase::env::EnvScope;
+
+        let workspace = WorkspaceId::new();
+        let session = SessionId::new();
+        let mut runtime = closeup_on(workspace, session);
+        type_str(&mut runtime, "env");
+        let scope = EnvScope::Workspace;
+        assert_eq!(
+            runtime.handle_key(Key::Enter),
+            [Effect::LoadEnvironment { scope }]
+        );
+        let _ = runtime.apply_event(AppEvent::Backend(BackendEvent::EnvironmentLoaded {
+            scope,
+            entries: Vec::new(),
+            inherited: Vec::new(),
+        }));
+        let _ = runtime.handle_key(Key::Paste("RUST_LOG=debug".into()));
+        let _ = runtime.handle_key(Key::Left);
+        let draft = runtime.state().environment_editor().unwrap().clone();
+        assert!(draft.is_dirty());
+
+        let memo = Key::Live(LiveTerminalAction::OpenNotes);
+        assert_eq!(runtime.handle_key(memo.clone()), [] as [Effect; 0]);
+        assert_eq!(runtime.state().overlay(), Some(Overlay::Environment));
+        assert_eq!(runtime.state().environment_editor(), Some(&draft));
+
+        let _ = runtime.handle_key(Key::Escape);
+        assert_eq!(runtime.handle_key(memo.clone()), [] as [Effect; 0]);
+        let editor = runtime.state().environment_editor().unwrap();
+        assert_eq!(editor.close_confirm(), Some(NoteCloseChoice::KeepEditing));
+        let _ = runtime.handle_key(Key::Char('d'));
+        assert!(matches!(
+            runtime.handle_key(memo).as_slice(),
+            [Effect::LoadNotes { target: Target::Session(id), .. }] if *id == session
+        ));
+    }
+
+    #[test]
     fn terminal_new_closes_only_the_action_modal_and_returns_to_closeup() {
         let workspace = WorkspaceId::new();
         let session = SessionId::new();

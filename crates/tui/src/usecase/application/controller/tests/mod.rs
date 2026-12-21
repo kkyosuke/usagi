@@ -1532,7 +1532,7 @@ fn role_editor_scrolls_long_sources_and_follows_tail_edits() {
 }
 
 #[test]
-fn overview_global_env_uses_ctrl_s_source_save_and_ignores_tab() {
+fn overview_global_env_keeps_its_scope_and_draft_until_ctrl_s() {
     let (workspace, _, _) = ids();
     let mut state = AppState::home(workspace, Vec::new());
     let _ = update(&mut state, AppEvent::Key(AppKey::OpenOverview));
@@ -1550,6 +1550,11 @@ fn overview_global_env_uses_ctrl_s_source_save_and_ignores_tab() {
     );
 
     assert_eq!(state.environment_editor().unwrap().draft(), "TOKEN=secret");
+    let _ = update(&mut state, AppEvent::Key(AppKey::Char('2')));
+    assert_eq!(
+        update(&mut state, AppEvent::Key(AppKey::OpenEnvironment)),
+        [] as [Effect; 0]
+    );
     assert_eq!(
         update(&mut state, AppEvent::Key(AppKey::Tab)),
         [] as [Effect; 0]
@@ -1564,14 +1569,14 @@ fn overview_global_env_uses_ctrl_s_source_save_and_ignores_tab() {
         update(&mut state, AppEvent::Key(AppKey::SaveRoles)),
         vec![Effect::SaveEnvironment {
             scope: EnvScope::Global,
-            entries: vec![entry("TOKEN", "secret")],
+            entries: vec![entry("TOKEN", "secret2")],
         }]
     );
     let _ = update(
         &mut state,
         AppEvent::Backend(BackendEvent::EnvironmentSaved {
             scope: EnvScope::Global,
-            entries: vec![entry("TOKEN", "secret")],
+            entries: vec![entry("TOKEN", "secret2")],
             inherited: Vec::new(),
         }),
     );
@@ -3244,9 +3249,9 @@ fn editor_completions_after_closing_do_not_reopen_the_editor() {
 }
 
 #[test]
-fn environment_loading_and_saving_preserve_the_draft_against_edit_keys() {
-    let (workspace, _, _) = ids();
-    let mut state = AppState::home(workspace, Vec::new());
+fn environment_loading_and_saving_preserve_the_draft_against_edit_and_open_keys() {
+    let (workspace, session, _) = ids();
+    let mut state = AppState::home(workspace, vec![session]);
     let _ = update(&mut state, AppEvent::Key(AppKey::OpenEnvironment));
     for saving in [false, true] {
         if saving {
@@ -3272,6 +3277,8 @@ fn environment_loading_and_saving_preserve_the_draft_against_edit_keys() {
             AppKey::Backspace,
             AppKey::Paste("new".into()),
             AppKey::Enter,
+            AppKey::OpenEnvironment,
+            AppKey::OpenNotes,
         ] {
             assert_eq!(update(&mut state, AppEvent::Key(key)), [] as [Effect; 0]);
             assert_eq!(state.environment_editor().unwrap().draft(), draft);
