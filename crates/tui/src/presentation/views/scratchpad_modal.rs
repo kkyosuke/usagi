@@ -329,6 +329,21 @@ pub fn render_environment_over(
         let body = modal::draft_close_prompt_lines(choice, INNER_WIDTH);
         return modal::render_over(height, width, base, "Environment", INNER_WIDTH, &body);
     }
+    if !editor.can_edit() {
+        let body = if editor.is_saving() {
+            vec![modal::caption("Saving environment…")]
+        } else if let Some(error) = editor.error() {
+            vec![
+                Role::Danger
+                    .style()
+                    .paint(&modal::content_line(error.message.as_str(), INNER_WIDTH)),
+                modal::footer("Esc: close   Reopen the editor to retry"),
+            ]
+        } else {
+            vec![modal::caption("Loading environment…")]
+        };
+        return modal::render_over(height, width, base, "Environment", INNER_WIDTH, &body);
+    }
     let scope = match editor.scope() {
         EnvScope::Global => usagi_core::usecase::settings::SettingsScope::Global,
         EnvScope::Workspace => usagi_core::usecase::settings::SettingsScope::Workspace,
@@ -857,6 +872,109 @@ mod tests {
             assert!(frame.contains("draft: pending list item"));
             assert!(frame.contains("Could not save notes"));
         }
+    }
+
+    #[test]
+    fn uneditable_environment_never_displays_a_partial_draft_or_offers_save() {
+        for (open, submit, scope, value) in [
+            (
+                AppKey::OpenOverview,
+                AppKey::SubmitOverview("env global".to_owned()),
+                EnvScope::Global,
+                "first\nOTHER=second",
+            ),
+            (
+                AppKey::OpenCloseupOverlay,
+                AppKey::SubmitCloseup("env".to_owned()),
+                EnvScope::Workspace,
+                "first\u{7}second",
+            ),
+        ] {
+            let mut state = AppState::home(WorkspaceId::new(), vec![SessionId::new()]);
+            let _ = update(&mut state, AppEvent::Key(open));
+            let _ = update(&mut state, AppEvent::Key(submit));
+            let loading =
+                render_environment_over(24, 80, &base(), state.environment_editor().unwrap());
+            assert!(loading.join("\n").contains("Loading environment"));
+            let _ = update(
+                &mut state,
+                AppEvent::Backend(BackendEvent::EnvironmentLoaded {
+                    scope,
+                    entries: vec![EnvironmentEntry {
+                        name: "PRIVATE".to_owned(),
+                        value: value.to_owned(),
+                    }],
+                    inherited: Vec::new(),
+                }),
+            );
+            for key in [
+                AppKey::Paste("NEW=data".to_owned()),
+                AppKey::Tab,
+                AppKey::Enter,
+                AppKey::SaveRoles,
+                AppKey::SaveEnvironment,
+            ] {
+                assert_eq!(update(&mut state, AppEvent::Key(key)), [] as [Effect; 0]);
+            }
+            let editor = state.environment_editor().unwrap();
+            assert!(!editor.is_loading() && !editor.is_dirty());
+            assert_eq!(editor.draft(), "");
+            let frame = render_environment_over(24, 80, &base(), editor).join("\n");
+            assert!(frame.contains("settings.json") && frame.contains("Esc: close"));
+            assert!(!frame.contains("PRIVATE") && !frame.contains("first"));
+            assert!(!frame.contains("Save"));
+            let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+            assert!(state.environment_editor().is_none());
+        }
+    }
+
+    #[test]
+    fn environment_explicit_clear_survives_escape_and_a_failed_save() {
+        let mut state = AppState::home(WorkspaceId::new(), Vec::new());
+        let scope = EnvScope::Workspace;
+        let _ = update(&mut state, AppEvent::Key(AppKey::OpenEnvironment));
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::EnvironmentLoaded {
+                scope,
+                entries: vec![EnvironmentEntry {
+                    name: "A".into(),
+                    value: "1".into(),
+                }],
+                inherited: Vec::new(),
+            }),
+        );
+        for _ in 0..3 {
+            let _ = update(&mut state, AppEvent::Key(AppKey::Backspace));
+        }
+        let save = update(&mut state, AppEvent::Key(AppKey::SaveRoles));
+        assert_eq!(
+            save,
+            vec![Effect::SaveEnvironment {
+                scope,
+                entries: Vec::new()
+            }]
+        );
+        let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        let editor = state.environment_editor().unwrap();
+        assert!(
+            render_environment_over(24, 80, &base(), editor)
+                .join("\n")
+                .contains("Saving environment")
+        );
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::EnvironmentError {
+                scope,
+                error: SafeError {
+                    message: SafeMessage::new("Save failed"),
+                    error_id: "save-failed".to_owned(),
+                },
+            }),
+        );
+        let editor = state.environment_editor().unwrap();
+        assert!(editor.is_dirty() && editor.error().is_some());
+        assert_eq!(update(&mut state, AppEvent::Key(AppKey::SaveRoles)), save);
     }
 
     #[test]

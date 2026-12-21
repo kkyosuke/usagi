@@ -52,9 +52,7 @@ use usagi_core::domain::session_lifecycle::{
     AgentPhase, FailureStage, MAX_SESSION_NAME_LEN, SessionLifecycle, SessionLifecycleProjection,
     SessionNameError, validate_session_name_detailed,
 };
-use usagi_core::domain::settings::{
-    AvailableModels, DefaultModel, EnvBindings, PrAutoOpen, format_env_bindings,
-};
+use usagi_core::domain::settings::{AvailableModels, DefaultModel, EnvBindings, PrAutoOpen};
 use usagi_core::domain::user_decision::{
     UserDecision, UserDecisionAnswer, UserDecisionSelectionMode, UserDecisionStatus,
 };
@@ -434,11 +432,10 @@ pub struct EnvironmentEditor {
     entries: Vec<EnvironmentEntry>,
     /// Shared Config/Home multiline source editing state.
     source: EnvironmentSourceEditor,
-    initial_source: String,
+    /// Only a successful read can authorize a full replacement. An empty
+    /// snapshot is editable, a missing snapshot (loading or failed) is not.
+    initial_source: Option<String>,
     error: Option<SafeError>,
-    /// `true` while the initial read is in flight, before any values have
-    /// refluxed. Distinguishes "still loading" from "loaded, but empty".
-    loading: bool,
     /// `true` while a save is in flight. Local edits and re-saves are ignored
     /// until the owning port refluxes, so a save can never be double-submitted.
     saving: bool,
@@ -734,9 +731,8 @@ impl EnvironmentEditor {
             scope,
             entries: Vec::new(),
             source: EnvironmentSourceEditor::default(),
-            initial_source: String::new(),
+            initial_source: None,
             error: None,
-            loading: true,
             saving: false,
             close_confirm: None,
         }
@@ -773,7 +769,7 @@ impl EnvironmentEditor {
     /// Whether the initial read is still in flight (no values refluxed yet).
     #[must_use]
     pub const fn is_loading(&self) -> bool {
-        self.loading
+        self.initial_source.is_none() && self.error.is_none()
     }
     /// Whether a save is in flight; the editor rejects edits and re-saves until
     /// it clears.
@@ -784,17 +780,18 @@ impl EnvironmentEditor {
     /// Whether the editor holds unsaved changes relative to the last loaded snapshot.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        !self.loading && self.source.value() != self.initial_source
+        self.initial_source
+            .as_ref()
+            .is_some_and(|initial| self.source.value() != initial)
     }
     /// Active unsaved-draft close confirmation choice, if open.
     #[must_use]
     pub const fn close_confirm(&self) -> Option<NoteCloseChoice> {
         self.close_confirm
     }
-    /// Whether the editor is accepting local edits and saves (neither the
-    /// initial read nor a save is in flight).
-    fn is_busy(&self) -> bool {
-        self.loading || self.saving
+    /// Whether a complete saved snapshot is available for editing.
+    pub(crate) fn can_edit(&self) -> bool {
+        self.initial_source.is_some() && !self.saving
     }
 }
 
@@ -3681,19 +3678,25 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
             if let Some(editor) = state
                 .environment_editor
                 .as_mut()
-                .filter(|editor| editor.scope == *scope)
+                .filter(|editor| editor.scope == *scope && editor.is_loading())
             {
-                editor.entries.clone_from(entries);
                 let bindings = entries
                     .iter()
                     .map(|entry| (entry.name.clone(), entry.value.clone()))
                     .collect::<EnvBindings>();
-                editor.source.replace(format_env_bindings(&bindings));
-                editor.initial_source = editor.source.value().to_owned();
-                editor.error = None;
-                editor.loading = false;
-                editor.saving = false;
-                editor.close_confirm = None;
+                match EnvironmentSourceEditor::from_bindings(&bindings) {
+                    Ok(source) => {
+                        editor.entries.clone_from(entries);
+                        editor.initial_source = Some(source.value().to_owned());
+                        editor.source = source;
+                    }
+                    Err(message) => {
+                        editor.error = Some(SafeError {
+                            message: SafeMessage::new(message),
+                            error_id: "environment-uneditable".to_owned(),
+                        });
+                    }
+                }
             }
         }
         BackendEvent::EnvironmentSaved {
@@ -3711,12 +3714,10 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
             } else if let Some(editor) = state
                 .environment_editor
                 .as_mut()
-                .filter(|editor| editor.scope == *scope)
+                .filter(|editor| editor.scope == *scope && editor.can_edit())
             {
                 editor.entries.clone_from(entries);
                 editor.error = None;
-                editor.loading = false;
-                editor.saving = false;
                 editor.close_confirm = None;
             }
         }
@@ -3727,7 +3728,6 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
                 .filter(|editor| editor.scope == *scope)
             {
                 editor.error = Some(error.clone());
-                editor.loading = false;
                 editor.saving = false;
                 editor.close_confirm = None;
             }
@@ -4612,12 +4612,14 @@ fn update_environment_overlay(state: &mut AppState, key: &AppKey) -> Vec<Effect>
         };
     }
     if matches!(key, AppKey::Escape) {
-        if let Some(editor) = state.environment_editor.as_mut()
-            && !editor.is_busy()
-            && editor.is_dirty()
-        {
-            editor.close_confirm = Some(NoteCloseChoice::KeepEditing);
-            return Vec::new();
+        if let Some(editor) = state.environment_editor.as_mut() {
+            if editor.is_saving() {
+                return Vec::new();
+            }
+            if editor.is_dirty() {
+                editor.close_confirm = Some(NoteCloseChoice::KeepEditing);
+                return Vec::new();
+            }
         }
         close_environment_overlay(state);
         Vec::new()
@@ -5467,8 +5469,7 @@ fn save_environment_source(state: &mut AppState, environment_open: bool) -> Vec<
     }]
 }
 
-/// The environment editor when it owns input and accepts edits (no read or save
-/// in flight).
+/// The environment editor when it owns input and accepts edits.
 fn editable_environment(
     state: &mut AppState,
     environment_open: bool,
@@ -5476,7 +5477,7 @@ fn editable_environment(
     state
         .environment_editor
         .as_mut()
-        .filter(|editor| environment_open && !editor.is_busy())
+        .filter(|editor| environment_open && editor.can_edit())
 }
 
 /// The scope named by the `env` command's argument. No argument edits this

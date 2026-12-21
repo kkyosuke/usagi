@@ -1,7 +1,5 @@
 //! closeup の振る舞いを固定するテスト。
 
-#![coverage(off)] // coverage: reason=composition owner=tui expires=2027-01-31 tests=module_unit_contract
-
 use super::*;
 
 #[test]
@@ -122,21 +120,20 @@ fn management_classifier_preserves_closeup_control_chords() {
 
 #[test]
 fn new_validation_rejects_terminal_and_direction_controls() {
-    let clone_cases = [
-        ("repository", NewValidationError::RepositoryInvalid),
-        ("location", NewValidationError::LocationInvalid),
-        ("directory", NewValidationError::DirectoryInvalid),
-        ("branch", NewValidationError::BranchInvalid),
-    ];
-    for (field, expected) in clone_cases {
-        let mut form = clone_form();
-        match field {
-            "repository" => form.repository = "https://example.com/unsafe\nrepo".to_owned(),
-            "location" => form.location = "/work\u{7}/child".to_owned(),
-            "directory" => form.directory = "app\u{202e}txt".to_owned(),
-            "branch" => form.branch = "feature/\u{2066}name".to_owned(),
-            _ => unreachable!(),
-        }
+    let mut repository = clone_form();
+    repository.repository = "https://example.com/unsafe\nrepo".to_owned();
+    let mut location = clone_form();
+    location.location = "/work\u{7}/child".to_owned();
+    let mut directory = clone_form();
+    directory.directory = "app\u{202e}txt".to_owned();
+    let mut branch = clone_form();
+    branch.branch = "feature/\u{2066}name".to_owned();
+    for (form, expected) in [
+        (repository, NewValidationError::RepositoryInvalid),
+        (location, NewValidationError::LocationInvalid),
+        (directory, NewValidationError::DirectoryInvalid),
+        (branch, NewValidationError::BranchInvalid),
+    ] {
         assert_eq!(validate_new_form(NewMode::Clone, &form), Err(expected));
     }
 
@@ -203,16 +200,13 @@ fn root_terminal_drawer_opens_root_shell_and_preserves_background_state() {
     assert!(state.root_terminal_drawer_open());
     assert!(!state.root_terminal_full_height());
     assert!(!state.director_drawer_open());
-    assert_eq!(
-        effects.as_slice(),
-        [Effect::OpenTerminal {
-            target: Target::Root(workspace),
-            operation_id: match &effects[0] {
-                Effect::OpenTerminal { operation_id, .. } => *operation_id,
-                _ => unreachable!(),
-            },
-            arguments: "open".to_owned(),
-        }]
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::OpenTerminal { target: Target::Root(id), arguments, .. }]
+                if *id == workspace && arguments == "open"
+        ),
+        "expected a single root terminal launch, got {effects:?}"
     );
     let effects = update(
         &mut state,
@@ -713,9 +707,14 @@ fn closeup_agent_selects_an_installed_cli_and_refuses_the_rest() {
             AppEvent::Key(AppKey::SubmitCloseup(input.to_owned())),
         )
     };
-    let profile = |effects: &[Effect]| match effects {
-        [Effect::LaunchAgent { profile, .. }] => profile.as_ref().map(|id| id.as_str().to_owned()),
-        _ => None,
+    let assert_profile = |effects: &[Effect], expected: &str| {
+        assert!(
+            matches!(
+                effects,
+                [Effect::LaunchAgent { profile: Some(id), .. }] if id.as_str() == expected
+            ),
+            "expected a single launch of {expected}, got {effects:?}"
+        );
     };
 
     // Every selectable CLI maps to its daemon profile.
@@ -724,11 +723,7 @@ fn closeup_agent_selects_an_installed_cli_and_refuses_the_rest() {
         ("agent --model codex", "codex"),
         ("agent -m agy", "agy"),
     ] {
-        assert_eq!(
-            profile(&launch(&mut state, input)),
-            Some(expected.to_owned()),
-            "{input}"
-        );
+        assert_profile(&launch(&mut state, input), expected);
         assert_eq!(
             state.notice().map(|notice| notice.message.as_str()),
             Some(format!("Requested agent {}", input.split(' ').next_back().unwrap()).as_str())
@@ -737,10 +732,7 @@ fn closeup_agent_selects_an_installed_cli_and_refuses_the_rest() {
 
     // An omitted `-m` resolves the configured default and names it.
     state.set_agent_models(AvailableModels::all(), DefaultModel::Agy);
-    assert_eq!(
-        profile(&launch(&mut state, "agent")),
-        Some("agy".to_owned())
-    );
+    assert_profile(&launch(&mut state, "agent"), "agy");
     assert_eq!(
         state.notice().map(|notice| notice.message.as_str()),
         Some("Requested agent agy (default)")
@@ -774,7 +766,7 @@ fn closeup_agent_selects_an_installed_cli_and_refuses_the_rest() {
 }
 
 #[test]
-fn closeup_env_opens_a_workspace_locked_editor_and_rejects_arguments() {
+fn closeup_env_opens_a_workspace_locked_editor() {
     let (workspace, session, _) = ids();
     let mut state = AppState::home(workspace, vec![session]);
     let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
@@ -860,10 +852,15 @@ fn closeup_env_opens_a_workspace_locked_editor_and_rejects_arguments() {
         }]
     );
     assert!(state.environment_editor().unwrap().is_saving());
+}
 
+#[test]
+fn closeup_env_rejects_arguments() {
+    let (workspace, session, _) = ids();
+    let mut state = AppState::home(workspace, vec![session]);
+    let _ = update(&mut state, AppEvent::Key(AppKey::Enter));
     // Arguments (including `global`) are refused safely: the editor never
     // opens and the Closeup overlay stays up with a usage notice.
-    let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
     let _ = update(&mut state, AppEvent::Key(AppKey::OpenCloseupOverlay));
     for input in ["env workspace", "env global", "env extra"] {
         assert_eq!(

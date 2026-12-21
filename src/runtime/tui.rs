@@ -27,7 +27,7 @@ use usagi_core::domain::note::Scratchpad;
 use usagi_core::domain::session::{SessionOrigin, SessionRecord};
 use usagi_core::domain::session_lifecycle::{ManagedSession, SessionLifecycleProjection};
 use usagi_core::domain::settings::{
-    EnvBindings, IconMode, LocalSettings, Settings, format_env_bindings, parse_env_bindings,
+    EnvBindings, IconMode, LocalSettings, Settings, valid_bindings,
 };
 use usagi_core::domain::terminal_launch::{
     TerminalLaunchRequest, TerminalLaunchScope, TerminalProfileId,
@@ -365,10 +365,14 @@ fn environment_entries(map: BTreeMap<String, String>) -> Vec<EnvironmentEntry> {
         .collect()
 }
 
-fn environment_map(entries: &[EnvironmentEntry]) -> BTreeMap<String, String> {
-    entries
-        .iter()
-        .map(|entry| (entry.name.clone(), entry.value.clone()))
+fn environment_map(entries: Vec<EnvironmentEntry>) -> EnvBindings {
+    let bindings = entries
+        .into_iter()
+        .map(|entry| (entry.name, entry.value))
+        .collect();
+    // Validate each binding directly so a newline in a value cannot create a key.
+    valid_bindings(&bindings)
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect()
 }
 
@@ -376,9 +380,8 @@ fn environment_map(entries: &[EnvironmentEntry]) -> BTreeMap<String, String> {
 /// `settings.json` in the data directory (every workspace inherits it) and the
 /// workspace's own `<workspace>/.usagi/settings.json`.
 ///
-/// A read reports the edited scope's own bindings plus what it inherits, so the
-/// workspace editor can show the global set without ever copying it into the
-/// workspace file. A write replaces exactly one scope's bindings under that
+/// A read keeps the edited scope's own bindings separate from what it inherits.
+/// A write replaces exactly one scope's bindings under that
 /// scope's cross-process lock, leaving the rest of the settings file untouched.
 struct SettingsEnvironmentStore {
     global: Storage,
@@ -429,7 +432,6 @@ impl SettingsEnvironmentStore {
     }
 }
 
-#[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=settings_environment_store_persistence_contract
 impl EnvironmentStorePort for SettingsEnvironmentStore {
     fn load(&mut self, scope: EnvScope) -> BackendEvent {
         match self.read(scope) {
@@ -448,7 +450,7 @@ impl EnvironmentStorePort for SettingsEnvironmentStore {
     fn save(&mut self, scope: EnvScope, entries: Vec<EnvironmentEntry>) -> BackendEvent {
         // Save through the same validation a launch applies, then reflux what
         // actually landed so the editor mirrors the stored file.
-        let bindings = parse_env_bindings(&format_env_bindings(&environment_map(&entries)));
+        let bindings = environment_map(entries);
         match self.write(scope, bindings) {
             Ok(()) => EnvironmentStorePort::load(self, scope),
             Err(error) => BackendEvent::EnvironmentError {
@@ -4491,15 +4493,18 @@ impl SettingsPort for PersistentSettingsPort {
         Ok(match scope {
             SettingsScope::Global => self.storage.load_settings().map_err(io_error)?,
             SettingsScope::Workspace => {
-                let global = self.storage.load_settings().map_err(io_error)?;
-                let local = self
+                let mut settings = self.storage.load_settings().map_err(io_error)?;
+                let mut local = self
                     .workspace
                     .as_ref()
                     .map(WorkspaceSettingsStore::load)
                     .transpose()
                     .map_err(io_error)?
                     .unwrap_or_default();
-                global.with_local(&local)
+                // Config counts and replaces the raw workspace bindings. Only
+                // layer the other preferences here, leaving env merging to launch.
+                settings.env = std::mem::take(&mut local.env);
+                settings.with_local(&local)
             }
         })
     }
@@ -10379,8 +10384,8 @@ mod tests {
                     && inherited.is_empty()
         ));
 
-        // The workspace scope owns only its own bindings but reports the global
-        // ones as inherited, so the editor can show what is already set.
+        // The workspace editor only owns its own bindings. Inherited entries
+        // stay separate from the source it edits.
         assert!(matches!(
             EnvironmentStorePort::save(
                 &mut store,
@@ -10712,6 +10717,126 @@ mod tests {
             Some("refs/remotes/origin/main")
         );
         assert_eq!(effective.env, concurrent.env);
+    }
+
+    #[test]
+    fn workspace_config_environment_keeps_global_bindings_out_of_the_editor_and_file() {
+        use usagi_tui::presentation::views::config::{AvailableAgentModels, Config, render};
+
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut port = PersistentSettingsPort {
+            storage: Storage::new(data.path()),
+            workspace: None,
+        };
+        port.select_workspace(workspace.path()).unwrap();
+        let global = Settings {
+            theme: Theme::Dark,
+            env: BTreeMap::from([
+                ("GLOBAL".to_owned(), "inherited".to_owned()),
+                ("SHARED".to_owned(), "default".to_owned()),
+            ]),
+            ..Settings::default()
+        };
+        port.storage.save_settings(&global).unwrap();
+        let store = WorkspaceSettingsStore::new(workspace.path());
+        let local = LocalSettings {
+            memory_enabled: Some(false),
+            env: BTreeMap::from([
+                ("PROJECT".to_owned(), "example".to_owned()),
+                ("SHARED".to_owned(), "local".to_owned()),
+            ]),
+            ..LocalSettings::default()
+        };
+        store.save(&local).unwrap();
+
+        let mut config = Config::load_workspace_with_available_models_and_branches(
+            &mut port,
+            AvailableAgentModels::all(),
+            &[],
+        );
+        assert_eq!(config.settings().theme, Theme::Dark);
+        assert!(!config.settings().memory_enabled);
+        assert_eq!(config.settings().env, local.env);
+        assert!(
+            render(30, 100, &config)
+                .join("\n")
+                .contains("[ 2 variables ]")
+        );
+        config.next_field();
+        assert!(config.open_environment(&mut port));
+        let frame = render(30, 100, &config).join("\n");
+        assert!(config.save_environment(&mut port));
+        assert_eq!(store.load().unwrap(), local);
+        assert_eq!(port.storage.load_settings().unwrap(), global);
+        assert!(frame.contains("SHARED=local"));
+        assert!(!frame.contains("GLOBAL"));
+    }
+
+    #[test]
+    fn settings_environment_store_keeps_multiline_values_as_one_binding() {
+        use usagi_tui::presentation::views::config::{AvailableAgentModels, Config};
+
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut store = SettingsEnvironmentStore::new(data.path().to_owned(), workspace.path());
+        let entries = vec![EnvironmentEntry {
+            name: "ONE".to_owned(),
+            value: "first\nOTHER=second".to_owned(),
+        }];
+        assert!(matches!(
+            EnvironmentStorePort::save(&mut store, EnvScope::Workspace, entries.clone()),
+            BackendEvent::EnvironmentLoaded { entries: stored, .. } if stored == entries
+        ));
+
+        let mut port = PersistentSettingsPort {
+            storage: store.global,
+            workspace: Some(store.workspace),
+        };
+        let mut config = Config::load_workspace_with_available_models_and_branches(
+            &mut port,
+            AvailableAgentModels::default(),
+            &[],
+        );
+        assert!(config.open_environment(&mut port));
+        assert!(!config.is_editing_environment());
+        assert!(!config.save_environment(&mut port));
+        assert_eq!(
+            port.read(SettingsScope::Workspace).unwrap().env,
+            BTreeMap::from([("ONE".to_owned(), "first\nOTHER=second".to_owned())])
+        );
+    }
+
+    #[test]
+    fn settings_environment_store_failed_read_cannot_clear_workspace_bindings() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut store = SettingsEnvironmentStore::new(data.path().to_owned(), workspace.path());
+        let local = LocalSettings {
+            env: BTreeMap::from([("PROJECT".to_owned(), "local".to_owned())]),
+            ..LocalSettings::default()
+        };
+        store.workspace.save(&local).unwrap();
+        std::fs::write(data.path().join("settings.json"), "{ broken").unwrap();
+
+        let mut state = AppState::home(WorkspaceId::new(), Vec::new());
+        let _ = update(&mut state, AppEvent::Key(AppKey::OpenEnvironment));
+        let load = EnvironmentStorePort::load(&mut store, EnvScope::Workspace);
+        assert!(matches!(load, BackendEvent::EnvironmentError { .. }));
+        let _ = update(&mut state, AppEvent::Backend(load));
+        for key in [AppKey::Paste("NEW=data".to_owned()), AppKey::SaveRoles] {
+            assert_eq!(update(&mut state, AppEvent::Key(key)), [] as [Effect; 0]);
+        }
+        let editor = state.environment_editor().unwrap();
+        assert!(editor.error().is_some() && editor.draft().is_empty());
+        assert_eq!(store.workspace.load().unwrap(), local);
+
+        let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        store.global.save_settings(&Settings::default()).unwrap();
+        let _ = update(&mut state, AppEvent::Key(AppKey::OpenEnvironment));
+        let load = EnvironmentStorePort::load(&mut store, EnvScope::Workspace);
+        let _ = update(&mut state, AppEvent::Backend(load));
+        assert_eq!(state.environment_editor().unwrap().draft(), "PROJECT=local");
     }
 
     #[test]

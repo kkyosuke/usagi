@@ -1,5 +1,3 @@
-#![coverage(off)] // coverage: reason=composition owner=tui expires=2027-01-31 tests=module_unit_contract
-
 fn commit_note_draft(state: &mut AppState) -> Vec<Effect> {
     notes::key(state, &AppKey::CommitNoteDraft)
 }
@@ -642,10 +640,17 @@ fn submit_create(state: &mut AppState, name: &[char]) -> PendingToken {
     for character in name {
         let _ = update(state, AppEvent::Key(AppKey::Char(*character)));
     }
-    match &update(state, AppEvent::Key(AppKey::Enter))[..] {
-        [Effect::CreateSession { token, .. }] => *token,
-        other => panic!("expected a single create effect, got {other:?}"),
-    }
+    let effects = update(state, AppEvent::Key(AppKey::Enter));
+    let pending = state.pending().last().expect("submitted create is pending");
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::CreateSession { token, operation_id, .. }]
+                if *token == pending.token && *operation_id == pending.operation_id
+        ),
+        "expected a single create effect for {pending:?}, got {effects:?}"
+    );
+    pending.token
 }
 
 #[test]
@@ -1719,7 +1724,14 @@ fn paste_is_inserted_into_every_reducer_owned_home_input() {
 
     let mut environment = AppState::home(workspace, vec![session]);
     let _ = update(&mut environment, AppEvent::Key(AppKey::OpenEnvironment));
-    environment.environment_editor.as_mut().unwrap().loading = false;
+    let _ = update(
+        &mut environment,
+        AppEvent::Backend(BackendEvent::EnvironmentLoaded {
+            scope: EnvScope::Workspace,
+            entries: Vec::new(),
+            inherited: Vec::new(),
+        }),
+    );
     let editor = environment.environment_editor.as_mut().unwrap();
     editor.source.replace("TOKEN=");
     let _ = update(
@@ -2256,22 +2268,15 @@ fn coverage_contract_exercises_reducer_noop_error_and_reconcile_paths() {
         ),
         [] as [Effect; 0]
     );
+    assert!(state.note_editor().is_none());
     for event in [
         BackendEvent::NotesLoaded {
-            request_id: state
-                .note_editor()
-                .map_or_else(usagi_core::domain::id::RequestId::new, |editor| {
-                    editor.request_id()
-                }),
+            request_id: RequestId::new(),
             target: Target::Session(session),
             scratchpad: Scratchpad::default(),
         },
         BackendEvent::NotesError {
-            request_id: state
-                .note_editor()
-                .map_or_else(usagi_core::domain::id::RequestId::new, |editor| {
-                    editor.request_id()
-                }),
+            request_id: RequestId::new(),
             target: Target::Session(session),
             error: safe_error("notes"),
         },
@@ -2387,9 +2392,17 @@ fn coverage_contract_exercises_reducer_noop_error_and_reconcile_paths() {
     state.overlay = Some(Overlay::Notes);
     state.note_editor = Some(NoteEditor::loading(Target::Root(workspace)));
     let _ = update_overlay(&mut state, Overlay::Notes, AppKey::Escape);
-    state.overlay = Some(Overlay::Environment);
-    state.environment_editor = Some(EnvironmentEditor::loading(EnvScope::Workspace));
-    let _ = update_overlay(&mut state, Overlay::Environment, AppKey::Escape);
+    // Escape also dismisses an overlay whose editor has already gone away.
+    for editor in [None, Some(EnvironmentEditor::loading(EnvScope::Workspace))] {
+        state.overlay = Some(Overlay::Environment);
+        state.environment_editor = editor;
+        assert_eq!(
+            update_overlay(&mut state, Overlay::Environment, AppKey::Escape),
+            [] as [Effect; 0]
+        );
+        assert_eq!(state.overlay(), None);
+        assert!(state.environment_editor().is_none());
+    }
 
     let mut decision = pending_decision(workspace);
     decision.allow_freeform = true;
@@ -2533,8 +2546,7 @@ fn coverage_contract_exercises_reducer_noop_error_and_reconcile_paths() {
         scope: EnvScope::Workspace,
         entries: Vec::new(),
         source: EnvironmentSourceEditor::default(),
-        initial_source: String::new(),
-        loading: false,
+        initial_source: Some(String::new()),
         saving: false,
         error: None,
         close_confirm: None,

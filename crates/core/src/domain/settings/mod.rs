@@ -18,7 +18,7 @@ mod env;
 pub use env::{
     EnvBindings, EnvLimitError, MAX_CONCURRENT_SECRET_READS, MAX_ENV_BINDINGS,
     MAX_SECRET_REFERENCES, SECRET_REFERENCE_PREFIX, format_env_bindings, is_secret_reference,
-    is_valid_env_name, parse_env_bindings, valid_bindings, validate_env_limits,
+    is_valid_env_name, valid_bindings, validate_env_limits,
 };
 
 use serde::{Deserialize, Serialize};
@@ -790,10 +790,8 @@ impl LocalSettings {
     /// Replace the Agent, Base branch, and Memory choices with
     /// `settings`, keeping this workspace's own environment bindings.
     ///
-    /// The Config surface edits a merged [`Settings`] view, which carries the
-    /// *inherited* environment; writing that view back verbatim would copy every
-    /// global binding into the workspace file. Config saves therefore go through
-    /// here so the workspace keeps owning only what it declared itself.
+    /// The Config snapshot can be stale, and other callers can pass effective
+    /// settings with inherited bindings. Keep the latest local map in either case.
     #[must_use]
     pub fn with_config(mut self, settings: &Settings) -> Self {
         self.default_model = Some(settings.default_model);

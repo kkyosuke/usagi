@@ -37,6 +37,9 @@ pub trait SettingsPort: Send {
 
     /// Load the saved settings for `scope`.
     ///
+    /// The environment editor replaces the entire map, so return only the
+    /// bindings stored in this scope even when other fields inherit defaults.
+    ///
     /// # Errors
     ///
     /// Returns an error when the backend cannot read the selected scope.
