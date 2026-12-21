@@ -1499,11 +1499,11 @@ Overview と Closeup は保存完了の `EnvironmentSaved` を受けると edito
 
 Workspace Config の `Session setup  [ N commands ]` を選んで Enter を押すと、session worktree 作成後に
 実行する command 列を複数行 textarea で編集できる。1 行を `/bin/sh -lc` に渡す 1 command として扱い、
-空行は保存時に取り除く。`Ctrl-S`、または `Tab` / `Shift-Tab` で Save action に移って Enter を押すと
+保存時に空行と各行の前後の空白を取り除く。`Ctrl-S`、または `Tab` / `Shift-Tab` で Save action に移って Enter を押すと
 `.usagi/config.toml` の `[session].setup_commands` だけを全置換する。Esc は未保存の変更がなければ閉じ、未保存の draft があれば保存 / 破棄 / 編集継続の確認モーダルを開く。
 保存は workspace config の cross-process lock と atomic write を使い、同じファイルのコメント、順序、
-`[agents]` など session setup 以外の設定を保持する。既存 command の 1 要素に改行が含まれ、1 行 1 command の
-UI で損失なく表現できない場合は editor を開かず、`.usagi/config.toml` での直接編集を案内する。
+`[agents]` など session setup 以外の設定を保持する。既存の command に改行、前後の空白、表示時に取り除かれる制御文字などがあり、
+元の command 列をそのまま保存できない場合は editor を開かず、`.usagi/config.toml` での直接編集を案内する。
 読み込み・検証・保存に失敗した場合は source を上書きせず、安全な error と入力 draft を保持して再試行できる。
 実行時の順序、lifecycle、失敗時の扱いは [daemon の setup command](05-daemon.md#session-作成後の-setup-command) を正本とする。
 
@@ -1512,6 +1512,8 @@ UI で損失なく表現できない場合は editor を開かず、`.usagi/conf
 Workspace Config の `Cache cleanup  [ off | N paths ]` を選んで Enter を押すと、`.usagi/config.toml` の
 `[session.cache_cleanup]`（`paths`、`max_age_hours`、`max_bytes`）を複数行 textarea で編集できる。
 `paths = target, node_modules` のように `key = value` 形式で記述し、空の状態で保存すると自動回収を無効化する。
+`paths` はカンマで区切り、各パスの前後の空白を取り除く。`cache,backup` のように 1 つのパスにカンマを含む場合や、
+前後の空白や制御文字が消えて回収対象が変わる場合は editor を開かず、`.usagi/config.toml` での直接編集を案内する。
 `Ctrl-S`、または `Tab` / `Shift-Tab` で Save action に移って Enter を押すと domain の安全規則（相対パス限定、
 `.git` / `.usagi` 禁止、重複パス禁止、`paths` 非空時は `max_age_hours` または `max_bytes` 必須）を検証してから
 workspace config の cross-process lock と atomic write で `[session.cache_cleanup]` だけを保存し、他の設定やコメントを保持する。

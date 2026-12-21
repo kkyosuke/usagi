@@ -593,24 +593,20 @@ impl Config {
             return false;
         }
         match port.read_workspace_setup_commands() {
-            Ok(commands)
-                if commands
-                    .iter()
-                    .all(|command| !command.contains(['\r', '\n'])) =>
-            {
+            Ok(commands) => {
                 let editor = EnvironmentSourceEditor::new(commands.join("\n"));
+                // Check the actual editor text after sanitization and one-command-per-line parsing.
+                if parse_setup_commands_source(editor.value()).as_ref() != Ok(&commands) {
+                    self.notice =
+                        Some("To preserve setup commands, edit .usagi/config.toml".to_owned());
+                    return true;
+                }
                 editor.value().clone_into(&mut self.setup_commands_initial);
                 self.setup_commands_editor = Some(editor);
                 self.setup_commands = commands;
                 self.setup_commands_error = None;
                 self.close_confirm = None;
                 self.notice = None;
-            }
-            Ok(_) => {
-                self.notice = Some(
-                    "Load failed: multiline setup commands must be edited in .usagi/config.toml"
-                        .to_owned(),
-                );
             }
             Err(error) => self.notice = Some(safe_error_notice("Load failed", &error)),
         }
@@ -708,6 +704,12 @@ impl Config {
         match port.read_workspace_cache_cleanup() {
             Ok(policy) => {
                 let editor = EnvironmentSourceEditor::new(format_cache_cleanup_source(&policy));
+                // Saving even an untouched comma-separated list could target different directories.
+                if parse_cache_cleanup_source(editor.value()).as_ref() != Ok(&policy) {
+                    self.notice =
+                        Some("To preserve cache paths, edit .usagi/config.toml".to_owned());
+                    return true;
+                }
                 editor.value().clone_into(&mut self.cache_cleanup_initial);
                 self.cache_cleanup_editor = Some(editor);
                 self.cache_cleanup = policy;
@@ -2064,13 +2066,6 @@ mod tests {
         assert!(config.open_setup_commands(&mut port));
         assert!(!config.is_editing_setup_commands());
         assert_eq!(config.notice(), Some("Load failed: setup unavailable"));
-        port.fail_setup_read = false;
-        port.setup_commands = vec!["printf 'first\nsecond'".to_owned()];
-        assert!(config.open_setup_commands(&mut port));
-        assert_eq!(
-            config.notice(),
-            Some("Load failed: multiline setup commands must be edited in .usagi/config.toml")
-        );
 
         let mut global = Config::load(&mut port);
         global.field = Field::SessionSetup;
@@ -2085,6 +2080,39 @@ mod tests {
             AvailableAgentModels::all(),
         );
         assert_eq!(failed.notice(), Some("Load failed: setup unavailable"));
+    }
+
+    #[test]
+    fn workspace_setup_editor_refuses_commands_that_would_change_on_save() {
+        let mut port = FakeSettingsPort::default();
+        let mut config =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        move_to_field(&mut config, Field::SessionSetup);
+        for command in [
+            "printf 'first\nsecond'",
+            "echo a\rb",
+            "printf foo\\ ",
+            " echo hi",
+            "echo a\u{7}b",
+            "echo a\u{202e}b",
+            "echo \0",
+        ] {
+            port.setup_commands = vec![command.to_owned()];
+            assert!(config.open_setup_commands(&mut port));
+            assert!(!config.is_editing_setup_commands(), "{command:?}");
+            assert!(!config.save_setup_commands(&mut port));
+            assert_eq!(port.setup_commands, [command]);
+            assert_eq!(
+                config.notice(),
+                Some("To preserve setup commands, edit .usagi/config.toml")
+            );
+        }
+
+        port.setup_commands = vec!["printf '処理 開始'".into(), "echo\tok".into()];
+        assert!(config.open_setup_commands(&mut port));
+        assert_eq!(config.notice(), None);
+        assert!(config.save_setup_commands(&mut port));
+        assert_eq!(port.setup_commands, ["printf '処理 開始'", "echo\tok"]);
     }
 
     #[test]
@@ -2406,6 +2434,56 @@ mod tests {
         without_agents.field = Field::ModalSelectionMode;
         without_agents.previous_field();
         assert_eq!(without_agents.field(), Field::Save);
+    }
+
+    #[test]
+    fn workspace_cache_cleanup_refuses_paths_that_would_change_on_save() {
+        let original = SessionCachePolicy {
+            paths: vec!["キャッシュ 画像".into(), "build=x".into()],
+            max_age_hours: Some(24),
+            max_bytes: Some(1024),
+        };
+        let mut port = FakeSettingsPort {
+            cache_cleanup: original.clone(),
+            ..FakeSettingsPort::default()
+        };
+        let mut config =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        move_to_field(&mut config, Field::CacheCleanup);
+        for path in [
+            "cache,backup",
+            "cache,.git",
+            " leading",
+            "trailing ",
+            "   ",
+            "デー\u{202e}タ",
+        ] {
+            let policy = SessionCachePolicy {
+                paths: vec![path.into()],
+                ..original
+            };
+            policy.validate().unwrap();
+            port.cache_cleanup.clone_from(&policy);
+            assert!(config.open_cache_cleanup(&mut port));
+            assert!(!config.is_editing_cache_cleanup(), "{path:?}");
+            assert!(!config.save_cache_cleanup(&mut port));
+            assert_eq!(port.cache_cleanup, policy);
+            assert_eq!(
+                config.notice(),
+                Some("To preserve cache paths, edit .usagi/config.toml")
+            );
+        }
+
+        port.cache_cleanup.clone_from(&original);
+        assert!(config.open_cache_cleanup(&mut port));
+        assert_eq!(config.notice(), None);
+        assert!(config.save_cache_cleanup(&mut port));
+        assert_eq!(port.cache_cleanup, original);
+        assert!(config.open_cache_cleanup(&mut port));
+        config.edit_cache_cleanup(Key::Char('0'));
+        assert!(config.save_cache_cleanup(&mut port));
+        assert_eq!(port.cache_cleanup.max_bytes, Some(10_240));
+        assert_eq!(port.cache_cleanup.paths, original.paths);
     }
 
     #[test]
