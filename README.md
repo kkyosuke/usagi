@@ -61,7 +61,9 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 
 セッション削除時に片付けたいローカルブランチは `usagi-tmp/<セッション名>/<枝名>` で作れます。
 セッション内の Agent は追加のローカルブランチをすべてこの名前で作るように指示されます。
-たとえば `review` セッションなら `git switch -c usagi-tmp/review/experiment` です。通常の削除では未マージの作業を保護します。
+たとえば `review` セッションなら `git switch -c usagi-tmp/review/experiment` です。
+セッションのブランチも一時ブランチも、`git push -u` しただけでは通常の削除で消えません。
+未マージで削除に失敗した場合は、作業元のブランチにマージしてから再試行してください。
 管理記録のない作業ツリーの削除を再試行するときは、前回の失敗後に加えた変更も保護します。
 [セッション削除の仕様](document/05-daemon.md#session-teardown-worker)
 

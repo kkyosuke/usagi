@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use usagi_core::domain::id::{DaemonGeneration, OperationId, SessionId};
 use usagi_core::domain::session_lifecycle::SessionBranchScope;
-use usagi_core::infrastructure::git::{GitRunner, list_worktrees};
+use usagi_core::infrastructure::git::{GitRunner, list_worktrees, observe_workspace};
 use usagi_daemon::infrastructure::session_lifecycle::FileSessionLifecycle;
 use usagi_daemon::infrastructure::session_worktree::{SystemGit, SystemSessionWorktreeIo};
 use usagi_daemon::usecase::session_runtime::{
@@ -117,11 +117,26 @@ impl Fixture {
             .collect()
     }
 
+    /// Push to a local bare repository so Git considers the branch fully
+    /// merged into its upstream even while the workspace still lacks the tip.
+    fn push_with_upstream(&self) {
+        let session = &self.teardown.session_root;
+        let remote = self.teardown.data_home.join("origin.git");
+        let path = remote.to_str().unwrap();
+        git_ok(session, &["init", "-q", "--bare", path]);
+        git_ok(session, &["remote", "add", "origin", path]);
+        git_ok(session, &["push", "-q", "-u", "origin", "HEAD"]);
+        git_ok(
+            session,
+            &["merge-base", "--is-ancestor", "HEAD", "@{upstream}"],
+        );
+    }
+
     fn branch_exists(&self) -> bool {
         SystemGit
             .run(
                 &self.teardown.repository_root,
-                &["rev-parse", "--verify", "refs/heads/usagi/refactor"],
+                &["show-ref", "--verify", "refs/heads/usagi/refactor"],
             )
             .unwrap()
             .success
@@ -138,9 +153,10 @@ impl Fixture {
     }
 }
 
-fn git_ok(repository: &Path, args: &[&str]) {
+fn git_ok(repository: &Path, args: &[&str]) -> String {
     let output = SystemGit.run(repository, args).unwrap();
     assert!(output.success, "git {args:?}: {}", output.stderr);
+    output.stdout.trim().to_owned()
 }
 
 #[test]
@@ -335,6 +351,103 @@ fn teardown_removes_only_local_branches_in_the_session_temporary_namespace() {
 }
 
 #[test]
+fn pushing_a_session_branch_does_not_authorize_ordinary_teardown() {
+    let mut fixture = Fixture::new();
+    let repo = &fixture.teardown.repository_root;
+    let session = &fixture.teardown.session_root;
+    git_ok(session, &["commit", "--allow-empty", "-m", "new work"]);
+    fixture.push_with_upstream();
+    // A short ref would resolve to this already-merged tag.
+    git_ok(repo, &["tag", "usagi/refactor", "HEAD"]);
+    let inventory = observe_workspace(&SystemGit, repo).unwrap();
+    let observed = inventory[0]
+        .branches
+        .iter()
+        .find(|branch| branch.name == "usagi/refactor")
+        .unwrap();
+    assert!(!observed.merged);
+    let effect = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported());
+    let error = effect.tear_down(&fixture.teardown).unwrap_err();
+    assert!(error.contains("not fully merged into HEAD"), "{error}");
+    assert!(fixture.branch_exists());
+    assert_eq!(fixture.paths(), fixture.retained);
+
+    // Worktree force and a PR head that predates the push still do not
+    // authorize discarding the branch.
+    fixture.teardown.force = true;
+    fixture.teardown.merged_head_oid = Some(git_ok(repo, &["rev-parse", "HEAD"]));
+    assert!(effect.tear_down(&fixture.teardown).is_err());
+    assert!(fixture.branch_exists());
+    git_ok(repo, &["merge", "--ff-only", "refs/heads/usagi/refactor"]);
+    fixture.assert_recovered();
+    git_ok(repo, &["show-ref", "--verify", "refs/tags/usagi/refactor"]);
+    git_ok(
+        repo,
+        &["show-ref", "--verify", "refs/remotes/origin/usagi/refactor"],
+    );
+}
+
+#[test]
+fn an_unborn_workspace_head_cannot_be_replaced_by_a_tag() {
+    let fixture = Fixture::new();
+    let repo = &fixture.teardown.repository_root;
+    let session = &fixture.teardown.session_root;
+    git_ok(session, &["commit", "--allow-empty", "-m", "unmerged work"]);
+    fixture.push_with_upstream();
+    git_ok(
+        repo,
+        &["update-ref", "refs/tags/HEAD", "refs/heads/usagi/refactor"],
+    );
+    git_ok(repo, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+
+    // Git revision lookup can resolve HEAD to the tag without any warning.
+    let inventory = observe_workspace(&SystemGit, repo).unwrap_err();
+    assert!(inventory.to_string().contains("verify HEAD"), "{inventory}");
+    let effect = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported());
+    let error = effect.tear_down(&fixture.teardown).unwrap_err();
+    assert!(error.contains("could not verify"), "{error}");
+    assert!(fixture.branch_exists());
+}
+
+#[test]
+fn a_tag_named_like_the_full_branch_ref_does_not_block_a_retry() {
+    let mut fixture = Fixture::new();
+    let repo = &fixture.teardown.repository_root;
+    let session = &fixture.teardown.session_root;
+    git_ok(session, &["commit", "--allow-empty", "-m", "unmerged work"]);
+    git_ok(session, &["tag", "refs/heads/usagi/refactor", "HEAD"]);
+    fixture.teardown.force = true;
+    fixture.teardown.force_delete_branch = true;
+    fixture.assert_recovered();
+
+    fixture.teardown.force = false;
+    fixture.teardown.force_delete_branch = false;
+    fixture.assert_recovered();
+    git_ok(
+        repo,
+        &[
+            "show-ref",
+            "--verify",
+            "refs/tags/refs/heads/usagi/refactor",
+        ],
+    );
+}
+
+#[test]
+fn exact_merged_pr_head_still_authorizes_squash_cleanup() {
+    let mut fixture = Fixture::new();
+    let repo = &fixture.teardown.repository_root;
+    let session = &fixture.teardown.session_root;
+    fs::write(session.join("feature"), "work").unwrap();
+    git_ok(session, &["add", "feature"]);
+    git_ok(session, &["commit", "-m", "new work"]);
+    fixture.teardown.merged_head_oid = Some(git_ok(session, &["rev-parse", "HEAD"]));
+    git_ok(repo, &["merge", "--squash", "refs/heads/usagi/refactor"]);
+    git_ok(repo, &["commit", "-m", "squash merge"]);
+    fixture.assert_recovered();
+}
+
+#[test]
 fn temporary_branch_retry_protects_unmerged_work_and_other_checkouts() {
     let mut fixture = Fixture::new();
     let branch = "usagi-tmp/refactor/wip";
@@ -342,14 +455,8 @@ fn temporary_branch_retry_protects_unmerged_work_and_other_checkouts() {
     let session = &fixture.teardown.session_root;
     git_ok(session, &["switch", "-c", branch]);
     git_ok(session, &["commit", "--allow-empty", "-m", "wip"]);
-    fixture.teardown.merged_head_oid = Some(
-        SystemGit
-            .run(session, &["rev-parse", "HEAD"])
-            .unwrap()
-            .stdout
-            .trim()
-            .to_owned(),
-    );
+    fixture.push_with_upstream();
+    fixture.teardown.merged_head_oid = Some(git_ok(session, &["rev-parse", "HEAD"]));
 
     let effect = WorktreeTeardown::new(SystemGit, SystemSessionWorktreeIo::unreported());
     assert!(

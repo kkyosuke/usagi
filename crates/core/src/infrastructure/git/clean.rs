@@ -4,8 +4,9 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
+use super::worktree::merged_into_head;
 use super::{
     GitRunner, RepositoryResolution, join_repository, list_worktrees, repository_anchor,
     workspace_repositories,
@@ -135,11 +136,21 @@ fn observe_repository(
             branch: worktree.branch,
         });
     }
+    Ok(Some(RepositoryInventory {
+        root: root.to_path_buf(),
+        workspace: workspace.to_path_buf(),
+        enclosing_root: (resolution == RepositoryResolution::Enclosed).then_some(toplevel),
+        worktrees,
+        branches: observe_branches(git, root)?,
+    }))
+}
+
+fn observe_branches(git: &dyn GitRunner, root: &Path) -> Result<Vec<ObservedBranch>> {
     let refs = git.run(
         root,
         &[
             "for-each-ref",
-            "--format=%(refname:short)",
+            "--format=%(objectname) %(refname)",
             "refs/heads/usagi/",
         ],
     )?;
@@ -147,27 +158,38 @@ fn observe_repository(
         anyhow::bail!("git branch inventory failed: {}", refs.stderr.trim());
     }
     let mut branches = Vec::new();
-    for name in refs
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        let merged = git
-            .run(root, &["merge-base", "--is-ancestor", name, "HEAD"])?
-            .success;
-        branches.push(ObservedBranch {
-            name: name.to_owned(),
-            merged,
-        });
+    if refs.stdout.is_empty() {
+        return Ok(branches);
     }
-    Ok(Some(RepositoryInventory {
-        root: root.to_path_buf(),
-        workspace: workspace.to_path_buf(),
-        enclosing_root: (resolution == RepositoryResolution::Enclosed).then_some(toplevel),
-        worktrees,
-        branches,
-    }))
+    // Read the exact checkout HEAD once for this repository. Each branch's
+    // exact object ID is already part of the inventory.
+    let head = git.run(root, &["show-ref", "--verify", "--hash", "--", "HEAD"])?;
+    if !head.success || !head.stderr.trim().is_empty() {
+        anyhow::bail!(
+            "git branch inventory failed to verify HEAD: {}",
+            head.stderr.trim()
+        );
+    }
+    for line in refs.stdout.lines().filter(|line| !line.is_empty()) {
+        let (tip, reference) = line
+            .split_once(' ')
+            .context("git branch inventory failed: missing object ID")?;
+        // Git shortens ambiguous names to heads/usagi/..., and lossy UTF-8
+        // decoding can substitute a different branch. Keep the exact local ref.
+        let name = reference
+            .strip_prefix("refs/heads/")
+            .filter(|name| {
+                name.starts_with("usagi/") && !name.contains(char::REPLACEMENT_CHARACTER)
+            })
+            .context("git branch inventory failed: could not identify an exact session branch")?;
+        if let Some(merged) = merged_into_head(git, root, reference, tip, head.stdout.trim_end())? {
+            branches.push(ObservedBranch {
+                name: name.to_owned(),
+                merged,
+            });
+        }
+    }
+    Ok(branches)
 }
 
 #[cfg(test)]
@@ -274,6 +296,25 @@ mod tests {
         let state = workspace_state::resolve(daemon.path(), &present).unwrap();
         let data = super::workspace_lifecycle(&state);
         assert!(data.root_exists && !data.unreadable && data.sessions.is_none());
+    }
+
+    #[test]
+    fn branch_inventory_stops_when_head_cannot_be_verified() {
+        use crate::infrastructure::git::testkit::{FakeGitRunner, fail, ok};
+
+        let tip = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut warned = ok(tip);
+        warned.stderr = "warning: ambiguous HEAD\n".into();
+        for head in [fail(""), warned] {
+            let git = FakeGitRunner::new(vec![ok(&format!("{tip} refs/heads/usagi/x\n")), head]);
+            let error = super::observe_branches(&git, Path::new("/repo"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("failed to verify HEAD"), "{error}");
+            let calls = git.calls.borrow();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1], ["show-ref", "--verify", "--hash", "--", "HEAD"]);
+        }
     }
 
     struct RealGit;
