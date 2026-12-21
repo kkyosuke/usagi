@@ -57,6 +57,7 @@ pub enum SnippetCatalogError {
         id: SnippetId,
         reason: &'static str,
     },
+    Conflict,
     AlreadyExists {
         scope: SnippetScope,
         id: SnippetId,
@@ -99,6 +100,7 @@ impl fmt::Display for SnippetCatalogError {
                 "snippet \"{id}\" in {} is invalid: {reason}",
                 path.display()
             ),
+            Self::Conflict => formatter.write_str("snippet changed or was deleted"),
             Self::AlreadyExists { scope, id } => write!(
                 formatter,
                 "snippet \"{id}\" already exists in {} catalog",
@@ -276,6 +278,8 @@ fn ensure_scope_parent_not_symlink(
 
 /// Load and deterministically merge the global and workspace snippet catalogs.
 /// Workspace snippets override global snippets with the same [`SnippetId`].
+/// Keep title and body verbatim for comparing against the stored definition.
+/// Presentation trims the title and normalizes line endings for editing.
 ///
 /// # Errors
 ///
@@ -297,7 +301,7 @@ pub fn load_effective(
                 id.clone(),
                 EffectiveSnippet {
                     id,
-                    title: definition.title.trim().to_owned(),
+                    title: definition.title,
                     body: definition.body,
                     scope: SnippetScope::Global,
                     shadows_global: false,
@@ -312,7 +316,7 @@ pub fn load_effective(
                 id.clone(),
                 EffectiveSnippet {
                     id,
-                    title: definition.title.trim().to_owned(),
+                    title: definition.title,
                     body: definition.body,
                     scope: SnippetScope::Workspace,
                     shadows_global,
@@ -326,20 +330,21 @@ pub fn load_effective(
     })
 }
 
-/// Create (`overwrite == false`) or update (`overwrite == true`) one snippet in
-/// the selected catalog layer under an advisory directory lock.
+/// Create a snippet (`expected == None`) or replace the exact definition that
+/// was loaded for editing, under the selected catalog layer's directory lock.
 ///
 /// # Errors
 ///
-/// Returns [`SnippetCatalogError`] on invalid snippet contents, duplicate create,
-/// lock/IO failure, symlink refusal, or corrupt existing catalog.
+/// Returns [`SnippetCatalogError::Conflict`] if an edited entry changed or was
+/// removed. Also fails on invalid contents, duplicate create, lock/IO failure,
+/// symlink refusal, or a corrupt catalog.
 pub fn save_snippet(
     data_home: &Path,
     workspace_root: &Path,
     scope: SnippetScope,
     id: &SnippetId,
     definition: &SnippetDefinition,
-    overwrite: bool,
+    expected: Option<&SnippetDefinition>,
 ) -> Result<(), SnippetCatalogError> {
     let path = catalog_path(data_home, workspace_root, scope);
     if let Err(reason) = definition.validate() {
@@ -352,7 +357,11 @@ pub fn save_snippet(
     ensure_scope_parent_not_symlink(workspace_root, scope)?;
     let _lock = lock_for_scope(data_home, workspace_root, scope)?;
     let mut catalog = read_optional(&path)?.unwrap_or_default();
-    if !overwrite && catalog.snippets.contains_key(id) {
+    let current = catalog.snippets.get(id);
+    if expected.is_some() && current != expected {
+        return Err(SnippetCatalogError::Conflict);
+    }
+    if expected.is_none() && current.is_some() {
         return Err(SnippetCatalogError::AlreadyExists {
             scope,
             id: id.clone(),
@@ -373,13 +382,14 @@ pub fn save_snippet(
 ///
 /// # Errors
 ///
-/// Returns [`SnippetCatalogError`] on lock/IO failure, symlink refusal, or corrupt
-/// existing catalog.
+/// Returns [`SnippetCatalogError::Conflict`] if the definition changed since
+/// confirmation opened. Also fails on lock/IO failure, symlinks, or a corrupt catalog.
 pub fn delete_snippet(
     data_home: &Path,
     workspace_root: &Path,
     scope: SnippetScope,
     id: &SnippetId,
+    expected: &SnippetDefinition,
 ) -> Result<bool, SnippetCatalogError> {
     let path = catalog_path(data_home, workspace_root, scope);
     ensure_scope_parent_not_symlink(workspace_root, scope)?;
@@ -387,9 +397,13 @@ pub fn delete_snippet(
     let Some(mut catalog) = read_optional(&path)? else {
         return Ok(false);
     };
-    if catalog.snippets.remove(id).is_none() {
+    let Some(current) = catalog.snippets.get(id) else {
         return Ok(false);
+    };
+    if current != expected {
+        return Err(SnippetCatalogError::Conflict);
     }
+    catalog.snippets.remove(id);
     write_catalog(&path, &catalog)?;
     Ok(true)
 }
@@ -428,7 +442,7 @@ mod tests {
             SnippetScope::Global,
             &id("review"),
             &def("  Global Review  ", "Check global checklist"),
-            false,
+            None,
         )
         .expect("save global");
         save_snippet(
@@ -437,7 +451,7 @@ mod tests {
             SnippetScope::Global,
             &id("tests"),
             &def("Run Tests", "Run cargo test"),
-            false,
+            None,
         )
         .expect("save second global");
 
@@ -448,7 +462,7 @@ mod tests {
             SnippetScope::Global,
             &id("review"),
             &def("Other", "Other"),
-            false,
+            None,
         )
         .expect_err("duplicate create must fail");
         assert!(dup.to_string().contains("already exists"));
@@ -460,7 +474,7 @@ mod tests {
             SnippetScope::Workspace,
             &id("review"),
             &def("Repo Review", "Check repo checklist"),
-            false,
+            None,
         )
         .expect("save workspace override");
 
@@ -482,32 +496,26 @@ mod tests {
             SnippetScope::Workspace,
             &id("review"),
             &def("Updated Repo Review", "Updated checklist"),
-            true,
+            Some(&def("Repo Review", "Check repo checklist")),
         )
         .expect("overwrite workspace");
         let updated = load_effective(home.path(), workspace.path()).expect("reloaded");
         assert_eq!(updated.snippets[0].title, "Updated Repo Review");
         assert_eq!(updated.snippets[0].body, "Updated checklist");
 
-        // Deleting workspace override reveals the global entry again.
-        assert!(
+        // Deleting the override reveals the global entry again. A retry must
+        // still address the workspace even when the global entry is visible.
+        let delete_override = || {
             delete_snippet(
                 home.path(),
                 workspace.path(),
                 SnippetScope::Workspace,
-                &id("review")
+                &id("review"),
+                &def("Updated Repo Review", "Updated checklist"),
             )
-            .expect("delete override")
-        );
-        assert!(
-            !delete_snippet(
-                home.path(),
-                workspace.path(),
-                SnippetScope::Workspace,
-                &id("review")
-            )
-            .expect("delete absent entry")
-        );
+        };
+        assert!(delete_override().expect("delete override"));
+        assert!(!delete_override().expect("delete absent entry"));
         let fallback = load_effective(home.path(), workspace.path()).expect("fallback");
         assert_eq!(fallback.snippets[0].title, "Global Review");
         assert_eq!(fallback.snippets[0].scope, SnippetScope::Global);
@@ -520,10 +528,70 @@ mod tests {
                 fresh.path(),
                 workspace.path(),
                 SnippetScope::Global,
-                &id("review")
+                &id("review"),
+                &def("Updated Repo Review", "Updated checklist"),
             )
             .expect("delete missing catalog")
         );
+    }
+
+    #[test]
+    fn mutations_compare_only_the_selected_stored_definition() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let (data, root) = (home.path(), workspace.path());
+        let path = global_catalog_path(data);
+        let scope = SnippetScope::Global;
+        let key = id("review");
+        let original = def("  Review  ", "one\r\ntwo");
+        let draft = def("My review", "my draft");
+        let mut catalog = SnippetCatalogFile::default();
+        catalog.snippets.insert(key.clone(), original.clone());
+        write_catalog(&path, &catalog).unwrap();
+        let loaded = load_effective(data, root).unwrap().snippets.pop().unwrap();
+        assert_eq!(def(&loaded.title, &loaded.body), original);
+
+        // Even edits that would look identical in a normalized input field
+        // are visible to the comparison under the write lock.
+        for changed in [
+            def("Review", &original.body),
+            def(&original.title, "one\ntwo"),
+        ] {
+            catalog.snippets.insert(key.clone(), changed);
+            write_catalog(&path, &catalog).unwrap();
+            let before = fs::read(&path).unwrap();
+            let err = save_snippet(data, root, scope, &key, &draft, Some(&original)).unwrap_err();
+            assert!(matches!(err, SnippetCatalogError::Conflict));
+            assert_eq!(err.to_string(), "snippet changed or was deleted");
+            assert!(matches!(
+                delete_snippet(data, root, scope, &key, &original),
+                Err(SnippetCatalogError::Conflict)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+
+        // Changes to another ID or layer never invalidate this snapshot.
+        catalog.snippets.insert(key.clone(), original.clone());
+        write_catalog(&path, &catalog).unwrap();
+        let other = def("Other", "different body");
+        save_snippet(data, root, scope, &id("other"), &other, None).unwrap();
+        save_snippet(data, root, SnippetScope::Workspace, &key, &other, None).unwrap();
+        save_snippet(data, root, scope, &key, &draft, Some(&original)).unwrap();
+        assert!(delete_snippet(data, root, scope, &key, &draft).unwrap());
+        assert!(!delete_snippet(data, root, scope, &key, &draft).unwrap());
+        assert!(matches!(
+            save_snippet(data, root, scope, &key, &draft, Some(&draft)),
+            Err(SnippetCatalogError::Conflict)
+        ));
+        let remaining = read_optional(&path).unwrap().unwrap();
+        assert_eq!(
+            remaining.snippets,
+            BTreeMap::from([(id("other"), other.clone())])
+        );
+        let workspace = read_optional(&workspace_catalog_path(root))
+            .unwrap()
+            .unwrap();
+        assert_eq!(workspace.snippets[&key], other);
     }
 
     #[test]
@@ -577,7 +645,7 @@ mod tests {
             SnippetScope::Workspace,
             &id("bad"),
             &def("", "body"),
-            false,
+            None,
         )
         .expect_err("save invalid");
         assert!(err.to_string().contains("snippet title is required"));
@@ -603,7 +671,7 @@ mod tests {
             SnippetScope::Global,
             &id("review"),
             &def("Review", "Body"),
-            false,
+            None,
         )
         .expect_err("symlink write");
         assert!(save_err.to_string().contains("refusing symlink"));
@@ -631,7 +699,7 @@ mod tests {
                 SnippetScope::Workspace,
                 &id("escape"),
                 &def("Escape", "Nope"),
-                false,
+                None,
             )
             .expect_err("workspace .usagi symlink save")
             .to_string()
@@ -643,6 +711,7 @@ mod tests {
                 sym_ws.path(),
                 SnippetScope::Workspace,
                 &id("keep"),
+                &def("Keep", "Keep"),
             )
             .expect_err("workspace .usagi symlink delete")
             .to_string()
@@ -676,7 +745,7 @@ mod tests {
             SnippetScope::Global,
             &id("review"),
             &def("Review", "Body"),
-            false,
+            None,
         )
         .expect_err("lock failure");
         assert!(err.to_string().contains("could not lock snippet catalog"));
@@ -715,7 +784,7 @@ mod tests {
             SnippetScope::Workspace,
             &id("tricky"),
             &tricky,
-            false,
+            None,
         )
         .expect("save tricky");
         let loaded = load_effective(home.path(), workspace.path()).expect("load tricky");

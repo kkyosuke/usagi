@@ -1,7 +1,7 @@
 //! Form state and bounded multiline body editor for TUI prompt snippet creation and editing.
 
 use super::super::{multiline_input::BodyInput, search_input};
-use super::Key;
+use super::{Key, definition_of, display_title};
 use crate::presentation::theme::Role;
 use crate::presentation::widgets::{TextInput, block_caret_with_selection, modal};
 use usagi_core::domain::presentation_text::sanitize_presentation_line;
@@ -27,33 +27,22 @@ pub(super) enum EditorField {
 }
 
 impl EditorField {
-    const fn next(self, overwrite: bool) -> Self {
+    const fn next(self, first: Self) -> Self {
         match self {
             Self::Scope => Self::Id,
             Self::Id => Self::Title,
             Self::Title => Self::Body,
             Self::Body => Self::Save,
-            Self::Save => {
-                if overwrite {
-                    Self::Title
-                } else {
-                    Self::Scope
-                }
-            }
+            Self::Save => first,
         }
     }
 
-    const fn prev(self, overwrite: bool) -> Self {
+    fn prev(self, first: Self) -> Self {
         match self {
             Self::Scope => Self::Save,
+            field if field == first => Self::Save,
             Self::Id => Self::Scope,
-            Self::Title => {
-                if overwrite {
-                    Self::Save
-                } else {
-                    Self::Id
-                }
-            }
+            Self::Title => Self::Id,
             Self::Body => Self::Title,
             Self::Save => Self::Body,
         }
@@ -61,8 +50,16 @@ impl EditorField {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Target {
+    New,
+    Edit(SnippetDefinition),
+    Conflict,
+    Copy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Editor {
-    pub(super) overwrite: bool,
+    pub(super) target: Target,
     pub(super) scope: SnippetScope,
     pub(super) field: EditorField,
     pub(super) id: TextInput,
@@ -80,7 +77,7 @@ pub(super) struct Editor {
 impl Editor {
     pub(super) fn new_snippet() -> Self {
         Self {
-            overwrite: false,
+            target: Target::New,
             scope: SnippetScope::Workspace,
             field: EditorField::Scope,
             id: TextInput::new(),
@@ -103,15 +100,16 @@ impl Editor {
         let initial = (
             snippet.scope,
             snippet.id.as_str().to_owned(),
-            snippet.title.clone(),
+            display_title(snippet).to_owned(),
             body.value().to_owned(),
         );
         Self {
-            overwrite: true,
+            // Keep the stored definition separate from normalized input.
+            target: Target::Edit(definition_of(snippet)),
             scope: snippet.scope,
             field: EditorField::Title,
             id: TextInput::with_value(snippet.id.as_str()),
-            title: TextInput::with_value(snippet.title.clone()),
+            title: TextInput::with_value(display_title(snippet)),
             body,
             initial,
             close_confirm: None,
@@ -120,8 +118,24 @@ impl Editor {
         }
     }
 
+    pub(super) const fn first_field(&self) -> EditorField {
+        match self.target {
+            Target::New => EditorField::Scope,
+            Target::Copy => EditorField::Id,
+            Target::Edit(_) | Target::Conflict => EditorField::Title,
+        }
+    }
+
+    pub(super) fn start_copy(&mut self) {
+        self.target = Target::Copy;
+        self.id.clear();
+        self.field = EditorField::Id;
+        self.error = None;
+    }
+
     pub(super) fn is_dirty(&self) -> bool {
-        self.scope != self.initial.0
+        matches!(self.target, Target::Conflict | Target::Copy)
+            || self.scope != self.initial.0
             || self.id.value() != self.initial.1
             || self.title.value() != self.initial.2
             || self.body.value() != self.initial.3
@@ -129,6 +143,9 @@ impl Editor {
 
     pub(super) fn validate(&self) -> Result<(SnippetScope, SnippetId, SnippetDefinition), String> {
         let id = SnippetId::new(self.id.value().trim()).map_err(|error| error.to_string())?;
+        if self.target == Target::Copy && id.as_str() == self.initial.1 {
+            return Err("Choose a different ID for the copy.".into());
+        }
         let definition = SnippetDefinition {
             title: self.title.value().trim().to_owned(),
             body: self.body.checked_value()?.to_owned(),
@@ -140,11 +157,11 @@ impl Editor {
     /// Apply a key to the active editor field. Returns `true` when Save is activated via Enter.
     pub(super) fn handle_field_key(&mut self, key: &Key) -> bool {
         if matches!(key, Key::Tab) {
-            self.field = self.field.next(self.overwrite);
+            self.field = self.field.next(self.first_field());
             return false;
         }
         if matches!(key, Key::BackTab) {
-            self.field = self.field.prev(self.overwrite);
+            self.field = self.field.prev(self.first_field());
             return false;
         }
         match self.field {
@@ -189,19 +206,24 @@ impl Editor {
             out.extend(modal::draft_close_prompt_lines(choice, inner));
             return;
         }
-        self.body.render_error(out, inner, self.error.as_deref());
-        let scope_line = if self.overwrite {
-            format!("  Scope: {} (read-only)", self.scope.as_str())
+        let error = if self.target == Target::Conflict {
+            Some("Changed or deleted. Ctrl-N to save under a new ID.")
         } else {
+            self.error.as_deref()
+        };
+        self.body.render_error(out, inner, error);
+        let scope_line = if self.first_field() == EditorField::Scope {
             format!(
                 "{} Scope: {}",
                 modal::selection_marker(self.field == EditorField::Scope),
                 render_scopes(self.scope)
             )
+        } else {
+            format!("  Scope: {} (read-only)", self.scope.as_str())
         };
         out.push(scope_line);
 
-        let id_line = if self.overwrite {
+        let id_line = if self.first_field() == EditorField::Title {
             format!(
                 "  ID: {} (read-only)",
                 sanitize_presentation_line(self.id.value())
@@ -246,6 +268,8 @@ impl Editor {
 
         let save_label = if self.saving {
             "[ Saving… ]"
+        } else if self.target == Target::Conflict {
+            "[ Save as new ]"
         } else {
             "[ Save ]"
         };
@@ -253,8 +277,10 @@ impl Editor {
             "{} {save_label}",
             modal::selection_marker(self.field == EditorField::Save)
         ));
-        out.push(modal::footer(
-            "Tab/Shift-Tab field · ←→ scope · Ctrl-S save · Esc cancel",
-        ));
+        out.push(modal::footer(match self.target {
+            Target::New => "Tab/Shift-Tab field · ←→ scope · Ctrl-S save · Esc cancel",
+            Target::Conflict => "Ctrl-N save as new · Esc cancel",
+            _ => "Tab/Shift-Tab field · Ctrl-S save · Esc cancel",
+        }));
     }
 }

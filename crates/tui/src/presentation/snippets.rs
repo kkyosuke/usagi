@@ -1,7 +1,7 @@
 //! One background prompt-snippet worker, returned to the frame loop after each request.
 
 pub(super) use super::background_job::SearchJob as Job;
-use crate::usecase::application::snippets::PromptSnippetPort;
+use crate::usecase::application::snippets::{PromptSnippetPort, SnippetSaveError};
 use std::sync::mpsc::Sender;
 use usagi_core::domain::prompt_snippet::{
     EffectiveSnippetCatalog, SnippetDefinition, SnippetId, SnippetScope,
@@ -14,18 +14,19 @@ pub(crate) enum Request {
         scope: SnippetScope,
         id: SnippetId,
         definition: SnippetDefinition,
-        overwrite: bool,
+        expected: Option<SnippetDefinition>,
     },
     Delete {
         scope: SnippetScope,
         id: SnippetId,
+        expected: SnippetDefinition,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Response {
     Loaded(Result<EffectiveSnippetCatalog, String>),
-    Saved(Result<SnippetId, String>),
+    Saved(Result<SnippetId, SnippetSaveError>),
     Deleted(Result<bool, String>),
 }
 
@@ -51,17 +52,23 @@ pub(super) fn spawn(
                 scope,
                 id,
                 definition,
-                overwrite,
+                expected,
             } => Response::Saved(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    port.save(scope, &id, &definition, overwrite)
+                    port.save(scope, &id, &definition, expected.as_ref())
                 }))
-                .unwrap_or_else(|_| Err("Failed to save snippet".into()))
+                .unwrap_or_else(|_| Err(SnippetSaveError::Failed("Failed to save snippet".into())))
                 .map(|()| id),
             ),
-            Request::Delete { scope, id } => Response::Deleted(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| port.delete(scope, &id)))
-                    .unwrap_or_else(|_| Err("Failed to delete snippet".into())),
+            Request::Delete {
+                scope,
+                id,
+                expected,
+            } => Response::Deleted(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    port.delete(scope, &id, &expected)
+                }))
+                .unwrap_or_else(|_| Err("Failed to delete snippet".into())),
             ),
         };
         let _ = sender.send(Completion {
@@ -89,12 +96,17 @@ mod tests {
             _: SnippetScope,
             _: &SnippetId,
             _: &SnippetDefinition,
-            _: bool,
-        ) -> Result<(), String> {
+            _: Option<&SnippetDefinition>,
+        ) -> Result<(), SnippetSaveError> {
             panic!("save boom")
         }
 
-        fn delete(&mut self, _: SnippetScope, _: &SnippetId) -> Result<bool, String> {
+        fn delete(
+            &mut self,
+            _: SnippetScope,
+            _: &SnippetId,
+            _: &SnippetDefinition,
+        ) -> Result<bool, String> {
             panic!("delete boom")
         }
     }
@@ -111,12 +123,17 @@ mod tests {
             _: SnippetScope,
             _: &SnippetId,
             _: &SnippetDefinition,
-            _: bool,
-        ) -> Result<(), String> {
+            _: Option<&SnippetDefinition>,
+        ) -> Result<(), SnippetSaveError> {
             Ok(())
         }
 
-        fn delete(&mut self, _: SnippetScope, _: &SnippetId) -> Result<bool, String> {
+        fn delete(
+            &mut self,
+            _: SnippetScope,
+            _: &SnippetId,
+            _: &SnippetDefinition,
+        ) -> Result<bool, String> {
             Ok(true)
         }
     }
@@ -137,11 +154,12 @@ mod tests {
                 scope: SnippetScope::Workspace,
                 id: id.clone(),
                 definition: definition.clone(),
-                overwrite: false,
+                expected: None,
             },
             Request::Delete {
                 scope: SnippetScope::Workspace,
                 id: id.clone(),
+                expected: definition.clone(),
             },
         ]
         .into_iter()
@@ -170,15 +188,18 @@ mod tests {
                 Request::Save {
                     scope: SnippetScope::Global,
                     id: id.clone(),
-                    definition,
-                    overwrite: true,
+                    definition: definition.clone(),
+                    expected: Some(definition.clone()),
                 },
-                Response::Saved(Err("Failed to save snippet".into())),
+                Response::Saved(Err(SnippetSaveError::Failed(
+                    "Failed to save snippet".into(),
+                ))),
             ),
             (
                 Request::Delete {
                     scope: SnippetScope::Global,
                     id,
+                    expected: definition,
                 },
                 Response::Deleted(Err("Failed to delete snippet".into())),
             ),
