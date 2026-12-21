@@ -1472,14 +1472,7 @@ fn session_worker_panic_completes_and_returns_the_port() {
             if !result.succeeded
                 && result.notice.as_ref().is_some_and(|notice| notice.message == "session command worker failed")
     ));
-    for _ in 0..100 {
-        drain_session_completions(&mut ui, &mut command_lane);
-        if ui.active_session_command.is_none() {
-            break;
-        }
-        std::thread::yield_now();
-    }
-    assert!(ui.active_session_command.is_none());
+    drain_next_session_completion(&mut ui, &mut command_lane);
 
     let recovered = enqueue_session_request(
         &mut host,
@@ -1500,6 +1493,7 @@ fn session_worker_panic_completes_and_returns_the_port() {
             .unwrap(),
         AppEvent::OperationResult(result) if result.succeeded
     ));
+    drain_next_session_completion(&mut ui, &mut command_lane);
 }
 
 #[test]
@@ -2337,12 +2331,7 @@ fn switch_rename_runs_on_session_lane_and_refreshes_display_without_changing_ide
             result: Ok(())
         })
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while ui.active_session_command.is_some() {
-        drain_session_completions(&mut ui, &mut lane);
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::yield_now();
-    }
+    drain_next_session_completion(&mut ui, &mut lane);
     let _ = sync_runtime_sessions(&mut runtime, &ui, &[]);
     assert_eq!(runtime.state().session_labels()[&session], "New display");
     assert_eq!(ui.workspace.sessions()[0].name, canonical);
@@ -2814,14 +2803,7 @@ fn drain_host_actions_routes_keep_alive_sleep_all_and_cache_and_syncs_runtime() 
     let mut pump =
         |ui: &mut WorkspaceIoRuntime, lane: &mut SessionCommandLane, rt: &mut WorkspaceRuntime| {
             drain_host_actions(&actions, ui, lane, rt, &mut pending_targets);
-            for _ in 0..500 {
-                drain_session_completions(ui, lane);
-                if ui.active_session_command.is_none() {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            panic!("session command did not complete");
+            drain_next_session_completion(ui, lane);
         };
 
     // Known session KeepAlive -> updates ui.workspace.session_keep_alives and syncs runtime state.
