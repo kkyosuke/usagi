@@ -348,7 +348,7 @@ leader待機中でない入力は、terminalが選択を保持している場合
 | macOS `Command-C` | terminal選択をcopy |
 | Linux `Ctrl-Shift-C` | terminal選択をcopy |
 | Windows `Ctrl-C` | 選択中はcopy、未選択はinterrupt |
-| `Esc`、文字、Enter、Tab、Backspace、矢印 | PTYへ送る |
+| `Esc`、文字、`Enter`、`Tab`、`Backspace`、矢印、`Home` / `End`、`Insert`、`F1`〜`F12` | [端末内のプログラムへ送る](03-tui.md#live-terminal-の出力表示と入力) |
 
 TUI は semantic な `Ctrl-X` と raw `0x18` を同じ入力として扱い、Switch では選択中の exact lifecycle を見て
 force remove に purge を付けるかどうかを決める。

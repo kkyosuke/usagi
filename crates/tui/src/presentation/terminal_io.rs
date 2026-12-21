@@ -10,13 +10,14 @@ use super::{
     PANE_LAUNCH_FIRST, PANE_LAUNCH_QUEUE_LIMIT, PANE_LAUNCH_UNADMITTED, PANE_LAUNCH_WORKER_FAILED,
     PaneKind, PaneLaunchCommandPort, PasteMode, Path, PointerEvent, PointerKind, PointerRelease,
     ScreenCheckpointRef, SessionId, TabSelection, Target, Terminal, TerminalContinuationRef,
-    TerminalRef, TerminalResumeTarget, TerminalViewProjection, WHEEL_LINES, WorkspaceDrawerFocus,
-    WorkspaceId, WorkspaceIoRuntime, WorkspaceRestorePlan, WorkspaceRuntime,
+    TerminalInputModes, TerminalRef, TerminalResumeTarget, TerminalViewProjection, WHEEL_LINES,
+    WorkspaceDrawerFocus, WorkspaceId, WorkspaceIoRuntime, WorkspaceRestorePlan, WorkspaceRuntime,
     activate_focused_interrupted_tab, apply_agent_launch_completion, apply_exact_resume,
     dismiss_interrupted_history, encode_mouse_wheel, encode_wheel_arrows, is_director_new_click,
     is_director_new_pointer, resume_focused_interrupted_tab, select_director_tab_and_activate,
     surface_agent_tab_intent_error, terminal_point_at,
 };
+use crate::usecase::terminal_input::cursor_key_bytes;
 
 /// Keeps an embedder without a daemon launch client safe: every pane launch
 /// becomes one inline failure and nothing is spawned locally.
@@ -68,19 +69,26 @@ impl PaneLaunchCommandPort for UnavailablePaneLaunchPort {
 /// all other keys, including global controls, do while Closeup owns the pane.
 #[cfg(test)]
 pub(super) fn key_to_terminal_bytes(key: Key) -> Option<Vec<u8>> {
-    key_to_terminal_bytes_for_mode(key, false)
+    key_to_terminal_bytes_for_mode(key, None)
 }
 
-pub(super) fn key_to_terminal_bytes_for_mode(key: Key, bracketed_paste: bool) -> Option<Vec<u8>> {
+pub(super) fn key_to_terminal_bytes_for_mode(
+    key: Key,
+    modes: Option<TerminalInputModes>,
+) -> Option<Vec<u8>> {
+    let application_cursor = modes.is_some_and(|modes| modes.application_cursor);
     let bytes = match key {
-        Key::Passthrough(bytes) => return (!bytes.is_empty()).then(|| bytes.clone()),
-        Key::Management { passthrough, .. } => {
-            return (!passthrough.is_empty()).then_some(passthrough);
+        Key::Passthrough(bytes)
+        | Key::Management {
+            passthrough: bytes, ..
+        } => {
+            return (!bytes.is_empty()).then_some(bytes);
         }
         // Mark a paste only when the focused program requested DECSET 2004.
         // Otherwise those control sequences can become visible `200~` / `201~`
         // text in a shell or an Agent that has not enabled bracketed paste yet.
         Key::Paste(text) => {
+            let bracketed_paste = modes.is_some_and(|modes| modes.paste == PasteMode::Bracketed);
             return (!text.is_empty())
                 .then(|| crate::usecase::terminal_input::encode_paste(&text, bracketed_paste));
         }
@@ -90,15 +98,16 @@ pub(super) fn key_to_terminal_bytes_for_mode(key: Key, bracketed_paste: bool) ->
         Key::Tab => b"\t".to_vec(),
         Key::BackTab => b"\x1b[Z".to_vec(),
         Key::Escape => b"\x1b".to_vec(),
-        Key::Up => b"\x1b[A".to_vec(),
-        Key::Down => b"\x1b[B".to_vec(),
+        Key::Up => cursor_key_bytes(b'A', application_cursor).to_vec(),
+        Key::Down => cursor_key_bytes(b'B', application_cursor).to_vec(),
         Key::PageUp => b"\x1b[5~".to_vec(),
         Key::PageDown => b"\x1b[6~".to_vec(),
-        Key::Right | Key::SelectRight => b"\x1b[C".to_vec(),
-        Key::Left | Key::SelectLeft => b"\x1b[D".to_vec(),
-        // The focused shell owns its own line editing: forward Home/Ctrl-A and
-        // End/Ctrl-E as the readline control chords the previous mapping sent, so
-        // caret keys that mean selection to a text field keep moving in the shell.
+        Key::Right | Key::SelectRight => cursor_key_bytes(b'C', application_cursor).to_vec(),
+        Key::Left | Key::SelectLeft => cursor_key_bytes(b'D', application_cursor).to_vec(),
+        // Keep the shell's readline shortcuts distinct from physical Home/End
+        // when a program requests the application cursor keys.
+        Key::Home if application_cursor => cursor_key_bytes(b'H', true).to_vec(),
+        Key::End if application_cursor => cursor_key_bytes(b'F', true).to_vec(),
         Key::Home | Key::LineStart | Key::SelectHome => vec![1],
         Key::End | Key::LineEnd | Key::SelectEnd => vec![5],
         Key::Delete => b"\x1b[3~".to_vec(),
@@ -154,13 +163,15 @@ pub(super) fn forward_live_terminal_input(
     else {
         return false;
     };
-    // Mode lookup walks the attached terminal set, so keep ordinary keystrokes
-    // on their existing direct path and consult it only for a paste.
-    let bracketed_paste = matches!(key, Key::Paste(_))
-        && ui
-            .terminal_input_modes(&terminal)
-            .is_some_and(|modes| modes.paste == PasteMode::Bracketed);
-    let Some(mut bytes) = key_to_terminal_bytes_for_mode(key.clone(), bracketed_paste) else {
+    // Mode lookup walks the attached terminal set. Only plain cursor keys and
+    // paste need it. Opaque bytes and modified chords keep their own encoding.
+    let modes = match key {
+        Key::Up | Key::Down | Key::Right | Key::Left | Key::Home | Key::End | Key::Paste(_) => {
+            ui.terminal_input_modes(&terminal)
+        }
+        _ => None,
+    };
+    let Some(mut bytes) = key_to_terminal_bytes_for_mode(key.clone(), modes) else {
         return false;
     };
     // A generic shell's Ctrl-C is the workspace-terminal reset gesture: first
@@ -815,7 +826,7 @@ pub(super) fn close_focused_terminal_pane(
     // normal exit observation then removes the authoritative tab and refreshes
     // sidebar/Garden membership.
     if let Some(terminal) = runtime.focused_agent_terminal() {
-        let ctrl_d = key_to_terminal_bytes_for_mode(Key::CtrlD, false)
+        let ctrl_d = key_to_terminal_bytes_for_mode(Key::CtrlD, None)
             .expect("Ctrl-D always has a live-terminal byte encoding");
         if let Err(message) = ui.send_terminal_bytes(&terminal, &ctrl_d) {
             runtime.surface_focused_pane_feedback(message);

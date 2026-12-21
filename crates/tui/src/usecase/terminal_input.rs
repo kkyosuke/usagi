@@ -962,17 +962,20 @@ pub fn encode_mouse_wheel(
     }
 }
 
+/// Unmodified cursor keys use SS3 in application mode and CSI otherwise.
+pub(crate) const fn cursor_key_bytes(final_byte: u8, application_cursor: bool) -> [u8; 3] {
+    [
+        0x1b,
+        if application_cursor { b'O' } else { b'[' },
+        final_byte,
+    ]
+}
+
 /// Emulates a terminal's alternate-scroll mode for a full-screen program that
 /// did not enable mouse reporting.
 #[must_use]
 pub fn encode_wheel_arrows(up: bool, application_cursor: bool) -> Vec<u8> {
-    let arrow = match (up, application_cursor) {
-        (true, true) => b"\x1bOA".as_slice(),
-        (true, false) => b"\x1b[A".as_slice(),
-        (false, true) => b"\x1bOB".as_slice(),
-        (false, false) => b"\x1b[B".as_slice(),
-    };
-    arrow.repeat(WHEEL_LINES)
+    cursor_key_bytes(if up { b'A' } else { b'B' }, application_cursor).repeat(WHEEL_LINES)
 }
 
 /// Bracketed-paste start marker (DECSET 2004). A program that requested the mode
