@@ -6,12 +6,10 @@
 
 <div align="center">
 
-<pre>
-    (\(\&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;
-   (='-')     ╻ ╻ ┏━┓ ┏━┓ ┏━╸ ╻
-  o(_(")(")   ┃ ┃ ┗━┓ ┣━┫ ┃╺┓ ┃
-              ┗━┛ ┗━┛ ╹ ╹ ┗━┛ ╹
-</pre>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="document/assets/usagi-logo.svg">
+  <img src="document/assets/usagi-icon.svg" alt="usagi" height="64">
+</picture>
 
 **AI エージェントの並列開発を、session・worktree・terminal ごと束ねる TUI / CLI**
 
@@ -244,6 +242,10 @@ Codex Cloud で開発する場合は、[初期セットアップ](document/13-co
 
 toolchain は `rust-toolchain.toml` に固定されています。環境構築、開発フロー、品質 gate、PR の手順は
 [開発規約](document/06-conventions.md) を参照してください。
+
+ホームページは、リポジトリのルートで [`./website/build.sh`](website/build.sh) を実行すると
+`website/dist/` に生成されます。ローカルでは `website/dist/index.html` をブラウザで開けます。
+公開時は `website/dist/` の中身を静的サイトの公開ディレクトリに配置します。
 
 複数のセッションで開発を進めるときは、次のコマンドが使えます。
 
