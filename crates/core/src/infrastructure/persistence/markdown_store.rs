@@ -141,17 +141,39 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     /// skipping unreadable or corrupt siblings so healthy entries remain
     /// available on unlocked read paths.
     pub(crate) fn scan_sources_lenient(&self) -> Result<Vec<MarkdownSource<E::Entry>>> {
+        let mut sources = self.filter_map_sources_lenient(Some)?;
+        E::sort_sources(&mut sources);
+        Ok(sources)
+    }
+
+    /// Project each parsed file on its worker so a summary-only scan can drop
+    /// the body before reading the next file. The caller orders the results.
+    pub(crate) fn filter_map_sources_lenient<T: Send>(
+        &self,
+        project: impl Fn(MarkdownSource<E::Entry>) -> Option<T> + Sync,
+    ) -> Result<Vec<T>> {
         use rayon::prelude::*;
 
-        let parsed: Vec<(PathBuf, Result<E::Entry>)> = self
+        // Defer logging until after the cancellation check, while dropping
+        // unmatched entries on the worker without keeping a slot for them.
+        enum Scanned<T> {
+            Match(T),
+            Unparseable(PathBuf, anyhow::Error),
+        }
+
+        let parsed: Vec<_> = self
             .entry_files()?
             .into_par_iter()
             .filter_map(|path| {
                 if self.is_cancelled() {
                     return None;
                 }
-                let entry = self.read_existing_path(&path);
-                Some((path, entry))
+                match self.read_existing_path(&path) {
+                    Ok(entry) => source_file_name(&path)
+                        .map(|file| project(MarkdownSource { entry, file }).map(Scanned::Match))
+                        .transpose(),
+                    Err(e) => Some(Ok(Scanned::Unparseable(path, e))),
+                }
             })
             .collect();
         if self.is_cancelled() {
@@ -159,20 +181,16 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
         }
 
         let mut sources = Vec::with_capacity(parsed.len());
-        for (path, entry) in parsed {
-            match entry {
-                Ok(entry) => sources.push(MarkdownSource {
-                    entry,
-                    file: source_file_name(&path)?,
-                }),
-                Err(e) => ErrorLog::record(&format!(
+        for item in parsed {
+            match item? {
+                Scanned::Match(value) => sources.push(value),
+                Scanned::Unparseable(path, e) => ErrorLog::record(&format!(
                     "skipping unparseable {} file {}: {e:#}",
                     E::NAME,
                     path.display()
                 )),
             }
         }
-        E::sort_sources(&mut sources);
         Ok(sources)
     }
 

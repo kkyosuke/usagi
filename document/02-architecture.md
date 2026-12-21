@@ -279,6 +279,12 @@ fast path は全 source byte を各 1 回読む一方、frontmatter の parse �
 利用しない。source mutation 後は一部 summary の patch ではなく全 source を走査して fingerprint と summary
 を再生成し、外部編集された sibling の stale summary に新しい fingerprint を付けない。
 
+TUI と MCP の Memory 検索は、検索語がある場合、各 worker が Markdown を 1 ファイルずつ読み、
+名前・タイトル・本文を照合する。照合後は本文を解放し、一致した要約だけを更新日時の降順、同日時なら
+名前・実ファイル名の昇順で並べる。検索語が空の場合は一覧と同じ index 検証を使う。
+`memory_get` で指定名と正規化した名前のファイルが見つからない場合も、同じ走査で宣言名が一致する
+候補だけを保持し、宣言名・実ファイル名の昇順で先頭の 1 件を返す。
+
 summary が報告する `file` は、その entry を実際に読み取った source file の名前である。entry の field から
 導出する canonical 名（`<name>.md`）は次の write 先を決める write
 target であって、読み手への報告名ではない。store を経由せず Markdown を直接置いた source、および title
