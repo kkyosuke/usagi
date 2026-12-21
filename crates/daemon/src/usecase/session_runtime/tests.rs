@@ -1260,6 +1260,69 @@ fn dirty_or_unmerged_orphans_refuse_ordinary_force_with_guidance() {
 }
 
 #[test]
+fn hiding_untracked_files_cannot_make_an_orphan_safe_to_remove() {
+    use crate::infrastructure::session_worktree::SystemGit;
+    use usagi_core::infrastructure::git::observe_workspace;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "--local", "status.showUntrackedFiles", "no"],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.com"],
+        &["commit", "--allow-empty", "--no-gpg-sign", "-qm", "initial"],
+    ] {
+        let output = SystemGit.run(&root, args).unwrap();
+        assert!(output.success, "git {args:?}: {}", output.stderr);
+    }
+    let io = SystemSessionWorktreeIo::unreported();
+    let session = root.join(".usagi/sessions/review");
+    io.build_session_tree(&SystemGit, &root, &session, "usagi/review", None)
+        .unwrap();
+    let check_dirty = |dirty| {
+        let status = observe_worktree_status(&SystemGit, session.clone(), "main").unwrap();
+        assert_eq!(status.dirty, dirty);
+        let inventory = observe_workspace(&SystemGit, &root).unwrap();
+        let worktree = inventory[0]
+            .worktrees
+            .iter()
+            .find(|w| w.path == session)
+            .unwrap();
+        assert_eq!(worktree.dirty, dirty);
+    };
+    std::fs::write(session.join("artifacts/ignored"), "generated").unwrap();
+    check_dirty(false);
+    let runtime = Mutex::new(
+        open_fixture_runtime(
+            root.clone(),
+            &tmp.path().join("daemon"),
+            DaemonGeneration::new(),
+            SystemGit,
+            io,
+        )
+        .unwrap(),
+    );
+
+    // The orphan was clean at startup. Removal must check again.
+    let note = session.join("note.txt");
+    std::fs::write(&note, "local draft").unwrap();
+    let error = perform_remove(
+        &runtime,
+        &TeardownSignal::new(),
+        &operation(),
+        &json!({"name":"review", "force":true}),
+    )
+    .unwrap_err();
+    assert!(error.safe_message().contains("dirty=true"));
+    let pending = runtime.lock().unwrap().pending_teardowns().unwrap();
+    assert_eq!(pending, [] as [PendingTeardown; 0]);
+    assert_eq!(std::fs::read_to_string(note).unwrap(), "local draft");
+    check_dirty(true);
+}
+
+#[test]
 fn explicit_orphan_purge_removes_unregistered_files_and_unmerged_work() {
     for linked in [false, true] {
         let tmp = tempfile::tempdir().unwrap();

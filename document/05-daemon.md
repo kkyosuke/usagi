@@ -91,6 +91,9 @@ status / revision / merge-base 等の観測を 2 秒、worktree 作成等の eff
 経過時間だけを理由に失敗へ遷移しない。deadline または capture 上限超過は storage failure として返す。
 完了した nonzero exit の stderr は従来の Git 診断用に保持し、process 終了後の pipe 回収には時間上限を設ける。
 
+`session_status`、孤立した session の削除前の診断、[orphan Git resource の棚卸し](#orphan-git-resource-の棚卸し)は、
+Git の `status.showUntrackedFiles` 設定にかかわらず、無視対象を除く未追跡ファイルも worktree の `dirty` 判定に含める。
+
 `session create <name>` は lifecycle の reservation と Git effect の前に `.usagi/sessions/<name>` の
 存在を検査する。snapshot に未登録の stale directory や dangling symlink も占有済みとして拒否する。
 `session create <name>` は workspace root が Git repository なら session root をその repository の
