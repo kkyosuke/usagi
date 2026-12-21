@@ -704,7 +704,7 @@ durable な写像は [Agent phase の投影](05-daemon.md#agent-phase-の投影)
 `resume`（`unobserved` / `captured` / `ready`）を返す。
 tenant inventory の `agent_integrations` は同じ証跡を workspace 単位で集計する。
 inventory の任意フィールド `initial_root` は、起動時の workspace を現在も保持している場合にその canonical root を返す。
-[再起動時の起動先](05-daemon.md#停止再起動時の確認手順)の選択には同じ応答の `tenants` に含まれる root だけを使う。
+[再起動時の起動先](05-daemon.md#停止再起動時の確認手順)を inventory から選ぶ場合は、同じ応答の `tenants` に含まれる root だけを使う。
 古い daemon の省略は未確認扱いにし、ID 本体や hook payload は返さない。
 resumable item は runtime ごとに
 `available` と provider ID を含まない closed enum の safe reason を持ち、現 schema の record には

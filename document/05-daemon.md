@@ -292,7 +292,7 @@ daemon verb を含む process argv は、合成ルートが side effect より�
 
 | コマンド | 動作 |
 |---|---|
-| `usagi daemon` / `usagi daemon start` | detached `serve` を起動し、`daemon.json` に稼働中の pid が登録されるまで最大 30 秒待つ（[起動窓](#起動窓)）。すでに稼働中なら成功としてその pid を表示し、新しい process を起動しない。稼働中の場合は endpoint へ hello を 1 回だけ送り、[daemon の build](#行頭の-version-は-client-の-build-である)を行末に添える |
+| `usagi daemon` / `usagi daemon start` | detached `serve` を起動し、active generation への接続を最大 30 秒待つ（[起動窓](#起動窓)）。すでに process が稼働中なら新しい process を起動しない。接続確認後に pid を表示し、観測した[daemon の build](#行頭の-version-は-client-の-build-である)を行末に添える |
 | `usagi daemon status` | lifecycle record と exact process-start identity の観測から running / stale / unverified / absent を表示し、running の場合はさらに [endpoint 観測](#endpoint-が応答するかは-process-の生存とは別の観測である)で応答するかを区別し、応答した hello が名乗る [daemon の build](#行頭の-version-は-client-の-build-である)を行末に添える。endpoint が応答した場合だけ tenant inventory を 1 回問い合わせ、同じ owner の record を確認できたときに保持中 root と session / live-or-ownership-unknown runtime 数を表示する。停止中は次の起動を待たない |
 | `usagi daemon retire <path>` | 稼働中 daemon の tenant 1 件を明示的に返す。起動 workspace と未完了 lifecycle work は拒否し、live Agent / generic terminal があれば `--force` を要求する |
 | `usagi daemon stop` | exact owner の稼働中 daemon に終了を要求し、endpoint cleanup の完了後に lifecycle record を消去する。live runtime を持つ daemon は `--force` なしでは拒否する（[planned replacement](#planned-replacement)）。stale / unverified recordはprocessにsignalを送らず、singleton lock取得とexact record再照合が成立した場合だけstale endpointを回収してから消去する |
@@ -311,12 +311,27 @@ daemon verb を含む process argv は、合成ルートが side effect より�
 
 `restart` の cold transition は `--force` の有無を問わず、停止前に起動先を決める。
 接続先の process と generation を検証し、tenant inventory に含まれる起動時のワークスペースを引き継ぐ。
-起動時の root を返さない旧版では、一覧の先頭の root を使う。応答がない場合や daemon 不在時は呼び出し元の作業ディレクトリを使う。
+起動時の root を返さない旧版では、一覧の先頭の root を使う。応答から起動先を得られない場合は
+`initial-workspace.json` の登録情報と `daemon.json` が一致し、起動時と同じ canonical root と fence の
+device・inode を確認できた場合に限って、その root を使う。この記録を signal の根拠にはしない。
+稼働を確認した daemon の起動先を特定できない場合は、応答が戻ってから再試行する。明示的に停止してよい場合は
+`usagi daemon stop` の後、意図した場所から `usagi daemon start` を実行する。稼働中の owner がいない場合は呼び出し元の作業ディレクトリを使う。
 選んだ起動先を解決できない場合は停止前にエラーを返す。`USAGI_HOME` の相対指定は呼び出し元を基準に解決し、起動先が変わっても保存先と runtime mode を維持する。
 
 `lifecycle.lock` の取得は `--force` 指定時に[待ち時間](04-ipc.md#bootstrap-section-の-bounded-wait)を短縮する。先行する更新・停止・再起動の完了を確認してから再実行する。
 競合時はエラーに表示されたパスを `lsof` で調べる。同じシェルで中断した操作は `jobs` で確認し、該当するジョブを
 `fg` で再開してから再試行する。ロックファイルを削除すると別のプロセスが同時に操作できるため、削除しない。
+
+再起動用の JSON が途中で切れた場合は、まず `usagi doctor --fix` を試す。この操作は daemon を起動しない。
+停止中は修復後も `Daemon: Unavailable` と表示して終了コード 1 を返すことがある。`usagi daemon start` で起動を確認する。
+稼働中の Agent や端末、未完了の Agent 再開を放棄してよい場合は `usagi daemon stop --force` または
+`usagi daemon restart --force` でも復旧を試みる。いずれも修復前の内容を同じディレクトリの
+`<元のファイル名>.corrupt-<操作ID>` に残す。所有者・権限を確認できないファイルや、未知の形式でも JSON として読めるものは自動で退避しない。
+
+| 対象 | 復旧の条件 |
+|---|---|
+| `agent-restart.json` | 256 KiB 以内の壊れた計画を更新用ロックの下で退避する。`doctor --fix` は単一インスタンスロックを取得し、稼働中の owner がいないことを確認してから退避する |
+| `generations.json` | 更新時に同じロックの下で保存した控えの device・inode と元ファイルが一致し、チェックサムと世代情報の検証に通れば復元する。控えがない場合、単一インスタンスロックを取得し、既存世代を示す記録もないときだけ空の台帳を作る。控えの保存失敗は確定済みの更新を取り消さない |
 
 ### endpoint が応答するかは process の生存とは別の観測である
 
@@ -363,7 +378,7 @@ build identity である。`daemon.json` には version を複製しない。
 | verb | 観測 | 添える句 |
 |---|---|---|
 | `status` | [endpoint 観測](#endpoint-が応答するかは-process-の生存とは別の観測である)で応答した hello | `; daemon build v<version> (<commit>)` |
-| `start`（稼働中） | hello 1 回。endpoint については何も主張しない | 同上 |
+| `start`（稼働中） | build 観測の hello 1 回。別途、成功を返す前に active generation への接続を確認する | 同上 |
 
 - client と build が異なれば `differs from this client v<version> (<commit>)` を続ける。両者が artifact を識別できる
   場合は artifact で、どちらかが識別できない場合は version と commit で比べる。
@@ -377,11 +392,14 @@ daemon の build は [daemon metrics](04-ipc.md#daemon-metrics) の `build` で�
 ### 起動窓
 
 `usagi daemon start` と `usagi daemon restart` は、起動した `serve` が authority を公開して request を
-serve できるまで **最大 30 秒**待つ。cold start は `daemon.json` の登録まで、seamless rollover は standby の
+serve できるまで **最大 30 秒**待つ。cold start では `daemon.json` の process と active generation の process が一致し、
+その generation の endpoint が認証付き hello に応答して登録情報が変わらないことを確認する。
+世代台帳の schema や current と active の対応が不正な場合は、起動成功を返さず、再起動も停止前に中止する。
+同時に別の `start` が先に登録された PID を見つけた場合も、同じ確認ができるまで成功を返さない。seamless rollover は standby の
 verified readiness に最大30秒を与え、W2 commit 後の promotion にはそこから独立した最大30秒を与えて successor が
 harmless inventory request に応答するまで待つ。
 cold start は socket を bind するだけでなく、generation registry の
-recovery、runtime state の hydrate、serve する workspace の adopt を経てから登録するため、
+recovery、runtime state の hydrate、serve する workspace の adopt を経てから要求を処理するため、
 負荷のかかった host ではここが数秒から十数秒に伸びる。
 
 窓を短く取ると、**健全な daemon が起動している最中に「起動しなかった」と報告する**という最悪の
@@ -484,7 +502,9 @@ start が deadlock することはない。どちらも [IPC endpoint 公開](#d
 2 つの node が同じ path / inode を指す場合（既定 data home で home directory を workspace として起動した場合）は、
 workspace fence を取った descriptor を単一インスタンス lock の custody にも使う。同じ inode をもう一度 `flock` して
 自分自身に拒否されることはない。論理上の 2 条件と取得順序は変えず、node が異なる通常の workspace では従来どおり
-別々の descriptor を保持する。
+別々の descriptor を保持する。起動後に home directory を追加する場合も、単一インスタンス lock と同じ
+private file を指し、保持中の descriptor と device・inode が一致することを確認して共有する。
+この tenant を返しても process の lock は解放しない。
 
 #### 2 段 fence が答える問いと、答えない問い
 
@@ -908,6 +928,7 @@ daemon の process lifecycle と Unix transport は `<data-dir>/daemon/` を使�
 | `pending-update.json` | JSON | managed update が保留した最新の build・request ID・再試行状態。worker の寿命から独立して保持する |
 | `pending-update.lock` | lock file | 更新予約の保存・完了と worker の最終 empty check を直列化する |
 | `pending-update-worker.lock` | lock file | 同じ data home の自動再試行 worker を単一にする |
+| `initial-workspace.json` | private JSON | 起動時の owner、canonical root と workspace fence の device・inode。応答がないときの[再起動先](#停止再起動時の確認手順)の確認に使う |
 | `agent-restart.json` | durable JSON | 停止前に記録する exact Agent 集合、item ごとの resume operation と完了状態 |
 | `agent-restart.lock` | private lock file | 復旧 transaction の作成、同じ operation の進捗更新、operation を照合した削除を直列化する |
 | `agent-restart-intent.json` | durable JSON | 新 CLI が保存する続行 intent。operation・source generation・exact runtime 集合が transaction と一致する場合だけ successor が反映する |
@@ -919,6 +940,7 @@ daemon の process lifecycle と Unix transport は `<data-dir>/daemon/` を使�
 | `current.lock` | lock file | current locator の publish と generation-fenced retire を cross-process で直列化する |
 | `current.json` | private atomic JSON locator | active daemon generation の Unix socket endpoint を公開する。安全な publication の正本は [4. IPC の Unix transport](04-ipc.md#unix-transport) |
 | `generations.json` | durable atomic JSON | cross-process generation registry。schema、document revision、各 generation の role / endpoint / process identity / expected・verified artifact、進行中 handoff を持つ。active role の `serve` は起動時に自分を単一 active として登録し、終了時に返却する（[first activation](#first-activation)）。standby role の `serve` は自分を standby として登録し、readiness 後に `verified_build` を記録する（[standby process の lifecycle](#standby-process-の-lifecycle)） |
+| `generations.recovery` | private JSON | 直前に確定した世代記録の内容とチェックサム、対象ファイルの device・inode |
 | `generations.lock` | lock file | `generations.json` の read・compare-and-swap を cross-process で直列化する |
 | `allocations.json` | durable atomic JSON | global resource allocator。resource claim（owner generation・kind・capacity pool・producer operation・semantic digest・state・revision）、producer launch operation の full outcome、compact tombstone、consume ledger、expiry watermark を持つ（[owner-generation runtime shard と global resource allocator](#owner-generation-runtime-shard-と-global-resource-allocator)） |
 | `allocations.lock` | lock file | `allocations.json` の read・compare-and-swap を cross-process で直列化する |

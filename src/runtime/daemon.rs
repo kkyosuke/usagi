@@ -12,6 +12,7 @@ mod managed_update;
 mod notifications;
 mod pending_update;
 mod pty;
+mod recovery;
 mod restart_intent;
 mod restore_plan;
 mod screen_checkpoint;
@@ -1645,7 +1646,7 @@ impl FsRecordFile {
 
         let mut file = match std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&self.path)
         {
             Ok(file) => file,
@@ -2813,6 +2814,22 @@ fn run_inner(
     } else {
         None
     };
+    if matches!(
+        command,
+        CliDaemonCommand::Stop { force: true } | CliDaemonCommand::Restart { force: true, .. }
+    ) {
+        recovery::repair_registry(&data_dir)?;
+        recovery::quarantine_broken_plan(&data_dir)?;
+    } else if matches!(
+        command,
+        CliDaemonCommand::Start | CliDaemonCommand::Serve { .. } | CliDaemonCommand::Restart { .. }
+    ) && recovery::validated_registry(&data_dir).is_err()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cannot read generations.json. Check daemon state with usagi doctor --fix before starting",
+        ));
+    }
     if !matches!(command, CliDaemonCommand::Status)
         && let Some(pending) = read_pending_daemon_agent_restart(&data_dir)?
     {
@@ -2964,21 +2981,31 @@ fn run_inner(
         // serving adapters need no caller cwd or workspace state.
         data_dir.clone()
     } else {
-        let inventory = if replacing && record.is_some() {
-            live_tenant_inventory(&data_dir)
+        let candidate = if replacing
+            && let Some(owner) = record.as_ref()
+            && ExactProcessControl.observe(owner) == DaemonProcessObservation::Exact
+        {
+            let inventory = live_tenant_inventory(&data_dir);
+            let root = match inventory.as_ref().and_then(cold_restart_root) {
+                Some(root) => root.to_path_buf(),
+                None => recovery::recorded_workspace(&data_dir, owner)?,
+            };
+            if store.load()? != record {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "daemon owner changed during restart. Retry the command",
+                ));
+            }
+            root
         } else {
-            None
-        };
-        let candidate = match inventory.as_ref().and_then(cold_restart_root) {
-            Some(root) => root.to_path_buf(),
-            None => std::env::current_dir().map_err(|error| {
+            std::env::current_dir().map_err(|error| {
                 std::io::Error::new(
                     error.kind(),
                     format!(
                         "cannot resolve the current directory ({error}). Change to an existing workspace and retry"
                     ),
                 )
-            })?,
+            })?
         };
         bound_workspace_root(&daemon_dir, &candidate)?
     };
@@ -2992,6 +3019,7 @@ fn run_inner(
         None
     };
     let launcher = ServeLauncher {
+        data_dir: data_dir.clone(),
         cold_workspace,
         exe: std::env::current_exe()?,
         launched: RefCell::new(None),

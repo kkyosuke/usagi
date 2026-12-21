@@ -297,6 +297,7 @@ pub(super) struct StandbyWorkerState {
     pub(super) worker: Option<std::thread::JoinHandle<SecureUnixListener>>,
     pub(super) listener: Option<SecureUnixListener>,
     pub(super) instance_lock: Option<super::instance_lock::LockedPrivateFile>,
+    pub(super) singleton: Arc<std::sync::OnceLock<super::NodeIdentity>>,
     pub(super) promoted: Option<DaemonRecord>,
     pub(super) client_auth:
         Option<Arc<usagi_daemon::infrastructure::unix_transport::ClientAuthTokenGuard>>,
@@ -345,6 +346,7 @@ impl<'a> StandbyIpc<'a> {
                 worker: None,
                 listener: None,
                 instance_lock: None,
+                singleton: Arc::new(std::sync::OnceLock::new()),
                 promoted: None,
                 client_auth: None,
             })),
@@ -1241,6 +1243,9 @@ pub(super) fn start_standby_custody_worker(
                                     && data_dir.exists()
                                     && let Ok(mut state) = worker_state.lock()
                                 {
+                                    if let Ok(metadata) = locked.metadata() {
+                                        let _ = state.singleton.set(super::node_identity(&metadata));
+                                    }
                                     state.instance_lock = Some(locked);
                                     instance_lock_acquired = true;
                                 }
@@ -1353,6 +1358,7 @@ fn promote_standby_generation(
         target.build,
         record.clone(),
         None,
+        Arc::clone(&state.singleton),
         RuntimeHydration::AgentResumeHistory,
         // Share the opportunistic fence handle with the tenant retirement
         // worker so a subsequent handoff releases it only after live work drains.

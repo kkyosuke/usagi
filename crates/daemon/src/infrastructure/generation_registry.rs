@@ -15,6 +15,7 @@
 //! ([`crate::usecase::authority::handoff`]), not this adapter's.
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use usagi_core::infrastructure::ipc::GenerationRole as WireRole;
@@ -26,13 +27,146 @@ use crate::infrastructure::unix_transport::{
     ensure_private_dir, lock_private_node, read_private_bytes_if_present, write_private_file,
 };
 use crate::usecase::authority::handoff::{LocatorObservation, PublishedLocator};
-use crate::usecase::authority::registry::{REGISTRY_SCHEMA, RegistryDocument, RegistryFile};
+use crate::usecase::authority::registry::{
+    DEFAULT_GENERATION_LIMIT, REGISTRY_SCHEMA, RegistryDocument, RegistryFile,
+};
 use crate::usecase::authority::rollover::CurrentLocator;
 use crate::usecase::generation::GenerationRole;
 
 const REGISTRY_FILE: &str = "generations.json";
 const REGISTRY_LOCK: &str = "generations.lock";
 const REGISTRY_TEMP_PREFIX: &str = ".generations.json.tmp.";
+
+const RECOVERY_FILE: &str = "generations.recovery";
+
+/// The recovery copy belongs to the inode installed by the last successful
+/// CAS. Never replay it over a newer publication, even from an older binary.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecoveryCopy {
+    dev: u64,
+    ino: u64,
+    contents: String,
+    checksum: Vec<u8>,
+}
+
+fn recovery_checksum(dev: u64, ino: u64, contents: &str) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(dev.to_le_bytes())
+        .chain_update(ino.to_le_bytes())
+        .chain_update(contents.as_bytes())
+        .finalize()
+        .to_vec()
+}
+
+fn save_recovery(daemon: &Path, contents: &str) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(daemon.join(REGISTRY_FILE))?;
+    let copy = RecoveryCopy {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        contents: contents.to_owned(),
+        checksum: recovery_checksum(meta.dev(), meta.ino(), contents),
+    };
+    write_private_file(
+        daemon,
+        RECOVERY_FILE,
+        ".generations.recovery.tmp.",
+        &serde_json::to_vec(&copy)?,
+    )
+}
+
+fn has_generation_evidence(daemon: &Path) -> io::Result<bool> {
+    for entry in std::fs::read_dir(daemon)? {
+        let entry = entry?;
+        match entry.file_name().to_str() {
+            Some(
+                "daemon.json"
+                | "current.json"
+                | "allocations.json"
+                | "initial-workspace.json"
+                | "agent-restart.json",
+            ) => return Ok(true),
+            Some("generations" | "shards")
+                if !entry.file_type()?.is_dir()
+                    || std::fs::read_dir(entry.path())?.next().is_some() =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+fn verify_unchanged(path: &Path, meta: &std::fs::Metadata, bytes: &[u8]) -> io::Result<()> {
+    let current = std::fs::symlink_metadata(path)?;
+    if (meta.dev(), meta.ino()) != (current.dev(), current.ino())
+        || read_private_bytes_if_present(path)?.as_deref() != Some(bytes)
+    {
+        return Err(io::Error::other(
+            "generation registry changed during recovery",
+        ));
+    }
+    Ok(())
+}
+
+impl GenerationRegistryFile {
+    /// Restore malformed bytes under the same lock as every registry writer.
+    /// Only a caller holding the singleton lock may allow initialization of
+    /// an empty home, and only when there is no evidence of a generation.
+    ///
+    /// # Errors
+    /// Fails closed on missing or stale evidence and preserves the original.
+    pub fn repair_corrupt(&self, empty_home_locked: bool) -> io::Result<()> {
+        let _lock = lock_private_node(&self.daemon, REGISTRY_LOCK)?;
+        let path = self.daemon.join(REGISTRY_FILE);
+        let Some(bytes) = read_private_bytes_if_present(&path)? else {
+            return Ok(());
+        };
+        // Do not downgrade a syntactically valid future schema.
+        if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() {
+            return serde_json::from_slice::<RegistryDocument>(&bytes)?
+                .validate(DEFAULT_GENERATION_LIMIT)
+                .map_err(io::Error::other);
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        let restored =
+            if let Some(copy) = read_private_bytes_if_present(&self.daemon.join(RECOVERY_FILE))? {
+                let saved: RecoveryCopy = serde_json::from_slice(&copy)?;
+                if (saved.dev, saved.ino) != (meta.dev(), meta.ino())
+                    || saved.checksum != recovery_checksum(saved.dev, saved.ino, &saved.contents)
+                {
+                    return Err(io::Error::other(
+                        "generation recovery copy is stale or damaged",
+                    ));
+                }
+                let document: RegistryDocument = serde_json::from_str(&saved.contents)?;
+                document
+                    .validate(DEFAULT_GENERATION_LIMIT)
+                    .map_err(io::Error::other)?;
+                saved.contents
+            } else if empty_home_locked && !has_generation_evidence(&self.daemon)? {
+                serde_json::to_string(&RegistryDocument::default())?
+            } else {
+                return Err(io::Error::other(
+                    "cannot safely reconstruct generations.json without a matching recovery copy",
+                ));
+            };
+        let archive = format!(
+            "generations.json.corrupt-{}",
+            usagi_core::domain::id::OperationId::new()
+        );
+        write_private_file(&self.daemon, &archive, REGISTRY_TEMP_PREFIX, &bytes)?;
+        verify_unchanged(&path, &meta, &bytes)?;
+        write_private_file(
+            &self.daemon,
+            REGISTRY_FILE,
+            REGISTRY_TEMP_PREFIX,
+            restored.as_bytes(),
+        )?;
+        save_recovery(&self.daemon, &restored)
+    }
+}
 
 /// The durable registry document in a daemon data directory.
 pub struct GenerationRegistryFile {
@@ -75,6 +209,9 @@ impl RegistryFile for GenerationRegistryFile {
             REGISTRY_TEMP_PREFIX,
             contents.as_bytes(),
         )?;
+        // Publication has already committed. Failure to refresh the redundant
+        // copy cannot roll it back or be reported as a lost compare-and-swap.
+        let _ = save_recovery(&self.daemon, contents);
         Ok(true)
     }
 }
@@ -265,5 +402,79 @@ impl CurrentLocator for CurrentLocatorFile {
     #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=generation_registry_store
     fn retire(&self) -> io::Result<()> {
         crate::infrastructure::unix_transport::remove_current_locator(&self.data_dir)
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn recovery_only_replays_the_copy_of_the_current_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let file = GenerationRegistryFile::new(home.path()).unwrap();
+        let path = file.daemon.join(REGISTRY_FILE);
+        let backup = file.daemon.join(RECOVERY_FILE);
+        file.repair_corrupt(false).unwrap();
+        let valid = serde_json::to_string(&RegistryDocument::default()).unwrap();
+        assert!(file.compare_and_write(None, &valid).unwrap());
+        file.repair_corrupt(false).unwrap();
+        let original = fs::read(&backup).unwrap();
+        let mut damaged: RecoveryCopy = serde_json::from_slice(&original).unwrap();
+        damaged.contents.push(' ');
+        fs::write(&backup, serde_json::to_vec(&damaged).unwrap()).unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        fs::write(&path, "{").unwrap();
+        assert!(verify_unchanged(&path, &meta, valid.as_bytes()).is_err());
+        assert!(file.repair_corrupt(true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        fs::write(&backup, &original).unwrap();
+        file.repair_corrupt(false).unwrap();
+        assert_eq!(file.read().unwrap().as_deref(), Some(valid.as_str()));
+        let archive = fs::read_dir(&file.daemon)
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("generations.json.corrupt-")
+            })
+            .unwrap();
+        assert_eq!(fs::read(archive.path()).unwrap(), b"{");
+        fs::write(&backup, original).unwrap();
+        fs::write(&path, "{").unwrap();
+        assert!(file.repair_corrupt(true).is_err());
+    }
+
+    #[test]
+    fn recovery_never_initializes_over_a_possible_generation() {
+        let home = tempfile::tempdir().unwrap();
+        let file = GenerationRegistryFile::new(home.path()).unwrap();
+        let path = file.daemon.join(REGISTRY_FILE);
+        write_private_file(&file.daemon, REGISTRY_FILE, REGISTRY_TEMP_PREFIX, b"{").unwrap();
+        assert!(file.repair_corrupt(false).is_err());
+        let record = file.daemon.join("daemon.json");
+        fs::write(&record, "").unwrap();
+        assert!(file.repair_corrupt(true).is_err());
+        fs::remove_file(&record).unwrap();
+        let shards = file.daemon.join("shards");
+        fs::create_dir(&shards).unwrap();
+        fs::write(shards.join("one"), "").unwrap();
+        assert!(file.repair_corrupt(true).is_err());
+        fs::remove_file(shards.join("one")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        file.repair_corrupt(true).unwrap();
+        assert_eq!(
+            read_registry_document(home.path()).unwrap(),
+            Some(RegistryDocument::default())
+        );
+        fs::write(&path, r#"{"future":true}"#).unwrap();
+        assert!(file.repair_corrupt(true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), br#"{"future":true}"#);
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&record, &path).unwrap();
+        assert!(file.repair_corrupt(true).is_err());
     }
 }
