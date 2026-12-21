@@ -97,6 +97,7 @@ Director と Garden では、対応する CLI の手動中断、利用制限、�
 Claude Code は対応版で再開直後から更新したロールを使用します。Antigravity CLI の親子会話の扱いは [Agent の再開](document/05-daemon.md#agent-ownership)を参照してください。
 対応する Agent は Claude、Google Antigravity CLI（`agy`）、OpenAI Codex です。通常の shell も同じ画面で利用できます。
 AGY と Codex 0.178.0 以降では、[再開先を指定](document/01-overview.md)して `--headless-prompt` で同じ会話に一度だけ追加の作業を依頼できます。
+Overview や Closeup では、[環境変数エディタ](document/03-tui.md#env-editor)を閉じてから `Ctrl-O s` でメモを開けます。
 起動時に環境変数の警告が出た場合は、[Workspace Config の Env に設定できない変数](document/09-env.md#workspace-が-bind-できない変数)を確認してください。
 Closeup の `agent -m <cli>` や Director の新規起動では `.usagi/config.toml` で設定した `<cli>:<model>` 指定にも対応し、`Ctrl-O e` でグローバル / workspace 共通の定型プロンプト（スニペット）を管理・挿入できます。
 [Memory とスニペットの本文](document/03-tui.md#memory-とスニペットの本文入力)に上限を超えるテキストを貼り付けると、下書きを保ったまま上限を表示します。短くして貼り付け直してください。

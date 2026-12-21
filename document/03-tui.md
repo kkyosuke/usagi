@@ -1478,6 +1478,7 @@ Config、Overview、Closeup textarea の入力は次のとおりである。
 Overview と Closeup は Config と同じ背景色付き textarea と中央の Save action を表示する。
 Overview の scope は開くコマンドで決まり editor 内では切り替えない。Overview workspace / global と Closeup はいずれも `Tab` / `Shift-Tab` で Save action へ移り、
 Enter または `Ctrl-S` で編集中スコープの binding 全体を保存する。
+Overview と Closeup の `env` が開いている間は、`Ctrl-O s` を押してもメモに切り替えず、下書きとカーソル位置を保つ。
 Overview と Closeup は保存完了の `EnvironmentSaved` を受けると editor を閉じる。入力の検証エラーまたは保存エラー時は editor を開いたまま入力とエラーを保持する。
 
 - Config、Overview、Closeup の workspace editor は workspace binding だけを表示する。global binding を編集可能と誤認させず、

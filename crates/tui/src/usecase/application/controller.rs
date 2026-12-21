@@ -5415,7 +5415,9 @@ fn update_environment_source_key(
         AppKey::SaveEnvironment | AppKey::SaveRoles => {
             Some(save_environment_source(state, environment_open))
         }
-        _ => None,
+        // The open editor owns other keys too. Falling through to OpenNotes
+        // (Ctrl-O s) or OpenEnvironment would replace its draft.
+        _ => Some(Vec::new()),
     }
 }
 
