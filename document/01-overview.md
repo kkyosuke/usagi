@@ -166,6 +166,10 @@ workspace だけで明示的に有効にする。対象の workspace または�
 
 `usagi session` 配下の全 subcommand は `--json` を受け付け、daemon 応答を raw JSON で出力できる。
 
+ここがセッション名の規則の正本である。セッション名は ASCII 英数字・`-`・`_` の 1〜64 文字で、
+先頭にも `-` と `_` を使える。CLI で `-` から始まる名前を位置引数にするときは、
+オプションの後に `--` を置いてから名前を渡す（例 `usagi session create -- -dev`）。
+
 | コマンド | 動作 |
 |---|---|
 | `usagi session list [--json]` | 現在の workspace の managed session 一覧を表示する（既定は人間向け表形式、`--json` で snapshot JSON） |

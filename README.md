@@ -250,6 +250,7 @@ toolchain は `rust-toolchain.toml` に固定されています。環境構築�
 [開発規約](document/06-conventions.md) を参照してください。
 
 複数のセッションで開発を進めるときは、次のコマンドが使えます。
+いずれも作成時と同じ[セッション名](document/01-overview.md#session-command)を指定できます。
 
 | やりたいこと | コマンドと手順 |
 |---|---|

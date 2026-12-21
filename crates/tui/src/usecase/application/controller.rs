@@ -47,7 +47,8 @@ use usagi_core::domain::presentation_text::{
 };
 use usagi_core::domain::role::RoleId;
 use usagi_core::domain::session_lifecycle::{
-    AgentPhase, FailureStage, SessionLifecycle, SessionLifecycleProjection,
+    AgentPhase, FailureStage, MAX_SESSION_NAME_LEN, SessionLifecycle, SessionLifecycleProjection,
+    SessionNameError, validate_session_name_detailed,
 };
 use usagi_core::domain::settings::{
     AvailableModels, DefaultModel, EnvBindings, PrAutoOpen, format_env_bindings,
@@ -129,8 +130,6 @@ pub enum Overlay {
     Garden,
 }
 
-/// session name に許される最大文字数（表示・path 双方の実害を避ける上限）。
-const MAX_SESSION_NAME_LEN: usize = 64;
 /// Targets that keep a preview history at once.
 const MAX_PREVIEW_RECENT_TARGETS: usize = 8;
 
@@ -313,9 +312,8 @@ impl CreateSessionForm {
     }
 
     /// 入力のたびに name の live validation を反映する。空名は「入力途中」であって
-    /// error にはせず（submit 時にだけ弾く）、不正文字・64 文字超過・既知 worktree との
-    /// 同名は即座に
-    /// 行の下の error として見せる。draft は決して失わない。
+    /// error にはせず（submit 時にだけ弾く）、不正文字・上限超過・既知 worktree との
+    /// 同名は即座に行の下の error として見せる。draft は決して失わない。
     fn revalidate(&mut self) {
         if let Some(parsed) =
             usagi_core::domain::github_source::GitHubSourceRef::parse_inline(&self.name)
@@ -347,7 +345,7 @@ impl CreateSessionForm {
             });
         }
         // 空名は submit 時にだけ弾く（入力途中は error にしない）。非空の name は
-        // 不正文字・64 文字超過・既知 worktree との同名を local validation で拒否する。
+        // 不正文字・上限超過・既知 worktree との同名を local validation で拒否する。
         let name = required_create_value(&self.name, "session name is required")?;
         if let Some(error) = validate_session_name_live(&self.name, &self.existing) {
             return Err(error);
@@ -364,23 +362,19 @@ impl CreateSessionForm {
 }
 
 /// 入力途中でも判定できる name の validation。空名（入力途中）は `None` を返し、
-/// 不正文字・64 文字超過・既知 worktree との同名だけを safe な error にする。
+/// 不正文字・上限超過・既知 worktree との同名だけを safe な error にする。
 /// 返す message は利用者の入力を復唱せず、内部詳細も含めない。
 fn validate_session_name_live(name: &str, existing: &[String]) -> Option<Notice> {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // Messages are short on purpose: they render inline in the 36-column sidebar
-    // row beside the typed name, so a long sentence would just be clipped.
-    if !trimmed
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_')
-    {
-        return Some(Notice::new("invalid character"));
-    }
-    if trimmed.chars().count() > MAX_SESSION_NAME_LEN {
-        return Some(Notice::new("name too long (max 64)"));
+    match validate_session_name_detailed(trimmed) {
+        Err(SessionNameError::Empty) => return None,
+        Err(SessionNameError::InvalidCharacter) => return Some(Notice::new("invalid character")),
+        Err(SessionNameError::TooLong) => {
+            return Some(Notice::new(format!(
+                "name too long (max {MAX_SESSION_NAME_LEN})"
+            )));
+        }
+        Ok(()) => {}
     }
     if existing.iter().any(|current| current == trimmed) {
         // `existing` is supplied from the daemon-authoritative sidebar

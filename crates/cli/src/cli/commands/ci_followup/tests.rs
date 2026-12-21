@@ -219,13 +219,20 @@ fn invalid_plans_and_abbreviated_apply_are_rejected() {
     }
     let f = Fixture::new();
     let valid = f.get("plan");
+    for name in ["-dev", "_dev", &"x".repeat(64)] {
+        let mut plan = valid.clone();
+        plan["session"] = json!(name);
+        f.put("plan", &plan);
+        assert_eq!(f.plan().session, name);
+    }
     for (field, value) in [
         ("jobs", json!(["same", "same"])),
         ("jobs", json!(["   "])),
         ("jobs", json!(["a\nb"])),
         ("jobs", json!([])),
         ("repo", json!("owner/../x")),
-        ("session", json!("-bad")),
+        ("session", json!("../bad")),
+        ("session", json!("x".repeat(65))),
         ("max_attempts", json!(4)),
         ("pr", json!(true)),
         ("pr", json!(0)),

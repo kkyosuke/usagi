@@ -18,16 +18,17 @@ if test "$3" = list; then
     if test -f mutate; then echo x >> .usagi/sessions/dev/a; fi
     cat snapshot; exit
 fi
-test "$3" = create && test "$5" = --base
-case "$6" in refs/heads/checkpoint-*) ;; *) exit 1 ;; esac
-dest=".usagi/sessions/$4"
-git worktree add -q -b "usagi/$4" "$dest" "$6"
-sed "s/NEW/$4/g" reply > snapshot
+test "$3 $4 $6" = 'create --base --'
+case "$5" in refs/heads/checkpoint-*) ;; *) exit 1 ;; esac
+name=$7
+dest=".usagi/sessions/$name"
+git worktree add -q -b "usagi/$name" "$dest" "$5"
+sed "s/NEW/$name/g" reply > snapshot
 mkdir "$dest/.work" "$dest/artifacts"
 printf '*\n' > "$dest/.work/.gitignore"
 printf '# Generated artifacts are retained separately from Git.\n*\n' > "$dest/artifacts/.gitignore"
 printf '[]\n' > "$dest/artifacts/.index.json"
-case "$4" in
+case "$name" in
     dirty) echo setup > "$dest/a" ;;
     mismatch) sed s/33333333/55555555/g snapshot; exit ;;
     wrong) sed 's/"created_session":"wrong"/"created_session":"ambiguous"/' snapshot; exit ;;
@@ -36,14 +37,13 @@ case "$4" in
     ignored) echo setup > "$dest/artifacts/extra" ;;
     modified) echo changed > "$dest/artifacts/.index.json" ;;
     assume-unchanged|skip-worktree)
-        git -C "$dest" update-index "--$4" a
+        git -C "$dest" update-index "--$name" a
         echo hidden > "$dest/a" ;;
 esac
 cat snapshot
 "#;
 
 const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
-const SOURCE: &str = r#"{"name":"dev","session_id":"22222222-2222-4222-8222-222222222222","worktree_id":"44444444-4444-4444-8444-444444444444","lifecycle":"available"}"#;
 const TARGET: &str = r#"{"name":"NEW","session_id":"33333333-3333-4333-8333-333333333333","worktree_id":"66666666-6666-4666-8666-666666666666","lifecycle":"available","agent_phase":"none"}"#;
 struct Fixture {
     _temp: TempDir,
@@ -73,6 +73,10 @@ fn commit(path: &Path) {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_source("dev")
+    }
+
+    fn with_source(name: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let executable = home.join("fake");
@@ -95,18 +99,28 @@ impl Fixture {
                 "add",
                 "-q",
                 "-b",
-                "usagi/dev",
-                ".usagi/sessions/dev",
+                &format!("usagi/{name}"),
+                &format!(".usagi/sessions/{name}"),
             ],
         )
         .unwrap();
+        let source = serde_json::json!({
+            "name": name,
+            "session_id": "22222222-2222-4222-8222-222222222222",
+            "worktree_id": "44444444-4444-4444-8444-444444444444",
+            "lifecycle": "available"
+        });
         fs::write(
             root.join("snapshot"),
-            format!(r#"{{"workspace_id":"{WORKSPACE}","sessions":[{SOURCE}]}}"#),
+            format!(r#"{{"workspace_id":"{WORKSPACE}","sessions":[{source}]}}"#),
         )
         .unwrap();
-        fs::write(root.join("reply"),format!(r#"{{"workspace_id":"{WORKSPACE}","sessions":[{SOURCE},{TARGET}],"created_session":"NEW"}}"#)).unwrap();
-        let dev = root.join(".usagi/sessions/dev");
+        fs::write(
+            root.join("reply"),
+            format!(r#"{{"workspace_id":"{WORKSPACE}","sessions":[{source},{TARGET}],"created_session":"NEW"}}"#),
+        )
+        .unwrap();
+        let dev = root.join(".usagi/sessions").join(name);
         let store = home.join(".usagi-checkpoints").join(WORKSPACE);
         Self {
             _temp: temp,
@@ -143,6 +157,129 @@ impl Fixture {
         self.ws.execute(&options.action, &mut out)?;
         Ok(String::from_utf8(out)?)
     }
+}
+
+#[test]
+fn checkpoint_roundtrips_full_session_names_independently_of_shorter_labels() {
+    let label = "p".repeat(48);
+    for (source, target) in [
+        ("s".repeat(49), "t".repeat(49)),
+        (
+            format!("_{}", "s".repeat(63)),
+            format!("-{}", "t".repeat(63)),
+        ),
+        ("-dev".to_owned(), "--help".to_owned()),
+    ] {
+        let f = Fixture::with_source(&source);
+        fs::write(f.dev.join("a"), "working copy\n").unwrap();
+        f.invoke(&["save", "--", &source, &label]).unwrap();
+        assert!(
+            f.invoke(&["list"])
+                .unwrap()
+                .starts_with(&format!("{label} {source} "))
+        );
+        f.invoke(&["restore", &label, &format!("--into={target}")])
+            .unwrap();
+        let copy = f.dev.with_file_name(&target);
+        assert_eq!(fs::read(copy.join("a")).unwrap(), b"working copy\n");
+        assert_eq!(
+            value(&copy, &["symbolic-ref", "HEAD"]).unwrap(),
+            format!("refs/heads/usagi/{target}")
+        );
+    }
+}
+
+#[test]
+fn checkpoint_keeps_same_size_edits_when_file_and_index_timestamps_match() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let source = "s".repeat(49);
+    let f = Fixture::with_source(&source);
+    let file = f.dev.join("a");
+    let index = PathBuf::from(
+        value(
+            &f.dev,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )
+        .unwrap(),
+    );
+    // Reproduce Git's racy-clean window without depending on filesystem
+    // timestamp precision or the speed of the test runner.
+    let stamp = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let set_stamp = |path: &Path| {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    };
+    git(&f.dev, None, &["config", "core.trustctime", "false"]).unwrap();
+    set_stamp(&file);
+    git(&f.dev, None, &["add", "--", "a"]).unwrap();
+    fs::write(&file, "work").unwrap(); // Same size as "old\n".
+    set_stamp(&file);
+    set_stamp(&index);
+
+    f.invoke(&["save", &source, "point"]).unwrap();
+    assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), stamp);
+    f.invoke(&["restore", "point", "--into", "copy"]).unwrap();
+    let copy = f.dev.with_file_name("copy");
+    assert_eq!(git(&copy, None, &["show", ":a"]).unwrap(), b"old\n");
+    assert_eq!(fs::read(copy.join("a")).unwrap(), b"work");
+}
+
+#[test]
+fn checkpoint_option_shaped_target_is_a_name_and_cannot_reuse_a_branch() {
+    let base = "refs/heads/checkpoint-test";
+    let cli = crate::cli::Cli::try_parse_from([
+        "usagi", "session", "--json", "create", "--base", base, "--", "--help",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(crate::cli::Command::Session {
+            command: crate::cli::SessionCommand::Create { name: Some(name), base_ref: Some(branch), .. },
+            ..
+        }) if name == "--help" && branch == base
+    ));
+
+    let f = Fixture::new();
+    f.invoke(&["save", "dev", "point"]).unwrap();
+    git(&f.ws.root, None, &["branch", "usagi/--help"]).unwrap();
+    let error = f
+        .invoke(&["restore", "point", "--into=--help"])
+        .unwrap_err();
+    assert_eq!(diagnostic(error).to_string(), "target must be new");
+    assert!(!f.dev.with_file_name("--help").exists());
+}
+
+#[test]
+fn checkpoint_rejects_unsafe_session_names_and_keeps_label_restrictions() {
+    let f = Fixture::new();
+    for name in [
+        "../outside",
+        "nested/path",
+        "evil\\name",
+        ".",
+        &"x".repeat(65),
+    ] {
+        for args in [
+            vec!["save", name, "point"],
+            vec!["restore", "point", "--into", name],
+        ] {
+            let error = f.invoke(&args).unwrap_err();
+            assert_eq!(diagnostic(error).to_string(), "invalid session name");
+        }
+    }
+    for label in ["-name", "_name", "../outside", &"x".repeat(49)] {
+        assert!(f.invoke(&["save", "--", "dev", label]).is_err());
+        assert!(
+            f.invoke(&["restore", "--into", "copy", "--", label])
+                .is_err()
+        );
+    }
+    assert!(!f.store.exists());
 }
 
 #[test]
@@ -321,6 +458,15 @@ fn checkpoint_reads_original_bytes_and_checks_ref_before_creation() {
     fs::write(f.store.join("ignored.txt"), "unused").unwrap();
     f.invoke(&["list"]).unwrap();
     let file = f.store.join("old.json");
+    let unsafe_source = data.replace("\"dev\"", "\"../outside\"");
+    fs::write(&file, &unsafe_source).unwrap();
+    pin(
+        &f.ws.root,
+        &reference(WORKSPACE, unsafe_source.as_bytes()),
+        &head,
+    )
+    .unwrap();
+    assert!(f.ws.read(&file, WORKSPACE).is_err());
     fs::write(&file, &data).unwrap();
     pin(&f.ws.root, &reference(WORKSPACE, data.as_bytes()), &head).unwrap();
     let other = f.store.join("other.json");
@@ -366,7 +512,7 @@ fn checkpoint_guards_and_redaction() {
         .collect();
     assert!(crate::cli::run(command, "1", &mut Vec::new(), &mut Vec::new()).is_err());
     assert_eq!(
-        diagnostic(label("../x").unwrap_err()).to_string(),
+        diagnostic(checkpoint_label("../x").unwrap_err()).to_string(),
         "invalid name"
     );
     let mut nested = Fixture::new();
