@@ -63,7 +63,7 @@ shell を同じ pane model で起動できる。画面、キー操作、設定 U
 | `usagi session [--json] <command>` | daemon-owned session lifecycle / resume / prompt を操作する（`--json` で raw JSON 出力） |
 | `usagi session-workflow <plan> [--apply [--complete <SESSION=SHA>\|--confirm-delivered <SESSION>]]` | [セッション間の依存関係](../.agents/session-workflow.md) を確認する。`--apply` で依頼の送信や承認の記録を行う |
 | `usagi ci-followup <plan> [--apply]` | [指定した PR の CI 失敗](../.agents/ci-followup.md) を確認する。`--apply` で同じ Agent に修正を依頼する |
-| `usagi session-checkpoint <command>` | [Git 作業のチェックポイント](../.agents/session-checkpoint.md) を保存・一覧表示する。復元時はパッチを検査してから新しいセッションを作成する |
+| `usagi session-checkpoint <command>` | [Git 作業のチェックポイント](../.agents/session-checkpoint.md) を保存・一覧表示する。保存時は `--include` で未追跡ファイルを指定できる。復元時はパッチを検査してから新しいセッションを作成する |
 
 `usagi mcp` と Agent integration 用 hook command は配布バイナリに含まれるが、人間向け help には表示しない。
 MCP の起動、公開 tool、認証、daemon への反映経路は [7. MCP サーバ](07-mcp.md) が正本である。
