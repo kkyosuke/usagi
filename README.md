@@ -257,6 +257,7 @@ toolchain は `rust-toolchain.toml` に固定されています。環境構築�
 ### ホームページの確認と公開
 
 リポジトリのルートで [`./website/build.sh`](website/build.sh) を実行し、`website/dist/index.html` をブラウザで開きます。
+「Session Garden」で朝・昼・夕方・夜の表示例を切り替え、拡大表示や静止画でも選んだ時間帯の景色と時刻が一致することを確認します。
 Ruby 3.1 以降と Wrangler CLI があれば、`ruby website/wrangler.rb deploy --dry-run` で公開前の検証もできます。
 
 Cloudflare Workers の設定は [`website/wrangler.yaml`](website/wrangler.yaml) で管理します。

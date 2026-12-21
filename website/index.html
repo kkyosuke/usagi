@@ -142,25 +142,37 @@
       <div class="container">
         <p class="kicker" lang="en">Session Garden</p>
         <h2 id="garden-title">うさぎの動きで、進み具合がわかる。</h2>
-        <p class="garden-lead">エージェント1つにつき、うさぎが1羽。回答を待つうさぎには「？」が浮かびます。<br>usagi で <kbd>Ctrl</kbd> + <kbd>O</kbd> に続けて <kbd>,</kbd> を押すと、庭を開けます。</p>
-        <div class="garden-views" role="group" aria-label="Session Garden の表示例">
-          <button type="button" aria-pressed="true" data-view="night">湖畔の庭</button>
-          <button type="button" aria-pressed="false" data-view="small">小さなドット絵</button>
-          <button type="button" aria-pressed="false" data-view="ascii">動く文字絵</button>
+        <p class="garden-lead"><span>エージェントごとに、うさぎが1羽。</span><span>「？」は回答待ちの合図です。</span><br>端末の時刻に合わせて、湖畔の空と水面が少しずつ色を変えます。</p>
+        <div class="garden-views" role="group" aria-label="時間帯ごとの庭の表示例">
+          <button type="button" aria-pressed="false" aria-controls="garden-img" data-view="./assets/session-garden-dawn.png" data-animation="./assets/session-garden-dawn.webp">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="#ffbd97" d="M7 1h2v3H7zM2 4h2v2H2zm10 0h2v2h-2zM6 6h4v1h2v2h1v1H3V9h1V7h2zM0 11h16v1H0zm4 2h8v1H4z"/></svg>朝 <time>06:30</time>
+          </button>
+          <button type="button" aria-pressed="false" aria-controls="garden-img" data-view="./assets/session-garden-day.png" data-animation="./assets/session-garden-day.webp">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="#ffdb78" d="M7 0h2v3H7zm0 13h2v3H7zM0 7h3v2H0zm13 0h3v2h-3zM2 2h2v2H2zm10 0h2v2h-2zM2 12h2v2H2zm10 0h2v2h-2zM6 4h4v1h1v1h1v4h-1v1h-1v1H6v-1H5v-1H4V6h1V5h1z"/></svg>昼 <time>12:00</time>
+          </button>
+          <button type="button" aria-pressed="false" aria-controls="garden-img" data-view="./assets/session-garden-dusk.png" data-animation="./assets/session-garden-dusk.webp">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="#ff907f" d="M6 3h4v1h2v2h1v3H3V6h1V4h2zM0 10h16v1H0zm3 2h10v1H3zm3 2h4v1H6z"/></svg>夕方 <time>17:30</time>
+          </button>
+          <button type="button" aria-pressed="true" aria-controls="garden-img" data-view="./assets/session-garden-night.png" data-animation="./assets/session-garden-night.webp">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="#c8bcff" d="M5 1h3v1H6v2H5v4h1v2h2v1h4v-1h2V9h1v2h-1v1h-1v1h-2v1H5v-1H3v-2H2V9H1V6h1V4h1V3h2zM11 1h1v2h2v1h-2v2h-1V4H9V3h2z"/></svg>夜 <time>22:30</time>
+          </button>
         </div>
         <figure class="garden-shot terminal-box">
-          <div class="titlebar"><span class="dots" aria-hidden="true"></span><span lang="en">usagi &nbsp; / &nbsp; Session Garden</span>
-            <button type="button" class="icon-btn" id="expand-garden" aria-label="画面を拡大">
-              <svg class="ico" aria-hidden="true"><use href="#expand"/></svg>
-            </button>
+          <div class="titlebar"><span class="dots" aria-hidden="true"></span><span lang="en"><span>usagi &nbsp; / &nbsp; </span>Session Garden</span>
+            <div class="garden-tools">
+              <button type="button" id="motion" aria-controls="garden-img" hidden>静止画を見る</button>
+              <button type="button" class="icon-btn" id="expand-garden" aria-label="画面を拡大">
+                <svg class="ico" aria-hidden="true"><use href="#expand"/></svg>
+              </button>
+            </div>
           </div>
-          <button type="button" class="shot" aria-label="Session Garden の画面を拡大">
+          <button type="button" class="shot" aria-label="Session Garden の画面を拡大" aria-describedby="garden-img">
             <img id="garden-img" loading="lazy" src="./assets/session-garden-night.png" width="1419" height="652" alt="湖畔の庭で7羽のうさぎが作業状況を表し、そのうち1羽が回答を待っている画面">
           </button>
         </figure>
         <div class="garden-caption">
-          <span id="caption" aria-live="polite">ターミナルでは、うさぎをクリックすると担当のエージェントを開けます。</span>
-          <button id="motion" type="button" hidden>静止画に切り替え</button>
+          <p>端末の広さや色の設定、うさぎの数に応じて、小さなドット絵や文字絵に自動で切り替わります。</p>
+          <p><span>usagi で <kbd>Ctrl</kbd> + <kbd>O</kbd> に続けて <kbd>,</kbd></span> を押すと庭が開きます。うさぎをクリックすると、担当のエージェントに移れます。</p>
         </div>
       </div>
     </section>
@@ -201,9 +213,9 @@
     </div>
     <div class="pan" tabindex="0" role="region" aria-label="拡大画像"><img alt=""></div>
     <div class="zoom-tools">
-      <button type="button" class="icon-btn" id="last-view" aria-label="前の庭"><svg class="ico back" aria-hidden="true"><use href="#arrow"/></svg></button>
-      <button type="button" id="zoom-motion" hidden>静止画に切り替え</button>
-      <button type="button" class="icon-btn" id="next-view" aria-label="次の庭"><svg class="ico" aria-hidden="true"><use href="#arrow"/></svg></button>
+      <button type="button" class="icon-btn" id="last-view" aria-label="前の時間帯"><svg class="ico back" aria-hidden="true"><use href="#arrow"/></svg></button>
+      <button type="button" id="zoom-motion">静止画を見る</button>
+      <button type="button" class="icon-btn" id="next-view" aria-label="次の時間帯"><svg class="ico" aria-hidden="true"><use href="#arrow"/></svg></button>
     </div>
   </dialog>
   <div role="status" class="toast" id="status"></div>
