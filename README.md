@@ -185,8 +185,9 @@ Agent・terminal の出力では、表のセル内で折り返した URL も[ク
 主画面と代替画面を同時に保持できない場合は、主画面に出力を続けます。
 
 session 作成直後の環境構築は、開いた workspace の Overview から `config` を実行して
-`Session setup` を編集するか、`.usagi/config.toml` の
+[`Session setup`](document/03-tui.md#session-setup-editor) を編集するか、`.usagi/config.toml` の
 [`[session].setup_commands`](document/05-daemon.md#session-作成後の-setup-command) に直接設定できます。
+コマンドの行末に空白を残す場合は、設定ファイルを直接編集してください。
 
 起動時のうさぎと `USAGI` ロゴは Welcome に切り替わっても同じ位置・色のまま表示されます。Welcome は選択中の項目を色と太字で示します。
 Config / Quit はメニューの直下、操作ヒントは画面最下部に表示します。
@@ -204,7 +205,8 @@ Clone は `e`、全体の Config は `c` から開きます。
 中断 Agent の Closeup でも、Ctrl+C は[終了確認](document/03-tui.md)を通します。
 Agent タブと daemon の状態画面では、手動・MCP・daemon の作成元を表示します。
 24 時間使われていない Agent は、会話を保持したまま自動で sleep し、あとから同じ会話を再開できます。待ち時間と無効化は Config の `Agent idle sleep` で設定し、止めたくない session は Switch の `k`（`usagi session keep-alive <name>`）で keep-alive 保護できます（[idle Agent の自動 sleep](document/05-daemon.md#idle-agent-の自動-sleep)）。
-sleep は Agent の process を止めるため、その Agent が起動した dev server や長い build も一緒に終了します。手動で sleep するには Switch の `s` または Overview の `session sleep <name> | --all` を使い、成果物回収は Overview の `session cache` と Workspace Config の `Cache cleanup` から操作できます。
+sleep は Agent の process を止めるため、その Agent が起動した dev server や長い build も一緒に終了します。手動で sleep するには Switch の `s` または Overview の `session sleep <name> | --all` を使い、成果物回収は Overview の `session cache` と Workspace Config の [`Cache cleanup`](document/03-tui.md#cache-cleanup-editor) から操作できます。
+回収対象のディレクトリ名にカンマを含む場合は、`.usagi/config.toml` を直接編集してください。
 24 時間入出力が無く、画面に開いておらず、prompt に戻っていて、background や suspend 中の job も残っていない Terminal の shell は自動で閉じます（keep-alive 保護中の session を除く）。閉じた shell は再開できません。machine を suspend していた時間は 24 時間に数えません。shell 上で `exec` した process は shell と区別できないため、そうした使い方で出力しない process を長時間動かす場合は keep-alive を有効にするか待ち時間を延ばすか `off` にしてください。待ち時間と無効化は Config の `Terminal idle close` で設定します（[idle Terminal の自動 close](document/05-daemon.md#idle-terminal-の自動-close)）。
 同じ session に複数の Agent がある場合は `usagi session agents` で、各 runtime の作成時刻・起動操作・呼び出し元を調べられます。
 記録の読み方と過去データの扱いは [Agent の作成元と起動記録](document/05-daemon.md#agent-の作成元と起動記録)を参照してください。
