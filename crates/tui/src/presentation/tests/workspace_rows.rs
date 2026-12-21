@@ -3541,7 +3541,7 @@ mod snippets_frame {
     use super::*;
     use crate::presentation::workspace_deck::palette::Action;
     use crate::usecase::application::pane::TabSelection;
-    use crate::usecase::application::snippets::PromptSnippetPort;
+    use crate::usecase::application::snippets::{PromptSnippetPort, SnippetSaveError};
     use usagi_core::domain::prompt_snippet::{
         EffectiveSnippet, EffectiveSnippetCatalog, SnippetDefinition, SnippetId, SnippetScope,
     };
@@ -3564,11 +3564,16 @@ mod snippets_frame {
             _: SnippetScope,
             _: &SnippetId,
             _: &SnippetDefinition,
-            _: bool,
-        ) -> Result<(), String> {
+            _: Option<&SnippetDefinition>,
+        ) -> Result<(), SnippetSaveError> {
             Ok(())
         }
-        fn delete(&mut self, _: SnippetScope, _: &SnippetId) -> Result<bool, String> {
+        fn delete(
+            &mut self,
+            _: SnippetScope,
+            _: &SnippetId,
+            _: &SnippetDefinition,
+        ) -> Result<bool, String> {
             Ok(true)
         }
     }
@@ -3744,11 +3749,16 @@ mod snippets_frame {
             _: SnippetScope,
             _: &SnippetId,
             _: &SnippetDefinition,
-            _: bool,
-        ) -> Result<(), String> {
+            _: Option<&SnippetDefinition>,
+        ) -> Result<(), SnippetSaveError> {
             Ok(())
         }
-        fn delete(&mut self, _: SnippetScope, _: &SnippetId) -> Result<bool, String> {
+        fn delete(
+            &mut self,
+            _: SnippetScope,
+            _: &SnippetId,
+            _: &SnippetDefinition,
+        ) -> Result<bool, String> {
             Ok(true)
         }
     }
