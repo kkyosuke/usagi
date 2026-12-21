@@ -77,6 +77,24 @@ fn search_accounts_for_marks_without_splitting_a_cell_or_changing_its_columns() 
 }
 
 #[test]
+fn rejected_partial_cells_do_not_hide_overlapping_whole_cell_matches() {
+    for (line, query, start, end) in [
+        ("q\u{301}q\u{301}q", "q\u{301}q", 1, 2),
+        ("界\u{301}界\u{301}界", "界\u{301}界", 2, 5),
+        // Accepted matches still consume their whole span.
+        ("ababa", "aba", 0, 2),
+    ] {
+        let mut screen = VtScreen::new(1, 6);
+        screen.advance(line.as_bytes());
+        let mut found = result();
+        found.search(&screen.checkpoint(), query, &mut SearchBudget::default());
+        assert_eq!(found.matches.len(), 1);
+        let hit = &found.matches[0];
+        assert_eq!((hit.column, hit.end_column), (start, end));
+    }
+}
+
+#[test]
 fn invalid_queries_and_checkpoints_are_not_empty_successes() {
     for query in ["", "\n", &"a".repeat(QUERY_MAX + 1)] {
         assert!(!valid_query(query));

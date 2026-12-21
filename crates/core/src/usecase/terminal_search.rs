@@ -149,16 +149,25 @@ impl TerminalSearchResult {
             budget.bytes += bytes;
             self.scanned_rows += 1;
             let text = cells_text(&cells);
-            let mut column_at = cell_columns(&cells);
-            for (byte, found) in text.match_indices(&query) {
+            // A partial hit ending inside a marked cell may overlap the next
+            // whole-cell hit. Only skip past matches that we actually accept.
+            // Starts and ends each advance monotonically, but independently.
+            let mut start_column = cell_columns(&cells);
+            let mut end_column = cell_columns(&cells);
+            let mut next = 0;
+            while let Some(offset) = text[next..].find(&query) {
+                let byte = next + offset;
+                let (Some(column), Some(end)) =
+                    (start_column(byte), end_column(byte + query.len()))
+                else {
+                    next = text.ceil_char_boundary(byte + 1);
+                    continue;
+                };
                 if budget.matches >= MATCHES_MAX {
                     self.limited = true;
                     break;
                 }
-                let (Some(column), Some(end)) = (column_at(byte), column_at(byte + found.len()))
-                else {
-                    continue;
-                };
+                next = byte + query.len();
                 self.matches.push(OutputMatch {
                     row,
                     column,
@@ -166,7 +175,7 @@ impl TerminalSearchResult {
                     before: row.checked_sub(1).map_or_else(String::new, |prev| {
                         context(&cells_text(&decoded_row_cells(active_buffer, prev, cols)))
                     }),
-                    text: match_context(&text, byte, found.len()),
+                    text: match_context(&text, byte, query.len()),
                     after: if row + 1 < self.retained_rows {
                         context(&cells_text(&decoded_row_cells(
                             active_buffer,
@@ -189,7 +198,7 @@ fn cell_bytes(cell: &Cell) -> usize {
 
 // The grid owns column widths. A byte offset inside a cell (e.g. between the
 // base and an accent) cannot be selected independently by the TUI. Match
-// endpoints arrive in order, so even repeated partial hits scan each cell once.
+// endpoints arrive in order, so each cursor scans a cell at most once.
 fn cell_columns(cells: &[Cell]) -> impl FnMut(usize) -> Option<usize> {
     let (mut byte, mut column) = (0, 0);
     move |target| {
