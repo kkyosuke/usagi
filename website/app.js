@@ -66,52 +66,37 @@ select('.watch').addEventListener('click', () => showStep(0));
 showStep(0);
 
 const gardenImage = select('#garden-img');
+const gardenAlt = gardenImage.alt;
 const zoom = select('#zoom');
 const zoomImage = zoom.querySelector('img');
 const views = [...document.querySelectorAll('[data-view]')];
 const motion = select('#motion');
 const zoomMotion = select('#zoom-motion');
 const pan = select('#zoom .pan');
-const caption = select('#caption');
 const quiet = matchMedia('(prefers-reduced-motion: reduce)');
-const gallery = {
-  night: { src: gardenImage.getAttribute('src'), alt: gardenImage.alt, label: caption.textContent },
-  small: {
-    src: './assets/session-garden-small.png',
-    alt: '小さなドット絵で7羽を表示するSession Garden',
-    label: '端末の広さとうさぎの数に応じて、小さなドット絵に切り替わります。'
-  },
-  ascii: {
-    src: './assets/session-garden.gif',
-    alt: '文字絵のうさぎがPRのマージをお祝いするSession Gardenの例',
-    label: '文字絵のうさぎも、作業中と入力待ちで動きが変わります。'
-  }
-};
-let viewIndex = 0;
+let viewIndex = views.findIndex((button) => button.getAttribute('aria-pressed') === 'true');
 let animated = !quiet.matches;
 
 function syncZoom() {
   zoomImage.src = gardenImage.src;
   zoomImage.alt = gardenImage.alt;
-  select('#zoom-name').textContent = views[viewIndex].textContent;
-  zoomMotion.hidden = motion.hidden;
+  select('#zoom-name').textContent = views[viewIndex].textContent.trim();
   zoomMotion.textContent = motion.textContent;
 }
 
 function showGarden(index) {
   viewIndex = index;
   views.forEach((button, i) => button.setAttribute('aria-pressed', String(i === index)));
-  const name = views[index].dataset.view;
-  const item = gallery[name];
-  gardenImage.alt = item.alt;
-  gardenImage.src = name === 'ascii' && !animated ? './assets/session-garden.png' : item.src;
-  caption.textContent = item.label;
-  motion.hidden = name !== 'ascii';
-  motion.textContent = animated ? '静止画に切り替え' : 'アニメーションを再生';
+  const button = views[index];
+  gardenImage.alt = button.textContent.trim() + '。' + gardenAlt;
+  gardenImage.src = animated ? button.dataset.animation : button.dataset.view;
+  motion.textContent = animated ? '静止画を見る' : '動きを見る';
   if (zoom.open) syncZoom();
 }
 
 bindChoices(views, showGarden);
+showGarden(viewIndex);
+motion.hidden = false;
 for (const button of [motion, zoomMotion]) {
   button.addEventListener('click', () => {
     animated = !animated;
@@ -120,7 +105,7 @@ for (const button of [motion, zoomMotion]) {
 }
 quiet.addEventListener('change', () => {
   animated = !quiet.matches;
-  if (!motion.hidden) showGarden(viewIndex);
+  showGarden(viewIndex);
 });
 
 function expand() {
@@ -143,7 +128,6 @@ zoom.addEventListener('keydown', (event) => {
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     event.preventDefault();
     changeView(event.key === 'ArrowRight' ? 1 : -1);
-    if (event.target.hidden) select('#next-view').focus();
   }
 });
 zoom.addEventListener('click', (event) => {

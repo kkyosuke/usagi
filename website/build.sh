@@ -15,8 +15,12 @@ cp assets/lakeside.webp \
     assets/lobe-license.txt \
     ../document/assets/usagi-logo.svg \
     ../document/assets/usagi-icon.svg \
-    ../document/assets/session-garden-night.png \
-    ../document/assets/session-garden-small.png \
-    ../document/assets/session-garden.png \
-    ../document/assets/session-garden.gif \
+    assets/session-garden-dawn.png \
+    assets/session-garden-day.png \
+    assets/session-garden-dusk.png \
+    assets/session-garden-night.png \
+    assets/session-garden-dawn.webp \
+    assets/session-garden-day.webp \
+    assets/session-garden-dusk.webp \
+    assets/session-garden-night.webp \
     dist/assets/
