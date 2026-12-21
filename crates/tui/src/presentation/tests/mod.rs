@@ -179,6 +179,18 @@ fn drain_host_actions(
     );
 }
 
+/// The worker sends the reducer event before the lane completion. Wait for the
+/// single admitted command, then put its completion back for the UI's drain.
+fn drain_next_session_completion(ui: &mut WorkspaceIoRuntime, lane: &mut SessionCommandLane) {
+    let completion = lane
+        .completions
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("session command worker did not return its completion");
+    ui.session_completion_sender.send(completion).unwrap();
+    drain_session_completions(ui, lane);
+    assert!(ui.active_session_command.is_none());
+}
+
 /// A scripted resident session-inventory lane. It records every wake and
 /// hands over queued snapshots the way the daemon-backed lane hands over
 /// what its worker already fetched — so a test can assert the frame loop
@@ -1502,14 +1514,7 @@ fn assert_busy_pair(first: ConcurrentSessionRequest, second: ConcurrentSessionRe
         .recv_timeout(std::time::Duration::from_secs(1))
         .unwrap();
     assert!(first_completion.try_recv().is_err());
-    for _ in 0..100 {
-        drain_session_completions(&mut ui, &mut command_lane);
-        if ui.active_session_command.is_none() {
-            break;
-        }
-        std::thread::yield_now();
-    }
-    assert!(ui.active_session_command.is_none());
+    drain_next_session_completion(&mut ui, &mut command_lane);
     assert_eq!(calls.lock().unwrap().len(), 1);
 }
 

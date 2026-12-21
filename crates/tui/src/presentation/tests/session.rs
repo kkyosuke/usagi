@@ -1432,18 +1432,6 @@ fn session_snapshot_completion_preserves_fallback_and_reports_failure_once() {
     ));
 }
 
-/// The worker sends the reducer event before the lane completion. Wait for the
-/// single admitted command, then put its completion back for the UI's drain.
-fn drain_next_session_completion(ui: &mut WorkspaceIoRuntime, lane: &mut SessionCommandLane) {
-    let completion = lane
-        .completions
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("session command worker did not return its completion");
-    ui.session_completion_sender.send(completion).unwrap();
-    drain_session_completions(ui, lane);
-    assert!(ui.active_session_command.is_none());
-}
-
 #[test]
 fn session_worker_panic_completes_and_returns_the_port() {
     let snapshot = snapshot("demo");

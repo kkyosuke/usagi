@@ -854,23 +854,10 @@ fn controller_host_executor_routes_busy_launch_terminal_and_tab_actions() {
         &mut runtime,
         &mut pending,
     );
-    let completed = (0..1)
-        .map(|_| {
-            command_lane
-                .completions
-                .recv_timeout(std::time::Duration::from_secs(1))
-                .expect("session command completion")
-        })
-        .collect::<Vec<_>>();
-    for completion in completed {
-        ui.session_completion_sender.send(completion).unwrap();
-    }
-    crate::presentation::drain_session_completions(&mut ui, &mut command_lane);
+    drain_next_session_completion(&mut ui, &mut command_lane);
     let events = backend.drain_events();
-    // Create is admitted and reports its token; Remove is refused as busy
-    // and notices. `RefreshSessions` no longer competes for that single
-    // command slot at all — it parks on the resident lane, which observes
-    // nothing here, so it contributes no event (#551).
+    // Only Create starts a worker. Remove targets an unknown session and
+    // emits a notice. The resident refresh lane observes nothing here (#551).
     assert_eq!(events.len(), 2);
     assert!(events.iter().any(|event| matches!(
         event,
@@ -915,8 +902,7 @@ fn controller_host_executor_routes_busy_launch_terminal_and_tab_actions() {
         &mut runtime,
         &mut pending,
     );
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    crate::presentation::drain_session_completions(&mut ui, &mut command_lane);
+    assert!(ui.active_session_command.is_none());
     backend.dispatch(Effect::SleepSession { workspace, session });
     drain_host_actions(
         &actions,
@@ -925,8 +911,7 @@ fn controller_host_executor_routes_busy_launch_terminal_and_tab_actions() {
         &mut runtime,
         &mut pending,
     );
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    crate::presentation::drain_session_completions(&mut ui, &mut command_lane);
+    drain_next_session_completion(&mut ui, &mut command_lane);
     backend.dispatch(Effect::RemoveSession {
         workspace,
         session,
@@ -941,8 +926,7 @@ fn controller_host_executor_routes_busy_launch_terminal_and_tab_actions() {
         &mut runtime,
         &mut pending,
     );
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    crate::presentation::drain_session_completions(&mut ui, &mut command_lane);
+    drain_next_session_completion(&mut ui, &mut command_lane);
     backend.dispatch(Effect::SleepSession {
         workspace,
         session: SessionId::new(),
