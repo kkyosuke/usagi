@@ -69,9 +69,9 @@ pub(crate) trait MarkdownEntry: Sync {
     fn file_name(entry: &Self::Entry) -> Result<String>;
     /// Build a summary for `entry`, reported as living in the source `file`.
     fn summary(entry: &Self::Entry, file: &str) -> Self::Summary;
-    /// Order sources by the store's identity, then by file name so a duplicated
+    /// Order summaries by the store's identity, then by file name so a duplicated
     /// identity still lists deterministically rather than in directory order.
-    fn sort_sources(sources: &mut [MarkdownSource<Self::Entry>]);
+    fn sort_summaries(summaries: &mut [Self::Summary]);
     fn index_parts(index: Self::IndexFile) -> (u32, String, Vec<Self::Summary>);
     fn index_file_ref<'a>(
         summaries: &'a [Self::Summary],
@@ -135,15 +135,6 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
         self.lock_cancellation
             .as_ref()
             .is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
-    }
-
-    /// Read parseable entries with their exact source filenames, logging and
-    /// skipping unreadable or corrupt siblings so healthy entries remain
-    /// available on unlocked read paths.
-    pub(crate) fn scan_sources_lenient(&self) -> Result<Vec<MarkdownSource<E::Entry>>> {
-        let mut sources = self.filter_map_sources_lenient(Some)?;
-        E::sort_sources(&mut sources);
-        Ok(sources)
     }
 
     /// Project each parsed file on its worker so a summary-only scan can drop
@@ -274,19 +265,14 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
         Ok(finalize_fingerprint(hasher))
     }
 
-    /// Scan every markdown entry once, computing parsed entries and the
-    /// fingerprint from the exact same bytes so `index.json` can never stamp a
-    /// newer file's digest over older parsed metadata.
-    ///
-    /// Processes one file at a time so raw file bytes are hashed, parsed, and
-    /// immediately dropped rather than buffered simultaneously alongside every
-    /// parsed entry body.
-    fn scan_sources_with_fingerprint(&self) -> Result<(Vec<MarkdownSource<E::Entry>>, String)> {
+    /// Compute each summary and its contribution to the fingerprint from the
+    /// same bytes, releasing the parsed body before reading the next file.
+    fn scan_summaries_with_fingerprint(&self) -> Result<(Vec<E::Summary>, String)> {
         let mut files = self.entry_files()?;
         files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
 
         let mut hasher = Sha256::new();
-        let mut sources = Vec::with_capacity(files.len());
+        let mut summaries = Vec::with_capacity(files.len());
         for path in files {
             let file = source_file_name(&path)?;
             let Some(bytes) = read_regular_entry_bytes(E::NAME, &path) else {
@@ -299,7 +285,7 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
                 .with_context(|| format!("failed to parse {}", path.display()));
             drop(bytes);
             match parsed {
-                Ok(entry) => sources.push(MarkdownSource { entry, file }),
+                Ok(entry) => summaries.push(E::summary(&entry, &file)),
                 Err(error) => ErrorLog::record(&format!(
                     "skipping unparseable {} file {}: {error:#}",
                     E::NAME,
@@ -307,8 +293,8 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
                 )),
             }
         }
-        E::sort_sources(&mut sources);
-        Ok((sources, finalize_fingerprint(hasher)))
+        E::sort_summaries(&mut summaries);
+        Ok((summaries, finalize_fingerprint(hasher)))
     }
 
     // Takes `&self` for call-site consistency with the store's other methods
@@ -425,11 +411,10 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
 
     /// Build summaries directly from source without publishing derived files.
     pub(crate) fn source_summaries(&self) -> Result<Vec<E::Summary>> {
-        Ok(self
-            .scan_sources_lenient()?
-            .iter()
-            .map(|source| E::summary(&source.entry, &source.file))
-            .collect())
+        let mut summaries = self
+            .filter_map_sources_lenient(|source| Some(E::summary(&source.entry, &source.file)))?;
+        E::sort_summaries(&mut summaries);
+        Ok(summaries)
     }
 
     /// Write the sorted summaries to `index.json` with a precomputed source
@@ -458,11 +443,7 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     /// Rebuild all derived files from the complete markdown source set, so an
     /// unrelated manual edit cannot be hidden behind a newly stamped identity.
     pub(crate) fn rebuild_derived(&self) -> Result<Vec<E::Summary>> {
-        let (sources, fingerprint) = self.scan_sources_with_fingerprint()?;
-        let summaries: Vec<E::Summary> = sources
-            .iter()
-            .map(|source| E::summary(&source.entry, &source.file))
-            .collect();
+        let (summaries, fingerprint) = self.scan_summaries_with_fingerprint()?;
         self.write_index_with_fingerprint(&summaries, &fingerprint)?;
         E::write_extra_derived(&self.dir, &summaries)?;
         Ok(summaries)
@@ -699,5 +680,97 @@ mod path_tests {
         assert_eq!(read_regular_entry_bytes("memory", &unreadable), None);
 
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    // With one worker, parsing a second document while the first is live
+    // means the scan retained a full entry instead of just its summary.
+    static LIVE: AtomicBool = AtomicBool::new(false);
+
+    struct Document(String);
+
+    impl FrontmatterDoc for Document {
+        fn to_markdown(&self) -> String {
+            self.0.clone()
+        }
+
+        fn from_markdown(text: &str) -> Result<Self, crate::domain::frontmatter::ParseError> {
+            assert!(
+                !LIVE.swap(true, Ordering::Relaxed),
+                "previous entry still live"
+            );
+            Ok(Self(text.to_owned()))
+        }
+    }
+
+    impl Drop for Document {
+        fn drop(&mut self) {
+            LIVE.store(false, Ordering::Relaxed);
+        }
+    }
+
+    impl MarkdownEntry for Document {
+        type Entry = Self;
+        type Summary = String;
+        type IndexFile = (u32, String, Vec<String>);
+        type IndexFileRef<'a> = (u32, &'a str, &'a [String]);
+
+        const NAME: &'static str = "document";
+
+        fn is_entry_file(path: &Path) -> bool {
+            path.extension().is_some_and(|ext| ext == "md")
+        }
+
+        fn file_name(entry: &Self) -> Result<String> {
+            Ok(format!("{}.md", entry.0))
+        }
+
+        fn summary(_: &Self, file: &str) -> String {
+            file.to_owned()
+        }
+
+        fn sort_summaries(summaries: &mut [String]) {
+            summaries.sort();
+        }
+
+        fn index_parts(index: Self::IndexFile) -> (u32, String, Vec<String>) {
+            index
+        }
+
+        fn index_file_ref<'a>(
+            summaries: &'a [String],
+            fingerprint: &'a str,
+        ) -> Self::IndexFileRef<'a> {
+            (INDEX_FORMAT_VERSION, fingerprint, summaries)
+        }
+
+        fn write_extra_derived(_: &Path, _: &[String]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn summary_scans_drop_each_entry_before_parsing_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MarkdownStore::<Document>::new(tmp.path().to_owned());
+        for text in ["second", "first"] {
+            let entry = Document::from_markdown(text).unwrap();
+            store.write_markdown(&entry, &entry.to_markdown()).unwrap();
+        }
+
+        let rebuilt = store.summaries().unwrap();
+        assert_eq!(rebuilt, ["first.md", "second.md"]);
+        assert!(store.load_fresh_index().unwrap().is_some());
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        assert_eq!(pool.install(|| store.source_summaries()).unwrap(), rebuilt);
+        assert!(!LIVE.load(Ordering::Relaxed));
     }
 }

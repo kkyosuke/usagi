@@ -27,9 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::frontmatter::FrontmatterDoc as _;
 use crate::domain::memory::{MAX_MEMORY_FILE_BYTES, Memory, MemorySummary};
 use crate::infrastructure::paths::STATE_DIR;
-use crate::infrastructure::persistence::markdown_store::{
-    MarkdownEntry, MarkdownSource, MarkdownStore,
-};
+use crate::infrastructure::persistence::markdown_store::{MarkdownEntry, MarkdownStore};
 use crate::infrastructure::persistence::store_lock::StoreLock;
 use crate::infrastructure::store::MutationOutcome;
 use crate::usecase::ports::{MemoryRepository, MemorySource, MemoryTransaction};
@@ -73,11 +71,10 @@ impl MarkdownEntry for MemoryEntry {
         entry.summary(file)
     }
 
-    fn sort_sources(sources: &mut [MarkdownSource<Memory>]) {
-        sources.sort_by(|left, right| {
-            left.entry
-                .name
-                .cmp(&right.entry.name)
+    fn sort_summaries(summaries: &mut [MemorySummary]) {
+        summaries.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
                 .then_with(|| left.file.cmp(&right.file))
         });
     }
@@ -1007,7 +1004,11 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["one".to_string(), "two".to_string()]);
 
-        fs::remove_file(store.index_path()).unwrap();
+        // A corrupt source has no summary, but its bytes still contribute to
+        // the fingerprint and editing it must invalidate the cache.
+        assert!(store.inner.load_fresh_index().unwrap().is_some());
+        fs::write(store.dir().join("broken.md"), [0xff]).unwrap();
+        assert!(store.inner.load_fresh_index().unwrap().is_none());
         let rebuilt: Vec<String> = store
             .summaries()
             .unwrap()
@@ -1015,6 +1016,10 @@ mod tests {
             .map(|s| s.name.clone())
             .collect();
         assert_eq!(rebuilt, vec!["one".to_string(), "two".to_string()]);
+        assert_eq!(
+            store.inner.source_summaries().unwrap(),
+            store.summaries().unwrap()
+        );
         assert!(store.read("broken").is_err());
 
         let entry = fs::read_dir(
@@ -1183,25 +1188,29 @@ mod tests {
         assert_eq!(store.summaries().unwrap()[0].title, "Updated title");
     }
 
-    /// Two sources declaring the same name are ordered by their file name, so a
-    /// duplicate lists deterministically instead of in directory order.
     #[test]
-    fn sources_sharing_a_name_are_ordered_by_file_name() {
+    fn rebuilt_and_uncached_summaries_sort_by_declared_name_then_source_file() {
         let tmp = tempfile::tempdir().unwrap();
         let store = MemoryStore::new(tmp.path());
         fs::create_dir_all(store.dir()).unwrap();
-        for file in ["second.md", "first.md"] {
-            fs::write(store.dir().join(file), memory("dup", "Dup").to_markdown()).unwrap();
+        let sources = [
+            ("last.md", memory("alpha", "Alpha")),
+            ("first.md", memory("dup", "One")),
+            ("second.md", memory("dup", "Two")),
+        ];
+        for (file, entry) in sources.iter().rev() {
+            fs::write(store.dir().join(file), entry.to_markdown()).unwrap();
         }
 
-        let files: Vec<String> = store
-            .summaries()
-            .unwrap()
-            .into_iter()
-            .map(|summary| summary.file)
-            .collect();
-
-        assert_eq!(files, ["first.md", "second.md"]);
+        let expected = sources.map(|(file, entry)| entry.summary(file));
+        assert_eq!(store.inner.source_summaries().unwrap(), expected);
+        assert!(!store.index_path().exists());
+        assert_eq!(store.summaries().unwrap(), expected);
+        let index: IndexFile =
+            serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(index.memories, expected);
+        let toc = fs::read_to_string(store.toc_path()).unwrap();
+        assert!(toc.find("[One](first.md)").unwrap() < toc.find("[Two](second.md)").unwrap());
     }
 
     /// A memory file whose name disagrees with its `name` field is still
@@ -1910,7 +1919,7 @@ mod tests {
         let unreadable = store.dir().join("bad.md");
         fs::write(&unreadable, memory("bad", "Bad").to_markdown()).unwrap();
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-        // Force rebuild_derived (hits scan_sources_with_fingerprint skipping unreadable file).
+        // Force a rebuild that skips the unreadable file.
         fs::remove_file(store.index_path()).unwrap();
         let summaries = store.summaries().unwrap();
         assert_eq!(summaries.len(), 1);
