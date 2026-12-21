@@ -9,6 +9,7 @@ use usagi_cli::cli::{InstallerRequest, RunOutcome, TuiRequest};
 use usagi_core::domain::AppInfo;
 use usagi_core::infrastructure::client::{ClientPolicy, DaemonClient};
 use usagi_core::infrastructure::ipc::{ClientError, DaemonReply};
+use usagi_core::infrastructure::paths::DATA_DIR_ENV;
 use usagi_core::usecase::claude_sandbox::{
     self, Platform, SandboxMode, SandboxPlan, SandboxRequest,
 };
@@ -436,7 +437,11 @@ fn execute_self_update(
     out.flush()?;
     err.flush()?;
     execute_self_update_with(request, out, err, &mut |script, select_version| {
-        let mut command = update_installer_command(select_version, request.restart_agents());
+        let mut command = update_installer_command(
+            select_version,
+            request.restart_agents(),
+            std::env::var_os(DATA_DIR_ENV).as_deref(),
+        )?;
         let mut child = command.spawn()?;
         let write_result = child
             .stdin
@@ -456,7 +461,11 @@ fn execute_self_update(
     })
 }
 
-fn update_installer_command(select_version: bool, restart_agents: bool) -> std::process::Command {
+fn update_installer_command(
+    select_version: bool,
+    restart_agents: bool,
+    home: Option<&std::ffi::OsStr>,
+) -> std::io::Result<std::process::Command> {
     use std::process::{Command, Stdio};
 
     let mut command = Command::new("bash");
@@ -471,13 +480,22 @@ fn update_installer_command(select_version: bool, restart_agents: bool) -> std::
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    // The installer runs from /, but its lock, binary and daemon sync all
+    // belong to the base the caller selected. The installed CLI applies the
+    // inherited runtime mode to that base when locating the daemon.
+    if let Some(home) = home
+        && !home.is_empty()
+        && Path::new(home).is_relative()
+    {
+        command.env(DATA_DIR_ENV, std::path::absolute(home)?);
+    }
     if select_version {
         command.arg("--select-version");
     }
     if restart_agents {
         command.arg("--restart-agents");
     }
-    command
+    Ok(command)
 }
 
 type InstallerLauncher<'a> = dyn FnMut(&[u8], bool) -> std::io::Result<std::process::Output> + 'a;
@@ -1581,7 +1599,7 @@ mod tests {
 
     #[test]
     fn managed_installer_environment_is_explicit_and_cwd_independent() {
-        let command = update_installer_command(true, false);
+        let command = update_installer_command(true, false, None).unwrap();
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             ["-s", "--", "--select-version"]
@@ -1601,14 +1619,43 @@ mod tests {
                 "{removed} must be cleared"
             );
         }
-        let no_daemon = update_installer_command(false, false);
+        let no_daemon = update_installer_command(false, false, None).unwrap();
         assert_eq!(no_daemon.get_args().collect::<Vec<_>>(), ["-s", "--"]);
         assert!(no_daemon.get_current_dir().is_some());
-        let restart = update_installer_command(true, true);
+        let restart = update_installer_command(true, true, None).unwrap();
         assert_eq!(
             restart.get_args().collect::<Vec<_>>(),
             ["-s", "--", "--select-version", "--restart-agents"]
         );
+    }
+
+    #[test]
+    fn managed_installer_anchors_only_relative_homes_before_changing_directory() {
+        use std::ffi::OsStr;
+        use usagi_core::infrastructure::paths::{DATA_DIR_ENV, RUNTIME_MODE_ENV};
+
+        let relative = OsStr::new("usagi tools/local");
+        let expected = std::env::current_dir().unwrap().join(relative);
+        for home in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("/tools/./usagi")),
+            Some(relative),
+        ] {
+            let command = update_installer_command(false, true, home).unwrap();
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                ["-s", "--", "--restart-agents"]
+            );
+            let environment = command
+                .get_envs()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(
+                environment.get(OsStr::new(DATA_DIR_ENV)).copied(),
+                (home == Some(relative)).then_some(Some(expected.as_os_str()))
+            );
+            assert!(!environment.contains_key(OsStr::new(RUNTIME_MODE_ENV)));
+        }
     }
 
     #[cfg(unix)]
