@@ -149,6 +149,10 @@ pub struct CellRun {
     /// hard row boundary.
     #[serde(default)]
     pub wrapped: bool,
+    /// A blank skipped by auto-wrap or added by widening a wrapped row.
+    /// Older checkpoints preserve all spaces at a soft boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrap_padding: bool,
     /// How many consecutive cells this run represents (at least 1).
     pub repeat: u32,
 }

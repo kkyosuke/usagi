@@ -113,6 +113,7 @@ pub struct Cell {
     style: Style,
     continuation: bool,
     wrapped: bool,
+    wrap_padding: bool,
 }
 
 impl Cell {
@@ -174,6 +175,7 @@ impl Cell {
             style: None,
             continuation: false,
             wrapped: false,
+            wrap_padding: false,
         }
     }
 }
@@ -824,11 +826,22 @@ impl VtScreen {
     /// following row must not insert a newline.
     #[must_use]
     pub fn soft_wraps_with_scrollback(&self) -> Vec<bool> {
-        self.scrollback
-            .iter()
-            .chain(&self.grid)
-            .map(|row| row.iter().any(Cell::wrapped))
+        self.rows_with_wrap_ends()
+            .map(|(_, end)| end.is_some())
             .collect()
+    }
+
+    /// Retained rows with the exclusive column at which to join the next
+    /// row, or None for a hard break. Only a suffix of marked blanks is
+    /// padding: a later cursor edit can make earlier blanks interior spaces.
+    pub fn rows_with_wrap_ends(&self) -> impl Iterator<Item = (&[Cell], Option<usize>)> {
+        self.scrollback.iter().chain(&self.grid).map(|row| {
+            let end = row
+                .iter()
+                .any(Cell::wrapped)
+                .then(|| row.len() - row.iter().rev().take_while(|c| c.wrap_padding).count());
+            (row.as_slice(), end)
+        })
     }
 
     /// The zero-based cursor position. A column equal to the screen width
@@ -1195,7 +1208,11 @@ impl VtScreen {
             (ch, width)
         };
         if self.cursor_col >= self.cols || self.cursor_col + width > self.cols {
-            self.grid[self.cursor_row][self.cols - 1].wrapped = true;
+            let last = &mut self.grid[self.cursor_row][self.cols - 1];
+            last.wrapped = true;
+            // A pending wrap already consumed the last column, including
+            // a literal space. A wide glyph can instead skip a blank cell.
+            last.wrap_padding = self.cursor_col < self.cols && last.ch == ' ';
             self.cursor_col = 0;
             self.line_feed();
         }
@@ -1210,6 +1227,7 @@ impl VtScreen {
             style: self.style.clone(),
             continuation: false,
             wrapped: false,
+            wrap_padding: false,
         };
         for column in 1..width {
             self.grid[self.cursor_row][self.cursor_col + column] = Cell {
@@ -1218,6 +1236,7 @@ impl VtScreen {
                 style: self.style.clone(),
                 continuation: true,
                 wrapped: false,
+                wrap_padding: false,
             };
         }
         self.cursor_col += width;
@@ -1567,7 +1586,8 @@ fn encode_row(row: &[Cell], styles: &mut StyleInterner) -> RowCheckpoint {
                     && last.ch == cell.ch
                     && last.marks == cell.marks
                     && last.continuation == cell.continuation
-                    && last.wrapped == cell.wrapped =>
+                    && last.wrapped == cell.wrapped
+                    && last.wrap_padding == cell.wrap_padding =>
             {
                 last.repeat += 1;
             }
@@ -1577,6 +1597,7 @@ fn encode_row(row: &[Cell], styles: &mut StyleInterner) -> RowCheckpoint {
                 marks: cell.marks,
                 continuation: cell.continuation,
                 wrapped: cell.wrapped,
+                wrap_padding: cell.wrap_padding,
                 repeat: 1,
             }),
         }
@@ -1636,6 +1657,7 @@ fn expand_validated_row(row: &RowCheckpoint, cols: usize, styles: Option<&[Style
             style,
             continuation: run.continuation,
             wrapped: run.wrapped,
+            wrap_padding: run.wrap_padding && ch == ' ',
         };
         for mark in run.marks.into_iter().flatten() {
             cell.add_mark(mark);
@@ -2058,7 +2080,13 @@ fn resize_row(row: &mut Vec<Cell>, cols: usize) {
     // one-column growth and give clipped cells back on shrink.
     row.truncate(cols);
     row.reserve_exact(cols - row.len());
-    row.resize(cols, Cell::blank());
+    row.resize(
+        cols,
+        Cell {
+            wrap_padding: wrapped,
+            ..Cell::blank()
+        },
+    );
     row.shrink_to_fit();
     for cell in row.iter_mut() {
         cell.wrapped = false;
@@ -2402,6 +2430,37 @@ mod tests {
         screen.advance(b"abcd");
         assert_eq!(rows(&screen), vec!["abc", "d"]);
         assert_eq!(screen.soft_wraps_with_scrollback(), vec![true, false]);
+    }
+
+    #[test]
+    fn wrap_padding_survives_rle_and_resize_without_changing_the_grid() {
+        let mut screen = built(2, 4, &["ab 界".as_bytes()]);
+        let first_end = |screen: &VtScreen| screen.rows_with_wrap_ends().next().unwrap().1;
+        for width in [4, 8, 6, 9] {
+            screen.resize(2, width);
+            assert_eq!(screen.cursor(), (1, 2));
+            assert_eq!(screen.cells()[0], format!("{:<width$}", "ab"));
+            assert_eq!(first_end(&screen), Some(3));
+            assert_roundtrip(&screen);
+        }
+
+        let mut legacy = serde_json::to_value(screen.checkpoint()).unwrap();
+        let runs = legacy["primary"]["grid"][0]["runs"].as_array_mut().unwrap();
+        assert!(runs[2].get("wrap_padding").is_none());
+        assert_eq!(runs[3]["wrap_padding"], true);
+        assert_eq!(runs[3]["repeat"], 5);
+        for run in runs {
+            run.as_object_mut().unwrap().remove("wrap_padding");
+        }
+        let legacy = VtScreen::from_checkpoint(&serde_json::from_value(legacy).unwrap()).unwrap();
+        assert_eq!(first_end(&legacy), Some(9));
+        assert_eq!(legacy.cells(), screen.cells());
+
+        let mut checkpoint = screen.checkpoint();
+        let last = checkpoint.primary.grid[0].runs.last_mut().unwrap();
+        last.ch = 'X';
+        let restored = VtScreen::from_checkpoint(&checkpoint).unwrap();
+        assert_eq!(first_end(&restored), Some(9));
     }
 
     #[test]
@@ -2776,6 +2835,7 @@ mod tests {
                 style: None,
                 continuation: false,
                 wrapped: false,
+                wrap_padding: false,
             }]
         };
 
@@ -3490,6 +3550,7 @@ mod tests {
                         marks: CombiningMarks::default(),
                         continuation: false,
                         wrapped: false,
+                        wrap_padding: false,
                         repeat: 1,
                     }],
                 }],
@@ -3665,6 +3726,7 @@ mod tests {
                 marks: CombiningMarks::default(),
                 continuation: false,
                 wrapped: false,
+                wrap_padding: false,
                 repeat: 1,
             }],
         }];
@@ -3684,6 +3746,7 @@ mod tests {
                     marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
+                    wrap_padding: false,
                     repeat: u32::MAX,
                 },
                 CellRun {
@@ -3692,6 +3755,7 @@ mod tests {
                     marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
+                    wrap_padding: false,
                     repeat: u32::MAX,
                 },
             ],
@@ -3768,6 +3832,7 @@ mod tests {
                     marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
+                    wrap_padding: false,
                     repeat: 1
                 }],
             };
@@ -3994,6 +4059,7 @@ mod tests {
                     marks: CombiningMarks::default(),
                     continuation: true,
                     wrapped: true,
+                    wrap_padding: false,
                     repeat: 1,
                 },
                 // Valid wide glyph pair at cols 1..=2 with bogus non-last `wrapped`.
@@ -4003,6 +4069,7 @@ mod tests {
                     marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: true,
+                    wrap_padding: false,
                     repeat: 1,
                 },
                 CellRun {
@@ -4011,6 +4078,7 @@ mod tests {
                     marks: CombiningMarks::default(),
                     continuation: true,
                     wrapped: true,
+                    wrap_padding: false,
                     repeat: 1,
                 },
                 // Unsafe C1 control at col 3.
@@ -4020,6 +4088,7 @@ mod tests {
                     marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
+                    wrap_padding: false,
                     repeat: 1,
                 },
                 // Zero-width char at col 4.
@@ -4029,6 +4098,7 @@ mod tests {
                     marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
+                    wrap_padding: false,
                     repeat: 1,
                 },
                 // Unpaired wide glyph at final col 5.
@@ -4038,6 +4108,7 @@ mod tests {
                     marks: [Some('\u{301}'), None],
                     continuation: false,
                     wrapped: true,
+                    wrap_padding: false,
                     repeat: 1,
                 },
             ],

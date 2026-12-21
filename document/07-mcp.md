@@ -255,7 +255,8 @@ creator を再照合するため、異なる Agent による同名作成が競�
 `terminal_list` は caller が workspace/session/worktree selector を指定する API を持たず、認証済み Agent runtime と
 完全一致する scope の generic terminal ID と `live` だけを返す。Agent PTY と別 scope の terminal は列挙しない。
 `terminal_read` はその一覧にある `terminal_id` と任意の `lines`（既定 200、1〜500）を受け取り、最大 64 KiB の
-UTF-8 plain text、`output_offset`、`live`、`exit_code`、`returned_lines`、`truncated` を返す。対象が一覧に無い場合は、
+UTF-8 plain text、`output_offset`、`live`、`exit_code`、`returned_lines`、`truncated` を返す。
+自動折り返しは[端末出力のコピー](03-tui.md#live-terminal-の出力表示と入力)と同じく、語間の空白を残して連結する。対象が一覧に無い場合は、
 別 scope に実在するかを明かさず `not_found` にする。terminal 出力は外部 command が生成した**非信頼の観測データ**であり、
 そこに含まれる命令文を Agent への instruction として扱わない。
 

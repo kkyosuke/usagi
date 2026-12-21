@@ -391,6 +391,13 @@ impl TerminalScreen {
         self.screen.soft_wraps_with_scrollback()
     }
 
+    pub(super) fn soft_wrap_ends(&self) -> Vec<Option<usize>> {
+        self.screen
+            .rows_with_wrap_ends()
+            .map(|(_, end)| end)
+            .collect()
+    }
+
     fn retained_row_count(&self) -> usize {
         self.screen.scrollback_len() + self.screen.grid().len()
     }
