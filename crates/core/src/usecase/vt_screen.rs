@@ -171,6 +171,38 @@ struct ScreenBuffer {
     scroll_bottom: usize,
 }
 
+/// Retention available to a screen for one output or resize operation.
+/// The owner admits the current visible grid(s) before applying the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenCellBudget {
+    /// Combined allowance for all grids and scrollback.
+    pub cells: usize,
+    /// The part of the allowance that scrollback may occupy.
+    pub history: usize,
+}
+
+impl ScreenCellBudget {
+    const UNBOUNDED: Self = Self {
+        cells: usize::MAX,
+        history: usize::MAX,
+    };
+
+    fn history_rows(self, grid_rows: usize, cols: usize) -> usize {
+        (self.cells / cols)
+            .saturating_sub(grid_rows)
+            .min(self.history / cols)
+    }
+}
+
+/// Budget effects of one PTY chunk, including transitions inside a synchronized frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenBudgetEvents {
+    /// Rows evicted by the cell budget, excluding ordinary history ring rollover.
+    pub trimmed_rows: usize,
+    /// Alternate-screen requests ignored because the second grid did not fit.
+    pub alternate_refusals: usize,
+}
+
 /// A fixed-size character grid updated from a raw terminal byte stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VtScreen {
@@ -222,6 +254,9 @@ pub struct VtScreen {
     /// The primary screen while a full-screen program (for example Codex)
     /// renders into the active alternate buffer.
     primary_screen: Option<Box<ScreenBuffer>>,
+    /// Transient owner policy for the current chunk, never checkpoint state.
+    output_budget: ScreenCellBudget,
+    budget_events: ScreenBudgetEvents,
     /// Row-coordinate changes collected during the current `advance` call.
     /// Every public advance path drains this before returning, so parser state
     /// and checkpoints never retain an unbounded event log.
@@ -406,6 +441,8 @@ impl VtScreen {
             synchronized_output: None,
             replaying_synchronized_output: false,
             primary_screen: None,
+            output_budget: ScreenCellBudget::UNBOUNDED,
+            budget_events: ScreenBudgetEvents::default(),
             retained_row_motions: Vec::new(),
         }
     }
@@ -424,10 +461,27 @@ impl VtScreen {
         self.advance_with_replies_and_row_motions(bytes).0
     }
 
+    /// Applies output under the owner's current allowance. Enforcing this at
+    /// scroll and buffer transitions also bounds a single large chunk. If a
+    /// switch is refused, a client decoding raw bytes needs a new checkpoint.
+    #[must_use]
+    pub fn advance_with_budget(
+        &mut self,
+        bytes: &[u8],
+        budget: ScreenCellBudget,
+    ) -> (Vec<u8>, ScreenBudgetEvents) {
+        self.output_budget = budget;
+        self.budget_events.trimmed_rows =
+            self.trim_for_geometry(budget, self.rows, self.cols, self.buffer_count());
+        let replies = self.advance_with_replies(bytes);
+        self.output_budget = ScreenCellBudget::UNBOUNDED;
+        (replies, std::mem::take(&mut self.budget_events))
+    }
+
     /// Applies output and returns both terminal-protocol replies and the exact
     /// retained-row moves performed by VT scroll commands.
     ///
-    /// The daemon uses [`Self::advance_with_replies`] because it owns no local
+    /// The daemon uses [`Self::advance_with_budget`] because it owns no local
     /// selection. The TUI consumes this richer result to move an existing
     /// highlight with the Agent's alternate-screen transcript.
     #[must_use]
@@ -480,17 +534,38 @@ impl VtScreen {
     /// width duplicates rows. Resize the decoded cells instead: cells outside
     /// the new viewport are clipped and existing history keeps its row count.
     pub fn resize(&mut self, rows: usize, cols: usize) {
+        self.resize_with_budget(rows, cols, ScreenCellBudget::UNBOUNDED);
+    }
+
+    /// Resizes a preflighted grid, discarding excess history at its old
+    /// width before expanding any cells. Returns the number of rows dropped.
+    pub fn resize_with_budget(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        budget: ScreenCellBudget,
+    ) -> usize {
         let rows = rows.clamp(1, ROWS_MAX as usize);
         let cols = cols.clamp(1, COLS_MAX as usize);
+        let dropped = self.trim_for_geometry(budget, rows, cols, self.buffer_count());
         if (self.rows, self.cols) == (rows, cols) {
-            return;
+            return dropped;
         }
 
+        // Both grids can change aspect ratio at once. Remove surplus rows
+        // before widening, and narrow all surviving rows before adding height.
         let old_rows = self.rows;
-        self.grid = resize_grid(std::mem::take(&mut self.grid), rows, cols);
-        for row in &mut self.scrollback {
+        self.grid.truncate(rows);
+        if let Some(primary) = &mut self.primary_screen {
+            primary.grid.truncate(rows);
+        }
+        for row in self.grid.iter_mut().chain(&mut self.scrollback) {
             resize_row(row, cols);
         }
+        if let Some(primary) = &mut self.primary_screen {
+            resize_buffer(primary, rows, cols, old_rows);
+        }
+        self.grid.resize_with(rows, || vec![Cell::blank(); cols]);
         self.rows = rows;
         self.cols = cols;
         self.cursor_row = self.cursor_row.min(rows - 1);
@@ -508,9 +583,7 @@ impl VtScreen {
             self.scroll_top = 0;
             self.scroll_bottom = rows - 1;
         }
-        if let Some(primary) = &mut self.primary_screen {
-            resize_buffer(primary, rows, cols, old_rows);
-        }
+        dropped
     }
 
     /// The visible grid: `rows` rows, each `cols` cells wide.
@@ -592,7 +665,7 @@ impl VtScreen {
     ///
     /// A holder that must bound memory (the daemon owns one screen per
     /// terminal) measures retention with this and reclaims it with
-    /// [`trim_scrollback`](Self::trim_scrollback), instead of reaching into the
+    /// [`trim_to_cells`](Self::trim_to_cells), instead of reaching into the
     /// cell representation itself.
     #[must_use]
     pub fn retained_cells(&self) -> usize {
@@ -611,37 +684,66 @@ impl VtScreen {
     /// keep drawable.
     #[must_use]
     pub fn history_cells(&self) -> usize {
-        let saved = self
-            .primary_screen
-            .as_ref()
-            .map_or(0, |primary| primary.scrollback.len());
         self.scrollback
             .len()
-            .saturating_add(saved)
+            .saturating_add(self.saved_history_rows())
             .saturating_mul(self.cols)
+    }
+
+    fn saved_history_rows(&self) -> usize {
+        self.primary_screen
+            .as_ref()
+            .map_or(0, |primary| primary.scrollback.len())
     }
 
     /// Drops the oldest scrollback rows until the screen retains at most
     /// `max_cells` cells, and returns how many rows were dropped.
     ///
-    /// Only history is reclaimed, oldest first, and each buffer keeps an equal
-    /// share of the surviving history. The visible grids, cursor, styles, scroll
+    /// Only history is reclaimed, oldest first. The two buffers divide history
+    /// evenly, with any unused share going to the other buffer.
+    /// The visible grids, cursor, styles, scroll
     /// region and decoder state are untouched, so the screen stays a faithful
     /// authority for everything still retained. A `max_cells` below the visible
     /// grids drops all history and stops there: the grids are the floor.
     pub fn trim_to_cells(&mut self, max_cells: usize) -> usize {
-        let buffers = 1 + usize::from(self.primary_screen.is_some());
-        let grid_rows = self
-            .rows
-            .saturating_add(self.primary_screen.as_ref().map_or(0, |p| p.grid.len()));
-        let history_rows = (max_cells / self.cols).saturating_sub(grid_rows);
-        let keep_rows = history_rows / buffers;
-        let mut dropped = trim_rows(&mut self.scrollback, keep_rows);
+        self.trim_for_geometry(
+            ScreenCellBudget {
+                cells: max_cells,
+                history: usize::MAX,
+            },
+            self.rows,
+            self.cols,
+            self.buffer_count(),
+        )
+    }
+
+    fn buffer_count(&self) -> usize {
+        1 + usize::from(self.primary_screen.is_some())
+    }
+
+    fn trim_for_geometry(
+        &mut self,
+        budget: ScreenCellBudget,
+        rows: usize,
+        cols: usize,
+        buffers: usize,
+    ) -> usize {
+        let history_rows = budget.history_rows(rows * buffers, cols);
+        let saved = self.saved_history_rows();
+        if self.scrollback.len() + saved <= history_rows {
+            return 0;
+        }
+        // Give either buffer the other's unused share. On alternate entry
+        // all history still belongs to the primary, which is about to be saved.
+        let keep_live = (history_rows / buffers)
+            .max(history_rows.saturating_sub(saved))
+            .min(self.scrollback.len());
+        let mut dropped = trim_rows(&mut self.scrollback, keep_live);
         self.scrollback_origin = self
             .scrollback_origin
             .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
         if let Some(primary) = &mut self.primary_screen {
-            let primary_dropped = trim_rows(&mut primary.scrollback, keep_rows);
+            let primary_dropped = trim_rows(&mut primary.scrollback, history_rows - keep_live);
             primary.scrollback_origin = primary
                 .scrollback_origin
                 .saturating_add(u64::try_from(primary_dropped).unwrap_or(u64::MAX));
@@ -1094,6 +1196,24 @@ impl VtScreen {
         self.cursor_col = 0;
     }
 
+    /// Only rows leaving a top-anchored primary region become history.
+    /// Drop a displaced row before allocating its replacement, including
+    /// when the visible grid consumes the entire allowance.
+    fn retain_scrolled_row(&mut self, row: Vec<Cell>) -> bool {
+        if self.primary_screen.is_some() || self.scroll_top > 0 {
+            return false;
+        }
+        let limit = self
+            .output_budget
+            .history_rows(self.rows, self.cols)
+            .min(SCROLLBACK_MAX);
+        let evicted = append_scrollback(&mut self.scrollback, row, limit) || limit == 0;
+        if evicted && limit < SCROLLBACK_MAX {
+            self.budget_events.trimmed_rows += 1;
+        }
+        evicted
+    }
+
     fn scroll_region_up(&mut self, count: usize) {
         for _ in 0..count.min(self.scroll_bottom - self.scroll_top + 1) {
             let buffer = self.active_buffer();
@@ -1101,12 +1221,7 @@ impl VtScreen {
             let retained_top = retained_offset.saturating_add(self.scroll_top);
             let retained_bottom = retained_offset.saturating_add(self.scroll_bottom);
             let row = self.grid.remove(self.scroll_top);
-            // A region anchored at row zero is transcript history; a lower
-            // region is a transient full-screen UI.
-            if self.primary_screen.is_none()
-                && self.scroll_top == 0
-                && append_scrollback(&mut self.scrollback, row, SCROLLBACK_MAX)
-            {
+            if self.retain_scrolled_row(row) {
                 self.scrollback_origin = self.scrollback_origin.saturating_add(1);
                 // The history ring was already full. Its oldest retained row
                 // disappeared and every surviving retained coordinate moved up
@@ -1264,6 +1379,12 @@ impl VtScreen {
         if self.primary_screen.is_some() {
             return;
         }
+        if 2 * self.rows * self.cols > self.output_budget.cells {
+            self.budget_events.alternate_refusals += 1;
+            return;
+        }
+        self.budget_events.trimmed_rows +=
+            self.trim_for_geometry(self.output_budget, self.rows, self.cols, 2);
         self.primary_screen = Some(Box::new(ScreenBuffer {
             grid: std::mem::take(&mut self.grid),
             scrollback: std::mem::take(&mut self.scrollback),
@@ -1860,8 +1981,12 @@ fn append_scrollback(rows: &mut VecDeque<Vec<Cell>>, row: Vec<Cell>, max_rows: u
 
 fn resize_row(row: &mut Vec<Cell>, cols: usize) {
     let wrapped = row.iter().any(Cell::wrapped);
+    // Row capacity backs the cell budget. Avoid amortized doubling on a
+    // one-column growth and give clipped cells back on shrink.
     row.truncate(cols);
+    row.reserve_exact(cols - row.len());
     row.resize(cols, Cell::blank());
+    row.shrink_to_fit();
     for cell in row.iter_mut() {
         cell.wrapped = false;
     }
@@ -1917,20 +2042,11 @@ fn clear_glyph_at(row: &mut [Cell], column: usize) {
     }
 }
 
-fn resize_grid(mut grid: Vec<Vec<Cell>>, rows: usize, cols: usize) -> Vec<Vec<Cell>> {
-    grid.truncate(rows);
-    for row in &mut grid {
-        resize_row(row, cols);
-    }
-    grid.resize_with(rows, || vec![Cell::blank(); cols]);
-    grid
-}
-
 fn resize_buffer(buffer: &mut ScreenBuffer, rows: usize, cols: usize, old_rows: usize) {
-    buffer.grid = resize_grid(std::mem::take(&mut buffer.grid), rows, cols);
-    for row in &mut buffer.scrollback {
+    for row in buffer.grid.iter_mut().chain(&mut buffer.scrollback) {
         resize_row(row, cols);
     }
+    buffer.grid.resize_with(rows, || vec![Cell::blank(); cols]);
     buffer.cursor_row = buffer.cursor_row.min(rows - 1);
     buffer.cursor_col = buffer.cursor_col.min(cols - 1);
     buffer.saved_cursor = buffer
@@ -2025,6 +2141,106 @@ mod tests {
         assert_eq!(
             rows_with_scrollback(&screen),
             vec!["first", "secon", "third"]
+        );
+    }
+
+    #[test]
+    fn budgeted_resize_keeps_exact_row_capacity_in_both_buffers() {
+        let mut checkpoint =
+            built(2, 8, &[b"a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b7\x1b[?1049halt"]).checkpoint();
+        // The wire format permits history on both buffers.
+        checkpoint
+            .alternate
+            .as_mut()
+            .unwrap()
+            .scrollback
+            .clone_from(&checkpoint.primary.scrollback);
+        let mut screen = VtScreen::from_checkpoint(&checkpoint).unwrap();
+        let budget = ScreenCellBudget {
+            cells: 8 * 9,
+            history: 4 * 9,
+        };
+        for (height, width, dropped) in [(2, 9, 4), (4, 3, 0), (2, 8, 0), (2, 9, 0)] {
+            assert_eq!(screen.resize_with_budget(height, width, budget), dropped);
+            let primary = screen.primary_screen.as_ref().unwrap();
+            let mut allocated_cells = 0;
+            for row in screen
+                .grid
+                .iter()
+                .chain(&screen.scrollback)
+                .chain(&primary.grid)
+                .chain(&primary.scrollback)
+            {
+                assert_eq!((row.len(), row.capacity()), (width, width));
+                allocated_cells += row.capacity();
+            }
+            assert_eq!(allocated_cells, screen.retained_cells());
+            assert!(allocated_cells <= budget.cells);
+            assert_eq!(
+                (screen.scrollback_origin, primary.scrollback_origin),
+                (2, 2)
+            );
+        }
+        assert_eq!(rows_with_scrollback(&screen), ["c", "d", "alt"]);
+        screen.advance(b"\x1b[?1049l\x1b8");
+        assert_eq!(rows_with_scrollback(&screen), ["c", "d", "e", "f"]);
+        assert_eq!(screen.cursor(), (1, 1));
+    }
+
+    #[test]
+    fn alternate_entry_and_resize_preserve_every_saved_row_that_fits() {
+        let mut screen = built(2, 4, &[b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh"]);
+        let budget = ScreenCellBudget {
+            cells: 32,
+            history: 24,
+        };
+        // Six lines of history fill the primary allowance. Two visible
+        // alternate rows displace just two, leaving all four slots usable.
+        let (_, events) = screen.advance_with_budget(b"\x1b[?1049h", budget);
+        assert_eq!(events.trimmed_rows, 2);
+        assert_eq!(screen.retained_cells(), 32);
+        assert_eq!(screen.saved_history_rows(), 4);
+        assert_eq!(screen.resize_with_budget(2, 5, budget), 2);
+        assert_eq!(screen.retained_cells(), 30);
+        screen.advance(b"\x1b[?1049l");
+        assert_eq!(screen.scrollback_origin(), 4);
+        assert_eq!(rows_with_scrollback(&screen), ["e", "f", "g", "h"]);
+    }
+
+    #[test]
+    fn output_budget_tracks_evictions_even_within_one_chunk() {
+        let mut screen = VtScreen::new(2, 4);
+        let budget = ScreenCellBudget {
+            cells: 16,
+            history: 7,
+        };
+        let (_, events) = screen.advance_with_budget(b"a\r\nb\r\nc\r\nd\r\ne", budget);
+        assert_eq!(events.trimmed_rows, 2);
+        assert_eq!(rows_with_scrollback(&screen), ["c", "d", "e"]);
+        // A transient switch must make room even if the chunk ends on primary.
+        let (_, events) = screen.advance_with_budget(b"\x1b[?47halt\x1b[?47l", budget);
+        assert_eq!(events.trimmed_rows, 1);
+        assert_eq!(events.alternate_refusals, 0);
+        assert_eq!(rows_with_scrollback(&screen), ["d", "e"]);
+        assert_eq!(screen.scrollback_origin(), 3);
+
+        let (_, events) = screen.advance_with_budget(
+            b"\r\nf\x1b[?1047h",
+            ScreenCellBudget {
+                cells: 8,
+                history: 0,
+            },
+        );
+        assert_eq!(events.trimmed_rows, 1);
+        assert_eq!(events.alternate_refusals, 1);
+        assert_eq!(screen.scrollback_origin(), 4);
+        assert_eq!(rows_with_scrollback(&screen), ["e", "f"]);
+        // The operation's policy and counters do not leak into the next feed.
+        screen.advance(b"\x1b[?1047h");
+        assert_eq!(screen.active_buffer(), ActiveBuffer::Alternate);
+        assert_eq!(
+            screen.advance_with_budget(b"", budget).1,
+            ScreenBudgetEvents::default()
         );
     }
 
@@ -3432,10 +3648,10 @@ mod tests {
         );
         assert_eq!(screen.history_cells(), screen.retained_cells() - 4 * 6);
 
-        // Each buffer keeps an equal share of the surviving history.
+        // The saved primary uses the one available row of history.
         let dropped = screen.trim_to_cells(5 * 6);
         assert!(dropped > 0);
-        assert!(screen.retained_cells() <= 5 * 6);
+        assert_eq!(screen.retained_cells(), 5 * 6);
 
         // Below the two grids, all history in both buffers is gone.
         screen.trim_to_cells(0);

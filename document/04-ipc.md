@@ -945,7 +945,7 @@ daemon 側の bound は次のとおりで、いずれも既定 1 MiB frame と p
 | bound | 効果 |
 |---|---|
 | geometry の上限（`ROWS_MAX` / `COLS_MAX`） | 範囲外の geometry は `invalid_argument` で PTY effect も grid 確保も行わない |
-| per-terminal cell budget | screen が超えたら古い scrollback から trim する（trim 行数を counter に計上） |
+| per-terminal cell budget | cell の確保前に古い scrollback から trim する。[代替画面への切り替えを見送ったとき](05-daemon.md#terminal-ownership)は、それ以前の offset からの再開に `resync_required` を返す |
 | process-local aggregate cell budget | 直前に増えた terminal を、他 terminal の現在の retention が残す範囲まで trim する。新規登録の可視 grid が収まらないときは既存 screen の scrollback を回収してから判定し、それでも収まらなければ `resource_exhausted` とする |
 | serialized checkpoint budget | checkpoint payload の古い scrollback を落として frame 内に収める。可視 grid だけでも収まらない場合は `resource_exhausted` で fail closed とし、部分的な screen を返さない |
 
