@@ -49,22 +49,35 @@ pub(super) fn render_over(
             ));
         }
         SessionOverviewOverlay::Ready { report, cursor } => {
-            lines.push(modal::heading(&format!(
-                "Sessions {}   Unavailable {}   Overlapping paths (scanned) {}",
-                report.sessions,
-                report.unavailable,
-                report.rows.len().saturating_sub(report.sessions),
-            )));
+            // Keep at least one row for the selection or the empty notice.
+            if capacity >= 2 {
+                let shared = report.rows.len().saturating_sub(report.sessions);
+                let summary = format!(
+                    "Sessions {}   Unavailable {}   Overlapping paths (scanned) {shared}",
+                    report.sessions, report.unavailable,
+                );
+                let summary = if summary.len() + modal::BODY_INDENT_WIDTH <= inner {
+                    summary
+                } else {
+                    format!(
+                        "Shared {shared}  Unavailable {}/{}",
+                        report.unavailable, report.sessions
+                    )
+                };
+                lines.push(modal::heading(&summary));
+            }
             if report.rows.is_empty() {
                 lines.push(modal::empty_notice("No managed sessions."));
             } else {
-                lines.push(modal::caption(
-                    "  CHANGED PATHS  SESSION  ·  LIFECYCLE / AGENT",
-                ));
+                if capacity >= 4 {
+                    lines.push(modal::caption(
+                        "  CHANGED PATHS  SESSION  ·  LIFECYCLE / AGENT",
+                    ));
+                }
                 lines.extend(modal::bounded_list_rows_with(
                     report.rows.len(),
                     *cursor,
-                    capacity.saturating_sub(3).max(1),
+                    capacity.saturating_sub(lines.len() + 1).max(1),
                     |i| row(&report.rows[i], i == *cursor, inner),
                 ));
             }
@@ -87,8 +100,10 @@ pub(super) fn render_over(
 #[cfg(test)]
 mod tests {
     use crate::infrastructure::daemon_reply::{decode_session_overview, session_overview_request};
+    use crate::presentation::app_event_from_key;
     use crate::presentation::views::workspace::{HomeProjection, render_home};
     use crate::presentation::widgets::{display_width, strip_ansi};
+    use crate::usecase::application::Key;
     use crate::usecase::application::controller::{
         AppEvent, AppKey, AppState, BackendEvent, Effect, Overlay, SessionOverviewOverlay, update,
     };
@@ -203,6 +218,7 @@ mod tests {
         let current = open(&mut state);
         finish(&mut state, current, body);
         assert!(render(&state, 24, 80).contains("No managed sessions"));
+        assert!(render(&state, 7, 32).contains("No managed sessions"));
     }
 
     #[test]
@@ -274,7 +290,11 @@ mod tests {
             last.contains("shared  z�日本語") && last.contains("…  ·  one, two�"),
             "{last}"
         );
-        let _ = update(&mut state, AppEvent::Key(AppKey::Home));
+        let short = render(&state, 8, 32);
+        assert!(short.contains("Shared 21  Unavailable 1/4"), "{short}");
+        assert!(short.contains("shared  z�"), "{short}");
+        assert!(render(&state, 7, 48).contains("shared  z�日本語"));
+        let _ = update(&mut state, app_event_from_key(Key::Home).unwrap());
         assert_eq!(render(&state, 24, 80), first);
         let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
         assert_eq!(state.overlay(), None);

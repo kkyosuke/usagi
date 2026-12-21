@@ -736,7 +736,8 @@ impl WorkspaceRuntime {
         // runtime they already own must remain reachable so the user can end it
         // and release global Agent capacity. Normal Enter remains controller-
         // gated when this exact target has no retained pane tab.
-        if matches!(self.state.route(), Route::Home(HomeMode::Switch))
+        if self.state.overlay().is_none()
+            && matches!(self.state.route(), Route::Home(HomeMode::Switch))
             && matches!(key, Key::Enter)
             && let Selection::Target(target @ Target::Session(session)) = self.state.selected()
             && !self
@@ -5437,6 +5438,16 @@ mod tests {
             runtime.state().route(),
             Route::Home(HomeMode::Switch)
         ));
+
+        // Enter belongs to the foreground overview, even above a retained pane.
+        let _ = runtime.apply_event(AppEvent::Key(AppKey::OpenOverview));
+        let _ = runtime.apply_event(AppEvent::Key(AppKey::SubmitOverview(
+            "session overview".into(),
+        )));
+        assert_eq!(runtime.handle_key(Key::Enter), [] as [Effect; 0]);
+        assert_eq!(runtime.state().overlay(), Some(Overlay::SessionOverview));
+        assert!(!runtime.wants_live_input());
+        let _ = runtime.handle_key(Key::Escape);
 
         assert_eq!(runtime.handle_key(Key::Enter), [] as [Effect; 0]);
         assert_eq!(runtime.state().active(), Some(session));

@@ -82,7 +82,7 @@ pub(super) fn key(state: &mut AppState, key: &AppKey) -> Vec<Effect> {
             AppKey::Up | AppKey::Char('k') => cursor.saturating_sub(1),
             AppKey::PageDown => cursor.saturating_add(10).min(last),
             AppKey::PageUp => cursor.saturating_sub(10),
-            AppKey::Home => 0,
+            AppKey::Home | AppKey::CtrlA => 0,
             AppKey::End => last,
             _ => *cursor,
         };
