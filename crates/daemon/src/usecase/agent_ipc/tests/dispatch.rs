@@ -148,7 +148,7 @@ fn daemon_dispatch_store_requires_ownership_without_reparenting() {
 // 1 つの決定表を分けると読み手が追う状態が増えるため、この関数はまとめて置く。
 #[allow(clippy::too_many_lines)]
 #[test]
-fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
+fn readiness_admission_covers_launch_exact_resume_repair_and_dispatch() {
     let fixture = tempfile::tempdir().unwrap();
     std::fs::write(fixture.path().join("claude"), "fixture").unwrap();
     let mut runtime = runtime_with_fixture(FixtureLocator(fixture.path().to_path_buf()));
@@ -167,17 +167,25 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .unwrap()
         .unwrap();
     assert_eq!(ticket.product(), "claude");
+    let manual = |entry| AgentLaunchContext::new(AgentLaunchSource::Manual, entry);
     let admitted = runtime
-        .launch_after_readiness(
+        .launch_from_after_readiness(
             &operation,
             &launch,
             &FakeScope(Ok(resolved.clone())),
             Some(&ticket),
+            manual(AgentLaunchEntry::Agent),
         )
         .unwrap();
     assert!(
         runtime
-            .launch_after_readiness(&operation, &launch, &FakeScope(Ok(resolved.clone())), None,)
+            .launch_from_after_readiness(
+                &operation,
+                &launch,
+                &FakeScope(Ok(resolved.clone())),
+                None,
+                manual(AgentLaunchEntry::Agent),
+            )
             .is_ok(),
         "a concurrent completed admission replays without a ticket"
     );
@@ -192,11 +200,12 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .unwrap()
         .unwrap();
     let resumed = runtime
-        .resume_exact_after_readiness(
+        .resume_from_after_readiness(
             &resume_operation,
             &target,
             &FakeScope(Ok(resolved.clone())),
             Some(&resume_ticket),
+            manual(AgentLaunchEntry::SessionResume),
         )
         .unwrap();
     runtime.exit(&resumed.terminal, 0).unwrap();
@@ -210,22 +219,24 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .unwrap()
         .unwrap();
     runtime
-        .resume_with_current_integration_after_readiness(
+        .resume_with_current_integration_from_after_readiness(
             &repair_operation,
             &repair_target,
             2,
             &FakeScope(Ok(resolved.clone())),
             Some(&repair_ticket),
+            manual(AgentLaunchEntry::IntegrationRepair),
         )
         .unwrap();
     assert_eq!(
         runtime
-            .resume_with_current_integration_after_readiness(
+            .resume_with_current_integration_from_after_readiness(
                 "invalid",
                 &repair_target,
                 2,
                 &FakeScope(Ok(resolved)),
                 None,
+                manual(AgentLaunchEntry::IntegrationRepair),
             )
             .unwrap_err()
             .code,
@@ -251,18 +262,20 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .prepare_dispatch_readiness(&dispatch_operation, &dispatch)
         .unwrap()
         .unwrap();
+    let context =
+        AgentLaunchContext::new(AgentLaunchSource::Mcp, AgentLaunchEntry::SessionDispatch);
     dispatch_runtime
-        .dispatch_after_readiness(
+        .dispatch_from_after_readiness(
             &dispatch_operation,
             &dispatch,
             session,
             &FakeScope(Ok(configured_scope(worktree.path()))),
             Some(&dispatch_ticket),
+            None,
+            context.clone(),
         )
         .unwrap();
 
-    let context =
-        AgentLaunchContext::new(AgentLaunchSource::Mcp, AgentLaunchEntry::SessionDispatch);
     let planned_session = SessionId::new();
     let planned_operation = OperationId::new().to_string();
     let planned_ticket = dispatch_runtime
@@ -699,6 +712,7 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
         runtime.mcp_caller(&credential),
         Some(OperationId::parse(&operation).unwrap())
     );
+    let process_is_live = |_: u32, _: &str| true;
     let first_connection = ConnectionId::new();
     let second_connection = ConnectionId::new();
     assert!(!runtime.authenticate_mcp_child_connection(
@@ -709,7 +723,13 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     ));
     assert!(
         runtime
-            .claim_mcp_child(9001, "start-a", 9998, 4321, first_connection, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9001,
+                "start-a",
+                &[(9998, 4321)],
+                first_connection,
+                &process_is_live,
+            )
             .is_err()
     );
     let ambiguous = runtime.mcp_callers[&credential].clone();
@@ -718,7 +738,13 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
         .insert("ambiguous-runtime".into(), ambiguous);
     assert_eq!(
         runtime
-            .claim_mcp_child(9001, "start-a", 4321, 4321, first_connection, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9001,
+                "start-a",
+                &[(4321, 4321)],
+                first_connection,
+                &process_is_live,
+            )
             .unwrap_err()
             .code,
         ErrorCode::OwnershipUnknown
@@ -731,7 +757,13 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     assert_eq!(runtime.integration_counts(workspace).mcp, 0);
     assert_eq!(
         runtime
-            .claim_mcp_child(9001, "start-a", 4321, 4321, first_connection, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9001,
+                "start-a",
+                &[(4321, 4321)],
+                first_connection,
+                &process_is_live,
+            )
             .unwrap(),
         credential
     );
@@ -756,12 +788,24 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     ));
     assert!(
         runtime
-            .claim_mcp_child(9002, "start-b", 4321, 4321, second_connection, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9002,
+                "start-b",
+                &[(4321, 4321)],
+                second_connection,
+                &process_is_live,
+            )
             .is_err()
     );
     assert!(
         runtime
-            .claim_mcp_child(9001, "start-a", 4321, 9999, second_connection, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9001,
+                "start-a",
+                &[(4321, 9999)],
+                second_connection,
+                &process_is_live,
+            )
             .is_err()
     );
     runtime.retain_live_mcp_connections(&BTreeSet::from([second_connection]));
@@ -793,17 +837,29 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     runtime.retain_live_mcp_connections(&BTreeSet::new());
     assert!(
         runtime
-            .claim_mcp_child(9003, "start-c", 4321, 4321, reconnect, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9003,
+                "start-c",
+                &[(4321, 4321)],
+                reconnect,
+                &process_is_live,
+            )
             .is_err(),
         "a live exact-process claim must not be reassigned after disconnect"
     );
     assert!(!runtime.authenticate_mcp_child_connection(&credential, 9003, "start-c", reconnect));
     assert_eq!(
         runtime
-            .claim_mcp_child(9003, "start-c", 4321, 4321, reconnect, &|pid, identity| {
-                assert_eq!((pid, identity), (9001, "start-a"));
-                false
-            })
+            .claim_mcp_child_with_ancestors(
+                9003,
+                "start-c",
+                &[(4321, 4321)],
+                reconnect,
+                &|pid, identity| {
+                    assert_eq!((pid, identity), (9001, "start-a"));
+                    false
+                },
+            )
             .unwrap(),
         credential,
         "a replacement MCP process may claim only after exact death proof"

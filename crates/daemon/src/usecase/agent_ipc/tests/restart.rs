@@ -1,6 +1,7 @@
 //! restart の振る舞いを固定するテスト。
 
 use super::*;
+use usagi_core::domain::agent::{AgentLaunchEntry, AgentLaunchSource};
 
 #[test]
 #[allow(clippy::too_many_lines)] // One scenario checks persisted turn intent, audit provenance, and lost-response replay together.
@@ -422,13 +423,18 @@ fn doctor_restarts_only_outdated_idle_integration_and_migrates_exact_resume() {
         .target
         .clone()
         .unwrap();
+    let repair_context = AgentLaunchContext::new(
+        AgentLaunchSource::Manual,
+        AgentLaunchEntry::IntegrationRepair,
+    );
     assert_eq!(
         agent
-            .resume_with_current_integration(
+            .resume_with_current_integration_from(
                 &OperationId::new().to_string(),
                 &target,
                 current_revision + 1,
                 &FakeScope(Ok(resolved.clone())),
+                repair_context.clone(),
             )
             .unwrap_err()
             .code,
@@ -438,11 +444,12 @@ fn doctor_restarts_only_outdated_idle_integration_and_migrates_exact_resume() {
     assert!(agent.daemon_restart_restore_needed(&source_runtime));
     let repair_operation = OperationId::new().to_string();
     let replacement = agent
-        .resume_with_current_integration(
+        .resume_with_current_integration_from(
             &repair_operation,
             &target,
             current_revision,
             &FakeScope(Ok(resolved)),
+            repair_context.clone(),
         )
         .unwrap();
     assert!(
@@ -461,11 +468,12 @@ fn doctor_restarts_only_outdated_idle_integration_and_migrates_exact_resume() {
     );
     assert_eq!(
         agent
-            .resume_with_current_integration(
+            .resume_with_current_integration_from(
                 &repair_operation,
                 &target,
                 current_revision,
                 &FakeScope(Ok(scope())),
+                repair_context.clone(),
             )
             .unwrap(),
         replacement
@@ -476,11 +484,12 @@ fn doctor_restarts_only_outdated_idle_integration_and_migrates_exact_resume() {
     assert_eq!(after.outdated[0].runtime, newcomer_runtime);
     assert_eq!(
         agent
-            .resume_with_current_integration(
+            .resume_with_current_integration_from(
                 &repair_operation,
                 &target,
                 current_revision + 1,
                 &FakeScope(Ok(scope())),
+                repair_context,
             )
             .unwrap_err()
             .code,
@@ -626,11 +635,13 @@ fn daemon_restart_plan_revalidates_every_live_agent_before_interrupting() {
     let all_live = session_plan
         .agents
         .iter()
+        .rev()
         .map(|item| item.runtime.clone())
         .collect::<Vec<_>>();
-    let _stopped_session = agent
+    let stopped_session = agent
         .interrupt_agents_for_daemon_restart(&expected, &all_live, true)
         .unwrap();
+    assert_eq!(stopped_session, session_plan);
     assert!(agent.daemon_restart_restore_needed(&session_runtime));
     let relaunched_session = agent
         .launch(
@@ -799,6 +810,23 @@ fn daemon_restart_plan_includes_every_workspace_before_stopping_any() {
             .collect::<BTreeSet<_>>(),
         [first_workspace, second_workspace].into()
     );
+
+    let first = &plan.agents[0].runtime;
+    let second = &plan.agents[1].runtime;
+    let mut wrong_generation = second.clone();
+    wrong_generation.terminal.daemon_generation = DaemonGeneration::new();
+    for selection in [
+        vec![first.clone()],
+        vec![first.clone(), first.clone()],
+        vec![first.clone(), second.clone(), second.clone()],
+        vec![first.clone(), wrong_generation],
+    ] {
+        let failure = agent
+            .interrupt_agents_for_daemon_restart(&expected, &selection, false)
+            .unwrap_err();
+        assert_eq!(failure.error.code, ErrorCode::StaleTarget);
+        assert_eq!(failure.interrupted.agents.len(), 0);
+    }
     assert_eq!(agent.provisioned_mcp_callers(), 2);
     assert!(
         agent

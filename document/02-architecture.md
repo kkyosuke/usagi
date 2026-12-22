@@ -703,6 +703,11 @@ daemon の `usecase::runtime::RuntimeCoordinator` は、一回の Agent runtime 
 `AgentRuntimeRef`、`CompletionFence` を `RuntimeStore` へ保存してから injected `PtySpawner` を
 呼ぶ。restart/reconcile は保存済み snapshot を対象にし、profile を再解決しない。
 
+Agent の再起動では、`plan_daemon_restart_agents` が停止対象を `AgentRuntimeId` 順に返す。
+`interrupt_agents_for_daemon_restart` は停止直前に計画を作り直し、要求側だけを同じ順序に並べて
+`AgentRuntimeRef` 全体を照合する。要求の順序は問わない。対象の過不足や重複、端末の所有世代などの
+不一致があれば、どの Agent も停止せずに `StaleTarget` を返す。
+
 raw output は `OutputJournal` へ保存してから既存の `TerminalRegistry` の replay に公開する。
 detach/disconnect は attachment だけを外し、PTY と runtime reservation を停止しない。spawn 応答の
 欠落、spawn 後の永続化失敗、process identity unknown、verified-alive orphan は typed
@@ -714,7 +719,10 @@ product 固有 adapter、secret、IPC schema はこの coordinator の境界外�
 daemon の production composition は store、PTY、journal、writer、session scope、record publisher を trait object の
 port として同じ constructor に注入する。テスト専用 constructor や別実装の wiring は持たず、production が使う
 composition を fake port / failpoint で直接通す。再起動のテストでは `hydrate_with_retention` に端末履歴の保持量を管理する
-`SharedTerminalRetention` を渡し、計画済み worker の dispatch では `dispatch_from_after_readiness` に起動元を渡す。
+`SharedTerminalRetention` を渡す。readiness のテストでは、Agent の起動・再開・連携修復に起動元を明示し、
+本番と同じ経路で検証する。worker の dispatch は事前計画の有無にかかわらず `dispatch_from_after_readiness` に起動元を渡す。
+MCP child が caller slot を確保するテストでは、Agent の直接の子であっても
+`claim_mcp_child_with_ancestors` に親プロセスの情報を渡す。
 Agent の登録は `DispatchStore` で runtime/model を指定する経路と、起動予約時に workspace の所有権を確定する経路を検証する。
 store failpoint は reservation 後の partial effect、restart hydrate、
 stale ref、observer exit の ordering を検証し、実 socket accept・OS signal・PTY syscall だけを理由付き
