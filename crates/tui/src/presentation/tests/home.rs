@@ -3407,18 +3407,12 @@ fn a_queued_resume_waits_for_the_daemon_port_and_never_duplicates_its_request() 
     assert_eq!(ui.pane_launches.len(), 1);
     await_requests(&requests, 1);
 
-    // Once the port returns with the first answer the queued one runs.
-    for _ in 0..2 {
-        crate::presentation::drain_pane_launches(&mut ui, terminal_geometry(20, 80));
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        crate::presentation::drain_pane_completions_into_runtime(
-            &mut ui,
-            &mut runtime,
-            &mut pending,
-            terminal_geometry(20, 80),
-        );
-    }
-    await_requests(&requests, 2);
+    // Applying the first completion releases the port for the queued resume.
+    drain_completions(&mut ui, &mut runtime, &mut pending, 1);
+    crate::presentation::drain_pane_launches(&mut ui, terminal_geometry(20, 80));
+    drain_completions(&mut ui, &mut runtime, &mut pending, 1);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(runtime.active_pane().tabs().len(), 2);
     assert!(
         runtime
             .active_pane()
@@ -3516,20 +3510,20 @@ fn an_accepted_resume_whose_display_intent_cannot_be_saved_surfaces_a_typed_noti
 
     crate::presentation::resume_focused_interrupted_tab(&mut ui, &mut runtime, &mut pending);
     crate::presentation::drain_pane_launches(&mut ui, terminal_geometry(20, 80));
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    crate::presentation::drain_pane_completions_into_runtime(
-        &mut ui,
-        &mut runtime,
-        &mut pending,
-        terminal_geometry(20, 80),
-    );
+    drain_completions(&mut ui, &mut runtime, &mut pending, 1);
 
     // A daemon success is not shown as committed until display intent is
     // durable. The interrupted tab stays in place and the typed failure is
     // visible, so neither pane state nor intent bytes claims success.
     assert!(runtime.focused_terminal().is_none());
     assert!(runtime.focused_interrupted().is_some());
-    assert!(runtime.state().notice().is_some());
+    assert_eq!(
+        runtime
+            .state()
+            .notice()
+            .map(|notice| notice.message.as_str()),
+        Some(AgentTabIntentError::Unavailable.safe_message())
+    );
 }
 
 /// A daemon that cannot be reached must not end the process from an entry
