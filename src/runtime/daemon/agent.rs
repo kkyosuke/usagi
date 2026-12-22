@@ -327,12 +327,17 @@ impl LaunchEnvironmentSource {
             ProtocolError::new(ErrorCode::Unavailable, "launch workspace is unavailable")
         })?;
         self.environment.prepare(tenant.root()).map_err(|error| {
-            // Never echo repository-controlled keys, values or secret references into IPC.
             let message = match error {
-                crate::runtime::user_env::UserEnvironmentError::ReservedLauncherVariable => {
-                    "Workspace Config > Env: remove reserved variables"
+                crate::runtime::user_env::UserEnvironmentError::ReservedLauncherVariables(names) => {
+                    let list = names.join(", ");
+                    if list.len() > 160 {
+                        // Keep the log hint ahead of names truncated by a narrow TUI or Notice.
+                        format!("Workspace Config > Env: remove {} reserved variables (full list in error log): {list}", names.len())
+                    } else {
+                        format!("Workspace Config > Env: remove reserved variables: {list}")
+                    }
                 }
-                _ => "configured launch environment is invalid",
+                _ => "configured launch environment is invalid".to_owned(),
             };
             ProtocolError::new(ErrorCode::InvalidArgument, message)
         })
