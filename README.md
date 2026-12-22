@@ -105,7 +105,7 @@ Workspace Config の `Env` で確認・編集できるのは、その workspace 
 Overview や Closeup では、[環境変数エディタ](document/03-tui.md#env-editor)を閉じてから `Ctrl-O s` でメモを開けます。
 起動時に環境変数の警告が出た場合は、[Workspace Config の Env に設定できない変数](document/09-env.md#workspace-が-bind-できない変数)を確認してください。
 Closeup の `agent -m <cli>` や Director の新規起動では `.usagi/config.toml` で設定した `<cli>:<model>` 指定にも対応し、`Ctrl-O e` でグローバル / workspace 共通の定型プロンプト（スニペット）を管理・挿入できます。
-[スニペット](document/03-tui.md#定型プロンプトprompt-snippets)の編集中に別の画面で更新や削除があった場合は、`Ctrl-N` で下書きを別の ID に保存できます。
+[Memory](document/03-tui.md#memory-の検索) や[スニペット](document/03-tui.md#定型プロンプトprompt-snippets)の編集中に別の画面で更新や削除があった場合は、`Ctrl-N` で下書きを引き継ぎ、未使用の名前（スニペットでは ID）を入力して `Ctrl-S` で保存できます。
 [Memory とスニペットの本文](document/03-tui.md#memory-とスニペットの本文入力)に上限を超えるテキストを貼り付けると、下書きを保ったまま上限を表示します。短くして貼り付け直してください。
 MCP 委譲の設定は
 [runtime/model 選択](document/07-mcp.md#runtimemodel-選択)、CLI による機能差は

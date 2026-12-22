@@ -35,6 +35,7 @@ enum Mode {
 
 enum EditOutcome {
     Stay(Option<Request>),
+    StartCopy,
     CancelToOrigin(Option<Document>),
     CancelOverlay,
 }
@@ -296,6 +297,7 @@ impl Search {
             };
         }
         match key {
+            key if editor.overwrite && is_ctrl_n(key) => EditOutcome::StartCopy,
             Key::Escape => {
                 if editor.is_dirty() {
                     editor.close_confirm = Some((NoteCloseChoice::KeepEditing, false));
@@ -338,6 +340,12 @@ impl Search {
                     OverlayIntent::Stay
                 }
                 EditOutcome::Stay(None) => OverlayIntent::Stay,
+                EditOutcome::StartCopy => {
+                    editor.start_copy();
+                    self.fence();
+                    self.status = "Choose an unused name for the copy".into();
+                    OverlayIntent::Stay
+                }
                 EditOutcome::CancelToOrigin(origin) => {
                     self.cancel_to_origin(origin);
                     OverlayIntent::Stay

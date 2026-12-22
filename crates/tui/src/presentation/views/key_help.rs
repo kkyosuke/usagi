@@ -272,6 +272,8 @@ impl Context {
                 ("↑ / ↓ · PgUp / PgDn", "select result / scroll reader"),
                 ("Enter", "open memory"),
                 ("Ctrl-N / e", "new / edit (in reader)"),
+                ("Ctrl-N (editing)", "keep draft under a new name"),
+                ("Ctrl-S", "save memory"),
                 ("Ctrl-X", "delete memory"),
                 ("Ctrl-O m / Esc", "refresh / back or close"),
             ],

@@ -148,8 +148,22 @@ impl Editor {
         }
     }
 
+    pub(super) fn start_copy(&mut self) {
+        self.overwrite = false;
+        self.expected_fingerprint = None;
+        self.name.clear();
+        self.field = EditorField::Name;
+        self.error = None;
+    }
+
+    // A copy keeps the original reader as its cancel destination.
+    fn is_copy(&self) -> bool {
+        !self.overwrite && self.origin.is_some()
+    }
+
     pub(super) fn is_dirty(&self) -> bool {
-        self.name.value() != self.initial.0
+        self.is_copy()
+            || self.name.value() != self.initial.0
             || self.title.value() != self.initial.1
             || self.kind != self.initial.2
             || self.body.value() != self.initial.3
@@ -164,8 +178,14 @@ impl Editor {
         if title.is_empty() {
             return Err("Memory title is required".to_owned());
         }
-        if !self.overwrite && slugify(name).eq_ignore_ascii_case("memory") {
-            return Err("Memory name 'memory' is reserved".to_owned());
+        if !self.overwrite {
+            let slug = slugify(name);
+            if slug.eq_ignore_ascii_case("memory") {
+                return Err("Memory name 'memory' is reserved".to_owned());
+            }
+            if self.is_copy() && slug == slugify(&self.initial.0) {
+                return Err("Choose a different name for the copy".to_owned());
+            }
         }
         Ok(EditableMemory {
             name: name.to_owned(),
@@ -190,8 +210,8 @@ impl Editor {
             EditorField::Name => {
                 if matches!(key, Key::Enter) {
                     self.field = EditorField::Title;
-                } else {
-                    search_input::edit(&mut self.name, key, MAX_MEMORY_NAME_CHARS);
+                } else if search_input::edit(&mut self.name, key, MAX_MEMORY_NAME_CHARS) {
+                    self.error = None;
                 }
                 false
             }
@@ -286,8 +306,10 @@ impl Editor {
             "{} {save_label}",
             modal::selection_marker(self.field == EditorField::Save)
         ));
-        out.push(modal::footer(
-            "Tab/Shift-Tab field · ←→ type · Ctrl-S save · Esc cancel",
-        ));
+        out.push(modal::footer(if self.overwrite && !self.saving {
+            "Ctrl-N save as new · Ctrl-S save · Esc cancel · Tab/Shift-Tab · ←→ type"
+        } else {
+            "Tab/Shift-Tab field · ←→ type · Ctrl-S save · Esc cancel"
+        }));
     }
 }

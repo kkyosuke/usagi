@@ -413,6 +413,157 @@ fn knowledge_search_edit_existing_memory_loads_skips_readonly_name_and_returns_t
     assert_eq!(deck.handle_overlay_key(&Key::Quit), OverlayIntent::Cancel);
 }
 
+fn editing_memory(name: &str) -> WorkspaceDeck {
+    let mut deck = deck();
+    deck.open_knowledge_search();
+    let (token, _) = deck.take_knowledge_request().unwrap();
+    let mut rows = results();
+    rows.documents[0].path = format!(".usagi/memory/{name}.md");
+    assert!(deck.apply_knowledge_response(token, Response::Search(rows)));
+    deck.handle_overlay_key(&Key::Enter);
+    deck.handle_overlay_key(&Key::Char('e'));
+    let (token, _) = deck.take_knowledge_request().unwrap();
+    assert!(deck.apply_knowledge_response(
+        token,
+        Response::Loaded(Ok(EditableMemory {
+            name: name.into(),
+            title: "Deploy".into(),
+            kind: MemoryType::Project,
+            body: "Build".into(),
+            expected_fingerprint: Some("original".into()),
+        })),
+    ));
+    deck
+}
+
+#[test]
+fn knowledge_search_ctrl_n_recovers_a_failed_edit_as_a_new_memory() {
+    let mut deck = editing_memory("deploy-plan");
+    for key in [
+        Key::Paste(" checklist".into()),
+        Key::Tab,
+        Key::Right,
+        Key::Tab,
+        Key::Paste("\nVerify 日本語".into()),
+        Key::Char('\u{13}'),
+    ] {
+        deck.handle_overlay_key(&key);
+    }
+    let (
+        saving,
+        Request::Save {
+            mut memory,
+            overwrite,
+        },
+    ) = deck.take_knowledge_request().unwrap()
+    else {
+        panic!("expected an update");
+    };
+    assert!(overwrite);
+    assert_eq!(memory.expected_fingerprint.as_deref(), Some("original"));
+    assert_eq!(memory.title, "Deploy checklist");
+    assert_eq!(memory.kind, MemoryType::User);
+    assert_eq!(memory.body, "Build\nVerify 日本語");
+
+    // Do not change the destination while saving or confirming a discard.
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    assert_eq!(deck.knowledge_search_token(), Some(saving));
+    assert!(deck.apply_knowledge_response(saving, Response::Saved(Err("external edit".into()))));
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    deck.handle_overlay_key(&Key::Escape);
+    let frame = render_overlay(&deck, 24, 80, &[]).join("\n");
+    assert!(frame.contains("Name: deploy-plan (read-only)"), "{frame}");
+
+    deck.handle_overlay_key(&Key::Passthrough(vec![0x0e]));
+    let frame = render_overlay(&deck, 24, 80, &[]).join("\n");
+    assert!(frame.contains("New Memory"), "{frame}");
+    assert!(frame.contains("Choose an unused name"), "{frame}");
+    assert!(!frame.contains("external edit"), "{frame}");
+    assert!(deck.has_unsaved_overlay_draft());
+    assert!(deck.take_knowledge_request().is_none());
+    assert!(!deck.apply_knowledge_response(saving, Response::Saved(Ok(memory.clone()))));
+    let Mode::Edit(editor) = &search(&deck).mode else {
+        panic!()
+    };
+    assert_eq!(editor.field, editor::EditorField::Name);
+    assert_eq!(editor.name.value(), "");
+    assert_eq!(editor.title.value(), memory.title);
+    assert_eq!(editor.kind, memory.kind);
+    assert_eq!(editor.body.value(), memory.body);
+
+    // Never silently recreate the original, even under an equivalent slug.
+    deck.handle_overlay_key(&Key::Paste("Deploy PLAN".into()));
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    assert!(deck.take_knowledge_request().is_none());
+    assert!(
+        render_overlay(&deck, 24, 80, &[])
+            .join("\n")
+            .contains("different name")
+    );
+
+    deck.handle_overlay_key(&Key::Paste("-copy".into()));
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    memory.expected_fingerprint = None;
+    memory.name = "Deploy PLAN-copy".into();
+    let (copy, request) = deck.take_knowledge_request().unwrap();
+    assert_eq!(
+        request,
+        Request::Save {
+            memory: memory.clone(),
+            overwrite: false
+        }
+    );
+    assert!(deck.apply_knowledge_response(copy, Response::Saved(Err("already exists".into()))));
+    deck.handle_overlay_key(&Key::Char('2'));
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    memory.name.push('2');
+    let (retry, request) = deck.take_knowledge_request().unwrap();
+    assert_eq!(
+        request,
+        Request::Save {
+            memory: memory.clone(),
+            overwrite: false
+        }
+    );
+    assert!(deck.apply_knowledge_response(retry, Response::Saved(Ok(memory))));
+    assert!(!deck.has_unsaved_overlay_draft());
+    assert_eq!(
+        deck.take_knowledge_request().unwrap().1,
+        Request::Search(String::new())
+    );
+}
+
+#[test]
+fn knowledge_search_copy_requires_a_different_name_and_explicit_discard_even_without_edits() {
+    let mut deck = editing_memory("Deploy_Plan");
+    let frame = render_overlay(&deck, 24, 80, &[]).join("\n");
+    assert!(frame.contains("Ctrl-N save as new"), "{frame}");
+    assert!(frame.contains("←→ type"), "{frame}");
+    deck.handle_overlay_key(&Key::Char('\u{e}'));
+    deck.handle_overlay_key(&Key::Paste("Deploy_Plan".into()));
+    deck.handle_overlay_key(&Key::Escape);
+    assert!(
+        render_overlay(&deck, 24, 80, &[])
+            .join("\n")
+            .contains("Save changes before closing?")
+    );
+    deck.handle_overlay_key(&Key::Char('s'));
+    assert!(deck.take_knowledge_request().is_none());
+    assert!(
+        render_overlay(&deck, 24, 80, &[])
+            .join("\n")
+            .contains("different name")
+    );
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Char('d'));
+    assert_eq!(
+        deck.take_knowledge_request().unwrap().1,
+        Request::Read(".usagi/memory/Deploy_Plan.md".into())
+    );
+}
+
 #[test]
 fn knowledge_search_delete_confirmation_handles_cancel_failure_and_success() {
     let mut deck = deck();

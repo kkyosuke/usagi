@@ -215,6 +215,7 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Memory 本文 | `e`、`n` / `Ctrl-N`、`Ctrl-X` | 編集、新規作成、削除確認 |
 | Memory 本文 | `↑↓` / `PgUp` / `PgDn`、`←→`、`Home` / `End` | 縦移動、横移動、先頭 / 末尾行 |
 | Memory 作成・編集 | `Tab` / `Shift-Tab`、`←→` / `Space`、`Ctrl-S`、`Esc` | 項目移動、種別切替、保存、取消（未保存確認あり） |
+| Memory 編集 | `Ctrl-N` | 下書きを引き継いで別名で新規作成（未使用の名前を入力して `Ctrl-S` で保存） |
 | Memory 削除確認 | `←→` / `Tab`、`Enter`、`y`、`n` / `Esc` | 選択（既定 `[ no ]`）、確定、即削除、取消 |
 | Prompt Snippets | 文字入力 / 貼り付け、`↑↓` / `PgUp` / `PgDn` | スニペット絞り込み、選択 |
 | Prompt Snippets | `Enter`、`Ctrl-N`、`Ctrl-E`、`Ctrl-X`、`Esc` | live terminal へ挿入、新規作成、編集、削除確認、閉じる |
