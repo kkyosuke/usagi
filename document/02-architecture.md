@@ -442,6 +442,15 @@ workspace fence 取得前の読み取りと取得後の初期化に同じ保存�
 移行後の削除はこの adapter が担う。`DaemonLifecycleStore` は新規操作の所有世代を照合し、
 ロック下で状態を更新する。復旧時にはロック下で読み取り時の revision との一致を確認する。
 
+同じパスの別プロジェクトに session や Memory を引き継がせないため、
+`usagi-core/infrastructure/workspace_state` は canonical root とともに、
+ルートディレクトリと Git の共通管理ディレクトリ（存在する場合）の device・inode・取得可能な作成時刻を
+`daemon/w/<digest>/root.json` に記録する。プロジェクト内には識別情報を書かない。
+ブランチ、remote、通常のファイル編集は照合に使わない。daemon は新規接続と保持中の tenant の再利用時に、
+手動の Memory 操作は最も近い登録の選択後に照合する。不一致なら親の登録にもフォールバックしない。
+旧形式のパスだけの登録は、次に実際に開いた時点で識別情報を補う。それ以前の置き換えは判別できず、
+パスだけの一致をプロジェクト内のファイルを削除する根拠にはしない。
+
 IPC client の wire 語彙、接続 state machine、generation routing は
 `usagi-core/infrastructure` に置く。core usecase から concrete infrastructure への依存は
 architecture test で例外なく拒否する。

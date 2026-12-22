@@ -4864,6 +4864,8 @@ fn load_workspace_notes(
 
 struct FsWorkspaceLoader {
     storage: Storage,
+    // The same path can be registered again while an old TUI still holds its deck.
+    registration_times: BTreeMap<PathBuf, chrono::DateTime<Utc>>,
     create_completion: Option<mpsc::Receiver<WorkspaceCreateCompletion>>,
     registry_refresh_completion: Option<mpsc::Receiver<std::io::Result<Vec<Workspace>>>>,
 }
@@ -4872,6 +4874,7 @@ impl FsWorkspaceLoader {
     fn new(storage: Storage) -> Self {
         Self {
             storage,
+            registration_times: BTreeMap::new(),
             create_completion: None,
             registry_refresh_completion: None,
         }
@@ -4880,6 +4883,46 @@ impl FsWorkspaceLoader {
     #[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=direct_workspace_production_composition_contract
     fn open_default() -> std::io::Result<Self> {
         Ok(Self::new(Storage::open_default().map_err(io_error)?))
+    }
+
+    fn verify_workspace(&self, path: &Path) -> std::io::Result<()> {
+        use usagi_core::infrastructure::workspace_state;
+        workspace_state::recorded(&self.storage.dir().join("daemon"), path)
+            .and_then(|record| record.map(|state| state.verify()).transpose())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))?;
+        if self.registration_times.contains_key(path)
+            && !self
+                .storage
+                .load_workspaces()
+                .map_err(io_error)?
+                .iter()
+                .any(|registered| {
+                    registered.path == path && self.is_current_registration(registered)
+                })
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Project registration changed. Close the old project tabs and reopen.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_current_registration(&self, workspace: &Workspace) -> bool {
+        self.registration_times.get(&workspace.path) == Some(&workspace.created_at)
+    }
+
+    fn remember_open(&mut self, workspace: &Workspace) {
+        self.registration_times
+            .insert(workspace.path.clone(), workspace.created_at);
+    }
+
+    fn forget_registrations(&mut self, removed: &[PathBuf]) {
+        // A completed Add refresh from an earlier deck may still be queued.
+        self.registry_refresh_completion = None;
+        for path in removed {
+            self.registration_times.remove(path);
+        }
     }
 
     fn initialize_workspace_settings(&self, path: &Path) -> std::io::Result<()> {
@@ -4950,6 +4993,7 @@ impl WorkspaceLoader for FsWorkspaceLoader {
 
     fn open(&mut self, path: &Path) -> std::io::Result<WorkspaceSnapshot> {
         let path = resolve_workspace_path(path)?;
+        self.verify_workspace(&path)?;
         let previous = crate::runtime::daemon::opened_workspace();
         // Declare the workspace being opened before anything else touches the
         // daemon: a running multi-tenant daemon selects or adopts this exact
@@ -4970,9 +5014,9 @@ impl WorkspaceLoader for FsWorkspaceLoader {
             self.initialize_workspace_settings(&workspace.path)?;
             Self::runtime_snapshot(workspace, lifecycle)
         })();
-        if result.is_err()
-            && let Some(previous) = previous
-        {
+        if let Ok(snapshot) = &result {
+            self.remember_open(&snapshot.workspace);
+        } else if let Some(previous) = previous {
             let _ = crate::runtime::daemon::declare_opened_workspace(&previous);
         }
         result
@@ -4980,6 +5024,7 @@ impl WorkspaceLoader for FsWorkspaceLoader {
 
     fn refresh(&mut self, path: &Path) -> std::io::Result<WorkspaceSnapshot> {
         let opened = resolve_workspace_path(path)?;
+        self.verify_workspace(&opened)?;
         // Refresh is observational: selecting an inactive Garden cache queries
         // that workspace directly without mutating the process-wide
         // `OPENED_WORKSPACE` that background lanes and production ports observe.
@@ -5015,15 +5060,23 @@ impl WorkspaceLoader for FsWorkspaceLoader {
         &mut self,
         projects: &usagi_core::domain::recent::LastProjectSet,
     ) -> std::io::Result<()> {
-        self.storage.save_last_projects(projects).map_err(io_error)
+        workspace_usecase::record_last_projects(&self.storage, projects, |w| {
+            self.is_current_registration(w)
+        })
+        .map_err(io_error)
     }
 
     fn entry_projects(&mut self) -> std::io::Result<EntryProjects> {
+        self.registration_times.clear();
+        self.registry_refresh_completion = None;
         load_welcome_screen_data(&self.storage)
     }
 
     fn record_unite(&mut self, paths: &[PathBuf]) -> std::io::Result<()> {
-        workspace_usecase::touch_unite(&self.storage, paths, Utc::now()).map_err(io_error)
+        workspace_usecase::touch_unite(&self.storage, paths, Utc::now(), |w| {
+            self.is_current_registration(w)
+        })
+        .map_err(io_error)
     }
 
     fn dispatch_registry_refresh(&mut self) -> std::io::Result<bool> {
@@ -5061,6 +5114,7 @@ impl WorkspaceLoader for FsWorkspaceLoader {
     }
 
     fn activate_prepared(&mut self, path: &Path) -> std::io::Result<()> {
+        self.verify_workspace(path)?;
         crate::runtime::daemon::declare_opened_workspace(path).map(|_| ())
     }
 
@@ -5075,17 +5129,18 @@ impl WorkspaceLoader for FsWorkspaceLoader {
             .collect()
     }
 
-    fn cleanup_missing(&mut self, paths: Option<&[PathBuf]>) -> std::io::Result<Vec<PathBuf>> {
-        workspace_usecase::forget_missing(&self.storage, paths, workspace_directory_missing)
-            .map_err(io_error)
+    fn cleanup_missing(&mut self, expected: &[Workspace]) -> std::io::Result<Vec<PathBuf>> {
+        let removed =
+            crate::runtime::workspace_forget::forget_registered(&self.storage, expected, true)?;
+        self.forget_registrations(&removed);
+        Ok(removed)
     }
 
-    fn unregister(&mut self, paths: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
-        Ok(workspace_usecase::remove(&self.storage, paths)
-            .map_err(io_error)?
-            .into_iter()
-            .map(|workspace| workspace.path)
-            .collect())
+    fn unregister(&mut self, expected: &[Workspace]) -> std::io::Result<Vec<PathBuf>> {
+        let removed =
+            crate::runtime::workspace_forget::forget_registered(&self.storage, expected, false)?;
+        self.forget_registrations(&removed);
+        Ok(removed)
     }
 
     fn dispatch_create(&mut self, effect: WorkspaceCreateEffect) -> std::io::Result<()> {
@@ -5173,6 +5228,9 @@ impl WorkspaceLoader for FsWorkspaceLoader {
         match receiver.try_recv() {
             Ok(completion) => {
                 self.create_completion = None;
+                if let Ok(snapshot) = &completion.result {
+                    self.remember_open(&snapshot.workspace);
+                }
                 Some(completion)
             }
             Err(mpsc::TryRecvError::Empty) => None,
@@ -5656,7 +5714,7 @@ fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     if error.kind() == std::io::ErrorKind::Interrupted {
-                        let projects = load_screen_graph_data(&loader.storage, Start::Welcome)?;
+                        let projects = loader.entry_projects()?;
                         return presentation::run_screen_graph(
                             terminal,
                             presentation::ScreenGraphRun::new(
@@ -5674,7 +5732,7 @@ fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
                     let Some(notice) = application::open_failure_notice(&error) else {
                         return Err(error);
                     };
-                    let projects = load_screen_graph_data(&loader.storage, Start::Welcome)?;
+                    let projects = loader.entry_projects()?;
                     return presentation::run_screen_graph(
                         terminal,
                         presentation::ScreenGraphRun::new(
@@ -5714,7 +5772,7 @@ fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
                 Exit::Welcome => {
                     // Read Recent now, not at launch: the workspace that was
                     // just left is the most recent one and belongs at the top.
-                    let projects = load_screen_graph_data(&loader.storage, Start::Welcome)?;
+                    let projects = loader.entry_projects()?;
                     presentation::run_screen_graph(
                         terminal,
                         presentation::ScreenGraphRun::new(
@@ -9517,6 +9575,101 @@ mod tests {
     }
 
     #[test]
+    fn replaced_workspace_is_rejected_before_daemon_startup_with_recovery_advice() {
+        use usagi_core::infrastructure::workspace_state;
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().canonicalize().unwrap();
+        let mut loader = FsWorkspaceLoader::new(Storage::new(parent.join("data")));
+        let path = parent.join("push");
+        std::fs::create_dir(&path).unwrap();
+        let original = Workspace::new("push", path.clone());
+        loader
+            .storage
+            .save_workspaces(std::slice::from_ref(&original))
+            .unwrap();
+        loader.verify_workspace(&path).unwrap();
+        workspace_state::resolve(&loader.storage.dir().join("daemon"), &path).unwrap();
+        loader.verify_workspace(&path).unwrap();
+
+        std::fs::rename(&path, parent.join("previous")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let error = loader.open(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("Ctrl-X"));
+        assert!(loader.refresh(&path).is_err());
+        assert!(loader.activate_prepared(&path).is_err());
+        assert_eq!(loader.storage.load_workspaces().unwrap(), [original]);
+    }
+
+    #[test]
+    fn registration_change_invalidates_old_confirmations_refreshes_and_deck_writes() {
+        use usagi_core::domain::recent::LastProjectSet;
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().canonicalize().unwrap();
+        let mut loader = FsWorkspaceLoader::new(Storage::new(parent.join("data")));
+        let alpha = Workspace::new("alpha", parent.join("alpha"));
+        let beta = Workspace::new("beta", parent.join("beta"));
+        let deck = LastProjectSet {
+            paths: vec![alpha.path.clone(), beta.path.clone()],
+            active: alpha.path.clone(),
+        };
+        for workspace in [&alpha, &beta] {
+            std::fs::create_dir(&workspace.path).unwrap();
+            loader.remember_open(workspace);
+        }
+        loader
+            .storage
+            .save_workspaces(&[alpha.clone(), beta.clone()])
+            .unwrap();
+        loader.verify_workspace(&alpha.path).unwrap();
+        loader.record_last_projects(&deck).unwrap();
+        loader.record_unite(&deck.paths).unwrap();
+        let mut replacement = alpha.clone();
+        replacement.created_at += chrono::Duration::seconds(1);
+        loader
+            .storage
+            .save_workspaces(&[replacement.clone(), beta.clone()])
+            .unwrap();
+        assert!(loader.verify_workspace(&alpha.path).is_err());
+        assert!(loader.record_last_projects(&deck).is_err());
+        assert!(loader.record_unite(&deck.paths).is_err());
+        assert!(loader.unregister(std::slice::from_ref(&alpha)).is_err());
+        std::fs::remove_dir(&alpha.path).unwrap();
+        assert!(
+            loader
+                .cleanup_missing(std::slice::from_ref(&alpha))
+                .is_err()
+        );
+        std::fs::create_dir(&alpha.path).unwrap();
+        assert_eq!(
+            loader.storage.load_last_projects().unwrap(),
+            Some(deck.clone())
+        );
+        assert_eq!(
+            loader.storage.load_workspaces().unwrap(),
+            [replacement.clone(), beta.clone()]
+        );
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Ok(vec![replacement.clone()])).unwrap();
+        loader.registry_refresh_completion = Some(receiver);
+        assert_eq!(
+            loader
+                .unregister(std::slice::from_ref(&replacement))
+                .unwrap(),
+            std::slice::from_ref(&replacement.path)
+        );
+        assert!(loader.take_registry_refresh().is_none());
+        assert!(!loader.registration_times.contains_key(&replacement.path));
+        assert!(loader.is_current_registration(&beta));
+        assert!(loader.record_last_projects(&deck).is_err());
+        assert_eq!(
+            loader.storage.load_last_projects().unwrap().unwrap().paths,
+            [beta.path]
+        );
+        assert!(replacement.path.is_dir());
+    }
+
+    #[test]
     fn missing_projects_stay_hidden_until_restored_or_explicitly_cleaned() {
         use usagi_core::domain::recent::{Recent, Unite};
         let temporary = tempfile::tempdir().unwrap();
@@ -9549,13 +9702,14 @@ mod tests {
         std::fs::create_dir(&gone.path).unwrap();
         assert_eq!(loader.entry_projects().unwrap().available, registered);
         assert_eq!(
-            loader
-                .cleanup_missing(Some(std::slice::from_ref(&gone.path)))
-                .unwrap(),
+            loader.cleanup_missing(std::slice::from_ref(&gone)).unwrap(),
             Vec::<std::path::PathBuf>::new()
         );
         std::fs::remove_dir(&gone.path).unwrap();
-        assert_eq!(loader.cleanup_missing(None).unwrap(), vec![gone.path]);
+        assert_eq!(
+            loader.cleanup_missing(&registered).unwrap(),
+            vec![gone.path]
+        );
         // A later cleanup may have no matching group at all.
         let outside = Workspace::new("outside", temporary.path().join("outside"));
         loader
@@ -9564,7 +9718,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             loader
-                .cleanup_missing(Some(std::slice::from_ref(&outside.path)))
+                .cleanup_missing(std::slice::from_ref(&outside))
                 .unwrap(),
             vec![outside.path]
         );
@@ -9665,7 +9819,7 @@ mod tests {
             ],
             active: deleted.path.clone(),
         };
-        loader.record_last_projects(&saved).unwrap();
+        loader.storage.save_last_projects(&saved).unwrap();
         loader
             .storage
             .save_workspaces(&[alpha.clone(), deleted])

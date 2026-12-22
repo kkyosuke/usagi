@@ -1004,7 +1004,9 @@ fn missing_workspace_prompt_summarizes_multiple_paths() {
     let rendered = strip_ansi(&frame.join("\n"));
 
     assert!(rendered.contains("2 workspace directories no longer exist"));
-    assert!(rendered.contains("Remove their registrations and history?"));
+    assert!(rendered.contains("Remove registration and history."));
+    assert!(rendered.contains("Delete usagi sessions, Memory and workspace settings."));
+    assert!(rendered.contains("Keep repository files, branches and worktrees."));
 }
 
 #[test]

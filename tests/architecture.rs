@@ -690,6 +690,46 @@ fn tui_frame_loop_reports_a_carried_session_outcome_after_its_entry_restores() {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct CoverageBudget {
+    paths: BTreeMap<PathBuf, usize>,
+}
+
+// The parent test module excludes fixture wiring. Each child must explicitly
+// opt in unless its own file has one budgeted module-wide exclusion.
+fn presentation_test_coverage_matches(attributes: &[Attribute], budget: Option<usize>) -> bool {
+    let expected = match budget {
+        None => "on",
+        Some(1) => "off",
+        Some(_) => return false,
+    };
+    let mut markers = attributes
+        .iter()
+        .filter(|attr| attr.path().is_ident("coverage"));
+    markers.next().is_some_and(|attr| {
+        attr.parse_args::<syn::Ident>()
+            .is_ok_and(|mode| mode == expected)
+    }) && markers.next().is_none()
+}
+
+#[test]
+fn presentation_test_coverage_requires_a_single_explicit_budgeted_mode() {
+    let matches = |source, budget| {
+        let syntax = syn::parse_file(source).expect("test module parses");
+        presentation_test_coverage_matches(&syntax.attrs, budget)
+    };
+    let on = "#![coverage(on)]";
+    let off = "#![coverage(off)]";
+    assert!(matches(on, None));
+    assert!(matches(off, Some(1)));
+    assert!(!matches(off, None));
+    assert!(!matches(on, Some(1)));
+    assert!(!matches(off, Some(2)));
+    assert!(!matches("// #![coverage(on)]", None));
+    assert!(!matches("// #![coverage(off)]", Some(1)));
+    assert!(!matches("#![coverage(on)] #![coverage(off)]", None));
+}
+
 #[test]
 fn tui_presentation_keeps_tests_and_observation_policy_out_of_its_composition_module() {
     let root = workspace_root();
@@ -699,8 +739,7 @@ fn tui_presentation_keeps_tests_and_observation_policy_out_of_its_composition_mo
         .expect("TUI banner presentation is readable");
     let startup = fs::read_to_string(root.join("crates/tui/src/presentation/startup.rs"))
         .expect("TUI startup presentation is readable");
-    // The presentation tests are split per bounded context; every file keeps the
-    // module-level coverage exclusion so test fixtures never enter the gate.
+    // Each bounded context owns a separate test module and its coverage mode.
     let mut test_sources = Vec::new();
     rust_sources(
         &root.join("crates/tui/src/presentation/tests"),
@@ -710,10 +749,6 @@ fn tui_presentation_keeps_tests_and_observation_policy_out_of_its_composition_mo
         !test_sources.is_empty(),
         "the presentation tests must live in their own module"
     );
-    let tests = test_sources
-        .iter()
-        .map(|path| fs::read_to_string(path).expect("TUI presentation tests are readable"))
-        .collect::<Vec<_>>();
     let observation =
         fs::read_to_string(root.join("crates/tui/src/usecase/application/observation_lane.rs"))
             .expect("TUI observation policy is readable");
@@ -759,11 +794,18 @@ fn tui_presentation_keeps_tests_and_observation_policy_out_of_its_composition_mo
     assert!(!composition.contains("pub struct StartupSplash"));
     assert!(banner.contains("pub struct BannerScreenRunner"));
     assert!(startup.contains("pub struct StartupSplash"));
-    for (path, source) in test_sources.iter().zip(&tests) {
+    let budget: CoverageBudget = serde_json::from_str(include_str!("../coverage-off-budget.json"))
+        .expect("coverage budget has a path inventory");
+    for path in &test_sources {
+        let source = fs::read_to_string(path).expect("TUI presentation tests are readable");
+        let syntax = syn::parse_file(&source).expect("TUI presentation tests parse");
+        let relative = path
+            .strip_prefix(&root)
+            .expect("presentation tests are in the workspace");
         assert!(
-            source.contains("#![coverage(off)]"),
-            "{} must keep the module-level coverage exclusion",
-            path.display()
+            presentation_test_coverage_matches(&syntax.attrs, budget.paths.get(relative).copied()),
+            "{} must explicitly match the coverage budget",
+            relative.display()
         );
     }
     assert!(observation.contains("struct ObservationLane"));
@@ -819,11 +861,6 @@ fn controller_test_module_guard_requires_one_external_test_only_declaration() {
 
 #[test]
 fn tui_controller_keeps_its_bounded_contexts_and_tests_out_of_the_home_reducer() {
-    #[derive(serde::Deserialize)]
-    struct CoverageBudget {
-        paths: BTreeMap<PathBuf, usize>,
-    }
-
     let root = workspace_root();
     let controller =
         fs::read_to_string(root.join("crates/tui/src/usecase/application/controller.rs"))

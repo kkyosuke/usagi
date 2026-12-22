@@ -126,9 +126,9 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | Open | 文字 / paste / `Backspace` / `Delete` | filter または Directory の path 編集 |
 | Open | `Tab` / `Shift-Tab` | Projects / Recent / Directory |
 | Open | `Space` | Projects で複数 project を mark |
-| Open | `Enter` | project を開く。Projects の `⚠ Folder missing` 行では、その project の登録と履歴を削除 |
-| Open | `Ctrl-X` | 選択workspaceの登録解除確認 |
-| Open | `C`（空フィルタ時） | 存在しない登録のcleanup確認 |
+| Open | `Enter` | project を開く。Projects の `⚠ Folder missing` 行では登録と管理データの削除を確認（既定はキャンセル） |
+| Open | `Ctrl-X` | Projects で選択中の 1 件の[登録解除を確認](03-tui.md#画面と入力)。確定すると履歴、セッション、Memory、workspace 設定も削除。リポジトリと worktree は残す |
+| Open | `C`（空フィルタ時） | Projects でフォルダが消失した登録と管理データの一括削除を確認 |
 | Open | `Esc` | Welcomeへ戻る |
 | 登録解除確認 | `←` / `→` / `Tab` / `Shift-Tab` | Confirm / Cancel（既定 `[ no ]` / `[ cancel ]`） |
 | 登録解除確認 | `Enter` / `y` / `Y` | 選択ボタンを確定 / 即時 confirm |

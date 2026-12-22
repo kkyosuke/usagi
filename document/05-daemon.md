@@ -1112,11 +1112,44 @@ PR inventory）は `daemon/` 直下に残す。前者は workspace ごとに 1 �
 | 項目 | 規則 |
 |---|---|
 | digest | canonical workspace root を domain separation tag と length prefix 付きの SHA-256 に通し、先頭 6 byte を hex 12 文字にする（bootstrap broker key と同じ作り） |
-| 所属の証明 | `root.json` に canonical root を記録し、読み書きの前に必ず突き合わせる。名前が一致しても root が違えば **miss** として扱う |
+| 所属の証明 | `root.json` の canonical root と[ディレクトリの識別情報](02-architecture.md#クリーンアーキテクチャとの対応)を照合する。識別情報の記録後に同じパスが別のプロジェクトに置き換わると、古い状態の利用を拒否する |
 | 衝突 | miss のときは `<digest>-1`, `-2` … と候補を進める。16 件で打ち切り、共有せずに refuse する |
 | socket | subtree を経由しない。generation socket は `daemon/generations/<generation>/sock` のままなので、`sun_path` の長さ予算は変わらない |
 | 起動時の解決 | 起動 cwd を canonical 化し、**その path を含む adopted root のうち最長のもの**を採用する。subdirectory や session worktree（`<root>/.usagi/sessions/<name>`）から起動しても、workspace root が bind される |
 | legacy layout | `daemon/sessions.json` があれば、初回の解決が document をその `repository_root` の subtree へ rename し、`lifecycle-migration.json` に記録する。subtree が既に document を持つ場合は上書きせず、legacy を `sessions.json.migrated` へ退役させる |
+
+登録解除と、確認済みの欠落プロジェクトの整理は、対象の runtime mode で daemon を停止した状態で行う。
+`usagi clean --apply` でも、消えたプロジェクトの登録とその daemon データを一緒に処理する。
+登録だけが先に削除されていた場合も、Unite と前回のタブ履歴から対象パスを取り除く。
+履歴の更新に失敗した場合は、再試行に必要な daemon の記録を残す。
+対象の daemon が稼働中なら登録を残す。別の `USAGI_HOME` や runtime mode の daemon が
+同じプロジェクトを開いている場合も、使用中のプロジェクトは整理しない。
+ほかのプロジェクトの作業を確認し、使用中の daemon と同じ保存先・mode で
+`usagi daemon stop` が成功してから再試行する。
+
+CLI だけで使用したプロジェクトなど、TUI の登録一覧に表示されず、`Ctrl-X` で登録を解除できない場合も、
+`usagi clean --forget <PATH>` で対象を確認できる。古い状態を保存した `USAGI_HOME` と runtime mode で
+プロジェクトのルートを指定し、内容を確認して `usagi clean --forget <PATH> --apply` を実行する。
+
+| 確認対象 | 登録解除時の動作 |
+|---|---|
+| 書き込み中の処理 | registry の lock と bootstrap・lifecycle・daemon の各 lock を保持する。世代交代や Agent の再起動が未完了の場合、または書き込み可能な世代の停止を確認できない場合は処理を中止する |
+| プロジェクトの排他制御 | 元のプロジェクトに `.usagi/` が残っている場合、管理データを消す前に、すべての保存先と mode が共有する `<root>/.usagi/daemon/daemon.lock` を取得し、登録一覧の更新まで保持する。識別情報の一致しないディレクトリには lock を作成しない |
+| 所有権 | 対象パスそのものの `root.json` と `sessions.json` の root を照合する。別の workspace と workspace ID や session ID が重複する場合は削除しない |
+| 実行状態 | 対象のプロセスが稼働中または所有権不明なら削除しない。停止後の作成・削除途中の session は、Git 操作を再実行せずに記録を消す |
+| 再起動時の記録 | `daemon/initial-workspace.json` を読み取り、記録された絶対パスが対象のルートと完全に一致する場合だけこのファイルを消す。記録の有無はプロジェクト内の削除権限に影響しない |
+| 共有データ | 対象 ID に属する Agent、端末、dispatch、質問と回答、PR、通知、Memory、タブなどの記録だけを消す。操作 ID の再利用を防ぐ情報は残す |
+| プロジェクト内 | 記録した識別情報が一致する場合だけ、現在の mode の usagi 管理ファイルを整理する。識別情報がない旧登録や照合に失敗した場合は、プロジェクト内のファイルに触れない。Git worktree、ブランチ、利用者のファイルは保持する |
+
+所有権の確認に使う lifecycle は、関連データの削除が成功するまで残す。初回の起動に失敗して
+`root.json` しかない場合は、その記録から workspace ID を推測せずに未初期化の登録を取り除く。
+この場合はプロジェクト内の既存の lock だけを確認し、lock や保存先のディレクトリを作成しない。
+最後にプロジェクトの登録一覧を更新する。途中で失敗しても、同じ登録から再試行できる。
+
+同じリポジトリを再び開くと、ディスクに残した `.usagi/sessions/` の worktree を孤立した session として
+再検出することがある。リポジトリに旧形式の `.usagi/memory/*.md` が残っている場合も、
+新しい共有ストアへ[再度取り込まれることがある](02-architecture.md#markdown-永続化の-commit-contract)。
+登録解除ではこれらの作業ファイルや Markdown は削除しない。
 
 runtime mode は `USAGI_RUNTIME_MODE=production`（本番モード）、`USAGI_RUNTIME_MODE=development`（開発モード）、または `USAGI_RUNTIME_MODE=local`（ローカルモード）で明示する。production は `$USAGI_HOME` または `~/.usagi` 自体を使い、development はその `dev/` 子 directory、local はその `local/` 子 directory を使う。3 つの綴りはいずれも明示指定として尊重され、artifact の既定に上書きされない。環境変数を未指定または不正な値にした場合は、**その artifact に焼き込まれた既定 mode**（[artifact の既定 mode](#artifact-の既定-mode)）を使う。プロジェクト内の runtime state も同じ定義を使い、production は `<project_root>/.usagi/`、development は `<project_root>/.usagi/dev/`、local は `<project_root>/.usagi/local/` に保存する。旧 `device/` / `develop/` / `development/` との互換処理は行わない。
 したがって development 中・local mode 中に本番用の record / locator / lock / daemon-owned state へ触れず、必要なら `USAGI_RUNTIME_MODE=development cargo run` で local mode のまま開発用状態を選べる。`USAGI_HOME` を明示しても同じ分離を適用する。daemon が起動する Agent の MCP server には選択した mode も転送するため、Agent の完了報告も同じ daemon に届く。

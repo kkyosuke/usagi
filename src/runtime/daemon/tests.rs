@@ -2395,10 +2395,20 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
         wire(&held_root)
     );
     assert!(tenants.adopted().is_empty());
-    for declared in [Some(inside), Some(selected)] {
-        let bound = connection_workspace(&workspaces, &initial, declared.as_ref())
+    for declared in [&inside, &selected] {
+        let bound = connection_workspace(&workspaces, &initial, Some(declared))
             .expect("the retained startup workspace still answers");
         assert_eq!(bound.tenant.root(), held_root);
+    }
+
+    // Retaining the startup handle must never entitle a replacement project
+    // at the same path to use this generation's terminals.
+    std::fs::rename(&held_root, temporary.path().join("prior")).unwrap();
+    std::fs::create_dir(&held_root).unwrap();
+    for declared in [&selected, &inside] {
+        let refusal = resolver.resolve(Some(declared), None).unwrap_err();
+        assert!(refusal.message.contains("Open → Ctrl-X"));
+        assert!(connection_workspace(&workspaces, &initial, Some(declared)).is_none());
     }
 }
 
@@ -2574,6 +2584,71 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
     // connection instead of serving another workspace's state.
     assert!(tenants.retire(&second_root));
     assert!(connection_workspace(&workspaces, &initial, Some(&selected)).is_none());
+}
+
+#[test]
+fn workspace_replacement_is_refused_before_a_new_fence_or_parent_fallback() {
+    use usagi_core::infrastructure::ipc::WorkspaceResolver;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let data = temporary.path().join("data");
+    let daemon = data.join("daemon");
+    let parent = temporary.path().canonicalize().unwrap().join("outer");
+    let root = parent.join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let generation = usagi_core::domain::id::DaemonGeneration::new();
+    let tenants = Arc::new(TenantRegistry::new(
+        daemon.clone(),
+        FileWorkspaceFences {
+            singleton: None,
+            pid: std::process::id(),
+        },
+        SystemTenantOpener {
+            data_home: data,
+            generation,
+        },
+        DEFAULT_TENANT_LIMIT,
+    ));
+    let initial = tenants.adopt_initial(&parent).unwrap();
+    let workspaces: Workspaces = tenants.clone();
+    let resolver = TenantWorkspaces {
+        tenants: Arc::clone(&tenants),
+        daemon_dir: daemon.clone(),
+        initial: parent,
+        gate: AdmissionGate::new(generation, GenerationRole::Active),
+        expected_client_auth: None,
+    };
+    let selected = ClientWorkspace::Selected {
+        root: paths::wire_workspace_root(&root),
+    };
+    let bound = ClientWorkspace::Bound {
+        root: paths::wire_workspace_root(root.join("src")),
+    };
+    resolver.resolve(Some(&selected), None).unwrap();
+    std::fs::rename(&root, temporary.path().join("old")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+
+    for retained in [true, false] {
+        if !retained {
+            assert!(tenants.retire(&root));
+        }
+        assert_eq!(workspaces.all().len(), 1);
+        for declared in [&selected, &bound] {
+            let refusal = resolver.resolve(Some(declared), None).unwrap_err();
+            assert!(usagi_core::infrastructure::ipc::is_workspace_mismatch(
+                &refusal
+            ));
+            assert!(refusal.message.contains("Open → Ctrl-X"));
+            assert!(connection_workspace(&workspaces, &initial, Some(declared)).is_none());
+        }
+    }
+    assert!(
+        bound_workspace_root(&daemon, &root)
+            .unwrap_err()
+            .to_string()
+            .contains("Ctrl-X")
+    );
+    assert!(!root.join(".usagi").exists());
 }
 
 #[test]

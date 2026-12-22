@@ -292,8 +292,13 @@ mod tests {
 
         // A root that is there — even as a symlink to nothing — still exists.
         let present = daemon.path().join("present");
-        std::os::unix::fs::symlink(daemon.path().join("nowhere"), &present).unwrap();
+        std::fs::create_dir(&present).unwrap();
         let state = workspace_state::resolve(daemon.path(), &present).unwrap();
+        std::fs::rename(&present, daemon.path().join("previous")).unwrap();
+        std::os::unix::fs::symlink(daemon.path().join("nowhere"), &present).unwrap();
+        // A dangling link cannot be adopted, but its existence still protects
+        // branches that could belong to the previously registered workspace.
+        assert!(workspace_state::resolve(daemon.path(), &present).is_err());
         let data = super::workspace_lifecycle(&state);
         assert!(data.root_exists && !data.unreadable && data.sessions.is_none());
     }
