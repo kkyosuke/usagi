@@ -821,10 +821,7 @@ fn knowledge_search_cas_detects_concurrent_edit_and_delete() {
             Arc::default(),
         )
         .unwrap_err();
-    assert!(
-        edit_err.contains("Memory changed on disk since you started editing"),
-        "{edit_err}"
-    );
+    assert_eq!(edit_err, "Memory changed on disk. Ctrl-N to save as new.");
     assert_eq!(
         MemoryStore::new(tmp.path())
             .read("shared")
@@ -846,11 +843,36 @@ fn knowledge_search_cas_detects_concurrent_edit_and_delete() {
             Arc::default(),
         )
         .unwrap_err();
-    assert!(
-        delete_err.contains("Memory was deleted while you were editing"),
-        "{delete_err}"
-    );
+    assert_eq!(delete_err, "Memory was deleted. Ctrl-N to save as new.");
     assert!(!tmp.path().join(".usagi/memory/shared.md").exists());
+
+    // A new target can be claimed by another writer while the user picks a name.
+    let mut copy = EditableMemory {
+        name: "Draft Copy".into(),
+        title: "My draft".into(),
+        kind: usagi_core::domain::memory::MemoryType::Feedback,
+        body: "tui edit after delete".into(),
+        expected_fingerprint: None,
+    };
+    memory(tmp.path(), "draft-copy.md", "draft-copy", "another writer");
+    assert!(
+        port.save_memory(&copy, false, Arc::default())
+            .unwrap_err()
+            .contains("already exists")
+    );
+    let store = MemoryStore::new(tmp.path());
+    assert_eq!(
+        store.read("draft-copy").unwrap().unwrap().body,
+        "another writer"
+    );
+    copy.name.push('2');
+    let saved = port.save_memory(&copy, false, Arc::default()).unwrap();
+    assert_eq!(saved.name, "draft-copy2");
+    let created = store.read(&saved.name).unwrap().unwrap();
+    assert_eq!(created.title, copy.title);
+    assert_eq!(created.kind, copy.kind);
+    assert_eq!(created.body, copy.body);
+    assert!(store.read("shared").unwrap().is_none());
 }
 
 #[test]
