@@ -27,7 +27,7 @@ use usagi_core::infrastructure::store::dispatch::DispatchStore;
 use usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore;
 use usagi_core::infrastructure::store::workspace::Storage;
 use usagi_core::infrastructure::workspace_state::{self, WorkspaceState};
-use usagi_core::usecase::workspace::forget_with;
+use usagi_core::usecase::workspace::{forget_unregistered_with, forget_with};
 use usagi_daemon::infrastructure::generation_registry::read_registry_document;
 use usagi_daemon::usecase::authority::registry::DEFAULT_GENERATION_LIMIT;
 use usagi_daemon::usecase::generation::{GenerationRole, ProcessObservation};
@@ -119,24 +119,43 @@ pub(super) fn clean_unregistered(
     workspace_id: WorkspaceId,
 ) -> io::Result<()> {
     let storage = verify_data_home(storage.dir())?;
-    let _registry = storage.lock().map_err(io::Error::other)?;
-    let mut custody = exclude_writers(storage.dir())?;
-    if storage
-        .load_workspaces()
-        .map_err(io::Error::other)?
-        .iter()
-        .any(|w| w.path == root)
-    {
-        return Err(io::Error::other(CHANGED));
-    }
-    let Some(target) = Target::read(storage.dir(), root)? else {
-        return Err(io::Error::other(CHANGED));
-    };
-    if target.state.dir() != std::path::absolute(dir)? || target.id() != Some(workspace_id) {
-        return Err(io::Error::other(CHANGED));
-    }
-    clean::ensure_data_unlinked(&storage.dir().join("daemon"), root, target.state.dir())?;
-    target.purge(storage.dir(), true, &mut custody)
+    forget_unregistered(&storage, root, true, |target| {
+        if target.state.dir() != std::path::absolute(dir)? || target.id() != Some(workspace_id) {
+            return Err(preview_changed());
+        }
+        clean::ensure_data_unlinked(&storage.dir().join("daemon"), root, target.state.dir())
+    })
+}
+
+fn preview_changed() -> io::Error {
+    io::Error::other("Project changed. Preview again before applying.")
+}
+
+// Without a registration, the daemon record is the only proof available for
+// retry. Keep it and the writer locks until the history updates succeed.
+fn forget_unregistered(
+    storage: &Storage,
+    root: &Path,
+    missing_only: bool,
+    verify: impl FnOnce(&Target) -> io::Result<()>,
+) -> io::Result<()> {
+    let data = storage.dir();
+    forget_unregistered_with(
+        storage,
+        root,
+        || {
+            let mut custody = exclude_writers(data)?;
+            let target = Target::read(data, root)?.ok_or_else(preview_changed)?;
+            verify(&target)?;
+            target.purge_contents(data, missing_only, &mut custody)?;
+            Ok((target, custody))
+        },
+        |(target, _custody)| {
+            target.finish(data)?;
+            Ok(())
+        },
+    )
+    .map_err(io::Error::other)
 }
 
 /// Do not follow dangling symlinks or treat an unreadable ancestor as proof

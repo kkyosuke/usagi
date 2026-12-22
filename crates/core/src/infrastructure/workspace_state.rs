@@ -600,6 +600,7 @@ mod tests {
         assert_eq!(resolve(daemon.path(), &root).unwrap(), state);
         assert!(state.matches_original());
         assert!(state.matches_directory(&pinned.metadata().unwrap()));
+        outer.verify_path(&parent).unwrap();
         outer.verify_path(&root.join("src")).unwrap();
 
         std::fs::rename(&root, &old).unwrap();
@@ -790,12 +791,40 @@ mod tests {
                 .to_string()
                 .contains("Misplaced workspace root.json")
         );
-        let shared_slots =
-            |_: &Path, attempt| paths::workspace_state_dir(daemon.path(), &root, attempt);
+        let shared_slots = |owner: &Path, attempt| {
+            let key = if owner == intruder { &root } else { owner };
+            paths::workspace_state_dir(daemon.path(), key, attempt)
+        };
         assert_eq!(recorded_in_slots(&root, shared_slots).unwrap(), Some(state));
-        let other = recorded_in_slots(&intruder, shared_slots).unwrap().unwrap();
+        let lookup = || recorded_in_slots(&intruder, shared_slots);
+        let other = lookup().unwrap().unwrap();
         assert_eq!(other.root(), intruder);
         assert_eq!(other.dir(), taken);
+
+        // Even after a valid collision, a later slot must not hide a bad marker.
+        let marker = shared_slots(&root, 2).join(paths::WORKSPACE_STATE_ROOT_FILE);
+        create_private_dir(&marker).unwrap();
+        assert!(
+            lookup()
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid workspace root.json")
+        );
+        std::fs::remove_dir(&marker).unwrap();
+        std::fs::write(&marker, r#"{"root":"/unrelated"}"#).unwrap();
+        assert!(
+            lookup()
+                .unwrap_err()
+                .to_string()
+                .contains("Misplaced workspace root.json")
+        );
+        std::fs::copy(taken.join(paths::WORKSPACE_STATE_ROOT_FILE), &marker).unwrap();
+        assert!(
+            lookup()
+                .unwrap_err()
+                .to_string()
+                .contains("Ambiguous workspace registration")
+        );
     }
 
     #[test]

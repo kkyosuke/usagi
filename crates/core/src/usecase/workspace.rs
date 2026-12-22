@@ -691,6 +691,7 @@ mod tests {
 
     const ELIGIBLE: fn(&Path) -> anyhow::Result<bool> = |_| Ok(true);
     const NO_PURGE: fn(&Workspace) -> anyhow::Result<()> = |_| Ok(());
+    const CURRENT: fn(&Workspace) -> bool = |_| true;
 
     #[test]
     fn incomplete_cleanup_retains_registrations_and_history_for_retry() {
@@ -703,8 +704,8 @@ mod tests {
         };
         let registered = [alpha, beta];
         storage.save_workspaces(&registered).unwrap();
-        record_last_projects(&storage, &deck, |_| true).unwrap();
-        touch_unite(&storage, &deck.paths, ts(5), |_| true).unwrap();
+        record_last_projects(&storage, &deck, CURRENT).unwrap();
+        touch_unite(&storage, &deck.paths, ts(5), CURRENT).unwrap();
 
         let mut purged = Vec::new();
         let failed = forget_with(&storage, None, ELIGIBLE, |w| {
@@ -1056,24 +1057,16 @@ mod tests {
             &storage,
             &[alpha.path.clone(), beta.path.clone(), alpha.path.clone()],
             ts(10),
-            |_| true,
+            CURRENT,
         )
         .unwrap();
-        touch_unite(
-            &storage,
-            &[alpha.path.clone(), beta.path.clone()],
-            ts(12),
-            |_| true,
-        )
-        .unwrap();
-
+        let paths = vec![alpha.path.clone(), beta.path.clone()];
         assert_eq!(
             storage.load_unites().unwrap(),
-            vec![Unite::new(
-                vec![alpha.path.clone(), beta.path.clone()],
-                ts(12)
-            )]
+            [Unite::new(paths.clone(), ts(10))]
         );
+        touch_unite(&storage, &paths, ts(12), CURRENT).unwrap();
+        assert_eq!(storage.load_unites().unwrap(), [Unite::new(paths, ts(12))]);
         let items = recent(&storage).unwrap();
         let unites = items
             .iter()
@@ -1098,8 +1091,9 @@ mod tests {
     #[test]
     fn a_single_workspace_is_not_persisted_as_a_unite() {
         let (_tmp, storage) = storage();
-        touch_unite(&storage, &[PathBuf::from("/alpha")], ts(10), |_| true).unwrap();
+        touch_unite(&storage, &[PathBuf::from("/alpha")], ts(10), CURRENT).unwrap();
         assert_eq!(storage.load_unites().unwrap(), [] as [Unite; 0]);
+        assert!(!storage.dir().join("unites.json").exists());
     }
 
     #[test]
@@ -1149,7 +1143,7 @@ mod tests {
                 &storage,
                 &[PathBuf::from("/alpha"), PathBuf::from("/beta")],
                 ts(12),
-                |_| true
+                CURRENT
             )
             .is_err()
         );

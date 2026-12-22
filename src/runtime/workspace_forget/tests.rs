@@ -290,6 +290,54 @@ fn missing_project_only_cleans_its_exact_directory_and_rechecks_recreation() {
 }
 
 #[test]
+fn missing_unregistered_project_keeps_its_proof_until_history_can_be_pruned() {
+    use usagi_core::usecase::ports::WorkspaceRepository;
+
+    let (_temp, storage) = fixture();
+    let (gone, state, lifecycle) = project(&storage, "gone");
+    let other = register_dir(&storage, "other");
+    let last = LastProjectSet {
+        paths: vec![gone.path.clone(), other.path.clone()],
+        active: gone.path.clone(),
+    };
+    let group = Unite::new(last.paths.clone(), Utc::now());
+    storage.save_unites(from_ref(&group)).unwrap();
+    // Older versions removed only the registration, leaving the tab history.
+    storage.save_workspaces(from_ref(&other)).unwrap();
+    fs::remove_dir(&gone.path).unwrap();
+    let clean = || clean_unregistered(&storage, &gone.path, state.dir(), lifecycle.workspace_id);
+
+    fs::write(storage.dir().join("last-projects.json"), "{").unwrap();
+    assert!(clean().is_err());
+    assert_eq!(storage.load_unites().unwrap(), from_ref(&group));
+    assert_eq!(
+        DaemonLifecycleStore::new(state.dir())
+            .load()
+            .unwrap()
+            .as_ref(),
+        Some(&lifecycle)
+    );
+
+    storage
+        .transact(|tx| tx.replace_last_projects(Some(&last)))
+        .unwrap();
+    clean().unwrap();
+    assert!(!state.dir().exists());
+    assert_eq!(storage.load_workspaces().unwrap(), from_ref(&other));
+    assert_eq!(
+        storage.load_unites().unwrap(),
+        [Unite::new(vec![other.path.clone()], group.updated_at)]
+    );
+    assert_eq!(
+        storage.load_last_projects().unwrap(),
+        Some(LastProjectSet {
+            paths: vec![other.path.clone()],
+            active: other.path,
+        })
+    );
+}
+
+#[test]
 fn bulk_cleanup_shares_custody_and_skips_a_restored_project() {
     let (_temp, storage) = fixture();
     let (first, first_state, _) = project(&storage, "first");

@@ -1120,6 +1120,8 @@ PR inventory）は `daemon/` 直下に残す。前者は workspace ごとに 1 �
 
 登録解除と、確認済みの欠落プロジェクトの整理は、対象の runtime mode で daemon を停止した状態で行う。
 `usagi clean --apply` でも、消えたプロジェクトの登録とその daemon データを一緒に処理する。
+登録だけが先に削除されていた場合も、Unite と前回のタブ履歴から対象パスを取り除く。
+履歴の更新に失敗した場合は、再試行に必要な daemon の記録を残す。
 対象の daemon が稼働中なら登録を残す。別の `USAGI_HOME` や runtime mode の daemon が
 同じプロジェクトを開いている場合も、使用中のプロジェクトは整理しない。
 ほかのプロジェクトの作業を確認し、使用中の daemon と同じ保存先・mode で

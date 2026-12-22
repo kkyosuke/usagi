@@ -3,10 +3,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use usagi_core::usecase::workspace::forget_unregistered_with;
-
 use super::{
-    Storage, Target, Workspace, absent, exclude_writers, forget_matching, verify_data_home,
+    Storage, Target, Workspace, absent, forget_matching, forget_unregistered, preview_changed,
+    verify_data_home,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,10 +21,6 @@ fn not_found() -> io::Error {
         io::ErrorKind::NotFound,
         "No saved workspace matches this exact path. Check the project path and USAGI_HOME.",
     )
-}
-
-fn changed() -> io::Error {
-    io::Error::other("Project changed. Preview again before applying.")
 }
 
 fn local_files(target: Option<&Target>) -> bool {
@@ -86,30 +81,17 @@ impl Plan {
                 |entry, current| entry == expected && self.matches(current),
             )?;
             if removed.is_empty() {
-                return Err(changed());
+                return Err(preview_changed());
             }
             return Ok(());
         }
 
-        let data = storage.dir();
-        forget_unregistered_with(
-            storage,
-            &self.root,
-            || {
-                let mut custody = exclude_writers(data)?;
-                let current = Target::read(data, &self.root)?.ok_or_else(changed)?;
-                if !self.matches(Some(&current)) {
-                    return Err(changed().into());
-                }
-                current.purge_contents(data, false, &mut custody)?;
-                Ok((current, custody))
-            },
-            |(current, _custody)| {
-                current.finish(data)?;
-                Ok(())
-            },
-        )
-        .map_err(io::Error::other)
+        forget_unregistered(storage, &self.root, false, |current| {
+            if !self.matches(Some(current)) {
+                return Err(preview_changed());
+            }
+            Ok(())
+        })
     }
 }
 
