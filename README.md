@@ -104,7 +104,7 @@ AGY と Codex 0.178.0 以降では、[再開先を指定](document/01-overview.m
 [Config](document/03-tui.md#settings-scope-と-workspace-entry) の通常の保存では、`●` が付いた項目だけを更新します。設定の読み込みに失敗した場合は、ファイルを修復してから Config を開き直してください。
 Workspace Config の `Env` で確認・編集できるのは、その workspace に保存した変数だけです。全 workspace 共通の変数は Overview の `env global` で編集できます。
 Overview や Closeup では、[環境変数エディタ](document/03-tui.md#env-editor)を閉じてから `Ctrl-O s` でメモを開けます。
-起動時に環境変数の警告が出た場合は、[Workspace Config の Env に設定できない変数](document/09-env.md#workspace-が-bind-できない変数)を確認してください。
+[予約済みの環境変数](document/09-env.md#workspace-が-bind-できない変数)が原因で起動できない場合は、エラーに表示された変数を Workspace Config の `Env` から削除して保存してください。
 Closeup の `agent -m <cli>` や Director の新規起動では `.usagi/config.toml` で設定した `<cli>:<model>` 指定にも対応し、`Ctrl-O e` でグローバル / workspace 共通の定型プロンプト（スニペット）を管理・挿入できます。
 [Memory](document/03-tui.md#memory-の検索) や[スニペット](document/03-tui.md#定型プロンプトprompt-snippets)の編集中に別の画面で更新や削除があった場合は、`Ctrl-N` で下書きを引き継ぎ、未使用の名前（スニペットでは ID）を入力して `Ctrl-S` で保存できます。
 [Memory とスニペットの本文](document/03-tui.md#memory-とスニペットの本文入力)に上限を超えるテキストを貼り付けると、下書きを保ったまま上限を表示します。短くして貼り付け直してください。
