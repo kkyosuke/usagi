@@ -9,10 +9,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::NamedTempFile;
+use usagi_core::domain::session_lifecycle::validate_session_name;
 use uuid::Uuid;
 
 #[derive(Debug, clap::Args)]
@@ -84,7 +85,7 @@ struct Record {
     patches: [String; 2],
 }
 
-fn label(name: &str) -> Result<&str> {
+fn checkpoint_label(name: &str) -> Result<&str> {
     ensure!(
         (1..=48).contains(&name.len())
             && name.as_bytes()[0].is_ascii_alphanumeric()
@@ -93,6 +94,11 @@ fn label(name: &str) -> Result<&str> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
         "invalid name"
     );
+    Ok(name)
+}
+
+fn session_name(name: &str) -> Result<&str> {
+    validate_session_name(name).context("invalid session name")?;
     Ok(name)
 }
 
@@ -159,15 +165,31 @@ fn check_index(path: &Path, index: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+fn private_index_dir() -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+fn copy_index(original: &Path, copy: &Path) -> io::Result<()> {
+    // Git rechecks same-size files whose timestamps match the index. Giving
+    // the private copy a newer timestamp can hide an edit made at checkout.
+    let mut source = fs::File::open(original)?;
+    let modified = source.metadata()?.modified()?;
+    let mut target = fs::File::create_new(copy)?;
+    io::copy(&mut source, &mut target)?;
+    target.set_modified(modified)
+}
+
 fn capture(path: &Path, extra: &[String]) -> Result<(String, [Vec<u8>; 2])> {
     let head = value(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     let original = value(
         path,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
     )?;
-    let temp = tempfile::tempdir()?;
+    let temp = private_index_dir()?;
     let copy = temp.path().join("index");
-    fs::copy(original, &copy)?;
+    copy_index(Path::new(&original), &copy)?;
     let index = Some(copy.as_path());
     check_index(path, index)?;
     let diff = |mode: &[&str]| {
@@ -175,6 +197,7 @@ fn capture(path: &Path, extra: &[String]) -> Result<(String, [Vec<u8>; 2])> {
             "diff",
             "--binary",
             "--full-index",
+            "--unified=3",
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
@@ -198,6 +221,8 @@ fn capture(path: &Path, extra: &[String]) -> Result<(String, [Vec<u8>; 2])> {
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
         for item in extra {
+            // Match the session-relative spelling emitted by git ls-files.
+            let item = item.trim_start_matches("./");
             let file = path.join(item);
             ensure!(
                 allowed.split(|b| *b == 0).any(|p| p == item.as_bytes())
@@ -252,7 +277,16 @@ fn clean_target(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn patches(root: &Path, data: &[Vec<u8>; 2]) -> Result<Vec<(bool, NamedTempFile)>> {
+fn checked_patches(
+    root: &Path,
+    head: &str,
+    data: &[Vec<u8>; 2],
+) -> Result<Vec<(bool, NamedTempFile)>> {
+    // Both patches start at the saved HEAD, which can differ from the root
+    // checkout. --check leaves this index unchanged for the second patch.
+    let dir = private_index_dir()?;
+    let index = dir.path().join("index");
+    git(root, Some(&index), &["read-tree", head])?;
     let mut files = Vec::new();
     for (cached, bytes) in [true, false].into_iter().zip(data) {
         if bytes.is_empty() {
@@ -260,17 +294,13 @@ fn patches(root: &Path, data: &[Vec<u8>; 2]) -> Result<Vec<(bool, NamedTempFile)
         }
         let mut temp = NamedTempFile::new()?;
         temp.write_all(bytes)?;
+        let file = temp.path().to_str().context("invalid temporary path")?;
         let items = git(
             root,
-            None,
-            &[
-                "apply",
-                "--numstat",
-                "-z",
-                "--",
-                temp.path().to_str().context("invalid temporary path")?,
-            ],
-        )?;
+            Some(&index),
+            &["apply", "--numstat", "-z", "--", file],
+        )
+        .context("cannot parse checkpoint patch")?;
         for item in items.split(|b| *b == 0).filter(|i| !i.is_empty()) {
             let path = item
                 .splitn(3, |b| *b == b'\t')
@@ -282,6 +312,19 @@ fn patches(root: &Path, data: &[Vec<u8>; 2]) -> Result<Vec<(bool, NamedTempFile)
                 "patch touches managed paths"
             );
         }
+        git(
+            root,
+            Some(&index),
+            &[
+                "apply",
+                "--cached",
+                "--check",
+                "--whitespace=nowarn",
+                "--",
+                file,
+            ],
+        )
+        .context("checkpoint patch does not apply to the saved HEAD")?;
         files.push((cached, temp));
     }
     Ok(files)
@@ -323,7 +366,7 @@ impl Workspace {
             identity(&self.session(&["list"])?, name, empty)? == *ids,
             "session identity changed"
         );
-        let path = self.root.join(".usagi/sessions").join(label(name)?);
+        let path = self.root.join(".usagi/sessions").join(session_name(name)?);
         let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
         ensure!(
             path.canonicalize()? == path
@@ -343,7 +386,7 @@ impl Workspace {
         source: &str,
         extra: &[String],
     ) -> Result<String> {
-        let file = store.join(format!("{}.json", label(name)?));
+        let file = store.join(format!("{}.json", checkpoint_label(name)?));
         ensure!(!file.try_exists()?, "existing checkpoint");
         let ids = identity(snapshot, source, false)?;
         let first = capture(&self.managed(source, &ids, false)?, extra)?;
@@ -352,7 +395,7 @@ impl Workspace {
             "source changed"
         );
         let (head, data) = first;
-        patches(&self.root, &data)?;
+        checked_patches(&self.root, &head, &data)?;
         let record = Record {
             label: name.to_owned(),
             source: source.to_owned(),
@@ -380,8 +423,8 @@ impl Workspace {
         let record: Record = serde_json::from_value(decode(&bytes)?)?;
         ensure!(
             record.ids[0] == workspace
-                && file.file_stem() == Some(label(&record.label)?.as_ref())
-                && label(&record.source).is_ok()
+                && file.file_stem() == Some(checkpoint_label(&record.label)?.as_ref())
+                && validate_session_name(&record.source).is_ok()
                 && record.head == head,
             "checkpoint mismatch"
         );
@@ -390,15 +433,16 @@ impl Workspace {
 
     fn restore(&self, snapshot: &Value, record: &Record, name: &str) -> Result<()> {
         let head = &record.head;
-        let files = patches(
+        let files = checked_patches(
             &self.root,
+            head,
             &[
                 STANDARD.decode(&record.patches[0])?,
                 STANDARD.decode(&record.patches[1])?,
             ],
         )?;
         let parent = self.root.join(".usagi/sessions");
-        let target = parent.join(label(name)?);
+        let target = parent.join(session_name(name)?);
         ensure!(
             record.source != name
                 && sessions(snapshot)?.iter().all(|r| r["name"] != name)
@@ -416,7 +460,8 @@ impl Workspace {
         );
         let branch = format!("refs/heads/checkpoint-{}", Uuid::new_v4().simple());
         pin(&self.root, &branch, head)?;
-        let response = self.session(&["create", name, "--base", &branch]);
+        // A valid session name can start with '-' and even look like a CLI option.
+        let response = self.session(&["create", "--base", &branch, "--", name]);
         git(
             &self.root,
             None,
@@ -465,8 +510,14 @@ impl Workspace {
             Path::new(&value(&self.root, &["rev-parse", "--show-toplevel"])?) == self.root,
             "run at workspace root"
         );
-        if let Action::Save { name, .. } | Action::Restore { name, .. } = action {
-            label(name)?;
+        if let Action::Save { name, session, .. }
+        | Action::Restore {
+            name,
+            into: session,
+        } = action
+        {
+            checkpoint_label(name)?;
+            session_name(session)?;
         }
         let snapshot = self.session(&["list"])?;
         let workspace = uuid(&snapshot["workspace_id"])?;
@@ -497,7 +548,10 @@ impl Workspace {
                 }
             }
             Action::Restore { name, into } => {
-                let item = self.read(&store.join(format!("{}.json", label(name)?)), &workspace)?;
+                let item = self.read(
+                    &store.join(format!("{}.json", checkpoint_label(name)?)),
+                    &workspace,
+                )?;
                 self.restore(&snapshot, &item, into)?;
                 writeln!(out, "restored {name} into {into} {}", item.head)?;
             }

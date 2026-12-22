@@ -300,7 +300,7 @@ pub fn completion(input: &str) -> Option<String> {
 /// `session` の引数を typed intent へ解釈する。
 ///
 /// Remove は表示名を identity に使わず、controller が現在 active な stable
-/// `SessionId` へ解決する。`list` と `overview` は daemon snapshot を refresh する。
+/// `SessionId` へ解決する。`list` は一覧を更新し、`overview` は変更パスの集計を開く。
 ///
 /// # Errors
 ///

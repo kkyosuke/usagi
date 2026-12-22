@@ -8,7 +8,7 @@ use usagi_core::domain::prompt_snippet::{
 use usagi_core::infrastructure::snippet_catalog::{
     SnippetCatalogError, delete_snippet, load_effective, save_snippet,
 };
-use usagi_tui::usecase::application::snippets::PromptSnippetPort;
+use usagi_tui::usecase::application::snippets::{PromptSnippetPort, SnippetSaveError};
 
 pub(crate) struct FsPromptSnippets {
     data_home: PathBuf,
@@ -26,6 +26,9 @@ impl FsPromptSnippets {
 
 fn safe_error(error: &SnippetCatalogError) -> String {
     match error {
+        SnippetCatalogError::Conflict => {
+            "Snippet changed. Esc then Ctrl-O e to refresh.".to_owned()
+        }
         SnippetCatalogError::AlreadyExists { scope, id } => {
             format!(
                 "Snippet '{id}' already exists in {} catalog",
@@ -54,21 +57,29 @@ impl PromptSnippetPort for FsPromptSnippets {
         scope: SnippetScope,
         id: &SnippetId,
         definition: &SnippetDefinition,
-        overwrite: bool,
-    ) -> Result<(), String> {
+        expected: Option<&SnippetDefinition>,
+    ) -> Result<(), SnippetSaveError> {
         save_snippet(
             &self.data_home,
             &self.workspace_root,
             scope,
             id,
             definition,
-            overwrite,
+            expected,
         )
-        .map_err(|error| safe_error(&error))
+        .map_err(|error| match error {
+            SnippetCatalogError::Conflict => SnippetSaveError::Conflict,
+            other => SnippetSaveError::Failed(safe_error(&other)),
+        })
     }
 
-    fn delete(&mut self, scope: SnippetScope, id: &SnippetId) -> Result<bool, String> {
-        delete_snippet(&self.data_home, &self.workspace_root, scope, id)
+    fn delete(
+        &mut self,
+        scope: SnippetScope,
+        id: &SnippetId,
+        expected: &SnippetDefinition,
+    ) -> Result<bool, String> {
+        delete_snippet(&self.data_home, &self.workspace_root, scope, id, expected)
             .map_err(|error| safe_error(&error))
     }
 }
@@ -92,6 +103,39 @@ mod tests {
     }
 
     #[test]
+    fn stale_global_edits_cannot_replace_or_delete_another_workspaces_update() {
+        let home = tempdir().unwrap();
+        let first = tempdir().unwrap();
+        let second = tempdir().unwrap();
+        let mut a = FsPromptSnippets::new(home.path(), first.path());
+        let mut b = FsPromptSnippets::new(home.path(), second.path());
+        let scope = SnippetScope::Global;
+        let id = id("review");
+        a.save(scope, &id, &def("Review", "original"), None)
+            .unwrap();
+        let loaded = a.load().unwrap().snippets.pop().unwrap();
+        let original = def(&loaded.title, &loaded.body);
+        let newer = def("Review", "newer");
+        let draft = def("My review", "draft");
+        b.save(scope, &id, &newer, Some(&original)).unwrap();
+        assert_eq!(
+            a.save(scope, &id, &draft, Some(&original)),
+            Err(SnippetSaveError::Conflict)
+        );
+        assert_eq!(
+            a.delete(scope, &id, &original).unwrap_err(),
+            "Snippet changed. Esc then Ctrl-O e to refresh."
+        );
+        assert_eq!(b.load().unwrap().snippets[0].body, "newer");
+        assert!(b.delete(scope, &id, &newer).unwrap());
+        assert_eq!(
+            a.save(scope, &id, &draft, Some(&original)),
+            Err(SnippetSaveError::Conflict)
+        );
+        assert_eq!(a.load().unwrap().snippets, Vec::new());
+    }
+
+    #[test]
     fn fs_prompt_snippets_crud_and_safe_error_mapping() {
         let home = tempdir().expect("home");
         let workspace = tempdir().expect("workspace");
@@ -102,7 +146,7 @@ mod tests {
             SnippetScope::Workspace,
             &id("review"),
             &def("Code Review", "Review this diff"),
-            false,
+            None,
         )
         .expect("save");
         let loaded = port.load().expect("loaded");
@@ -114,19 +158,22 @@ mod tests {
                 SnippetScope::Workspace,
                 &id("review"),
                 &def("Dup", "Dup"),
-                false,
+                None,
             )
             .expect_err("dup");
-        assert!(dup.contains("already exists"));
-        assert!(!dup.contains(workspace.path().to_str().unwrap_or("")));
+        assert_eq!(
+            dup,
+            SnippetSaveError::Failed("Snippet 'review' already exists in workspace catalog".into())
+        );
 
+        let expected = def("Code Review", "Review this diff");
         assert!(
-            port.delete(SnippetScope::Workspace, &id("review"))
+            port.delete(SnippetScope::Workspace, &id("review"), &expected)
                 .expect("delete")
         );
         assert!(
             !port
-                .delete(SnippetScope::Workspace, &id("review"))
+                .delete(SnippetScope::Workspace, &id("review"), &expected)
                 .expect("absent")
         );
 
@@ -143,7 +190,7 @@ mod tests {
             "Malformed snippets.toml"
         );
         assert_eq!(
-            port.delete(SnippetScope::Global, &id("review"))
+            port.delete(SnippetScope::Global, &id("review"), &expected)
                 .expect_err("malformed delete"),
             "Malformed snippets.toml"
         );

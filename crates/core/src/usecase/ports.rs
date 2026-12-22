@@ -23,11 +23,12 @@ pub struct MemorySource {
 
 /// Operations available while a memory repository transaction is locked.
 pub trait MemoryTransaction {
-    /// Read one memory from the locked source set.
+    /// Read a memory whose declared name addresses the same source, so
+    /// saving the returned record cannot redirect an update to another file.
     ///
     /// # Errors
     ///
-    /// Returns an error when the name or source is invalid.
+    /// Returns an error for an invalid name, invalid source or mismatched identity.
     fn get(&self, name: &str) -> Result<Option<Memory>>;
 
     /// Commit one memory source.
@@ -62,12 +63,16 @@ pub trait MemoryRepository {
     /// Returns an error when neither the derived index nor sources can be read.
     fn summaries(&self) -> Result<Vec<MemorySummary>>;
 
-    /// Read source-backed memories while preserving their filenames.
+    /// Project each source and its filename as it is read. Only returned values
+    /// are collected. The caller determines the result order.
     ///
     /// # Errors
     ///
-    /// Returns an error when the source directory cannot be observed.
-    fn sources(&self) -> Result<Vec<MemorySource>>;
+    /// Returns an error when the source directory or filenames cannot be read.
+    fn filter_map_sources<T: Send>(
+        &self,
+        project: impl Fn(MemorySource) -> Option<T> + Sync,
+    ) -> Result<Vec<T>>;
 
     /// Delete one memory.
     ///
@@ -143,6 +148,7 @@ pub trait WorkspaceRegistryTransaction {
     ///
     /// Returns an error when Unite storage cannot be written.
     fn save_unites(&self, unites: &[Unite]) -> Result<()>;
+
     /// Read the saved tab order under the registry lock.
     ///
     /// # Errors
@@ -152,7 +158,8 @@ pub trait WorkspaceRegistryTransaction {
     /// Replace the saved deck, or clear it after its last member is removed.
     ///
     /// # Errors
-    /// Returns an error if the change cannot be persisted.
+    /// Reject invalid decks without modifying saved history. Return an error
+    /// if the change cannot be persisted.
     fn replace_last_projects(
         &self,
         projects: Option<&crate::domain::recent::LastProjectSet>,

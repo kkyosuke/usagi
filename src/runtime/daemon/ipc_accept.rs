@@ -160,6 +160,7 @@ pub(super) fn spawn_ipc_server(
     build: &BuildIdentity,
     daemon_process: DaemonRecord,
     custody: Option<FsCustodyProbe>,
+    singleton: Arc<std::sync::OnceLock<super::NodeIdentity>>,
     hydration: RuntimeHydration,
     // The fence for `workspace_root`, when this process may acquire and release
     // it once handed off and idle (including a promoted standby sharing a
@@ -189,6 +190,7 @@ pub(super) fn spawn_ipc_server(
         data_dir.join("daemon"),
         FileWorkspaceFences {
             pid: std::process::id(),
+            singleton: Some((data_dir.join("daemon/daemon.lock"), singleton)),
         },
         SystemTenantOpener {
             data_home: data_dir.to_path_buf(),
@@ -197,6 +199,9 @@ pub(super) fn spawn_ipc_server(
         DEFAULT_TENANT_LIMIT,
     ));
     let initial = tenants.adopt_initial(workspace_root)?;
+    // The receipt is only a fallback for a later unresponsive restart.
+    // Losing it must not strand a promoted standby after handoff commit.
+    let _ = super::recovery::remember_workspace(data_dir, &daemon_process, workspace_root);
     let runtime = initial.runtime().clone();
     // This generation's authority over the connections it serves. It is created
     // in the `active` role, which is the role `serve` binds and the registry
@@ -363,7 +368,9 @@ pub(super) fn spawn_ipc_server(
         fence.gate.clone(),
         Arc::clone(&shutdown),
     )?);
-    let (teardown, teardown_worker) = start_session_teardown_worker(
+    let teardown = tenants.teardown_signal();
+    let teardown_worker = start_session_teardown_worker(
+        Arc::clone(&teardown),
         Arc::clone(&workspaces),
         Arc::clone(&agent),
         Arc::clone(&terminal),
@@ -1336,6 +1343,10 @@ impl DaemonReady for IpcReady<'_> {
                 path: daemon_dir.join("daemon.json"),
             },
         };
+        let singleton = Arc::new(std::sync::OnceLock::new());
+        if let Some(locked) = custody.locked {
+            let _ = singleton.set(locked);
+        }
         self.publish_with(|listener, generation| {
             spawn_ipc_server(
                 listener,
@@ -1345,6 +1356,7 @@ impl DaemonReady for IpcReady<'_> {
                 &self.build,
                 process,
                 Some(custody),
+                singleton,
                 RuntimeHydration::All,
                 self.initial_fence.clone(),
                 None,
@@ -1828,8 +1840,10 @@ impl Drop for ShutdownAcceptedStreamOnDrop {
 }
 
 pub(super) struct ServeLauncher {
+    pub(super) cold_workspace: Option<(PathBuf, paths::DataHome)>,
     pub(super) exe: PathBuf,
-    pub(super) launched: RefCell<Option<std::process::Child>>,
+    pub(super) data_dir: PathBuf,
+    pub(super) launched: RefCell<Option<(std::process::Child, Instant)>>,
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=explicit_artifact_replacement_runs_under_one_coalesced_operation
@@ -1881,17 +1895,66 @@ impl DaemonLauncher for ServeLauncher {
             .stderr(std::process::Stdio::null());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        if let Some((root, home)) = &self.cold_workspace {
+            command
+                .current_dir(root)
+                .env(paths::DATA_DIR_ENV, home.base())
+                .env(paths::RUNTIME_MODE_ENV, home.mode().as_env_value());
+        }
         let child = command.spawn()?;
-        self.launched.replace(Some(child));
+        self.launched.replace(Some((child, Instant::now())));
         Ok(())
+    }
+
+    fn is_ready(&self, owner: &DaemonRecord) -> bool {
+        // The child records itself before it binds or claims the generation.
+        // A concurrent successful launch can also satisfy this request, but
+        // only if the same exact owner is still current after its hello.
+        let Ok(client) = super::connect_client(
+            &self.data_dir,
+            super::ClientPolicy::cli(),
+            current_build(),
+            super::ClientWorkspace::Unbound,
+            |stream| {
+                super::deadline_transport(
+                    SystemClock::new(),
+                    stream,
+                    super::ROLLOVER_PROBE_BUDGET_MS,
+                )
+            },
+        ) else {
+            return false;
+        };
+        let Ok(Some(registry)) = super::recovery::validated_registry(&self.data_dir) else {
+            return false;
+        };
+        let Some(active) = registry.active() else {
+            return false;
+        };
+        if active.process.pid != owner.pid
+            || Some(&active.process.start_identity) != owner.process_start_identity.as_ref()
+        {
+            return false;
+        }
+        let store = DaemonRecordStore::new(FsRecordFile {
+            path: self.data_dir.join("daemon/daemon.json"),
+        });
+        client.daemon_generation().0 == active.generation.as_str()
+            && store.load().ok().flatten().as_ref() == Some(owner)
     }
 
     fn launched_exit(&self) -> std::io::Result<Option<String>> {
         let mut launched = self.launched.borrow_mut();
-        let Some(child) = launched.as_mut() else {
+        let Some((child, since)) = launched.as_mut() else {
             return Ok(None);
         };
         let Some(status) = child.try_wait()? else {
+            if since.elapsed() >= Duration::from_secs(30) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "daemon did not finish startup within 30 seconds",
+                ));
+            }
             return Ok(None);
         };
         launched.take();
@@ -1899,7 +1962,7 @@ impl DaemonLauncher for ServeLauncher {
     }
 
     fn abort_launch(&self) -> std::io::Result<()> {
-        let Some(mut child) = self.launched.borrow_mut().take() else {
+        let Some((mut child, _)) = self.launched.borrow_mut().take() else {
             return Ok(());
         };
         if child.try_wait()?.is_some() {
@@ -1971,7 +2034,7 @@ pub(super) fn serve_bootstrap_broker(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    let listener = usagi_daemon::infrastructure::unix_transport::bind_local_socket(&socket)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

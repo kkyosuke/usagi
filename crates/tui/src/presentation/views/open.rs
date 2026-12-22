@@ -105,7 +105,7 @@ pub struct Open {
     unite_paths: HashSet<std::path::PathBuf>,
     cleanup_confirming: bool,
     cleanup_confirmation: ConfirmationModal,
-    unregistering_path: Option<std::path::PathBuf>,
+    unregistering: Option<Workspace>,
     unregister_confirmation: ConfirmationModal,
     notice: Option<String>,
 }
@@ -156,7 +156,7 @@ impl Open {
             unite_paths: HashSet::new(),
             cleanup_confirming: false,
             cleanup_confirmation: ConfirmationModal::new(),
-            unregistering_path: None,
+            unregistering: None,
             unregister_confirmation: ConfirmationModal::new(),
             notice: None,
         }
@@ -307,7 +307,9 @@ impl Open {
     /// Path whose registry entry awaits explicit removal confirmation.
     #[must_use]
     pub fn unregistering_path(&self) -> Option<&std::path::Path> {
-        self.unregistering_path.as_deref()
+        self.unregistering
+            .as_ref()
+            .map(|workspace| workspace.path.as_path())
     }
 
     /// Whether the destructive action is selected in the unregister modal.
@@ -451,19 +453,19 @@ impl Open {
 
     /// Ask for explicit confirmation before removing the selected registry entry.
     ///
-    /// This records only the entry path. The caller owns the actual registry
-    /// mutation, so this view can never delete the workspace directory or data.
+    /// Keep the registration the user saw so a replacement at the same path
+    /// cannot be accidentally removed when the user confirms.
     pub fn request_unregister(&mut self) {
         if self.view != OpenView::Projects {
             return;
         }
-        self.unregistering_path = self.selected().map(|workspace| workspace.path.clone());
+        self.unregistering = self.selected().cloned();
         self.unregister_confirmation.select_cancel();
     }
 
     /// Dismiss a selected-entry unregister confirmation without mutation.
     pub fn cancel_unregister(&mut self) {
-        self.unregistering_path = None;
+        self.unregistering = None;
         self.unregister_confirmation.select_cancel();
     }
 
@@ -473,13 +475,13 @@ impl Open {
     }
 
     /// Unconditionally accept a pending unregister confirmation (explicit `y`/`Y`).
-    pub fn accept_unregister(&mut self) -> Option<std::path::PathBuf> {
+    pub fn accept_unregister(&mut self) -> Option<Workspace> {
         self.unregister_confirmation.select_cancel();
-        self.unregistering_path.take()
+        self.unregistering.take()
     }
 
-    /// Consume the path selected for confirmed registry removal (`Enter`).
-    pub fn confirm_unregister(&mut self) -> Option<std::path::PathBuf> {
+    /// Consume the registration selected for confirmed registry removal (`Enter`).
+    pub fn confirm_unregister(&mut self) -> Option<Workspace> {
         if !self.unregister_confirmation.is_confirm_selected() {
             self.cancel_unregister();
             return None;
@@ -496,7 +498,7 @@ impl Open {
         crate::presentation::prune_recent_paths(&mut self.history, paths);
         self.cleanup_confirming = false;
         self.cleanup_confirmation.select_cancel();
-        self.unregistering_path = None;
+        self.unregistering = None;
         self.unregister_confirmation.select_cancel();
         self.selected_index = 0;
     }
@@ -751,7 +753,7 @@ fn body_lines(width: usize, open: &Open, now: DateTime<Utc>, budget: usize) -> V
         )));
         if open.missing_paths.contains(&overview.workspace.path) {
             let label = if i == open.selected_index() {
-                "    ⚠ Folder missing · Enter to remove"
+                "    ⚠ Folder missing · Enter to review removal"
             } else {
                 "    ⚠ Folder missing"
             };
@@ -797,7 +799,7 @@ fn notice_lines(width: usize, notice: Option<&str>) -> Vec<String> {
 #[must_use]
 pub fn render(raw_height: usize, raw_width: usize, open: &Open, now: DateTime<Utc>) -> Vec<String> {
     let footer = if open.selected_missing().is_some() {
-        "Enter remove registration and history / ↑↓ select / Esc back"
+        "Enter review removal / ↑↓ select / Esc back"
     } else {
         FOOTER
     };
@@ -1138,7 +1140,7 @@ mod tests {
         open.request_unregister();
         open.toggle_unregister_choice();
         assert!(open.unregister_confirm_selected());
-        let path = open.confirm_unregister().unwrap();
+        let path = open.confirm_unregister().unwrap().path;
         assert_eq!(path, Path::new("/tmp/beta"));
         open.remove_paths(&[path]);
         assert_eq!(open.workspaces().len(), 1);

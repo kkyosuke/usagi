@@ -884,8 +884,9 @@ fn readiness_ticket_is_revalidated_before_launch_effects() {
         capabilities: ticket.capabilities.clone(),
         generation: ticket.generation,
     };
+    let context = AgentLaunchContext::new(AgentLaunchSource::Manual, AgentLaunchEntry::Agent);
     let error = runtime
-        .launch_after_readiness(
+        .launch_from_after_readiness(
             &operation,
             &intent,
             &FakeScope(Ok(ResolvedAgentScope {
@@ -893,6 +894,7 @@ fn readiness_ticket_is_revalidated_before_launch_effects() {
                 working_directory: PathBuf::from("/worktree"),
             })),
             Some(&stale),
+            context.clone(),
         )
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::RevisionConflict);
@@ -903,7 +905,7 @@ fn readiness_ticket_is_revalidated_before_launch_effects() {
 
     std::fs::remove_file(fixture.path().join("claude")).unwrap();
     let error = runtime
-        .launch_after_readiness(
+        .launch_from_after_readiness(
             &operation,
             &intent,
             &FakeScope(Ok(ResolvedAgentScope {
@@ -911,6 +913,7 @@ fn readiness_ticket_is_revalidated_before_launch_effects() {
                 working_directory: PathBuf::from("/worktree"),
             })),
             Some(&ticket),
+            context,
         )
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Unavailable);
@@ -1225,11 +1228,15 @@ fn structured_codex_identity_enables_one_explicit_new_runtime_resume() {
     let before_invalid_repair = runtime.coordinator.snapshot();
     assert_eq!(
         runtime
-            .resume_with_current_integration(
+            .resume_with_current_integration_from(
                 "not-an-operation-id",
                 &target,
                 target.adapter_revision,
                 &FakeScope(Ok(resolved.clone())),
+                AgentLaunchContext::new(
+                    AgentLaunchSource::Manual,
+                    AgentLaunchEntry::IntegrationRepair,
+                ),
             )
             .unwrap_err()
             .code,

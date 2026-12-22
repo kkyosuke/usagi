@@ -1,6 +1,7 @@
 //! dispatch の振る舞いを固定するテスト。
 
 use super::*;
+use usagi_core::domain::agent::{AgentLaunchEntry, AgentLaunchSource};
 
 #[test]
 fn dispatch_provider_default_omits_model_flags_and_preserves_agent_identity() {
@@ -117,7 +118,6 @@ fn daemon_dispatch_store_requires_ownership_without_reparenting() {
     );
     assert!(store.run(missing).unwrap().is_none());
 
-    store.upsert_agent(workspace, worker.clone()).unwrap();
     let initial_parent = SessionId::new();
     store
         .record_session_parent(workspace, session, Some(initial_parent))
@@ -125,8 +125,12 @@ fn daemon_dispatch_store_requires_ownership_without_reparenting() {
     let admitted = OperationId::new();
     let (agent, run, binding, reservation) = admission(admitted, SessionId::new());
     store
-        .reserve_admission(agent, run, binding, reservation)
+        .reserve_admission_for_workspace(workspace, agent, run, binding, reservation)
         .unwrap();
+    assert_eq!(
+        store.workspace_for_agent(worker.agent_id).unwrap(),
+        Some(workspace)
+    );
 
     let conflicting = OperationId::new();
     let (agent, run, binding, reservation) = admission(conflicting, SessionId::new());
@@ -144,7 +148,7 @@ fn daemon_dispatch_store_requires_ownership_without_reparenting() {
 // 1 つの決定表を分けると読み手が追う状態が増えるため、この関数はまとめて置く。
 #[allow(clippy::too_many_lines)]
 #[test]
-fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
+fn readiness_admission_covers_launch_exact_resume_repair_and_dispatch() {
     let fixture = tempfile::tempdir().unwrap();
     std::fs::write(fixture.path().join("claude"), "fixture").unwrap();
     let mut runtime = runtime_with_fixture(FixtureLocator(fixture.path().to_path_buf()));
@@ -163,17 +167,25 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .unwrap()
         .unwrap();
     assert_eq!(ticket.product(), "claude");
+    let manual = |entry| AgentLaunchContext::new(AgentLaunchSource::Manual, entry);
     let admitted = runtime
-        .launch_after_readiness(
+        .launch_from_after_readiness(
             &operation,
             &launch,
             &FakeScope(Ok(resolved.clone())),
             Some(&ticket),
+            manual(AgentLaunchEntry::Agent),
         )
         .unwrap();
     assert!(
         runtime
-            .launch_after_readiness(&operation, &launch, &FakeScope(Ok(resolved.clone())), None,)
+            .launch_from_after_readiness(
+                &operation,
+                &launch,
+                &FakeScope(Ok(resolved.clone())),
+                None,
+                manual(AgentLaunchEntry::Agent),
+            )
             .is_ok(),
         "a concurrent completed admission replays without a ticket"
     );
@@ -188,11 +200,12 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .unwrap()
         .unwrap();
     let resumed = runtime
-        .resume_exact_after_readiness(
+        .resume_from_after_readiness(
             &resume_operation,
             &target,
             &FakeScope(Ok(resolved.clone())),
             Some(&resume_ticket),
+            manual(AgentLaunchEntry::SessionResume),
         )
         .unwrap();
     runtime.exit(&resumed.terminal, 0).unwrap();
@@ -206,22 +219,24 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .unwrap()
         .unwrap();
     runtime
-        .resume_with_current_integration_after_readiness(
+        .resume_with_current_integration_from_after_readiness(
             &repair_operation,
             &repair_target,
             2,
             &FakeScope(Ok(resolved.clone())),
             Some(&repair_ticket),
+            manual(AgentLaunchEntry::IntegrationRepair),
         )
         .unwrap();
     assert_eq!(
         runtime
-            .resume_with_current_integration_after_readiness(
+            .resume_with_current_integration_from_after_readiness(
                 "invalid",
                 &repair_target,
                 2,
                 &FakeScope(Ok(resolved)),
                 None,
+                manual(AgentLaunchEntry::IntegrationRepair),
             )
             .unwrap_err()
             .code,
@@ -247,13 +262,17 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .prepare_dispatch_readiness(&dispatch_operation, &dispatch)
         .unwrap()
         .unwrap();
+    let context =
+        AgentLaunchContext::new(AgentLaunchSource::Mcp, AgentLaunchEntry::SessionDispatch);
     dispatch_runtime
-        .dispatch_after_readiness(
+        .dispatch_from_after_readiness(
             &dispatch_operation,
             &dispatch,
             session,
             &FakeScope(Ok(configured_scope(worktree.path()))),
             Some(&dispatch_ticket),
+            None,
+            context.clone(),
         )
         .unwrap();
 
@@ -267,13 +286,14 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .plan_dispatch_worker(workspace, planned_session, &dispatch.agent)
         .unwrap();
     dispatch_runtime
-        .dispatch_planned_after_readiness(
+        .dispatch_from_after_readiness(
             &planned_operation,
             &dispatch,
             planned_session,
             &FakeScope(Ok(configured_scope(worktree.path()))),
             Some(&planned_ticket),
-            &planned,
+            Some(&planned),
+            context.clone(),
         )
         .unwrap();
 
@@ -286,13 +306,14 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .unwrap();
     assert_eq!(
         dispatch_runtime
-            .dispatch_planned_after_readiness(
+            .dispatch_from_after_readiness(
                 &wrong_session_operation,
                 &dispatch,
                 planned_session,
                 &FakeScope(Ok(configured_scope(worktree.path()))),
                 Some(&wrong_session_ticket),
-                &wrong_session,
+                Some(&wrong_session),
+                context.clone(),
             )
             .unwrap_err()
             .code,
@@ -313,13 +334,14 @@ fn readiness_admission_wrappers_cover_launch_exact_and_dispatch() {
         .unwrap();
     assert_eq!(
         dispatch_runtime
-            .dispatch_planned_after_readiness(
+            .dispatch_from_after_readiness(
                 &wrong_agent_operation,
                 &existing_selection,
                 planned_session,
                 &FakeScope(Ok(configured_scope(worktree.path()))),
                 Some(&wrong_agent_ticket),
-                &wrong_agent,
+                Some(&wrong_agent),
+                context,
             )
             .unwrap_err()
             .code,
@@ -456,7 +478,7 @@ fn restart_hydrates_file_snapshot_before_dispatch_admission_and_preserves_ledger
     }
     .save(reconciled.clone())
     .unwrap();
-    let mut second = AgentRuntime::hydrate_with_dispatch_and_locator(
+    let mut second = AgentRuntime::hydrate_with_retention(
         DaemonGeneration::new(),
         claude_registry(),
         Store {
@@ -473,6 +495,7 @@ fn restart_hydrates_file_snapshot_before_dispatch_admission_and_preserves_ledger
         DispatchStore::new(&dispatch_dir),
         FixtureLocator(executable_dir.path().to_path_buf()),
         reconciled,
+        SharedTerminalRetention::new(),
     )
     .unwrap();
 
@@ -689,6 +712,7 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
         runtime.mcp_caller(&credential),
         Some(OperationId::parse(&operation).unwrap())
     );
+    let process_is_live = |_: u32, _: &str| true;
     let first_connection = ConnectionId::new();
     let second_connection = ConnectionId::new();
     assert!(!runtime.authenticate_mcp_child_connection(
@@ -699,7 +723,13 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     ));
     assert!(
         runtime
-            .claim_mcp_child(9001, "start-a", 9998, 4321, first_connection, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9001,
+                "start-a",
+                &[(9998, 4321)],
+                first_connection,
+                &process_is_live,
+            )
             .is_err()
     );
     let ambiguous = runtime.mcp_callers[&credential].clone();
@@ -708,7 +738,13 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
         .insert("ambiguous-runtime".into(), ambiguous);
     assert_eq!(
         runtime
-            .claim_mcp_child(9001, "start-a", 4321, 4321, first_connection, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9001,
+                "start-a",
+                &[(4321, 4321)],
+                first_connection,
+                &process_is_live,
+            )
             .unwrap_err()
             .code,
         ErrorCode::OwnershipUnknown
@@ -721,7 +757,13 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     assert_eq!(runtime.integration_counts(workspace).mcp, 0);
     assert_eq!(
         runtime
-            .claim_mcp_child(9001, "start-a", 4321, 4321, first_connection, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9001,
+                "start-a",
+                &[(4321, 4321)],
+                first_connection,
+                &process_is_live,
+            )
             .unwrap(),
         credential
     );
@@ -746,12 +788,24 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     ));
     assert!(
         runtime
-            .claim_mcp_child(9002, "start-b", 4321, 4321, second_connection, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9002,
+                "start-b",
+                &[(4321, 4321)],
+                second_connection,
+                &process_is_live,
+            )
             .is_err()
     );
     assert!(
         runtime
-            .claim_mcp_child(9001, "start-a", 4321, 9999, second_connection, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9001,
+                "start-a",
+                &[(4321, 9999)],
+                second_connection,
+                &process_is_live,
+            )
             .is_err()
     );
     runtime.retain_live_mcp_connections(&BTreeSet::from([second_connection]));
@@ -783,17 +837,29 @@ fn dispatch_launches_once_persists_binding_and_synthesizes_no_report_on_exit() {
     runtime.retain_live_mcp_connections(&BTreeSet::new());
     assert!(
         runtime
-            .claim_mcp_child(9003, "start-c", 4321, 4321, reconnect, &|_, _| true)
+            .claim_mcp_child_with_ancestors(
+                9003,
+                "start-c",
+                &[(4321, 4321)],
+                reconnect,
+                &process_is_live,
+            )
             .is_err(),
         "a live exact-process claim must not be reassigned after disconnect"
     );
     assert!(!runtime.authenticate_mcp_child_connection(&credential, 9003, "start-c", reconnect));
     assert_eq!(
         runtime
-            .claim_mcp_child(9003, "start-c", 4321, 4321, reconnect, &|pid, identity| {
-                assert_eq!((pid, identity), (9001, "start-a"));
-                false
-            })
+            .claim_mcp_child_with_ancestors(
+                9003,
+                "start-c",
+                &[(4321, 4321)],
+                reconnect,
+                &|pid, identity| {
+                    assert_eq!((pid, identity), (9001, "start-a"));
+                    false
+                },
+            )
             .unwrap(),
         credential,
         "a replacement MCP process may claim only after exact death proof"
@@ -1158,10 +1224,7 @@ fn completed_dispatch_does_not_receive_no_report_and_wrong_fence_is_noop() {
                 &dispatch.prompt,
             ),
             &FakeScope(Ok(configured_scope(worktree.path()))),
-            AgentLaunchContext::new(
-                usagi_core::domain::agent::AgentLaunchSource::Mcp,
-                usagi_core::domain::agent::AgentLaunchEntry::SessionDispatch,
-            ),
+            AgentLaunchContext::new(AgentLaunchSource::Mcp, AgentLaunchEntry::SessionDispatch),
         )
         .unwrap();
     runtime.remember_operation(
@@ -2417,17 +2480,14 @@ fn exact_resume_recovers_pruned_binding_from_daemon_anchors_and_fails_closed_oth
             .is_none()
     );
 
-    let session_agent = Agent {
-        agent_id: AgentId::new(),
-        session_id: Some(SessionId::new()),
-        runtime: AgentProfileId::new("claude").unwrap(),
-        model: ModelSelector::new("default").unwrap(),
-        status: AgentStatus::Idle,
-        current_run: None,
-    };
-    runtime
+    let session_agent = runtime
         .dispatch
-        .upsert_agent(workspace, session_agent.clone())
+        .upsert_agent_by_runtime_model(
+            workspace,
+            Some(SessionId::new()),
+            AgentProfileId::new("claude").unwrap(),
+            ModelSelector::new("default").unwrap(),
+        )
         .unwrap();
     let mut wrong_session_agent = pruned.clone();
     wrong_session_agent
@@ -2445,15 +2505,7 @@ fn exact_resume_recovers_pruned_binding_from_daemon_anchors_and_fails_closed_oth
     // Simulate RUN_RETENTION pruning the finished run's binding while keeping
     // the Agent record durable, and verify `resume_exact` succeeds end-to-end.
     assert!(runtime.dispatch.binding(orig_op).unwrap().is_some());
-    let pruned_dir = tempfile::tempdir().unwrap();
-    let pruned_store = DispatchStore::new(pruned_dir.path());
-    let dir_agent = runtime
-        .dispatch
-        .agent(record.launch_provenance.as_ref().unwrap().agent_id.unwrap())
-        .unwrap()
-        .unwrap();
-    pruned_store.upsert_agent(workspace, dir_agent).unwrap();
-    runtime.dispatch = pruned_store;
+    forget_dispatch_history(&runtime.dispatch, orig_op);
     assert!(runtime.dispatch.binding(orig_op).unwrap().is_none());
     let target = runtime
         .inventory(workspace)
@@ -3704,13 +3756,16 @@ fn fresh_root_director_mints_new_agent_id_when_prior_run_or_coordinator_record_e
     assert_ne!(second_agent, first_agent);
     rt.exit(&second.terminal, 0).unwrap();
 
-    // Case 2: dispatch runs pruned (fresh dispatch store with only the Agent record),
-    // leaving ONLY `coordinator.records()` with `launch_provenance.agent_id == Some(first_agent)`.
-    let pruned_dir = tempfile::tempdir().unwrap();
-    let pruned_dispatch = DispatchStore::new(pruned_dir.path());
-    let orig_agent = rt.dispatch.agent(first_agent).unwrap().unwrap();
-    pruned_dispatch.upsert_agent(ws, orig_agent).unwrap();
-    rt.dispatch = pruned_dispatch;
+    // Case 2: after retention only the coordinator can prove that each
+    // of the two durable Director identities had a prior conversation.
+    for admission in [&first, &second] {
+        forget_dispatch_history(
+            &rt.dispatch,
+            OperationId::parse(&admission.operation_id).unwrap(),
+        );
+    }
+    assert_eq!(rt.dispatch.runs().unwrap(), [] as [DispatchRun; 0]);
+    assert_eq!(rt.dispatch.agents_in_workspace(ws).unwrap().len(), 2);
 
     let third = rt
         .launch(
@@ -3774,4 +3829,123 @@ fn exercise_stopped_turns(runtime: &mut AgentRuntime, cred: &str) {
     }
     runtime.report_agent_phase(cred, AgentPhase::Ready).unwrap();
     assert!(!runtime.submitted_turns.contains_key(&id));
+}
+
+fn compact_acknowledged_reports(store: &DispatchStore, caller: &CallerRef) {
+    // Eight individually valid reports plus their metadata exceed the 4 MiB
+    // journal limit. ACK the first filler too so compaction can free enough space.
+    for i in 0..8 {
+        store
+            .append_inbox(
+                caller,
+                InboxMessage {
+                    run_id: OperationId::new(),
+                    from: WorkerRef {
+                        session_id: Some(SessionId::new()),
+                        agent_id: AgentId::new(),
+                    },
+                    kind: InboxKind::Completed,
+                    summary: "x".repeat(512 * 1024),
+                    result: None,
+                    created_at: Utc::now(),
+                    read: false,
+                },
+            )
+            .unwrap();
+        if i == 0 {
+            let page = store.inbox_page(caller, None, 100, true, None).unwrap();
+            store.ack_inbox(caller, page.next_cursor).unwrap();
+        }
+    }
+}
+
+#[test]
+fn compacted_reports_stay_final_on_retry_and_worker_exit() {
+    use usagi_core::domain::agent::StructuredResult;
+
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(fixture.path().join("claude"), "fixture").unwrap();
+    let mut runtime = runtime_with_fixture(FixtureLocator(fixture.path().to_path_buf()));
+    runtime.dispatch = DispatchStore::new(fixture.path());
+    let scope = FakeScope(Ok(configured_scope(fixture.path())));
+    let director = root_intent(None);
+    runtime
+        .launch(&OperationId::new().to_string(), &director, &scope)
+        .unwrap();
+    let credential = runtime.mcp_callers.keys().next().unwrap().clone();
+    runtime
+        .report_agent_phase(&credential, AgentPhase::Ready)
+        .unwrap();
+    let caller = runtime.mcp_dispatch_context(&credential).unwrap().caller;
+
+    let mut workers = Vec::new();
+    for (kind, expected) in [
+        (InboxKind::Completed, RunStatus::Completed),
+        (InboxKind::Failed, RunStatus::Failed),
+        (InboxKind::NoReport, RunStatus::NoReport),
+    ] {
+        let id = OperationId::new();
+        let intent = DispatchIntent {
+            workspace: director.workspace,
+            session_name: format!("worker-{}", workers.len()),
+            caller: caller.clone(),
+            agent: DispatchAgentIntent::New {
+                runtime: AgentProfileId::new("claude").unwrap(),
+                model: ModelSelector::new("test").unwrap(),
+            },
+            prompt: "finish".into(),
+        };
+        let worker = runtime
+            .dispatch(&id.to_string(), &intent, SessionId::new(), &scope)
+            .unwrap();
+        let credential = runtime
+            .mcp_callers
+            .iter()
+            .find(|(_, worker)| worker.operation == id)
+            .unwrap()
+            .0
+            .clone();
+        if kind == InboxKind::NoReport {
+            for _ in 0..2 {
+                runtime
+                    .report_agent_phase(&credential, AgentPhase::Ended)
+                    .unwrap();
+            }
+        } else {
+            assert!(
+                runtime
+                    .report_from_mcp(&credential, Some(id), kind, "first".into(), None)
+                    .unwrap()
+                    .accepted
+            );
+        }
+        let run = runtime.dispatch_store().run(id).unwrap().unwrap();
+        assert_eq!(run.status, expected);
+        workers.push((run, credential, worker.terminal));
+    }
+
+    compact_acknowledged_reports(runtime.dispatch_store(), &caller);
+    let retained = runtime.dispatch_store().inbox(&caller).unwrap();
+    pty_mut(&mut runtime).writes.clear();
+    for (run, credential, terminal) in workers {
+        assert!(retained.iter().all(|msg| msg.run_id != run.run_id));
+        assert!(runtime.mcp_dispatch_context(&credential).is_some());
+        for kind in [InboxKind::Completed, InboxKind::Failed] {
+            let result = (kind == InboxKind::Completed).then(|| StructuredResult {
+                pr: Some("https://github.com/fixture/report/pull/2".into()),
+                ..Default::default()
+            });
+            let retry = runtime
+                .report_from_mcp(&credential, Some(run.run_id), kind, "retry".into(), result)
+                .unwrap();
+            assert!(!retry.accepted);
+            assert!(retry.committed.is_none());
+        }
+        runtime.exit(&terminal, 0).unwrap();
+        assert_eq!(runtime.dispatch_store().run(run.run_id).unwrap(), Some(run));
+    }
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    let after = runtime.dispatch_store().inbox(&caller).unwrap();
+    assert_eq!(after.len(), retained.len());
+    assert_eq!(after, retained);
 }

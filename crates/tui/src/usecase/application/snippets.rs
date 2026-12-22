@@ -4,6 +4,13 @@ use usagi_core::domain::prompt_snippet::{
     EffectiveSnippetCatalog, SnippetDefinition, SnippetId, SnippetScope,
 };
 
+/// A conflict lets the editor offer to save the draft under another ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnippetSaveError {
+    Conflict,
+    Failed(String),
+}
+
 /// Moved into a worker; none of these methods run on the frame thread.
 pub trait PromptSnippetPort: Send {
     /// Load and merge the global and workspace snippet catalogs.
@@ -13,26 +20,31 @@ pub trait PromptSnippetPort: Send {
     /// Returns safe user-facing feedback if a catalog cannot be read or validated.
     fn load(&mut self) -> Result<EffectiveSnippetCatalog, String>;
 
-    /// Create (`overwrite == false`) or update (`overwrite == true`) one snippet
-    /// in the chosen scope.
+    /// Create a new snippet or update the unchanged definition from the editor.
     ///
     /// # Errors
     ///
-    /// Returns safe user-facing feedback on validation, duplicate create, or persistence errors.
+    /// Returns a conflict if the edited entry changed or disappeared, and safe
+    /// feedback for validation, duplicate create, or persistence errors.
     fn save(
         &mut self,
         scope: SnippetScope,
         id: &SnippetId,
         definition: &SnippetDefinition,
-        overwrite: bool,
-    ) -> Result<(), String>;
+        expected: Option<&SnippetDefinition>,
+    ) -> Result<(), SnippetSaveError>;
 
-    /// Delete one snippet from the chosen scope. Returns `Ok(true)` if removed.
+    /// Delete the definition shown for confirmation. Returns `Ok(false)` if absent.
     ///
     /// # Errors
     ///
-    /// Returns safe user-facing feedback when persistence fails.
-    fn delete(&mut self, scope: SnippetScope, id: &SnippetId) -> Result<bool, String>;
+    /// Returns safe user-facing feedback if the snippet changed or persistence fails.
+    fn delete(
+        &mut self,
+        scope: SnippetScope,
+        id: &SnippetId,
+        expected: &SnippetDefinition,
+    ) -> Result<bool, String>;
 }
 
 /// Fallback port used when snippet storage is not attached.
@@ -48,12 +60,19 @@ impl PromptSnippetPort for UnavailablePromptSnippets {
         _: SnippetScope,
         _: &SnippetId,
         _: &SnippetDefinition,
-        _: bool,
-    ) -> Result<(), String> {
-        Err("Prompt snippets are unavailable".to_owned())
+        _: Option<&SnippetDefinition>,
+    ) -> Result<(), SnippetSaveError> {
+        Err(SnippetSaveError::Failed(
+            "Prompt snippets are unavailable".to_owned(),
+        ))
     }
 
-    fn delete(&mut self, _: SnippetScope, _: &SnippetId) -> Result<bool, String> {
+    fn delete(
+        &mut self,
+        _: SnippetScope,
+        _: &SnippetId,
+        _: &SnippetDefinition,
+    ) -> Result<bool, String> {
         Err("Prompt snippets are unavailable".to_owned())
     }
 }
@@ -72,11 +91,13 @@ mod tests {
         };
         assert_eq!(port.load(), Err("Prompt snippets are unavailable".into()));
         assert_eq!(
-            port.save(SnippetScope::Workspace, &id, &def, false),
-            Err("Prompt snippets are unavailable".into())
+            port.save(SnippetScope::Workspace, &id, &def, None),
+            Err(SnippetSaveError::Failed(
+                "Prompt snippets are unavailable".to_owned()
+            ))
         );
         assert_eq!(
-            port.delete(SnippetScope::Global, &id),
+            port.delete(SnippetScope::Global, &id, &def),
             Err("Prompt snippets are unavailable".into())
         );
     }

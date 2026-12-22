@@ -170,29 +170,10 @@ impl AgentRuntime {
             .map(Some)
     }
 
+    /// Launch with connection evidence captured at the daemon boundary.
     /// Admits only if the facts observed before readiness are still current.
     /// All ordinary generation, scope, concurrency, executable, and idempotency
     /// checks still run after this comparison and before reservation/spawn.
-    pub fn launch_after_readiness(
-        &mut self,
-        operation_id: &str,
-        intent: &AgentLaunchIntent,
-        scope: &dyn SessionScopeResolver,
-        preflight: Option<&AgentReadinessPreflight>,
-    ) -> Result<AgentAdmission, ProtocolError> {
-        self.launch_from_after_readiness(
-            operation_id,
-            intent,
-            scope,
-            preflight,
-            super::AgentLaunchContext::new(
-                usagi_core::domain::agent::AgentLaunchSource::Manual,
-                usagi_core::domain::agent::AgentLaunchEntry::Agent,
-            ),
-        )
-    }
-
-    /// Launch with connection evidence captured at the daemon boundary.
     pub fn launch_from_after_readiness(
         &mut self,
         operation_id: &str,
@@ -204,19 +185,6 @@ impl AgentRuntime {
         let current = self.prepare_launch_readiness(operation_id, intent)?;
         self.validate_readiness(preflight, current.as_ref())?;
         self.launch_from(operation_id, intent, scope, context)
-    }
-
-    /// Exact-resume counterpart of [`Self::launch_after_readiness`].
-    pub fn resume_exact_after_readiness(
-        &mut self,
-        operation_id: &str,
-        target: &AgentResumeTarget,
-        scope: &dyn SessionScopeResolver,
-        preflight: Option<&AgentReadinessPreflight>,
-    ) -> Result<AgentAdmission, ProtocolError> {
-        let current = self.prepare_resume_readiness(operation_id, target)?;
-        self.validate_readiness(preflight, current.as_ref())?;
-        self.resume_exact(operation_id, target, scope)
     }
 
     /// Resume with audit context derived by the authenticated daemon boundary.
@@ -250,31 +218,9 @@ impl AgentRuntime {
         self.resume_exact_with_prompt_from(operation_id, target, scope, context, Some(prompt))
     }
 
-    /// Repair-only resume counterpart. The readiness ticket is taken from the
-    /// current adapter while `target` continues to fence the old durable source.
-    pub fn resume_with_current_integration_after_readiness(
-        &mut self,
-        operation_id: &str,
-        target: &AgentResumeTarget,
-        expected_revision: u32,
-        scope: &dyn SessionScopeResolver,
-        preflight: Option<&AgentReadinessPreflight>,
-    ) -> Result<AgentAdmission, ProtocolError> {
-        self.resume_with_current_integration_from_after_readiness(
-            operation_id,
-            target,
-            expected_revision,
-            scope,
-            preflight,
-            super::AgentLaunchContext::new(
-                usagi_core::domain::agent::AgentLaunchSource::Manual,
-                usagi_core::domain::agent::AgentLaunchEntry::IntegrationRepair,
-            ),
-        )
-    }
-
     /// Preserve the actual initiator when daemon restart also migrates the
-    /// provider integration revision.
+    /// provider integration revision. The readiness ticket comes from the
+    /// current adapter while `target` still fences the old durable source.
     #[allow(clippy::too_many_arguments)] // Exact repair fences and trusted audit context remain separate.
     pub fn resume_with_current_integration_from_after_readiness(
         &mut self,
@@ -456,7 +402,7 @@ impl AgentRuntime {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        agents.sort_by_key(|item| item.runtime.agent_runtime_id.as_str());
+        agents.sort_by_key(|item| item.runtime.agent_runtime_id);
         let selected = agents
             .iter()
             .map(|item| item.runtime.agent_runtime_id)
@@ -485,15 +431,14 @@ impl AgentRuntime {
             .plan_daemon_restart_agents(expected, force)
             .map_err(DaemonRestartInterruptionError::before_effect)
             .map_err(Box::new)?;
-        let mut planned = plan
-            .agents
-            .iter()
-            .map(|item| item.runtime.clone())
-            .collect::<Vec<_>>();
-        let mut requested = selected.to_vec();
-        planned.sort_by_key(|runtime| runtime.agent_runtime_id.as_str());
-        requested.sort_by_key(|runtime| runtime.agent_runtime_id.as_str());
-        if requested.len() != selected.len() || requested != planned {
+        // The plan is already in runtime ID order. Compare the complete
+        // references, including their terminal ownership, before any stop.
+        let mut requested = selected.iter().collect::<Vec<_>>();
+        requested.sort_by_key(|runtime| runtime.agent_runtime_id);
+        if requested
+            .into_iter()
+            .ne(plan.agents.iter().map(|item| &item.runtime))
+        {
             return Err(Box::new(DaemonRestartInterruptionError::before_effect(
                 ProtocolError::new(
                     ErrorCode::StaleTarget,
@@ -682,27 +627,8 @@ impl AgentRuntime {
     /// adapter integration revision. Provider, scope, lineage, and source
     /// incarnation remain exact; provider-global "last" semantics are never
     /// used.
-    pub fn resume_with_current_integration(
-        &mut self,
-        operation_id: &str,
-        target: &AgentResumeTarget,
-        expected_revision: u32,
-        scope: &dyn SessionScopeResolver,
-    ) -> Result<AgentAdmission, ProtocolError> {
-        self.resume_with_current_integration_from(
-            operation_id,
-            target,
-            expected_revision,
-            scope,
-            super::AgentLaunchContext::new(
-                usagi_core::domain::agent::AgentLaunchSource::Manual,
-                usagi_core::domain::agent::AgentLaunchEntry::IntegrationRepair,
-            ),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)] // Keep the repair revision and authenticated initiating operation distinct.
-    fn resume_with_current_integration_from(
+    pub(super) fn resume_with_current_integration_from(
         &mut self,
         operation_id: &str,
         target: &AgentResumeTarget,

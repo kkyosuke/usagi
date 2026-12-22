@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use usagi_core::domain::session_lifecycle::validate_session_name;
 use usagi_core::infrastructure::git::confined_git_command;
 use uuid::Uuid;
 
@@ -62,7 +63,7 @@ enum Action {
     Review { review: String },
 }
 
-fn identifier(name: &str) -> bool {
+fn valid_flow_id(name: &str) -> bool {
     name.len() <= 64
         && name
             .as_bytes()
@@ -83,13 +84,15 @@ fn commit_id(value: &str) -> bool {
 impl Plan {
     fn order(&self) -> Result<Vec<&str>> {
         ensure!(
-            identifier(&self.flow) && commit_id(&self.base) && !self.tasks.is_empty(),
+            valid_flow_id(&self.flow) && commit_id(&self.base) && !self.tasks.is_empty(),
             "invalid workflow"
         );
         let mut ids = BTreeSet::from([&self.workspace_id]);
         for (name, task) in &self.tasks {
             ensure!(
-                identifier(name) && ids.insert(&task.session_id) && ids.insert(&task.agent_id),
+                validate_session_name(name).is_ok()
+                    && ids.insert(&task.session_id)
+                    && ids.insert(&task.agent_id),
                 "invalid or reused identity"
             );
             let mut seen = BTreeSet::new();

@@ -1004,7 +1004,9 @@ fn missing_workspace_prompt_summarizes_multiple_paths() {
     let rendered = strip_ansi(&frame.join("\n"));
 
     assert!(rendered.contains("2 workspace directories no longer exist"));
-    assert!(rendered.contains("Remove their registrations and history?"));
+    assert!(rendered.contains("Remove registration and history."));
+    assert!(rendered.contains("Delete usagi sessions, Memory and workspace settings."));
+    assert!(rendered.contains("Keep repository files, branches and worktrees."));
 }
 
 #[test]
@@ -1136,6 +1138,7 @@ fn workspace_help_resolver_covers_every_frontmost_surface() {
 
     for (overlay, expected) in [
         (Overlay::Overview, HelpContext::Overview),
+        (Overlay::SessionOverview, HelpContext::SessionOverview),
         (Overlay::Daemon, HelpContext::Daemon),
         (Overlay::Closeup, HelpContext::CloseupActions),
         (Overlay::QuitConfirmation, HelpContext::ExitConfirmation),
@@ -3540,7 +3543,7 @@ mod snippets_frame {
     use super::*;
     use crate::presentation::workspace_deck::palette::Action;
     use crate::usecase::application::pane::TabSelection;
-    use crate::usecase::application::snippets::PromptSnippetPort;
+    use crate::usecase::application::snippets::{PromptSnippetPort, SnippetSaveError};
     use usagi_core::domain::prompt_snippet::{
         EffectiveSnippet, EffectiveSnippetCatalog, SnippetDefinition, SnippetId, SnippetScope,
     };
@@ -3563,11 +3566,16 @@ mod snippets_frame {
             _: SnippetScope,
             _: &SnippetId,
             _: &SnippetDefinition,
-            _: bool,
-        ) -> Result<(), String> {
+            _: Option<&SnippetDefinition>,
+        ) -> Result<(), SnippetSaveError> {
             Ok(())
         }
-        fn delete(&mut self, _: SnippetScope, _: &SnippetId) -> Result<bool, String> {
+        fn delete(
+            &mut self,
+            _: SnippetScope,
+            _: &SnippetId,
+            _: &SnippetDefinition,
+        ) -> Result<bool, String> {
             Ok(true)
         }
     }
@@ -3743,11 +3751,16 @@ mod snippets_frame {
             _: SnippetScope,
             _: &SnippetId,
             _: &SnippetDefinition,
-            _: bool,
-        ) -> Result<(), String> {
+            _: Option<&SnippetDefinition>,
+        ) -> Result<(), SnippetSaveError> {
             Ok(())
         }
-        fn delete(&mut self, _: SnippetScope, _: &SnippetId) -> Result<bool, String> {
+        fn delete(
+            &mut self,
+            _: SnippetScope,
+            _: &SnippetId,
+            _: &SnippetDefinition,
+        ) -> Result<bool, String> {
             Ok(true)
         }
     }

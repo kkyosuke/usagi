@@ -5,6 +5,7 @@
 //! daemon runtimes and stores.
 
 mod github_source;
+mod message_page;
 mod scratchpad;
 pub(super) mod session;
 mod user_decision_page;
@@ -89,7 +90,6 @@ pub(super) fn dispatch_agent_tool(
     body: &serde_json::Value,
     hello: &usagi_core::infrastructure::ipc::ServerHello,
 ) -> usagi_core::infrastructure::ipc::Envelope {
-    use chrono::{DateTime, Utc};
     use usagi_core::domain::agent::{
         AgentProfileId, AgentStatus, InboxKind, ModelSelector, StructuredResult,
     };
@@ -122,17 +122,6 @@ pub(super) fn dispatch_agent_tool(
         error: Option<String>,
         #[serde(default)]
         run_id: Option<OperationId>,
-    }
-    #[derive(Deserialize)]
-    struct InboxPayload {
-        #[serde(default)]
-        cursor: Option<u64>,
-        #[serde(default)]
-        limit: Option<usize>,
-        #[serde(default)]
-        since: Option<DateTime<Utc>>,
-        #[serde(default)]
-        unread_only: bool,
     }
     #[derive(Deserialize)]
     struct InboxAckPayload {
@@ -366,6 +355,9 @@ pub(super) fn dispatch_agent_tool(
                 action,
                 payload,
             )?;
+            if action == DispatchToolAction::AgentMessages {
+                response = message_page::peers(hello, &request_id, response)?;
+            }
             if let Some(peers) = response
                 .get_mut("agents")
                 .and_then(serde_json::Value::as_array_mut)
@@ -795,7 +787,6 @@ pub(super) fn dispatch_agent_tool(
                     .map_or(input.summary.clone(), |error| {
                         format!("{}: {error}", input.summary)
                     });
-                let reported_result = input.result.clone();
                 let mut runtime = agent.lock().map_err(|_| {
                     ProtocolError::new(ErrorCode::Unavailable, "agent owner is unavailable")
                 })?;
@@ -807,14 +798,15 @@ pub(super) fn dispatch_agent_tool(
                     input.result,
                 )?;
                 drop(runtime);
-                let completed = kind == InboxKind::Completed
-                    && delivery
-                        .committed
-                        .as_ref()
-                        .is_some_and(|message| message.kind == InboxKind::Completed);
-                let reported_pr = completed
-                    .then_some(reported_result.as_ref())
-                    .flatten()
+                // A retry can repair a failed projection, but only the first
+                // durable report can supply the PR for this run.
+                let reported_pr = delivery
+                    .committed
+                    .as_ref()
+                    .filter(|message| {
+                        kind == InboxKind::Completed && message.kind == InboxKind::Completed
+                    })
+                    .and_then(|message| message.result.as_ref())
                     .and_then(|result| result.pr.as_deref());
                 project_reported_pr(pr_inventory, delivery.worker.session_id, reported_pr)
                     .inspect_err(|_| ErrorLog::record("reported PR projection failed"))?;
@@ -827,30 +819,10 @@ pub(super) fn dispatch_agent_tool(
                     }),
                 ))
             }
-            DispatchToolAction::AgentInbox => {
-                let input = serde_json::from_value::<InboxPayload>(payload).map_err(|_| {
-                    ProtocolError::new(ErrorCode::InvalidArgument, "invalid agent_inbox payload")
-                })?;
-                let page = store
-                    .inbox_page(
-                        &caller,
-                        input
-                            .cursor
-                            .map(|next_sequence| InboxCursor { next_sequence }),
-                        input.limit.unwrap_or(INBOX_PAGE_MAX),
-                        input.unread_only,
-                        input.since,
-                    )
-                    .map_err(|error| map_inbox_query_error(&error))?;
-                Ok((
-                    ResponseOutcome::Ok,
-                    serde_json::json!({
-                        "messages": page.messages,
-                        "next_cursor": page.next_cursor.next_sequence,
-                        "has_more": page.has_more,
-                    }),
-                ))
-            }
+            DispatchToolAction::AgentInbox => Ok((
+                ResponseOutcome::Ok,
+                message_page::inbox(&store, &caller, hello, &request_id, payload)?,
+            )),
             DispatchToolAction::AgentInboxAck => {
                 let input = serde_json::from_value::<InboxAckPayload>(payload).map_err(|_| {
                     ProtocolError::new(
@@ -3128,6 +3100,33 @@ pub(super) fn unexpected_daemon_response_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn hello() -> usagi_core::infrastructure::ipc::ServerHello {
+        use usagi_core::infrastructure::ipc::{
+            BuildIdentity, ConnectionId, DaemonGeneration, GenerationRole, ProtocolLimits,
+            ProtocolVersion, ServerHello,
+        };
+
+        ServerHello {
+            connection_nonce: "test".into(),
+            connection_id: ConnectionId("connection".into()),
+            daemon_generation: DaemonGeneration("generation".into()),
+            generation_role: GenerationRole::Active,
+            protocol: ProtocolVersion {
+                generation: 1,
+                revision: 0,
+            },
+            capabilities: vec![],
+            build: BuildIdentity {
+                version: "test".into(),
+                commit: "test".into(),
+                target: "test".into(),
+                artifact: "test".into(),
+            },
+            limits: ProtocolLimits::default(),
+            daemon_process: None,
+        }
+    }
 
     #[test]
     fn organization_projection_is_rooted_bounded_and_cycle_safe() {

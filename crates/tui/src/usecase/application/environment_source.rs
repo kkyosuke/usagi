@@ -2,7 +2,9 @@
 
 use unicode_segmentation::UnicodeSegmentation;
 use usagi_core::domain::presentation_text::presentation_character_is_safe;
-use usagi_core::domain::settings::{EnvBindings, is_valid_env_name, validate_env_limits};
+use usagi_core::domain::settings::{
+    EnvBindings, format_env_bindings, is_valid_env_name, validate_env_limits,
+};
 
 /// Terminal-independent editing state for `NAME=value` source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -15,6 +17,16 @@ pub struct EnvironmentSourceEditor {
 }
 
 impl EnvironmentSourceEditor {
+    /// Opening a saved map must not split a value, strip controls or otherwise
+    /// change any binding when the user immediately saves the whole textarea.
+    pub(crate) fn from_bindings(bindings: &EnvBindings) -> Result<Self, String> {
+        let editor = Self::new(format_env_bindings(bindings));
+        if editor.parse().as_ref() != Ok(bindings) {
+            return Err("Some bindings require editing in settings.json.".to_owned());
+        }
+        Ok(editor)
+    }
+
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
         let value = sanitize_multiline_source(&value.into());
@@ -257,7 +269,44 @@ pub fn parse_environment_source(source: &str) -> Result<EnvBindings, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::EnvironmentSourceEditor;
+    use super::{EnvBindings, EnvironmentSourceEditor};
+
+    #[test]
+    fn saved_environment_must_survive_a_textarea_round_trip() {
+        for (name, value) in [
+            ("KEY", "first\nOTHER=second"),
+            ("KEY", "first\rOTHER=second"),
+            ("KEY", "one\u{7}two"),
+            ("KEY", "one\u{202e}two"),
+            ("KEY", " padded "),
+            ("KEY", "empty\0"),
+            ("KEY", ""),
+            ("KEY=other", "value"),
+            ("KEY ", "value"),
+        ] {
+            let bindings = EnvBindings::from([(name.to_owned(), value.to_owned())]);
+            assert!(EnvironmentSourceEditor::from_bindings(&bindings).is_err());
+        }
+        for bindings in [
+            EnvBindings::new(),
+            EnvBindings::from([("KEY".to_owned(), "a\t日本語=b".to_owned())]),
+        ] {
+            let editor = EnvironmentSourceEditor::from_bindings(&bindings).unwrap();
+            assert_eq!(editor.parse().unwrap(), bindings);
+        }
+    }
+
+    #[test]
+    fn environment_source_round_trips_secret_references_and_the_last_duplicate() {
+        let editor = EnvironmentSourceEditor::new(
+            "TOKEN = op://vault/item/token\nRUST_LOG=debug\nRUST_LOG=trace\n",
+        );
+        let bindings = editor.parse().unwrap();
+        assert_eq!(bindings["TOKEN"], "op://vault/item/token");
+        assert_eq!(bindings["RUST_LOG"], "trace");
+        let reopened = EnvironmentSourceEditor::from_bindings(&bindings).unwrap();
+        assert_eq!(reopened.parse().unwrap(), bindings);
+    }
 
     #[test]
     fn vertical_navigation_uses_the_safe_display_cell_for_tabs() {

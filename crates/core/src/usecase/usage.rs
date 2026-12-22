@@ -24,28 +24,55 @@ fn count(value: &Value) -> io::Result<u64> {
 
 // Uncached input, cache reads, cache writes, output. Reasoning is included in output.
 type Tokens = [u64; 4];
+type ConversationId = (&'static str, String);
+
+struct CodexDelta<'a> {
+    timestamp: &'a str,
+    model: &'a str,
+    tokens: Tokens,
+}
 
 #[derive(Default)]
 struct Export {
-    identity: Option<(&'static str, String)>,
+    identity: Option<ConversationId>,
     model: String,
     previous: Tokens,
-    messages: BTreeMap<String, (String, String, Tokens)>,
+    claude_messages: BTreeMap<String, (String, String, Tokens)>,
 }
 
 impl Export {
-    fn identify(&mut self, provider: &'static str, id: &Value) -> io::Result<()> {
-        let key = (provider, text(id)?.to_owned());
-        if self.identity.get_or_insert(key.clone()) != &key {
-            return Err(invalid());
+    fn identify(
+        &mut self,
+        provider: &'static str,
+        id: &Value,
+        seen: &BTreeSet<ConversationId>,
+    ) -> io::Result<()> {
+        let id = text(id)?;
+        if let Some((previous_provider, previous_id)) = &self.identity {
+            if *previous_provider != provider || previous_id != id {
+                return Err(invalid());
+            }
+            return Ok(());
         }
+        let key = (provider, id.to_owned());
+        if seen.contains(&key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate conversation",
+            ));
+        }
+        self.identity = Some(key);
         Ok(())
     }
 
-    fn record(&mut self, row: &Value) -> io::Result<()> {
+    fn record<'a>(
+        &'a mut self,
+        row: &'a Value,
+        seen: &BTreeSet<ConversationId>,
+    ) -> io::Result<Option<CodexDelta<'a>>> {
         let payload = &row["payload"];
         match row["type"].as_str() {
-            Some("session_meta") => self.identify("codex", &payload["id"])?,
+            Some("session_meta") => self.identify("codex", &payload["id"], seen)?,
             Some("turn_context") => text(&payload["model"])?.clone_into(&mut self.model),
             Some("event_msg") if payload["type"] == "token_count" && !payload["info"].is_null() => {
                 if !matches!(self.identity, Some(("codex", _))) || self.model.is_empty() {
@@ -63,18 +90,15 @@ impl Export {
                         *part = part.checked_sub(old).ok_or_else(invalid)?;
                     }
                     self.previous = totals;
-                    self.messages.insert(
-                        self.messages.len().to_string(),
-                        (
-                            text(&row["timestamp"])?.to_owned(),
-                            self.model.clone(),
-                            delta,
-                        ),
-                    );
+                    return Ok(Some(CodexDelta {
+                        timestamp: text(&row["timestamp"])?,
+                        model: &self.model,
+                        tokens: delta,
+                    }));
                 }
             }
             Some("assistant") => {
-                self.identify("claude", &row["sessionId"])?;
+                self.identify("claude", &row["sessionId"], seen)?;
                 let message = &row["message"];
                 let usage = &message["usage"];
                 let mut tokens = [
@@ -92,7 +116,7 @@ impl Export {
                     }
                 }
                 // A streamed response may have multiple snapshots with the same message ID.
-                self.messages.insert(
+                self.claude_messages.insert(
                     text(&message["id"])?.to_owned(),
                     (
                         text(&row["timestamp"])?.to_owned(),
@@ -104,18 +128,18 @@ impl Export {
             Some(_) => (),
             None => return Err(invalid()),
         }
-        Ok(())
+        Ok(None)
     }
 }
 
 /// Each native conversation must appear once. Provider IDs never leave this accumulator.
 #[derive(Default)]
 pub struct Usage {
-    seen: BTreeSet<(&'static str, String)>,
+    seen: BTreeSet<ConversationId>,
     groups: BTreeMap<(String, String), Totals>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Totals {
     tokens: Tokens,
     cost: u128,
@@ -124,6 +148,7 @@ struct Totals {
 
 impl Usage {
     /// Parse one complete provider JSONL conversation in chronological order.
+    /// A failed import leaves both totals and conversation IDs unchanged.
     ///
     /// # Errors
     /// Rejects missing usage, duplicate exports, malformed counters and invalid labels.
@@ -146,6 +171,41 @@ impl Usage {
                 "expected project/session/agent",
             ));
         }
+        // Stage replacements for touched groups only, including their prior totals
+        // so overflow across conversations is detected before anything is committed.
+        let mut pending = BTreeMap::new();
+        let mut stage =
+            |provider: &str, timestamp: &str, model: &str, tokens: Tokens| -> io::Result<()> {
+                let date = timestamp.parse::<DateTime<Utc>>().map_err(|_| invalid())?;
+                let bucket = match period {
+                    "day" => date.format("%F").to_string(),
+                    "week" => date.format("%G-W%V").to_string(),
+                    "month" => date.format("%Y-%m").to_string(),
+                    _ => "all".to_owned(),
+                };
+                let model = format!("{provider}/{model}");
+                let key = match group {
+                    "project" => labels[0].to_owned(),
+                    "session" => format!("{}/{}", labels[0], labels[1]),
+                    "agent" => labels[2].to_owned(),
+                    "model" => model.clone(),
+                    _ => format!("{scope}/{model}"),
+                };
+                let totals = pending
+                    .entry((bucket, key))
+                    .or_insert_with_key(|key| self.groups.get(key).copied().unwrap_or_default());
+                for (sum, n) in totals.tokens.iter_mut().zip(tokens) {
+                    *sum = sum.checked_add(n).ok_or_else(invalid)?;
+                }
+                if let Some(prices) = rates.get(&model) {
+                    for (price, n) in prices.iter().zip(tokens) {
+                        totals.cost += u128::from(*price) * u128::from(n);
+                    }
+                } else {
+                    totals.unpriced = true;
+                }
+                Ok(())
+            };
         let mut export = Export::default();
         let mut line = Vec::new();
         loop {
@@ -157,47 +217,20 @@ impl Usage {
             if size as u64 == LIMIT {
                 return Err(invalid());
             }
-            export.record(&serde_json::from_slice(&line).map_err(|_| invalid())?)?;
+            let row = serde_json::from_slice(&line).map_err(|_| invalid())?;
+            if let Some(delta) = export.record(&row, &self.seen)? {
+                stage("codex", delta.timestamp, delta.model, delta.tokens)?;
+            }
         }
-        if export.messages.is_empty() {
+        for (timestamp, model, tokens) in export.claude_messages.into_values() {
+            stage("claude", &timestamp, &model, tokens)?;
+        }
+        if pending.is_empty() {
             return Err(invalid());
         }
         let identity = export.identity.ok_or_else(invalid)?;
-        let provider = identity.0;
-        if !self.seen.insert(identity) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "duplicate conversation",
-            ));
-        }
-        for (timestamp, model, tokens) in export.messages.into_values() {
-            let date = timestamp.parse::<DateTime<Utc>>().map_err(|_| invalid())?;
-            let bucket = match period {
-                "day" => date.format("%F").to_string(),
-                "week" => date.format("%G-W%V").to_string(),
-                "month" => date.format("%Y-%m").to_string(),
-                _ => "all".to_owned(),
-            };
-            let model = format!("{provider}/{model}");
-            let key = match group {
-                "project" => labels[0].to_owned(),
-                "session" => format!("{}/{}", labels[0], labels[1]),
-                "agent" => labels[2].to_owned(),
-                "model" => model.clone(),
-                _ => format!("{scope}/{model}"),
-            };
-            let totals = self.groups.entry((bucket, key)).or_default();
-            for (sum, n) in totals.tokens.iter_mut().zip(tokens) {
-                *sum = sum.checked_add(n).ok_or_else(invalid)?;
-            }
-            if let Some(prices) = rates.get(&model) {
-                for (price, n) in prices.iter().zip(tokens) {
-                    totals.cost += u128::from(*price) * u128::from(n);
-                }
-            } else {
-                totals.unpriced = true;
-            }
-        }
+        self.seen.insert(identity);
+        self.groups.extend(pending);
         Ok(())
     }
 
@@ -259,8 +292,73 @@ mod tests {
     }
 
     #[test]
+    fn codex_invalid_late_timestamp_stops_reading_and_allows_retry() {
+        let rates = BTreeMap::new();
+        let mut usage = Usage::default();
+        let bad = CODEX.replace("2026-01-05T00:00:00Z", "invalid");
+        let input = format!("{bad}\n{{\"type\":\"other\"}}");
+        let mut reader = input.as_bytes();
+        let err = usage
+            .ingest("p/s/a", &mut reader, "project", "all", &rates)
+            .unwrap_err();
+        assert_eq!(err.to_string(), BAD);
+        assert_eq!(usage.report(None), json!([]));
+        assert_eq!(reader, br#"{"type":"other"}"#);
+
+        usage
+            .ingest("p/s/a", &mut CODEX.as_bytes(), "project", "all", &rates)
+            .unwrap();
+        let rows = usage.report(None);
+        assert_eq!(rows[0]["input_tokens"], 6015);
+        assert_eq!(rows[0]["output_tokens"], 510);
+    }
+
+    #[test]
+    fn claude_overflow_preserves_existing_groups_and_allows_corrected_retry() {
+        let message = |session: &str, id: &str, model: &str, input: u64, output: u64| {
+            json!({
+                "type": "assistant",
+                "sessionId": session,
+                "timestamp": "2026-01-05T00:00:00Z",
+                "message": {
+                    "id": id,
+                    "model": model,
+                    "usage": {"input_tokens": input, "output_tokens": output},
+                }
+            })
+        };
+        let rates = BTreeMap::from([("claude/m".to_owned(), [1, 0, 0, 1])]);
+        let mut usage = Usage::default();
+        let seed = message("seed", "a", "m", 2, 1).to_string();
+        usage
+            .ingest("p/s/a", &mut seed.as_bytes(), "model", "all", &rates)
+            .unwrap();
+        let before = usage.report(None);
+        let first = message("retry", "a", "new", 1, 3);
+        let overflow = message("retry", "b", "m", 4, u64::MAX);
+        let bad = format!("{first}\n{overflow}");
+        let err = usage
+            .ingest("p/s/a", &mut bad.as_bytes(), "model", "all", &rates)
+            .unwrap_err();
+        assert_eq!(err.to_string(), BAD);
+        assert_eq!(usage.report(None), before);
+
+        // Only the final snapshot of message b should count.
+        let corrected = format!("{bad}\n{}", message("retry", "b", "m", 5, 6));
+        usage
+            .ingest("p/s/a", &mut corrected.as_bytes(), "model", "all", &rates)
+            .unwrap();
+        let rows = usage.report(None);
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert_eq!(rows[0]["input_tokens"], 7);
+        assert_eq!(rows[0]["output_tokens"], 7);
+        assert_eq!(rows[0]["estimated_usd"], "0.00000014");
+        assert_eq!(rows[1]["input_tokens"], 1);
+    }
+
+    #[test]
     fn usage_rejects_bad_scope_and_duplicate_conversation_without_changing_totals() {
-        let input = r#"{"type":"assistant","sessionId":"s","timestamp":"2026-01-05T00:00:00Z","message":{"id":"a","model":"m","usage":{"input_tokens":2,"cache_creation_input_tokens":3,"output_tokens":1}}}"#;
+        let input = r#"{"type":"assistant","sessionId":"s","timestamp":"2026-01-05T00:00:00Z","message":{"id":"a","model":"m","usage":{"input_tokens":18446744073709551615,"cache_creation_input_tokens":3,"output_tokens":1}}}"#;
         let mut usage = Usage::default();
         let rates = BTreeMap::new();
         for scope in ["p/s", "p//a", "p/s/a\n"] {
@@ -272,10 +370,14 @@ mod tests {
         usage
             .ingest("p/s/a", &mut input.as_bytes(), "agent", "all", &rates)
             .unwrap();
-        let err = usage
-            .ingest("p/s/b", &mut input.as_bytes(), "agent", "all", &rates)
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Reject a duplicate before adding its counters could overflow the same group.
+        for scope in ["p/s/a", "p/s/b"] {
+            let err = usage
+                .ingest(scope, &mut input.as_bytes(), "agent", "all", &rates)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), "duplicate conversation");
+        }
         let rows = usage.report(None);
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert_eq!(rows[0]["group"], "a");

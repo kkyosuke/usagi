@@ -35,6 +35,7 @@ shell-words.workspace = true
 # vt_screen usecase が端末セルの表示桁数（CJK など全角を 2 桁）を測るため。
 # usecase 層のみで使い、domain（chrono/serde/uuid）へは持ち込まない。
 unicode-width.workspace = true
+unicode-normalization.workspace = true
 
 # 配布 artifact に既定 runtime mode を焼き込む feature。有効にすると
 # USAGI_RUNTIME_MODE 未指定時の既定が production になり、利用者のデータが

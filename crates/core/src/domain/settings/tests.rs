@@ -192,7 +192,7 @@ fn agent_idle_sleep_hours_default_to_a_day_and_zero_disables() {
     };
     assert_eq!(
         Settings::default()
-            .with_config(&draft)
+            .with_config_changes(None, &draft)
             .agent_idle_sleep_hours
             .get(),
         6
@@ -245,7 +245,7 @@ fn terminal_idle_close_hours_default_to_a_day_and_zero_disables() {
     };
     assert_eq!(
         Settings::default()
-            .with_config(&draft)
+            .with_config_changes(None, &draft)
             .terminal_idle_close_hours
             .get(),
         6
@@ -606,6 +606,49 @@ fn a_config_save_keeps_the_workspace_owned_env() {
 }
 
 #[test]
+fn config_edits_preserve_all_unchanged_preferences_and_local_inheritance() {
+    let saved = Settings::default();
+    let latest = Settings {
+        theme: Theme::Light,
+        icon_mode: IconMode::Text,
+        modal_selection_mode: ModalSelectionMode::Prompt,
+        pr_auto_open: PrAutoOpen::Never,
+        terminal_max_concurrent: TerminalConcurrencyLimit::new(128).unwrap(),
+        agent_idle_sleep_hours: AgentIdleSleepHours::new(48).unwrap(),
+        terminal_idle_close_hours: TerminalIdleCloseHours::new(0).unwrap(),
+        default_model: DefaultModel::Claude,
+        default_branch: Some("refs/heads/main".into()),
+        memory_enabled: false,
+        env: bindings(&[("GLOBAL", "updated")]),
+    };
+    let draft = Settings {
+        theme: Theme::Dark,
+        ..saved.clone()
+    };
+    let merged = latest.clone().with_config_changes(Some(&saved), &draft);
+    assert_eq!(
+        merged,
+        Settings {
+            theme: Theme::Dark,
+            ..latest
+        }
+    );
+
+    let local = LocalSettings::default();
+    let changed = Settings {
+        default_model: DefaultModel::Agy,
+        ..saved.clone()
+    };
+    assert_eq!(
+        local.with_config_changes(Some(&saved), &changed),
+        LocalSettings {
+            default_model: Some(DefaultModel::Agy),
+            ..LocalSettings::default()
+        }
+    );
+}
+
+#[test]
 fn a_global_config_save_keeps_fields_owned_by_other_settings_surfaces() {
     let latest = Settings {
         theme: Theme::Light,
@@ -624,7 +667,7 @@ fn a_global_config_save_keeps_fields_owned_by_other_settings_surfaces() {
         ..Settings::default()
     };
 
-    let saved = latest.clone().with_config(&config_draft);
+    let saved = latest.clone().with_config_changes(None, &config_draft);
     assert_eq!(saved.theme, Theme::Dark);
     assert_eq!(saved.modal_selection_mode, ModalSelectionMode::Prompt);
     assert_eq!(saved.terminal_max_concurrent.get(), 128);

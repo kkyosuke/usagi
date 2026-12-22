@@ -8,7 +8,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use uuid::Uuid;
+use uuid::{Uuid, fmt::Hyphenated};
 
 /// Why an ID string cannot be accepted as a v2 resource ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,9 +40,13 @@ impl fmt::Display for IdParseError {
 
 impl std::error::Error for IdParseError {}
 
+fn canonical_uuid(uuid: Uuid, buffer: &mut [u8; Hyphenated::LENGTH]) -> &str {
+    uuid.hyphenated().encode_lower(buffer)
+}
+
 fn parse_uuid(value: &str, expected_version: Option<usize>) -> Result<Uuid, IdParseError> {
     let uuid = Uuid::parse_str(value).map_err(|_| IdParseError::InvalidUuid)?;
-    if uuid.hyphenated().to_string() != value {
+    if canonical_uuid(uuid, &mut [0; Hyphenated::LENGTH]) != value {
         return Err(IdParseError::NonCanonical);
     }
     if let Some(expected) = expected_version
@@ -54,6 +58,63 @@ fn parse_uuid(value: &str, expected_version: Option<usize>) -> Result<Uuid, IdPa
         });
     }
     Ok(uuid)
+}
+
+// Parse borrowed, transient and owned strings through the ID's own validator.
+// Serde's String visitor also accepts valid UTF-8 bytes.
+struct IdVisitor<T>(fn(&str) -> Result<T, IdParseError>);
+
+impl<T> de::Visitor<'_> for IdVisitor<T> {
+    // Convert ID errors after deserialization, as with String::deserialize,
+    // so JSON readers do not append a location to the validation message.
+    type Value = Result<T, IdParseError>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok((self.0)(value))
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.visit_str(text),
+            Err(_) => Err(E::invalid_value(de::Unexpected::Bytes(value), &self)),
+        }
+    }
+}
+
+macro_rules! id_text {
+    ($name:ident) => {
+        impl $name {
+            /// Returns the canonical UUID string used on the wire and in stores.
+            #[must_use]
+            pub fn as_str(&self) -> String {
+                self.to_string()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(canonical_uuid(self.0, &mut [0; Hyphenated::LENGTH]))
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(canonical_uuid(self.0, &mut [0; Hyphenated::LENGTH]))
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                deserializer
+                    .deserialize_string(IdVisitor(Self::parse))?
+                    .map_err(de::Error::custom)
+            }
+        }
+    };
 }
 
 macro_rules! resource_id {
@@ -82,32 +143,9 @@ macro_rules! resource_id {
             pub fn parse(value: &str) -> Result<Self, IdParseError> {
                 parse_uuid(value, None).map(Self)
             }
-
-            /// Returns the canonical UUID string used on the wire and in stores.
-            #[must_use]
-            pub fn as_str(&self) -> String {
-                self.0.hyphenated().to_string()
-            }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.as_str())
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(&self.as_str())
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let value = String::deserialize(deserializer)?;
-                Self::parse(&value).map_err(de::Error::custom)
-            }
-        }
+        id_text!($name);
     };
 }
 
@@ -170,32 +208,9 @@ impl OperationId {
     pub fn parse(value: &str) -> Result<Self, IdParseError> {
         parse_uuid(value, Some(7)).map(Self)
     }
-
-    /// Returns the canonical UUID string used on the wire and in stores.
-    #[must_use]
-    pub fn as_str(&self) -> String {
-        self.0.hyphenated().to_string()
-    }
 }
 
-impl fmt::Display for OperationId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.as_str())
-    }
-}
-
-impl Serialize for OperationId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for OperationId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Self::parse(&value).map_err(de::Error::custom)
-    }
-}
+id_text!(OperationId);
 
 /// A wire protocol generation and its additive revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

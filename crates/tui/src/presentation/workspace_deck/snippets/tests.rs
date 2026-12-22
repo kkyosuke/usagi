@@ -1,8 +1,6 @@
 use super::*;
 use crate::presentation::workspace_deck::{render_overlay, tests::snapshot_with_sessions};
-use usagi_core::domain::prompt_snippet::{
-    MAX_SNIPPET_BODY_BYTES, SnippetDefinition, SnippetId, SnippetScope,
-};
+use usagi_core::domain::prompt_snippet::{MAX_SNIPPET_BODY_BYTES, SnippetId, SnippetScope};
 
 fn deck() -> WorkspaceDeck {
     WorkspaceDeck::new(&snapshot_with_sessions("project", "/project", &["session"]))
@@ -79,7 +77,10 @@ fn snippets_load_filter_navigate_insert_and_fence_stale_responses() {
     assert!(deck.take_snippets_request().is_none());
     assert!(!deck.apply_snippets_response((0, 0), Response::Loaded(Ok(catalog()))));
     assert!(!deck.apply_snippets_response(token, Response::Saved(Ok(id("review")))));
-    assert!(!deck.apply_snippets_response(token, Response::Saved(Err("wrong".into()))));
+    assert!(!deck.apply_snippets_response(
+        token,
+        Response::Saved(Err(SnippetSaveError::Failed("wrong".into())))
+    ));
     assert!(!deck.apply_snippets_response(token, Response::Deleted(Ok(true))));
     assert!(!deck.apply_snippets_response(token, Response::Deleted(Err("wrong".into()))));
 
@@ -239,7 +240,7 @@ fn snippets_create_validates_switches_scope_and_saves() {
                 title: "Ship PR".into(),
                 body: "Check CI and merge.".into(),
             },
-            overwrite: false,
+            expected: None,
         }
     );
     assert_eq!(deck.handle_overlay_key(&Key::Escape), OverlayIntent::Stay);
@@ -249,7 +250,10 @@ fn snippets_create_validates_switches_scope_and_saves() {
             .contains("[ Saving… ]")
     );
 
-    assert!(deck.apply_snippets_response(save_t, Response::Saved(Err("catalog busy".into()))));
+    assert!(deck.apply_snippets_response(
+        save_t,
+        Response::Saved(Err(SnippetSaveError::Failed("catalog busy".into())))
+    ));
     assert!(
         render_overlay(&deck, 32, 110, &[])
             .join("\n")
@@ -351,6 +355,7 @@ fn snippets_delete_covers_confirmation_paths_and_shadowing() {
         Request::Delete {
             scope: SnippetScope::Workspace,
             id: id("review"),
+            expected: definition_of(&catalog().snippets[0]),
         }
     );
     assert_eq!(deck.handle_overlay_key(&Key::Escape), OverlayIntent::Stay);
@@ -399,94 +404,53 @@ fn snippets_delete_covers_confirmation_paths_and_shadowing() {
 }
 
 #[test]
-fn snippets_body_input_handles_multiline_edges_and_byte_limit() {
-    let mut body = editor::BodyInput::default();
+fn snippet_rejects_oversized_body_edits_and_blocks_save_even_from_close_prompt() {
+    let mut deck = deck();
+    deck.open_snippets();
+    let (token, _) = deck.take_snippets_request().unwrap();
+    assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(catalog()))));
+    let draft = "a".repeat(MAX_SNIPPET_BODY_BYTES - 1);
     for key in [
-        Key::Backspace,
-        Key::Delete,
-        Key::Left,
-        Key::Right,
-        Key::Char('a'),
-        Key::Char('b'),
-        Key::Char('\u{1}'),
+        Key::Char('\u{e}'),
         Key::Enter,
-        Key::Paste("cd\r\nef\rg".into()),
-        Key::Up,
-        Key::Up,
-        Key::Up,
-        Key::Home,
-        Key::End,
-        Key::Down,
-        Key::Down,
-        Key::Down,
-        Key::Down,
-        Key::Home,
-        Key::End,
-        Key::LineStart,
-        Key::LineEnd,
-        Key::Left,
-        Key::Right,
-        Key::Backspace,
-        Key::Up,
-        Key::Up,
-        Key::Up,
-        Key::Up,
-        Key::Home,
-        Key::Delete,
-        Key::Char('A'),
-        Key::Other,
+        Key::Paste("review-pr".into()),
+        Key::Enter,
+        Key::Paste("Review PR".into()),
+        Key::Enter,
+        Key::Paste(draft.clone()),
+        Key::Paste("あ".into()),
     ] {
-        body.edit(&key);
+        deck.handle_overlay_key(&key);
     }
-    assert_eq!(body.value(), "Ab\ncd\nef\n");
-    assert_eq!(body.clone(), body);
-    assert!(format!("{body:?}").contains("BodyInput"));
-
-    let mut capped = editor::BodyInput::new(&"x".repeat(MAX_SNIPPET_BODY_BYTES + 16));
-    assert_eq!(capped.value().len(), MAX_SNIPPET_BODY_BYTES);
-    capped.edit(&Key::Char('y'));
-    assert_eq!(capped.value().len(), MAX_SNIPPET_BODY_BYTES);
-    capped.edit(&Key::Backspace);
-    capped.edit(&Key::Char('y'));
-    assert_eq!(capped.value().len(), MAX_SNIPPET_BODY_BYTES);
-    assert!(capped.value().ends_with('y'));
-
-    // Multi-byte / combining truncation must stop at cap without splicing trailing ASCII.
-    let mut near_cap = editor::BodyInput::new(&"a".repeat(MAX_SNIPPET_BODY_BYTES - 2));
-    near_cap.edit(&Key::Paste("日本語ab".into()));
-    assert_eq!(near_cap.value().len(), MAX_SNIPPET_BODY_BYTES - 2);
-    near_cap.edit(&Key::Paste("e\u{301}x".into()));
-    assert_eq!(near_cap.value().len(), MAX_SNIPPET_BODY_BYTES - 2);
-
-    // ZWJ cluster merge keeps cursor on valid grapheme boundary.
-    let mut zwj = editor::BodyInput::new("👩💻");
-    zwj.edit(&Key::Left);
-    zwj.edit(&Key::Paste("\u{200d}".into()));
-    assert_eq!(zwj.value(), "👩\u{200d}💻");
-    assert_eq!(zwj.caret_line_and_offset(), (0, "👩\u{200d}💻".len()));
-    zwj.edit(&Key::Backspace);
-    assert_eq!(zwj.value(), "");
-
-    let mut exact = editor::BodyInput::new("abcd\nefgh\nijkl");
-    assert_eq!(exact.caret_line_and_offset(), (2, 4));
-    exact.edit(&Key::Left);
-    exact.edit(&Key::Left);
-    assert_eq!(exact.caret_line_and_offset(), (2, 2));
-    exact.edit(&Key::Char('Z'));
-    assert_eq!(exact.value(), "abcd\nefgh\nijZkl");
-    exact.edit(&Key::Home);
-    assert_eq!(exact.caret_line_and_offset(), (2, 0));
-    exact.edit(&Key::Char('H'));
-    exact.edit(&Key::Up);
-    assert_eq!(exact.caret_line_and_offset(), (1, 1));
-    exact.edit(&Key::Char('U'));
-    exact.edit(&Key::End);
-    assert_eq!(exact.caret_line_and_offset(), (1, 5));
-    exact.edit(&Key::Char('E'));
-    exact.edit(&Key::Up);
-    assert_eq!(exact.caret_line_and_offset(), (0, 4));
-    exact.edit(&Key::Char('T'));
-    assert_eq!(exact.value(), "abcdT\neUfghE\nHijZkl");
+    let frame = render_overlay(&deck, 24, 80, &[]).join("\n");
+    assert!(
+        frame.contains("Body input rejected (max 65536 bytes)"),
+        "{frame}"
+    );
+    assert!(frame.contains("Shorten and retry"), "{frame}");
+    deck.handle_overlay_key(&Key::Paste("bあ".into()));
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Enter);
+    assert!(deck.take_snippets_request().is_none());
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Char('s'));
+    assert!(deck.take_snippets_request().is_none());
+    let Mode::Edit(editor) = &snippets(&deck).mode else {
+        panic!()
+    };
+    assert_eq!(editor.body.value(), draft);
+    deck.handle_overlay_key(&Key::BackTab);
+    deck.handle_overlay_key(&Key::Paste("z".into()));
+    assert!(
+        !render_overlay(&deck, 24, 80, &[])
+            .join("\n")
+            .contains("rejected")
+    );
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    let (_, Request::Save { definition, .. }) = deck.take_snippets_request().unwrap() else {
+        panic!()
+    };
+    assert_eq!(definition.body, draft + "z");
 }
 
 #[test]
@@ -496,7 +460,7 @@ fn snippets_editor_highlights_only_active_field_and_caret_line() {
     ed.handle_field_key(&Key::Tab);
     assert_eq!(ed.field, editor::EditorField::Id);
 
-    ed.body = editor::BodyInput::new("one\n\ttwo\nthree");
+    ed.body.edit(&Key::Paste("one\n\ttwo\nthree".into()));
     assert_eq!(ed.body.value(), "one\n\ttwo\nthree");
     ed.body.edit(&Key::Up);
 
@@ -751,7 +715,10 @@ fn snippets_editor_protects_unsaved_drafts_on_escape_and_quit() {
         }
         let (save_tok, req) = deck.take_snippets_request().unwrap();
         assert!(matches!(req, Request::Save { .. }));
-        assert!(deck.apply_snippets_response(save_tok, Response::Saved(Err("nope".into()))));
+        assert!(deck.apply_snippets_response(
+            save_tok,
+            Response::Saved(Err(SnippetSaveError::Failed("nope".into())))
+        ));
     }
 
     // Dirty Escape -> Enter on Discard and 'd' return to list.
@@ -796,4 +763,159 @@ fn snippets_editor_protects_unsaved_drafts_on_escape_and_quit() {
     let tiny = strip_ansi(&render_overlay(&deck, 11, 80, &vec![String::new(); 11]).join("\n"));
     assert!(!tiny.contains("Preview:"));
     assert!(tiny.contains("Esc"));
+}
+#[test]
+fn conflicting_edit_keeps_draft_and_saves_a_new_id_in_the_original_scope() {
+    let mut deck = deck();
+    deck.open_snippets();
+    let (token, _) = deck.take_snippets_request().unwrap();
+    let mut entries = catalog();
+    let original = SnippetDefinition {
+        title: "  Run Tests  ".into(),
+        body: "one\r\ntwo".into(),
+    };
+    entries.snippets[1].title.clone_from(&original.title);
+    entries.snippets[1].body.clone_from(&original.body);
+    assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(entries))));
+
+    // A refresh admitted before Ctrl-E may finish after the editor opened.
+    deck.open_snippets();
+    let (refresh, _) = deck.take_snippets_request().unwrap();
+    for key in [
+        Key::Down,
+        Key::LineEnd,
+        Key::Char('\u{e}'),
+        Key::Paste(" now".into()),
+        Key::Tab,
+        Key::Char('!'),
+    ] {
+        deck.handle_overlay_key(&key);
+    }
+    assert!(deck.apply_snippets_response(refresh, Response::Loaded(Ok(catalog()))));
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    let (token, request) = deck.take_snippets_request().unwrap();
+    let draft = SnippetDefinition {
+        title: "Run Tests now".into(),
+        body: "one\ntwo!".into(),
+    };
+    assert_eq!(
+        request,
+        Request::Save {
+            scope: SnippetScope::Global,
+            id: id("tests"),
+            definition: draft.clone(),
+            expected: Some(original),
+        }
+    );
+    assert!(deck.apply_snippets_response(token, Response::Saved(Err(SnippetSaveError::Conflict))));
+    assert!(!deck.overlay_mutation_in_flight());
+    let frame = render_overlay(&deck, 24, 80, &[]).join("\n");
+    assert!(frame.contains("Changed or deleted"), "{frame}");
+    assert!(frame.contains("Ctrl-N"), "{frame}");
+    assert!(frame.contains("Run Tests now"), "{frame}");
+    assert!(frame.contains("[ Save as new ]"), "{frame}");
+    deck.handle_overlay_key(&Key::Passthrough(vec![0x0e]));
+    let frame = render_overlay(&deck, 24, 80, &[]).join("\n");
+    assert!(frame.contains("Scope: global (read-only)"), "{frame}");
+    let Mode::Edit(editor) = &snippets(&deck).mode else {
+        panic!()
+    };
+    assert_eq!(editor.id.value(), "");
+    assert_eq!(editor.field, editor::EditorField::Id);
+    assert_eq!(editor.body.value(), draft.body);
+
+    // Reverse and forward navigation skip the locked scope. Even if the
+    // original entry was deleted, a copy must use a different ID.
+    for key in [
+        Key::BackTab,
+        Key::Tab,
+        Key::Paste("tests".into()),
+        Key::Char('\u{13}'),
+    ] {
+        deck.handle_overlay_key(&key);
+    }
+    assert!(deck.take_snippets_request().is_none());
+    assert!(
+        render_overlay(&deck, 24, 80, &[])
+            .join("\n")
+            .contains("different ID")
+    );
+    deck.handle_overlay_key(&Key::Paste("-copy".into()));
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    let (token, request) = deck.take_snippets_request().unwrap();
+    assert_eq!(
+        request,
+        Request::Save {
+            scope: SnippetScope::Global,
+            id: id("tests-copy"),
+            definition: draft,
+            expected: None,
+        }
+    );
+    assert!(deck.apply_snippets_response(token, Response::Saved(Ok(id("tests-copy")))));
+    assert!(!deck.has_unsaved_overlay_draft());
+    assert_eq!(deck.take_snippets_request().unwrap().1, Request::Load);
+}
+
+#[test]
+fn conflicting_unchanged_draft_requires_discard_and_never_retries_the_original_id() {
+    let mut deck = deck();
+    deck.open_snippets();
+    let (token, _) = deck.take_snippets_request().unwrap();
+    assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(catalog()))));
+    deck.handle_overlay_key(&Key::LineEnd);
+    deck.handle_overlay_key(&Key::Char('\u{13}'));
+    let (token, _) = deck.take_snippets_request().unwrap();
+    assert!(deck.apply_snippets_response(token, Response::Saved(Err(SnippetSaveError::Conflict))));
+    for key in [Key::Escape, Key::Quit] {
+        deck.handle_overlay_key(&key);
+        let frame = render_overlay(&deck, 24, 80, &[]).join("\n");
+        assert!(frame.contains("Save changes before closing?"), "{frame}");
+        deck.handle_overlay_key(&Key::Char('s'));
+        assert!(deck.take_snippets_request().is_none());
+        let Mode::Edit(editor) = &snippets(&deck).mode else {
+            panic!()
+        };
+        assert_eq!(editor.target, editor::Target::Copy);
+        assert_eq!(editor.field, editor::EditorField::Id);
+        assert_eq!(editor.body.value(), catalog().snippets[0].body);
+    }
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Char('d'));
+    assert!(matches!(snippets(&deck).mode, Mode::List));
+}
+
+#[test]
+fn delete_confirmation_keeps_the_displayed_entry_across_a_late_refresh() {
+    let mut deck = deck();
+    deck.open_snippets();
+    let (token, _) = deck.take_snippets_request().unwrap();
+    assert!(deck.apply_snippets_response(token, Response::Loaded(Ok(catalog()))));
+    deck.open_snippets();
+    let (refresh, _) = deck.take_snippets_request().unwrap();
+    deck.handle_overlay_key(&Key::CtrlX);
+    let mut replaced = catalog();
+    replaced.snippets.remove(0);
+    assert!(deck.apply_snippets_response(refresh, Response::Loaded(Ok(replaced))));
+    deck.handle_overlay_key(&Key::Tab);
+    deck.handle_overlay_key(&Key::Enter);
+    let (token, request) = deck.take_snippets_request().unwrap();
+    assert_eq!(
+        request,
+        Request::Delete {
+            scope: SnippetScope::Workspace,
+            id: id("review"),
+            expected: definition_of(&catalog().snippets[0]),
+        }
+    );
+    assert!(deck.apply_snippets_response(token, Response::Deleted(Err("Snippet changed".into()))));
+    let frame = render_overlay(&deck, 24, 80, &[]).join("\n");
+    assert!(frame.contains("Snippet changed"), "{frame}");
+    assert!(
+        frame.contains("Delete workspace snippet 'review'"),
+        "{frame}"
+    );
+    deck.handle_overlay_key(&Key::Escape);
+    deck.handle_overlay_key(&Key::Live(LiveTerminalAction::OpenSnippets));
+    assert_eq!(deck.take_snippets_request().unwrap().1, Request::Load);
 }

@@ -297,6 +297,7 @@ pub(super) struct StandbyWorkerState {
     pub(super) worker: Option<std::thread::JoinHandle<SecureUnixListener>>,
     pub(super) listener: Option<SecureUnixListener>,
     pub(super) instance_lock: Option<super::instance_lock::LockedPrivateFile>,
+    pub(super) singleton: Arc<std::sync::OnceLock<super::NodeIdentity>>,
     pub(super) promoted: Option<DaemonRecord>,
     pub(super) client_auth:
         Option<Arc<usagi_daemon::infrastructure::unix_transport::ClientAuthTokenGuard>>,
@@ -345,6 +346,7 @@ impl<'a> StandbyIpc<'a> {
                 worker: None,
                 listener: None,
                 instance_lock: None,
+                singleton: Arc::new(std::sync::OnceLock::new()),
                 promoted: None,
                 client_auth: None,
             })),
@@ -1130,6 +1132,22 @@ const ZERO_LOCK_WAIT: super::instance_lock::PrivateLockWait =
         poll: Duration::from_millis(1),
     };
 
+/// The data-home singleton can also be the home workspace's fence, even
+/// when this generation started in another workspace.
+pub(super) fn acquire_promoted_instance_lock(
+    path: &Path,
+    pid: u32,
+) -> std::io::Result<super::instance_lock::LockedPrivateFile> {
+    let locked = super::instance_lock::lock_private_exclusive(
+        path,
+        "daemon instance lock",
+        super::instance_lock::PrivateLockModePolicy::OwnerLegacy0644,
+        ZERO_LOCK_WAIT,
+    )?;
+    super::write_owner_hint(&locked, pid)?;
+    Ok(locked)
+}
+
 struct StandbyPromotionTarget<'a> {
     data_dir: &'a Path,
     workspace_root: &'a Path,
@@ -1220,16 +1238,14 @@ pub(super) fn start_standby_custody_worker(
                                 && data_dir.exists()
                             {
                                 if !instance_lock_acquired
-                                    && let Ok(locked) = super::instance_lock::lock_private_exclusive(
-                                        &lock_path,
-                                        "daemon instance lock",
-                                        super::instance_lock::PrivateLockModePolicy::OwnerLegacy0644,
-                                        ZERO_LOCK_WAIT,
-                                    )
+                                    && let Ok(locked) = acquire_promoted_instance_lock(&lock_path, process.pid)
                                     && !shutdown.process.is_requested()
                                     && data_dir.exists()
                                     && let Ok(mut state) = worker_state.lock()
                                 {
+                                    if let Ok(metadata) = locked.metadata() {
+                                        let _ = state.singleton.set(super::node_identity(&metadata));
+                                    }
                                     state.instance_lock = Some(locked);
                                     instance_lock_acquired = true;
                                 }
@@ -1342,6 +1358,7 @@ fn promote_standby_generation(
         target.build,
         record.clone(),
         None,
+        Arc::clone(&state.singleton),
         RuntimeHydration::AgentResumeHistory,
         // Share the opportunistic fence handle with the tenant retirement
         // worker so a subsequent handoff releases it only after live work drains.

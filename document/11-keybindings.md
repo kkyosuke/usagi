@@ -126,9 +126,9 @@ project 3 / 5 を番号で選ぶ場合は `Ctrl-O` の後に `Ctrl` を離して
 | Open | 文字 / paste / `Backspace` / `Delete` | filter または Directory の path 編集 |
 | Open | `Tab` / `Shift-Tab` | Projects / Recent / Directory |
 | Open | `Space` | Projects で複数 project を mark |
-| Open | `Enter` | project を開く。Projects の `⚠ Folder missing` 行では、その project の登録と履歴を削除 |
-| Open | `Ctrl-X` | 選択workspaceの登録解除確認 |
-| Open | `C`（空フィルタ時） | 存在しない登録のcleanup確認 |
+| Open | `Enter` | project を開く。Projects の `⚠ Folder missing` 行では登録と管理データの削除を確認（既定はキャンセル） |
+| Open | `Ctrl-X` | Projects で選択中の 1 件の[登録解除を確認](03-tui.md#画面と入力)。確定すると履歴、セッション、Memory、workspace 設定も削除。リポジトリと worktree は残す |
+| Open | `C`（空フィルタ時） | Projects でフォルダが消失した登録と管理データの一括削除を確認 |
 | Open | `Esc` | Welcomeへ戻る |
 | 登録解除確認 | `←` / `→` / `Tab` / `Shift-Tab` | Confirm / Cancel（既定 `[ no ]` / `[ cancel ]`） |
 | 登録解除確認 | `Enter` / `y` / `Y` | 選択ボタンを確定 / 即時 confirm |
@@ -215,10 +215,12 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Memory 本文 | `e`、`n` / `Ctrl-N`、`Ctrl-X` | 編集、新規作成、削除確認 |
 | Memory 本文 | `↑↓` / `PgUp` / `PgDn`、`←→`、`Home` / `End` | 縦移動、横移動、先頭 / 末尾行 |
 | Memory 作成・編集 | `Tab` / `Shift-Tab`、`←→` / `Space`、`Ctrl-S`、`Esc` | 項目移動、種別切替、保存、取消（未保存確認あり） |
+| Memory 編集 | `Ctrl-N` | 下書きを引き継いで別名で新規作成（未使用の名前を入力して `Ctrl-S` で保存） |
 | Memory 削除確認 | `←→` / `Tab`、`Enter`、`y`、`n` / `Esc` | 選択（既定 `[ no ]`）、確定、即削除、取消 |
 | Prompt Snippets | 文字入力 / 貼り付け、`↑↓` / `PgUp` / `PgDn` | スニペット絞り込み、選択 |
 | Prompt Snippets | `Enter`、`Ctrl-N`、`Ctrl-E`、`Ctrl-X`、`Esc` | live terminal へ挿入、新規作成、編集、削除確認、閉じる |
 | Prompt Snippets 編集 | `Tab` / `Shift-Tab`、`←→` / `Space`、`Ctrl-S`、`Esc` | 項目移動、scope 切替（新規時）、保存、キャンセル（未保存確認あり） |
+| Prompt Snippets 保存競合 | `Ctrl-N` または `Save as new` で `Enter` | 下書きを保ったまま、同じ scope で別の ID を入力 |
 | Prompt Snippets 削除確認 | `←→` / `Tab`、`Enter`、`y`、`n` / `Esc` | 選択（既定 `[ no ]`）、確定、即削除、キャンセル |
 | ターミナル出力検索 | 文字入力 / 貼り付け・編集キー | 検索文字列を編集（大文字小文字を区別する文字列検索） |
 | ターミナル出力検索 | `↑` / `↓` / `PgUp` / `PgDn` | 一致の選択 |
@@ -229,6 +231,8 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | 横断コマンドパレット | `Enter` / `Esc` | 対象を開く（コマンドは既存入力画面へ引き継ぐ） / 閉じる |
 | Overview palette | `←` / `→` | caret移動 |
 | Overview palette | `Tab` / `Enter` / `Esc` | complete / run / close |
+| Session overview | `↑↓` / `k`・`j`、`PgUp` / `PgDn`、`Home` / `End` | 1 行移動、10 行移動、先頭 / 末尾行 |
+| Session overview | `Esc` / `q` | 閉じる |
 | Closeup Action | `↑` / `↓` | action選択 |
 | Closeup Action | `←` / `→` | collapse / expand |
 | Closeup Action | `Tab` / `Enter` / `Esc` | complete / run / close |
@@ -284,6 +288,7 @@ entry画面の `Ctrl-C` / `Ctrl-Q` はTUIを終了する。workspace上のConfig
 | Scratchpad | `Esc` | 閉じる。未保存なら保存 / 破棄 / 編集継続を選択 |
 | Scratchpad close confirmation | `←` / `→` / `Tab` / `Shift-Tab` / `Enter` / `Esc` | 選択 / 決定 / 編集継続 |
 | Scratchpad close confirmation | `s` / `d` / `k` / `c` | 保存 / 破棄 / 編集継続を直接選択 |
+| Scratchpad 保存競合 | `←` / `→` / `Tab` / `Shift-Tab`、`Enter`、`Esc` | 上書き / 破棄 / 編集継続を選択、決定、編集継続。`Ctrl-S` の再押下では上書きしない |
 | Daemon control | `↑` / `↓` / `←` / `→` / `Tab` / `Shift-Tab` | Start / Restart / Stopを選択 |
 | Daemon control | `s` / `r` / `x` | Start / Restart を直接実行、Stop は確認モーダル（既定 `[ no ]`）を開く |
 | Daemon control | `Enter` / `Esc` | 選択actionを実行（Stop は確認モーダルを開く） / close |
@@ -346,7 +351,7 @@ leader待機中でない入力は、terminalが選択を保持している場合
 | macOS `Command-C` | terminal選択をcopy |
 | Linux `Ctrl-Shift-C` | terminal選択をcopy |
 | Windows `Ctrl-C` | 選択中はcopy、未選択はinterrupt |
-| `Esc`、文字、Enter、Tab、Backspace、矢印 | PTYへ送る |
+| `Esc`、文字、`Enter`、`Tab`、`Backspace`、矢印、`Home` / `End`、`Insert`、`F1`〜`F12` | [端末内のプログラムへ送る](03-tui.md#live-terminal-の出力表示と入力) |
 
 TUI は semantic な `Ctrl-X` と raw `0x18` を同じ入力として扱い、Switch では選択中の exact lifecycle を見て
 force remove に purge を付けるかどうかを決める。

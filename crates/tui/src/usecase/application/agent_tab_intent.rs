@@ -491,27 +491,20 @@ impl AgentTabIntent {
             live.iter()
                 .filter(|(continuation, _)| !claimed.contains(continuation))
                 .filter_map(|(continuation, terminals)| {
-                    terminals
-                        .first()
-                        .map(|terminal| (*continuation, terminal.clone()))
+                    terminals.first().map(|terminal| (*continuation, terminal))
                 })
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
-        unclaimed.sort_by_key(|(continuation, terminal)| {
-            (
-                terminal.session_id.map(|id| id.as_str()),
-                continuation.as_str(),
-                terminal_sort_key(terminal),
-            )
-        });
+        unclaimed
+            .sort_by_key(|&(continuation, terminal)| (terminal.session_id, continuation, terminal));
         for (continuation, terminal) in unclaimed {
             self.target_mut(terminal.session_id)
                 .tabs
                 .push(AgentTabSlotIntent {
                     continuation,
-                    terminal,
+                    terminal: terminal.clone(),
                 });
         }
         // Discovery has run, so every live lineage owns a slot and a promoted
@@ -596,7 +589,7 @@ fn inventory_set(
         }
     }
     for candidates in live.values_mut() {
-        candidates.sort_by_key(terminal_sort_key);
+        candidates.sort();
         candidates.dedup();
     }
     live
@@ -634,18 +627,6 @@ fn repaired_selection(
         .iter()
         .find(|slot| available(slot))
         .map(|slot| slot.continuation)
-}
-
-fn terminal_sort_key(terminal: &TerminalRef) -> (String, String, String, String, String) {
-    (
-        terminal.daemon_generation.as_str(),
-        terminal.terminal_id.as_str(),
-        terminal.workspace_id.as_str(),
-        terminal
-            .session_id
-            .map_or_else(String::new, |id| id.as_str()),
-        terminal.worktree_id.as_str(),
-    )
 }
 
 /// A stable-key mutation applied under the store lock.
@@ -1960,6 +1941,51 @@ mod tests {
         for forbidden in ["provider", "argv", "environment", "transcript", "output"] {
             assert!(!encoded.contains(forbidden));
         }
+    }
+
+    #[test]
+    fn discovery_orders_by_continuation_and_picks_the_first_complete_terminal_ref() {
+        const LOW: &str = "9fffffff-ffff-4fff-bfff-ffffffffffff";
+        const HIGH: &str = "a0000000-0000-4000-8000-000000000000";
+        let workspace = WorkspaceId::new();
+        let first = AgentContinuationRef::parse(LOW).unwrap();
+        let second = AgentContinuationRef::parse(HIGH).unwrap();
+        let mut chosen = terminal(workspace, None, WorktreeId::parse(LOW).unwrap());
+        chosen.daemon_generation = DaemonGeneration::parse(HIGH).unwrap();
+        let other_worktree = TerminalRef {
+            worktree_id: WorktreeId::parse(HIGH).unwrap(),
+            ..chosen.clone()
+        };
+        // The second continuation has the earliest terminal in the whole inventory.
+        let earlier = TerminalRef {
+            daemon_generation: DaemonGeneration::parse(LOW).unwrap(),
+            ..chosen.clone()
+        };
+        let agents = AgentInventory {
+            workspace_id: workspace,
+            runtimes: vec![
+                runtime(second, &earlier, AgentRuntimeInventoryState::Live),
+                runtime(first, &other_worktree, AgentRuntimeInventoryState::Live),
+                runtime(first, &chosen, AgentRuntimeInventoryState::Live),
+            ],
+            resumable: Vec::new(),
+        };
+        let entries = [other_worktree, earlier.clone(), chosen.clone()].map(live_entry);
+        let projection =
+            AgentTabIntent::empty(workspace).reconcile(&entries, &agents, &BTreeSet::new());
+        assert_eq!(
+            projection.targets[0].tabs,
+            [
+                AgentTabSlotIntent {
+                    continuation: first,
+                    terminal: chosen
+                },
+                AgentTabSlotIntent {
+                    continuation: second,
+                    terminal: earlier
+                },
+            ]
+        );
     }
 
     #[test]

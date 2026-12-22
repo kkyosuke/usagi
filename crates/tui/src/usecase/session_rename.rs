@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use usagi_core::domain::id::SessionId;
 use usagi_core::domain::presentation_text::presentation_text_is_safe;
+use usagi_core::domain::workspace_state::WorkspaceState;
 use usagi_core::usecase::ports::WorkspaceStateRepository;
 
 /// Normalize a single-line display name before editing persistent metadata.
@@ -36,9 +37,8 @@ pub fn save(
     let name = validate(name)?;
     store
         .transact(|transaction| {
-            let mut state = transaction.load()?.unwrap_or_default();
+            let mut state = WorkspaceState::for_update(transaction.load()?, now);
             state.session_display_names.insert(session, name.to_owned());
-            state.updated_at = now;
             transaction.save(&state)
         })
         .map_err(|_| "Session name could not be saved.")
@@ -48,6 +48,28 @@ pub fn save(
 mod tests {
     use super::*;
     use usagi_core::infrastructure::store::state::WorkspaceStateStore;
+
+    #[test]
+    fn renames_and_memos_follow_commit_order_when_clocks_tie_or_regress() {
+        use usagi_core::usecase::note::{Target, set_note};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = WorkspaceStateStore::new(directory.path());
+        let session = SessionId::new();
+        let now = DateTime::UNIX_EPOCH;
+        let earlier = now - chrono::Duration::seconds(1);
+        let stamp = || store.load().unwrap().unwrap().updated_at;
+        save(&store, session, "first", now).unwrap();
+        assert_eq!(stamp(), now);
+        for (time, name) in [(now, "same time"), (earlier, "earlier")] {
+            let before = stamp();
+            save(&store, session, name, time).unwrap();
+            let renamed = stamp();
+            assert!(renamed > before);
+            assert!(set_note(&store, Target::Root, name, earlier).unwrap());
+            assert!(stamp() > renamed);
+        }
+    }
 
     #[test]
     fn validation_and_persistence_preserve_other_metadata_and_incarnations() {

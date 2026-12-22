@@ -177,6 +177,12 @@ pub trait DaemonLauncher {
     /// Returns an error when the process cannot be spawned.
     fn launch(&self) -> io::Result<()>;
 
+    /// Confirm that the registered incarnation is accepting work. In-memory
+    /// launchers publish the record and endpoint as a single operation.
+    fn is_ready(&self, _owner: &DaemonRecord) -> bool {
+        true
+    }
+
     /// Report whether the process spawned by [`Self::launch`] exited before it
     /// registered. `None` means it is still running (or the implementation
     /// cannot observe it).

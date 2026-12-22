@@ -87,6 +87,9 @@ usagi update --restart-agents
 usagi update -v --restart-agents
 ```
 
+`USAGI_HOME` が相対パスの場合は、`usagi update` を実行したディレクトリを基準に導入先を決める。
+更新ロック、`bin/usagi` の置換、daemon の同期には同じ導入先を使う。
+
 `--restart-agents` は、検証済み binary の導入後に実行中の Agent を中断し、daemon を切り替えて同じ provider conversation で再開する。
 複数プロジェクトの Agent も対象になり、作業中だった Agent には初期 prompt `continue` を渡す。追加の `daemon restart` は不要である。
 再開情報が揃わなければ Agent を停止せずエラーを返す。本体の導入後に切替が失敗した場合は、新 binary を維持し、未完了と表示する。

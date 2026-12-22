@@ -188,6 +188,9 @@ pub fn passthrough_key(input: &LiveInput, bytes: Vec<u8>) -> Key {
         KeyCode::Backspace => Key::Backspace,
         KeyCode::Escape => Key::Escape,
         KeyCode::Char(ch) => Key::Char(ch),
+        // Insert and function keys have no management action. Keep the
+        // classifier's encoding (including backend-provided bytes) for the PTY.
+        _ if !bytes.is_empty() => Key::Passthrough(bytes),
         _ => Key::Other,
     }
 }
@@ -398,6 +401,35 @@ mod tests {
                 vec![],
             ),
             Key::Other
+        );
+    }
+
+    #[test]
+    fn plain_function_and_insert_keys_keep_their_encoded_bytes() {
+        let mut classifier = LiveInputClassifier::default();
+        let mut classify = |code, kind, raw_bytes: &[u8]| {
+            let mut event = KeyEvent::new(code, Modifiers::default(), kind);
+            event.raw_bytes = raw_bytes.to_vec();
+            classify_terminal_input(&mut classifier, Duration::ZERO, &LiveInput::Key(event))
+        };
+        for code in (1..=12).map(KeyCode::Function).chain([KeyCode::Insert]) {
+            for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+                let bytes = crate::usecase::terminal_input::encode_key(&KeyEvent::new(
+                    code,
+                    Modifiers::default(),
+                    kind,
+                ));
+                assert_eq!(classify(code, kind, &[]), Some(Key::Passthrough(bytes)));
+            }
+            assert_eq!(classify(code, KeyEventKind::Release, &[]), None);
+        }
+        assert_eq!(
+            classify(KeyCode::Function(13), KeyEventKind::Press, &[]),
+            Some(Key::Other)
+        );
+        assert_eq!(
+            classify(KeyCode::Function(13), KeyEventKind::Press, b"\x1b[25~"),
+            Some(Key::Passthrough(b"\x1b[25~".to_vec()))
         );
     }
 

@@ -227,8 +227,8 @@ pub trait WorkspaceLoader: Send {
     ///
     /// workspace の解決・登録・更新・state 読み込みに失敗した場合、そのエラーを返す。
     ///
-    /// [`io::ErrorKind::PermissionDenied`] は「daemon がこの workspace tenant を
-    /// adopt / serve できない」、[`io::ErrorKind::NotConnected`] は「daemon へ到達できない」
+    /// [`io::ErrorKind::PermissionDenied`] は「登録・ディレクトリの同一性を確認できない、
+    /// または daemon がこの workspace を提供できない」、[`io::ErrorKind::NotConnected`] は「daemon へ到達できない」
     /// という 1 つずつの意味に固定する。別 workspace の snapshot を返す代わりにこれらを返す。
     /// entry 画面はこの 2 つだけは画面を保ったまま理由を表示し
     /// （[`open_failure_notice`]）、他のエラーは従来どおり呼び出し元へ伝播する。
@@ -316,23 +316,22 @@ pub trait WorkspaceLoader: Send {
     /// directory is missing.
     fn missing_paths(&mut self, paths: &[PathBuf]) -> io::Result<Vec<PathBuf>>;
 
-    /// Remove entries that no longer point at directories and return the paths
-    /// removed from the core-owned workspace registry. The caller has already
-    /// obtained explicit user confirmation for the selected paths or, for
-    /// bulk cleanup (`None`), all registrations including hidden ones.
+    /// Remove missing registrations and their usagi-managed data. Return the
+    /// paths removed from the registry. Recheck both directory absence and
+    /// the registrations from the confirmed selection before removal.
     ///
     /// # Errors
     ///
     /// Returns an error when checking or mutating the registry fails.
-    fn cleanup_missing(&mut self, paths: Option<&[PathBuf]>) -> io::Result<Vec<PathBuf>>;
+    fn cleanup_missing(&mut self, expected: &[Workspace]) -> io::Result<Vec<PathBuf>>;
 
-    /// Remove exactly the confirmed paths from the global workspace registry.
-    /// This never removes directories or workspace-local data.
+    /// Remove the confirmed registrations and usagi-managed data. Keep repository
+    /// files, branches and worktrees. Reject replacements at the same paths.
     ///
     /// # Errors
     ///
     /// Returns an error when the registry cannot be mutated.
-    fn unregister(&mut self, paths: &[PathBuf]) -> io::Result<Vec<PathBuf>>;
+    fn unregister(&mut self, expected: &[Workspace]) -> io::Result<Vec<PathBuf>>;
 
     /// Dispatch one validated New-project operation without blocking the entry
     /// loop. Implementations admit at most one operation at a time.
@@ -396,7 +395,7 @@ pub struct WorkspaceCreateCompletion {
 ///
 /// | kind | 意味 | 利用者の次の手 |
 /// |---|---|---|
-/// | [`io::ErrorKind::PermissionDenied`] | daemon がその workspace を serve していない | serve されている別の workspace を選び直す |
+/// | [`io::ErrorKind::PermissionDenied`] | 登録の変更や daemon の拒否で開けない | 案内に沿って古い登録を削除するか別の workspace を選ぶ |
 /// | [`io::ErrorKind::NotConnected`] | daemon へ到達できない | 復帰を待って同じ workspace を開き直す |
 ///
 /// 開けない workspace のために TUI 全体を畳む必要はない。とくに daemon 不達で畳むと、

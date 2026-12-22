@@ -5,7 +5,7 @@ use std::time::Duration;
 use usagi_core::domain::session_cache::SessionCachePolicy;
 use usagi_core::domain::settings::{
     AgentIdleSleepHours, DefaultModel, EnvBindings, IconMode, ModalSelectionMode, PrAutoOpen,
-    Settings, TerminalIdleCloseHours, Theme, format_env_bindings,
+    Settings, TerminalIdleCloseHours, Theme,
 };
 use usagi_core::usecase::settings::{SettingsPort, SettingsScope};
 
@@ -83,11 +83,16 @@ pub type AvailableAgentModels = usagi_core::domain::settings::AvailableModels;
 struct ScopeSettings {
     saved: Settings,
     draft: Settings,
+    loaded: bool,
 }
 
 impl ScopeSettings {
     fn is_dirty(&self) -> bool {
         self.draft != self.saved
+    }
+
+    fn can_save(&self) -> bool {
+        self.loaded && self.is_dirty()
     }
 }
 
@@ -140,6 +145,9 @@ impl Config {
         available_models: AvailableAgentModels,
     ) -> Self {
         let (saved, mut error) = read_scope(port, scope);
+        // A failed settings read leaves display defaults, never a write
+        // baseline. The independent config.toml editors read their own data.
+        let loaded = error.is_none();
         let setup_commands = if scope == SettingsScope::Workspace {
             match port.read_workspace_setup_commands() {
                 Ok(commands) => commands,
@@ -177,7 +185,11 @@ impl Config {
         Self {
             scope,
             field,
-            settings: ScopeSettings { saved, draft },
+            settings: ScopeSettings {
+                saved,
+                draft,
+                loaded,
+            },
             available_models,
             branches: Vec::new(),
             notice: error,
@@ -339,7 +351,9 @@ impl Config {
     /// Returns the latest save or load feedback, if any.
     #[must_use]
     pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref()
+        self.notice.as_deref().or_else(|| {
+            (!self.settings.loaded).then_some("Settings unavailable. Reopen Config before saving.")
+        })
     }
 
     /// Cycle the selected scope's theme. Either arrow direction uses the same
@@ -480,16 +494,19 @@ impl Config {
         if self.field != Field::Environment {
             return false;
         }
-        match port.read(self.scope) {
-            Ok(settings) => {
-                let editor = EnvironmentSourceEditor::new(format_env_bindings(&settings.env));
+        let source = port
+            .read(self.scope)
+            .map_err(|error| safe_error_notice("Load failed", &error))
+            .and_then(|settings| EnvironmentSourceEditor::from_bindings(&settings.env));
+        match source {
+            Ok(editor) => {
                 editor.value().clone_into(&mut self.environment_initial);
                 self.environment_editor = Some(editor);
                 self.environment_error = None;
                 self.close_confirm = None;
                 self.notice = None;
             }
-            Err(error) => self.notice = Some(safe_error_notice("Load failed", &error)),
+            Err(message) => self.notice = Some(message),
         }
         true
     }
@@ -593,24 +610,20 @@ impl Config {
             return false;
         }
         match port.read_workspace_setup_commands() {
-            Ok(commands)
-                if commands
-                    .iter()
-                    .all(|command| !command.contains(['\r', '\n'])) =>
-            {
+            Ok(commands) => {
                 let editor = EnvironmentSourceEditor::new(commands.join("\n"));
+                // Check the actual editor text after sanitization and one-command-per-line parsing.
+                if parse_setup_commands_source(editor.value()).as_ref() != Ok(&commands) {
+                    self.notice =
+                        Some("To preserve setup commands, edit .usagi/config.toml".to_owned());
+                    return true;
+                }
                 editor.value().clone_into(&mut self.setup_commands_initial);
                 self.setup_commands_editor = Some(editor);
                 self.setup_commands = commands;
                 self.setup_commands_error = None;
                 self.close_confirm = None;
                 self.notice = None;
-            }
-            Ok(_) => {
-                self.notice = Some(
-                    "Load failed: multiline setup commands must be edited in .usagi/config.toml"
-                        .to_owned(),
-                );
             }
             Err(error) => self.notice = Some(safe_error_notice("Load failed", &error)),
         }
@@ -708,6 +721,12 @@ impl Config {
         match port.read_workspace_cache_cleanup() {
             Ok(policy) => {
                 let editor = EnvironmentSourceEditor::new(format_cache_cleanup_source(&policy));
+                // Saving even an untouched comma-separated list could target different directories.
+                if parse_cache_cleanup_source(editor.value()).as_ref() != Ok(&policy) {
+                    self.notice =
+                        Some("To preserve cache paths, edit .usagi/config.toml".to_owned());
+                    return true;
+                }
                 editor.value().clone_into(&mut self.cache_cleanup_initial);
                 self.cache_cleanup_editor = Some(editor);
                 self.cache_cleanup = policy;
@@ -815,7 +834,7 @@ impl Config {
     /// Returns whether the focused row is the enabled Save action.
     #[must_use]
     pub fn can_save(&self) -> bool {
-        self.field == Field::Save && self.is_dirty()
+        self.field == Field::Save && self.settings.can_save()
     }
 
     /// Begin a save: enter the loading phase so the caller can draw a `Saving`
@@ -854,27 +873,32 @@ impl Config {
     /// back to `Idle`, keeps the draft dirty, and surfaces a safe error so the
     /// user can retry. Returns false without touching the port when not dirty.
     pub fn commit_save(&mut self, port: &mut dyn SettingsPort) -> bool {
-        let Some((scope, draft)) = self.save_request() else {
+        let Some((scope, saved, draft)) = self.save_request() else {
             self.save_phase = SavePhase::Idle;
             return false;
         };
-        let result = port.save(scope, &draft);
-        self.finish_save(draft, result)
+        self.finish_save(port.save_config(scope, &saved, &draft))
     }
 
     /// Snapshot the pending settings write so the caller may persist it on a
     /// worker without borrowing this render model.
     #[must_use]
-    pub fn save_request(&self) -> Option<(SettingsScope, Settings)> {
-        self.is_dirty()
-            .then(|| (self.scope, self.current().draft.clone()))
+    pub fn save_request(&self) -> Option<(SettingsScope, Settings, Settings)> {
+        self.settings.can_save().then(|| {
+            (
+                self.scope,
+                self.settings.saved.clone(),
+                self.settings.draft.clone(),
+            )
+        })
     }
 
     /// Settle a settings write performed by the caller.
-    pub fn finish_save(&mut self, draft: Settings, result: std::io::Result<()>) -> bool {
+    pub fn finish_save(&mut self, result: std::io::Result<Settings>) -> bool {
         match result {
-            Ok(()) => {
-                self.current_mut().saved = draft;
+            Ok(merged) => {
+                self.settings.draft.clone_from(&merged);
+                self.settings.saved = merged;
                 self.save_phase = SavePhase::Done;
                 self.close_confirm = None;
                 self.notice = None;
@@ -1161,7 +1185,7 @@ fn save_action(config: &Config) -> String {
         select::action(
             config.save_label(),
             config.field() == Field::Save,
-            config.is_dirty() || config.save_phase == SavePhase::Done,
+            config.settings.can_save() || config.save_phase == SavePhase::Done,
         )
     }
 }
@@ -2064,13 +2088,6 @@ mod tests {
         assert!(config.open_setup_commands(&mut port));
         assert!(!config.is_editing_setup_commands());
         assert_eq!(config.notice(), Some("Load failed: setup unavailable"));
-        port.fail_setup_read = false;
-        port.setup_commands = vec!["printf 'first\nsecond'".to_owned()];
-        assert!(config.open_setup_commands(&mut port));
-        assert_eq!(
-            config.notice(),
-            Some("Load failed: multiline setup commands must be edited in .usagi/config.toml")
-        );
 
         let mut global = Config::load(&mut port);
         global.field = Field::SessionSetup;
@@ -2085,6 +2102,39 @@ mod tests {
             AvailableAgentModels::all(),
         );
         assert_eq!(failed.notice(), Some("Load failed: setup unavailable"));
+    }
+
+    #[test]
+    fn workspace_setup_editor_refuses_commands_that_would_change_on_save() {
+        let mut port = FakeSettingsPort::default();
+        let mut config =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        move_to_field(&mut config, Field::SessionSetup);
+        for command in [
+            "printf 'first\nsecond'",
+            "echo a\rb",
+            "printf foo\\ ",
+            " echo hi",
+            "echo a\u{7}b",
+            "echo a\u{202e}b",
+            "echo \0",
+        ] {
+            port.setup_commands = vec![command.to_owned()];
+            assert!(config.open_setup_commands(&mut port));
+            assert!(!config.is_editing_setup_commands(), "{command:?}");
+            assert!(!config.save_setup_commands(&mut port));
+            assert_eq!(port.setup_commands, [command]);
+            assert_eq!(
+                config.notice(),
+                Some("To preserve setup commands, edit .usagi/config.toml")
+            );
+        }
+
+        port.setup_commands = vec!["printf '処理 開始'".into(), "echo\tok".into()];
+        assert!(config.open_setup_commands(&mut port));
+        assert_eq!(config.notice(), None);
+        assert!(config.save_setup_commands(&mut port));
+        assert_eq!(port.setup_commands, ["printf '処理 開始'", "echo\tok"]);
     }
 
     #[test]
@@ -2152,6 +2202,25 @@ mod tests {
         assert!(config.open_environment(&mut port));
         assert!(!config.is_editing_environment());
         assert_eq!(config.notice(), Some("Load failed: settings unavailable"));
+    }
+
+    #[test]
+    fn config_refuses_to_rewrite_environment_values_it_cannot_display_losslessly() {
+        let mut port = FakeSettingsPort::default();
+        let mut config = Config::load(&mut port);
+        move_to_field(&mut config, Field::Environment);
+        for value in ["first\nOTHER=second", "first\u{7}second"] {
+            port.global
+                .env
+                .insert("PRIVATE".to_owned(), value.to_owned());
+            assert!(config.open_environment(&mut port));
+            assert!(!config.is_editing_environment());
+            assert!(!config.save_environment(&mut port));
+            assert_eq!(port.global.env["PRIVATE"], value);
+            let frame = render(24, 80, &config).join("\n");
+            assert!(frame.contains("settings.json"));
+            assert!(!frame.contains("PRIVATE") && !frame.contains("first"));
+        }
     }
 
     #[test]
@@ -2409,6 +2478,56 @@ mod tests {
     }
 
     #[test]
+    fn workspace_cache_cleanup_refuses_paths_that_would_change_on_save() {
+        let original = SessionCachePolicy {
+            paths: vec!["キャッシュ 画像".into(), "build=x".into()],
+            max_age_hours: Some(24),
+            max_bytes: Some(1024),
+        };
+        let mut port = FakeSettingsPort {
+            cache_cleanup: original.clone(),
+            ..FakeSettingsPort::default()
+        };
+        let mut config =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        move_to_field(&mut config, Field::CacheCleanup);
+        for path in [
+            "cache,backup",
+            "cache,.git",
+            " leading",
+            "trailing ",
+            "   ",
+            "デー\u{202e}タ",
+        ] {
+            let policy = SessionCachePolicy {
+                paths: vec![path.into()],
+                ..original
+            };
+            policy.validate().unwrap();
+            port.cache_cleanup.clone_from(&policy);
+            assert!(config.open_cache_cleanup(&mut port));
+            assert!(!config.is_editing_cache_cleanup(), "{path:?}");
+            assert!(!config.save_cache_cleanup(&mut port));
+            assert_eq!(port.cache_cleanup, policy);
+            assert_eq!(
+                config.notice(),
+                Some("To preserve cache paths, edit .usagi/config.toml")
+            );
+        }
+
+        port.cache_cleanup.clone_from(&original);
+        assert!(config.open_cache_cleanup(&mut port));
+        assert_eq!(config.notice(), None);
+        assert!(config.save_cache_cleanup(&mut port));
+        assert_eq!(port.cache_cleanup, original);
+        assert!(config.open_cache_cleanup(&mut port));
+        config.edit_cache_cleanup(Key::Char('0'));
+        assert!(config.save_cache_cleanup(&mut port));
+        assert_eq!(port.cache_cleanup.max_bytes, Some(10_240));
+        assert_eq!(port.cache_cleanup.paths, original.paths);
+    }
+
+    #[test]
     fn workspace_cache_cleanup_editor_validates_saves_and_renders() {
         let mut port = FakeSettingsPort {
             cache_cleanup: SessionCachePolicy {
@@ -2574,6 +2693,75 @@ mod tests {
         assert!(!frame.contains("Scope:"));
         assert!(frame.contains("Memory") && frame.contains("off"));
         assert!(frame.contains('●'));
+        assert!(frame.contains("Reopen Config"));
+
+        // A second process repaired the file. Only a fresh Config can
+        // establish a baseline, even if the user tries the close prompt.
+        port.fail_read = None;
+        port.workspace.default_branch = Some("refs/heads/topic".to_owned());
+        let original = port.workspace.clone();
+        assert!(!config.begin_save_dirty());
+        assert!(!config.can_save());
+        assert!(!config.begin_save());
+        assert!(config.save_request().is_none());
+        assert!(!config.commit_save(&mut port));
+        assert_eq!(port.workspace, original);
+
+        let mut reopened =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        reopened.cycle_memory_enabled();
+        assert!(reopened.begin_save_dirty());
+        assert!(reopened.commit_save(&mut port));
+        assert!(!port.workspace.memory_enabled);
+        assert_eq!(port.workspace.default_branch, original.default_branch);
+    }
+
+    #[test]
+    fn config_load_errors_block_only_the_affected_settings_write() {
+        let mut port = FakeSettingsPort {
+            fail_read: Some(SettingsScope::Global),
+            fail_setup_read: true,
+            ..FakeSettingsPort::default()
+        };
+        let mut global = Config::load(&mut port);
+        global.cycle_theme(true);
+        port.fail_read = None;
+        assert!(!global.commit_save(&mut port));
+        assert_eq!(port.global, Settings::default());
+
+        let mut local =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        assert!(local.notice().unwrap().contains("setup unavailable"));
+        local.cycle_memory_enabled();
+        assert!(local.commit_save(&mut port));
+        assert!(!port.workspace.memory_enabled);
+    }
+
+    #[test]
+    fn config_retries_merge_only_current_edits_and_display_the_merged_result() {
+        let mut port = FakeSettingsPort::default();
+        let mut form = dirty_on_save_row(&mut port);
+        form.cycle_icon_mode();
+        form.cycle_icon_mode();
+        port.fail_read = Some(SettingsScope::Global);
+        assert!(form.begin_save());
+        assert!(!form.commit_save(&mut port));
+        assert!(form.is_dirty());
+        assert_eq!(form.settings().theme, Theme::Dark);
+
+        port.fail_read = None;
+        port.global.theme = Theme::Light;
+        port.global.icon_mode = IconMode::Text;
+        port.global.env.insert("OTHER".into(), "latest".into());
+        assert!(form.begin_save());
+        assert!(form.commit_save(&mut port));
+        assert_eq!(port.global.theme, Theme::Dark);
+        assert_eq!(port.global.icon_mode, IconMode::Text);
+        assert_eq!(port.global.env["OTHER"], "latest");
+        assert_eq!(form.settings(), &port.global);
+        assert!(!form.is_dirty());
+        assert!(form.save_request().is_none());
+        assert!(!form.commit_save(&mut port));
     }
 
     #[test]
@@ -2919,6 +3107,13 @@ mod tests {
             port.workspace.default_branch.as_deref(),
             Some("refs/remotes/origin/main")
         );
+        config.reset_save();
+        config.cycle_default_branch(true);
+        port.workspace.memory_enabled = false;
+        assert!(config.commit_save(&mut port));
+        assert_eq!(port.workspace.default_branch, None);
+        assert!(!port.workspace.memory_enabled);
+        assert_eq!(config.settings(), &port.workspace);
     }
 
     #[test]

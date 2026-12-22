@@ -55,6 +55,7 @@ shell を同じ pane model で起動できる。画面、キー操作、設定 U
 | `usagi doctor [--fix]` | 必要ツール、settings、既存 daemon を診断し、daemon / Agent lifecycle 以外の修復可能項目だけを修復する |
 | `usagi daemon restart [--restart-agents] [--force]` | daemon を入れ替える。`--restart-agents` は実行中の Agent も中断して同じ会話から作業を続行する。再開条件は [daemon の Agent 更新](05-daemon.md#daemon-restart-による-agent-integration-更新) を参照する |
 | `usagi clean [--dry-run\|--apply [--force]]` | 孤立 workspace data、worktree、branch、process、capacity claim を照合する。既定は dry-run |
+| `usagi clean --forget <PATH> [--dry-run\|--apply]` | [指定したプロジェクトの管理データ](#プロジェクトを指定して管理データを削除する)だけを確認する。`--apply` で削除 |
 | `usagi update [-v \| --select-version] [--restart-agents]` | 最新 release、または `-v` / `--select-version` で選択した release へ更新する（[利用手順](12-installation.md#更新)） |
 | `usagi completion <shell>` | shell 補完スクリプトを標準出力へ生成する（[設定例](12-installation.md#shell-補完)） |
 | `usagi usage --input <project/session/agent=path>...` | [利用量レポート](#利用量レポート) を JSON で出力する |
@@ -63,7 +64,7 @@ shell を同じ pane model で起動できる。画面、キー操作、設定 U
 | `usagi session [--json] <command>` | daemon-owned session lifecycle / resume / prompt を操作する（`--json` で raw JSON 出力） |
 | `usagi session-workflow <plan> [--apply [--complete <SESSION=SHA>\|--confirm-delivered <SESSION>]]` | [セッション間の依存関係](../.agents/session-workflow.md) を確認する。`--apply` で依頼の送信や承認の記録を行う |
 | `usagi ci-followup <plan> [--apply]` | [指定した PR の CI 失敗](../.agents/ci-followup.md) を確認する。`--apply` で同じ Agent に修正を依頼する |
-| `usagi session-checkpoint <command>` | [Git 作業のチェックポイント](../.agents/session-checkpoint.md) を保存・一覧表示し、新しいセッションに復元する |
+| `usagi session-checkpoint <command>` | [Git 作業のチェックポイント](../.agents/session-checkpoint.md) を保存・一覧表示する。保存時は `--include` で未追跡ファイルを指定できる。復元時はパッチを検査してから新しいセッションを作成する |
 
 `usagi mcp` と Agent integration 用 hook command は配布バイナリに含まれるが、人間向け help には表示しない。
 MCP の起動、公開 tool、認証、daemon への反映経路は [7. MCP サーバ](07-mcp.md) が正本である。
@@ -94,11 +95,28 @@ usagi usage \
 `estimated_usd` は `"0.01150000"` となり、1 セントの予算に到達する。推定料金は実際の請求額とは異なる場合がある。
 単価が一部でも欠けると推定料金と予算判定は `null`、予算未指定時は判定が `null` になる。
 
-Codex は `session_meta` と `turn_context` を含む記録を使い、`event_msg` の `token_count` の累計差分を
-その時点のモデルと日時に計上する。入力からキャッシュ読取を分離し、推論分は出力に含める。
+Codex は `session_meta` と `turn_context` を含む記録を使い、`event_msg` の `token_count` を読むたびに
+累計の増分をその時点のモデルと日時に計上する。入力からキャッシュ読取を分離し、推論分は出力に含める。
 Claude は `assistant` の `message.usage` を使い、同一 `message.id` は最後の記録を採用する。
 同一会話の二重指定、実測値を取得できないファイル、16 MiB 以上の行はエラーになる。
+集計結果と会話 ID はファイル全体の検証後に反映する。日時の不備やトークン数のオーバーフローで
+失敗した場合も、記録を修正して同じ会話 ID で再試行できる。
 集計範囲は指定した記録に限られる。会話途中からの抜粋や履歴が重複する分岐は避ける。
+
+### プロジェクトを指定して管理データを削除する
+
+`usagi session list` など CLI だけで利用したプロジェクトには、TUI の Projects に登録がなくても daemon にセッション情報が残ることがある。
+同じパスに別のプロジェクトを置いて以前の記録が原因で開けないときは、対象のルートで `usagi clean --forget .` を実行する。
+別の場所からは `usagi clean --forget <PATH>` で対象のルートを指定する。相対パスの基準はカレントディレクトリである。
+記録したルートとの一致を確認できないパスや、シンボリックリンク、`..` を含む指定は受け付けない。
+
+既定と `--dry-run` は確認のみで、対象パス、TUI 登録の有無、セッション数、workspace 設定を削除できるかを表示する。
+対象を確認したら、同じパスを指定して `usagi clean --forget <PATH> --apply` を実行する。
+daemon が使用中の場合は、ほかのプロジェクトへの影響を確認し、`usagi daemon stop` で停止してから再試行する。
+
+削除範囲は指定した 1 件の全セッション、Memory、履歴などの usagi 管理データと、登録があればその登録である。
+元のプロジェクトと確認できた場合だけ、対象モードの workspace 設定やメモも削除する。置き換え先のファイル、
+ソースコード、Git ブランチ、worktree は残す。`--forget` では通常の孤立資源の整理を行わず、`--force` は併用できない。
 
 ### 孤立資源の削除
 
@@ -163,6 +181,10 @@ workspace だけで明示的に有効にする。対象の workspace または�
 ### session command
 
 `usagi session` 配下の全 subcommand は `--json` を受け付け、daemon 応答を raw JSON で出力できる。
+
+ここがセッション名の規則の正本である。セッション名は ASCII 英数字・`-`・`_` の 1〜64 文字で、
+先頭にも `-` と `_` を使える。CLI で `-` から始まる名前を位置引数にするときは、
+オプションの後に `--` を置いてから名前を渡す（例 `usagi session create -- -dev`）。
 
 | コマンド | 動作 |
 |---|---|

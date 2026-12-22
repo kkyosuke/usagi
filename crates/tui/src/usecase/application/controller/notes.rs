@@ -42,16 +42,24 @@ pub(super) enum NotePhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum Confirmation {
+    Close,
+    Conflict(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteEditor {
     target: Target,
     request_id: RequestId,
     pub(super) scratchpad: Scratchpad,
     baseline: Scratchpad,
+    // Compare the stored memo verbatim, before terminal sanitization and CRLF conversion.
+    original_note: Option<String>,
     pub(super) source: EnvironmentSourceEditor,
     pub(super) section: NoteSection,
     error: Option<SafeError>,
     pub(super) phase: NotePhase,
-    confirmation: bool,
+    confirmation: Option<Confirmation>,
     choice: NoteCloseChoice,
     committed: bool,
 }
@@ -63,11 +71,12 @@ impl NoteEditor {
             request_id: RequestId::new(),
             scratchpad: Scratchpad::default(),
             baseline: Scratchpad::default(),
+            original_note: None,
             source: EnvironmentSourceEditor::default(),
             section: NoteSection::Note,
             error: None,
             phase: NotePhase::Loading,
-            confirmation: false,
+            confirmation: None,
             choice: NoteCloseChoice::KeepEditing,
             committed: false,
         }
@@ -114,7 +123,23 @@ impl NoteEditor {
     }
     #[must_use]
     pub const fn confirmation(&self) -> bool {
-        self.confirmation
+        self.confirmation.is_some()
+    }
+    /// The newer memo in the conflict prompt, with an empty string for a clear.
+    #[must_use]
+    pub fn conflict_preview(&self) -> Option<String> {
+        match &self.confirmation {
+            Some(Confirmation::Conflict(current)) => {
+                let raw = current.as_deref().unwrap_or_default();
+                let mut preview = safe_text(raw);
+                if !raw.is_empty() && preview.is_empty() {
+                    // A memo made only of filtered controls is still present.
+                    preview.push(char::REPLACEMENT_CHARACTER);
+                }
+                Some(preview)
+            }
+            _ => None,
+        }
     }
     #[must_use]
     pub const fn close_choice(&self) -> NoteCloseChoice {
@@ -182,6 +207,7 @@ pub(super) fn loaded(
         e.target == target && e.request_id == request_id && e.phase == NotePhase::Loading
     }) {
         let mut normalized = pad.clone();
+        editor.original_note.clone_from(&pad.note);
         normalized.note = normalized.note.as_deref().map(safe_text);
         editor
             .source
@@ -190,6 +216,23 @@ pub(super) fn loaded(
         editor.baseline = normalized;
         editor.phase = NotePhase::Ready;
         editor.error = None;
+    }
+}
+
+pub(super) fn conflict(
+    state: &mut AppState,
+    request_id: RequestId,
+    target: Target,
+    current: Option<&str>,
+) {
+    if let Some(editor) = state.note_editor.as_mut().filter(|editor| {
+        editor.target == target
+            && editor.request_id == request_id
+            && editor.phase == NotePhase::Saving
+    }) {
+        editor.phase = NotePhase::Ready;
+        editor.confirmation = Some(Confirmation::Conflict(current.map(str::to_owned)));
+        editor.choice = NoteCloseChoice::KeepEditing;
     }
 }
 
@@ -268,6 +311,7 @@ fn save(state: &mut AppState) -> Vec<Effect> {
         return Vec::new();
     };
     if !available {
+        editor.confirmation = None;
         editor.error = Some(SafeError {
             message: super::SafeMessage::new("This session is no longer available."),
             error_id: "note-target-unavailable".to_owned(),
@@ -276,15 +320,25 @@ fn save(state: &mut AppState) -> Vec<Effect> {
     }
     let mut scratchpad = editor.scratchpad.clone();
     if editor.section == NoteSection::Note && !editor.committed {
-        scratchpad.note = (!editor.draft().is_empty()).then(|| editor.draft().to_owned());
+        scratchpad.note = if editor.draft() == editor.baseline.note().unwrap_or_default() {
+            editor.original_note.clone()
+        } else {
+            (!editor.draft().is_empty()).then(|| editor.draft().to_owned())
+        };
     }
+    // Only an explicit overwrite authorizes replacing the version in the prompt.
+    // A further edit while the prompt is open will trigger a fresh conflict.
+    let expected_note = match editor.confirmation.take() {
+        Some(Confirmation::Conflict(current)) => current,
+        _ => editor.original_note.clone(),
+    };
     editor.phase = NotePhase::Saving;
-    editor.confirmation = false;
     editor.error = None;
     editor.request_id = RequestId::new();
     vec![Effect::SaveNotes {
         target: editor.target,
         request_id: editor.request_id,
+        expected_note,
         scratchpad,
     }]
 }
@@ -293,32 +347,35 @@ pub(super) fn key(state: &mut AppState, key: &AppKey) -> Vec<Effect> {
     if state.overlay != Some(Overlay::Notes) {
         return Vec::new();
     }
-    if matches!(
-        key,
-        AppKey::SaveNotes | AppKey::SaveRoles | AppKey::Char('\u{13}')
-    ) {
-        return save(state);
-    }
     let Some(editor) = state.note_editor.as_mut() else {
         return Vec::new();
     };
     if editor.phase == NotePhase::Saving {
         return Vec::new();
     }
-    if editor.confirmation {
+    let conflict = matches!(editor.confirmation, Some(Confirmation::Conflict(_)));
+    if !conflict
+        && matches!(
+            key,
+            AppKey::SaveNotes | AppKey::SaveRoles | AppKey::Char('\u{13}')
+        )
+    {
+        return save(state);
+    }
+    if editor.confirmation() {
         match key {
-            AppKey::Escape | AppKey::Char('c' | 'k' | 'K') => editor.confirmation = false,
+            AppKey::Escape | AppKey::Char('c' | 'k' | 'K') => editor.confirmation = None,
             AppKey::Left | AppKey::Right | AppKey::Tab | AppKey::BackTab => {
                 editor.choice = editor
                     .choice
                     .shifted(!matches!(key, AppKey::Left | AppKey::BackTab));
             }
-            AppKey::Char('s') => return save(state),
-            AppKey::Char('d') => close(state),
+            AppKey::Char('s') if !conflict => return save(state),
+            AppKey::Char('d') if !conflict => close(state),
             AppKey::Enter => match editor.choice {
                 NoteCloseChoice::Save => return save(state),
                 NoteCloseChoice::Discard => close(state),
-                NoteCloseChoice::KeepEditing => editor.confirmation = false,
+                NoteCloseChoice::KeepEditing => editor.confirmation = None,
             },
             _ => {}
         }
@@ -326,7 +383,7 @@ pub(super) fn key(state: &mut AppState, key: &AppKey) -> Vec<Effect> {
     }
     if matches!(key, AppKey::Escape) {
         if editor.modified() {
-            editor.confirmation = true;
+            editor.confirmation = Some(Confirmation::Close);
             editor.choice = NoteCloseChoice::KeepEditing;
         } else {
             close(state);
@@ -466,6 +523,7 @@ mod tests {
             [Effect::SaveNotes {
                 target: editor.target(),
                 request_id,
+                expected_note: editor.original_note.clone(),
                 scratchpad: pad.clone(),
             }]
         );
@@ -480,6 +538,61 @@ mod tests {
         let _ = key(&mut state, &AppKey::Paste("\t続き".into()));
         let (_, pad) = write(&mut state);
         assert_eq!(pad.note.as_deref(), Some("\t日本語\n\t次の作業\t続き"));
+    }
+
+    #[test]
+    fn memo_conflict_keeps_a_draft_clear_and_requires_an_explicit_version_checked_overwrite() {
+        let (mut state, target) = state();
+        read(&mut state, target, "old\r\nnote");
+        let editor = state.note_editor().unwrap();
+        assert_eq!(editor.draft(), "old\nnote");
+        assert!(!editor.modified());
+        let _ = key(&mut state, &AppKey::SetNoteDraft(String::new()));
+        let (request_id, pad) = write(&mut state);
+        assert!(pad.note.is_none());
+        conflict(&mut state, RequestId::new(), target, Some("stale"));
+        assert!(state.note_editor().unwrap().saving());
+        let _ = update(
+            &mut state,
+            AppEvent::Backend(BackendEvent::NotesConflict {
+                request_id,
+                target,
+                current: Some("Agent edit".into()),
+            }),
+        );
+        let editor = state.note_editor().unwrap();
+        assert_eq!(editor.draft(), "");
+        assert_eq!(editor.conflict_preview().as_deref(), Some("Agent edit"));
+        assert_eq!(editor.close_choice(), NoteCloseChoice::KeepEditing);
+        for input in [AppKey::SaveRoles, AppKey::Char('s'), AppKey::Char('d')] {
+            assert_eq!(key(&mut state, &input), [] as [Effect; 0]);
+            assert!(state.note_editor().unwrap().confirmation());
+        }
+        let _ = key(&mut state, &AppKey::Enter);
+        assert!(state.note_editor().unwrap().modified());
+        let retry = key(&mut state, &AppKey::SaveNotes);
+        assert!(
+            matches!(&retry[..], [Effect::SaveNotes { expected_note, .. }]
+            if expected_note.as_deref() == Some("old\r\nnote"))
+        );
+        let retry_id = state.note_editor().unwrap().request_id();
+        conflict(&mut state, retry_id, target, Some("Agent edit"));
+        let _ = key(&mut state, &AppKey::Right);
+        let overwrite = key(&mut state, &AppKey::Enter);
+        assert!(
+            matches!(&overwrite[..], [Effect::SaveNotes { expected_note, scratchpad, .. }]
+            if expected_note.as_deref() == Some("Agent edit") && scratchpad.note.is_none())
+        );
+        let overwrite_id = state.note_editor().unwrap().request_id();
+        conflict(&mut state, overwrite_id, target, Some("another edit"));
+        assert_eq!(
+            state.note_editor().unwrap().conflict_preview().as_deref(),
+            Some("another edit")
+        );
+        let _ = key(&mut state, &AppKey::Left);
+        let _ = key(&mut state, &AppKey::Enter);
+        assert!(state.note_editor().is_none());
+        assert!(state.saved_notes().is_none());
     }
 
     #[test]

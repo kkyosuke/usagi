@@ -25,6 +25,7 @@ impl crate::presentation::BackendTargetStorePort for MemoFavorites {
     fn save_notes(
         &mut self,
         target: Target,
+        _: Option<String>,
         scratchpad: Scratchpad,
         request_id: RequestId,
         completions: Completions,
@@ -506,6 +507,7 @@ fn backend_host_and_explicit_error_adapters_cover_the_full_route_matrix() {
         Effect::SaveNotes {
             request_id: usagi_core::domain::id::RequestId::new(),
             target,
+            expected_note: None,
             scratchpad: Scratchpad::default(),
         },
         Effect::LoadEnvironment {
@@ -1456,6 +1458,82 @@ fn a_background_exit_observed_by_scope_inventory_closes_that_tab_only() {
         log.lock().unwrap().watched.last().cloned(),
         Some(Vec::new())
     );
+}
+
+#[test]
+fn focused_terminal_uses_the_attached_programs_cursor_mode_only_for_plain_cursor_keys() {
+    use crate::infrastructure::live_input::classify_terminal_input;
+    use crate::usecase::terminal_input::{
+        KeyCode, KeyEvent, KeyEventKind, LiveInput, LiveInputClassifier, Modifiers,
+    };
+
+    for (replay, application) in [
+        (b"\x1b[?1h".as_slice(), true),
+        (b"\x1b[?1049h".as_slice(), false),
+        (b"\x1b[?1049h\x1b[?1h\x1b[?2004h".as_slice(), true),
+        (b"\x1b[?1h\x1b[?1l".as_slice(), false),
+    ] {
+        let workspace = WorkspaceId::new();
+        let session = SessionId::new();
+        let terminal = live_terminal_ref(workspace, session);
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let (mut ui, runtime) = focused_live_pane(
+            workspace,
+            session,
+            terminal.clone(),
+            Box::new(WheelRecordingPort {
+                terminal,
+                replay: replay.to_vec(),
+                inputs: Arc::clone(&inputs),
+                input_error: false,
+            }),
+        );
+        let mut classifier = LiveInputClassifier::default();
+        let mut controls = LiveTerminalControls::default();
+        let mut term = FakeTerminal::default();
+        let mut check = |input, expected: &[u8]| {
+            let key = classify_terminal_input(&mut classifier, std::time::Duration::ZERO, &input)
+                .expect("ordinary terminal input");
+            assert!(
+                forward_live_terminal_input(&mut ui, &runtime, &mut controls, &mut term, &key),
+                "{key:?}"
+            );
+            assert_eq!(
+                std::mem::take(&mut *inputs.lock().unwrap()),
+                [expected],
+                "{key:?}"
+            );
+        };
+        let press =
+            |code, modifiers| LiveInput::Key(KeyEvent::new(code, modifiers, KeyEventKind::Press));
+        for (code, normal, app) in [
+            (KeyCode::Up, b"\x1b[A".as_slice(), b"\x1bOA"),
+            (KeyCode::Down, b"\x1b[B", b"\x1bOB"),
+            (KeyCode::Right, b"\x1b[C", b"\x1bOC"),
+            (KeyCode::Left, b"\x1b[D", b"\x1bOD"),
+            (KeyCode::Home, b"\x01", b"\x1bOH"),
+            (KeyCode::End, b"\x05", b"\x1bOF"),
+        ] {
+            check(
+                press(code, Modifiers::default()),
+                if application { app } else { normal },
+            );
+        }
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        check(press(KeyCode::Char('a'), ctrl), b"\x01");
+        check(press(KeyCode::Char('e'), ctrl), b"\x05");
+        check(press(KeyCode::Left, ctrl), b"\x1b[1;5D");
+        check(LiveInput::Raw(b"\x1b[A".to_vec()), b"\x1b[A");
+        check(press(KeyCode::Insert, Modifiers::default()), b"\x1b[2~");
+        check(press(KeyCode::Function(1), Modifiers::default()), b"\x1bOP");
+        check(
+            press(KeyCode::Function(12), Modifiers::default()),
+            b"\x1b[24~",
+        );
+    }
 }
 
 #[test]
@@ -3329,18 +3407,12 @@ fn a_queued_resume_waits_for_the_daemon_port_and_never_duplicates_its_request() 
     assert_eq!(ui.pane_launches.len(), 1);
     await_requests(&requests, 1);
 
-    // Once the port returns with the first answer the queued one runs.
-    for _ in 0..2 {
-        crate::presentation::drain_pane_launches(&mut ui, terminal_geometry(20, 80));
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        crate::presentation::drain_pane_completions_into_runtime(
-            &mut ui,
-            &mut runtime,
-            &mut pending,
-            terminal_geometry(20, 80),
-        );
-    }
-    await_requests(&requests, 2);
+    // Applying the first completion releases the port for the queued resume.
+    drain_completions(&mut ui, &mut runtime, &mut pending, 1);
+    crate::presentation::drain_pane_launches(&mut ui, terminal_geometry(20, 80));
+    drain_completions(&mut ui, &mut runtime, &mut pending, 1);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(runtime.active_pane().tabs().len(), 2);
     assert!(
         runtime
             .active_pane()
@@ -3438,20 +3510,20 @@ fn an_accepted_resume_whose_display_intent_cannot_be_saved_surfaces_a_typed_noti
 
     crate::presentation::resume_focused_interrupted_tab(&mut ui, &mut runtime, &mut pending);
     crate::presentation::drain_pane_launches(&mut ui, terminal_geometry(20, 80));
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    crate::presentation::drain_pane_completions_into_runtime(
-        &mut ui,
-        &mut runtime,
-        &mut pending,
-        terminal_geometry(20, 80),
-    );
+    drain_completions(&mut ui, &mut runtime, &mut pending, 1);
 
     // A daemon success is not shown as committed until display intent is
     // durable. The interrupted tab stays in place and the typed failure is
     // visible, so neither pane state nor intent bytes claims success.
     assert!(runtime.focused_terminal().is_none());
     assert!(runtime.focused_interrupted().is_some());
-    assert!(runtime.state().notice().is_some());
+    assert_eq!(
+        runtime
+            .state()
+            .notice()
+            .map(|notice| notice.message.as_str()),
+        Some(AgentTabIntentError::Unavailable.safe_message())
+    );
 }
 
 /// A daemon that cannot be reached must not end the process from an entry

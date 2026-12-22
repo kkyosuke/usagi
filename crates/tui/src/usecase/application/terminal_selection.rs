@@ -23,7 +23,9 @@ pub struct TerminalSelection {
     anchor: TerminalPoint,
     focus: TerminalPoint,
     viewport: Vec<String>,
-    soft_wraps: Vec<bool>,
+    /// Exclusive content column when joining the next row. Hard breaks have
+    /// no entry, and explicit endpoints always use the full viewport.
+    soft_wrap_ends: Vec<Option<usize>>,
     /// Current retained-row position for each snapshotted source row. VT
     /// scroll-region operations update this map while `anchor` / `focus` stay
     /// fixed against `viewport`, so copy remains immutable and the highlight
@@ -46,12 +48,24 @@ impl TerminalSelection {
         soft_wraps: Vec<bool>,
         anchor: TerminalPoint,
     ) -> Self {
+        let ends = soft_wraps
+            .into_iter()
+            .map(|wrapped| wrapped.then_some(usize::MAX))
+            .collect();
+        Self::begin_with_wrap_ends(viewport, ends, anchor)
+    }
+
+    pub(super) fn begin_with_wrap_ends(
+        viewport: Vec<String>,
+        soft_wrap_ends: Vec<Option<usize>>,
+        anchor: TerminalPoint,
+    ) -> Self {
         let mapped_rows = viewport.len().max(anchor.row.saturating_add(1));
         Self {
             anchor,
             focus: anchor,
             viewport,
-            soft_wraps,
+            soft_wrap_ends,
             visual_rows: (0..mapped_rows).map(Some).collect(),
         }
     }
@@ -165,35 +179,27 @@ impl TerminalSelection {
     /// Returns selected text, joined at PTY hard line boundaries. Endpoints are
     /// inclusive so a click selects the cell under the pointer (or the nearest
     /// valid cell). Blank grid padding is removed before a hard newline, while
-    /// explicitly selected spaces at the final endpoint and spaces across a
-    /// soft-wrap boundary are preserved.
+    /// explicitly selected spaces at the final endpoint and printed spaces
+    /// across a soft-wrap boundary are preserved.
     #[must_use]
     pub fn text(&self) -> String {
         let (start, end) = ordered(self.anchor, self.focus);
-        let rows = (start.row..=end.row)
-            .filter_map(|row| self.viewport.get(row).map(|line| (row, line)))
-            .map(|(row, line)| {
-                let first = if row == start.row { start.column } else { 0 };
-                let last = if row == end.row {
-                    end.column
-                } else {
-                    usize::MAX
-                };
-                extract_columns(line, first, last)
-            })
-            .collect::<Vec<_>>();
         let mut text = String::new();
-        for (offset, row) in rows.iter().enumerate() {
-            text.push_str(row);
-            if offset + 1 < rows.len()
-                && !self
-                    .soft_wraps
-                    .get(start.row + offset)
-                    .copied()
-                    .unwrap_or(false)
-            {
-                text.truncate(text.trim_end_matches(' ').len());
+        let stop = end.row.saturating_add(1).min(self.viewport.len());
+        for row in start.row..stop {
+            let first = if row == start.row { start.column } else { 0 };
+            let wrap_end = self.soft_wrap_ends.get(row).copied().flatten();
+            let limit = if row == end.row {
+                end.column.saturating_add(1)
+            } else {
+                wrap_end.unwrap_or(usize::MAX)
+            };
+            let line = extract_columns(&self.viewport[row], first, limit);
+            if row + 1 < stop && wrap_end.is_none() {
+                text.push_str(line.trim_end_matches(' '));
                 text.push('\n');
+            } else {
+                text.push_str(&line);
             }
         }
         text
@@ -263,7 +269,7 @@ fn grapheme_columns(line: &str) -> impl Iterator<Item = (usize, usize, &str)> {
     })
 }
 
-fn extract_columns(line: &str, from: usize, to: usize) -> String {
+fn extract_columns(line: &str, from: usize, limit: usize) -> String {
     let mut result = String::new();
     for (start, end, grapheme) in grapheme_columns(line) {
         if start == end {
@@ -272,10 +278,10 @@ fn extract_columns(line: &str, from: usize, to: usize) -> String {
             }
             continue;
         }
-        if end > from && start <= to {
+        if end > from && start < limit {
             result.push_str(grapheme);
         }
-        if start > to {
+        if start >= limit {
             break;
         }
     }
@@ -364,6 +370,17 @@ mod tests {
         );
         selection.extend(TerminalPoint { row: 2, column: 3 });
         assert_eq!(selection.text(), "wrapped text\nnext");
+    }
+
+    #[test]
+    fn trimming_a_blank_hard_row_keeps_spaces_from_a_previous_soft_wrap() {
+        let mut selection = TerminalSelection::begin_with_wraps(
+            vec!["abc ".into(), "    ".into(), "next".into()],
+            vec![true, false, false],
+            TerminalPoint { row: 0, column: 0 },
+        );
+        selection.extend(TerminalPoint { row: 2, column: 3 });
+        assert_eq!(selection.text(), "abc \nnext");
     }
 
     #[test]

@@ -84,6 +84,14 @@ pub fn sidebar_block_with_sidecar(
     let rabbit_start = plain_rows.len();
     plain_rows.extend(rabbit_rows(tick));
     let sidecar = sidecar.iter().take(3).collect::<Vec<_>>();
+    // Tighten the shared gap before clipping a longer process metric. Every
+    // label still starts in the same column and the mascot keeps its footprint.
+    let widest = sidecar
+        .iter()
+        .map(|row| display_width(row))
+        .max()
+        .unwrap_or(0);
+    let gap = available.saturating_sub(rabbit_width + widest).clamp(1, 4);
     let sidecar_start = 3usize.saturating_sub(sidecar.len());
     for (index, status) in sidecar.into_iter().enumerate() {
         let row = &mut plain_rows[rabbit_start + sidecar_start + index];
@@ -92,7 +100,7 @@ pub fn sidebar_block_with_sidecar(
         // start in the same column instead of stepping right row by row, and a
         // single line — which lands on the widest, bottom row — is unaffected.
         *row = pad_to_width(row, rabbit_width);
-        row.push_str("    ");
+        row.push_str(&" ".repeat(gap));
         row.push_str(status);
     }
     let block_width = plain_rows
@@ -260,9 +268,9 @@ mod tests {
 
     #[test]
     fn sidecar_is_aligned_with_the_usagi_feet() {
-        let sidecar = ["CPU 7% · MEM 3.3GB".to_owned()];
+        let sidecar = ["CPU 7% peak RSS 3.3GiB".to_owned()];
         let block = sidebar_block_with_sidecar(40, 0, None, &sidecar).expect("mascot fits");
-        assert!(block.rows()[2].contains("CPU 7% · MEM 3.3GB"));
+        assert!(block.rows()[2].contains("CPU 7% peak RSS 3.3GiB"));
         assert!(!block.rows()[0].contains("CPU 7%"));
     }
 

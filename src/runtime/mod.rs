@@ -27,3 +27,22 @@ pub(crate) mod terminal_pump;
 pub(crate) mod tui;
 mod unified_search;
 pub(crate) mod user_env;
+mod viewer_worker;
+mod workspace_forget;
+
+/// A child that changes working directory must still use the caller's base.
+/// It applies the inherited runtime mode to that base itself.
+fn anchor_relative_data_home(
+    command: &mut std::process::Command,
+    home: Option<&std::ffi::OsStr>,
+) -> std::io::Result<()> {
+    use usagi_core::infrastructure::paths::DATA_DIR_ENV;
+
+    if let Some(home) = home
+        && !home.is_empty()
+        && std::path::Path::new(home).is_relative()
+    {
+        command.env(DATA_DIR_ENV, std::path::absolute(home)?);
+    }
+    Ok(())
+}

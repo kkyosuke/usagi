@@ -205,16 +205,14 @@ pub(super) fn spawn_restore_job(
 }
 
 pub(super) fn normalize_terminal_inventory(entries: &mut Vec<TerminalInventoryEntry>) {
-    entries.sort_by_key(|entry| {
-        (
-            terminal_restore_sort_key(&entry.terminal),
-            match entry.kind {
-                TerminalKind::Agent => 0_u8,
-                TerminalKind::Terminal => 1_u8,
-            },
-            entry.live,
-        )
-    });
+    fn key(entry: &TerminalInventoryEntry) -> (&TerminalRef, u8, bool) {
+        let kind = match entry.kind {
+            TerminalKind::Agent => 0,
+            TerminalKind::Terminal => 1,
+        };
+        (&entry.terminal, kind, entry.live)
+    }
+    entries.sort_by(|a, b| key(a).cmp(&key(b)));
     entries.dedup();
 }
 
@@ -333,18 +331,14 @@ pub(super) fn pane_restore_targets(
                 .session_id
                 .is_none_or(|session| allowed_sessions.contains(&session))
         })
-        .cloned()
+        .map(|entry| &entry.terminal)
         .collect::<Vec<_>>();
-    generic.sort_by_key(|entry| terminal_restore_sort_key(&entry.terminal));
-    for entry in generic {
-        let target = targets.entry(entry.terminal.session_id).or_default();
-        if !target
-            .0
-            .iter()
-            .any(|pane| pane.terminal.fences(&entry.terminal))
-        {
+    generic.sort();
+    for terminal in generic {
+        let target = targets.entry(terminal.session_id).or_default();
+        if !target.0.iter().any(|pane| pane.terminal.fences(terminal)) {
             target.0.push(crate::usecase::application::pane::LivePane {
-                terminal: entry.terminal,
+                terminal: terminal.clone(),
                 kind: PaneKind::Terminal,
             });
         }
@@ -396,20 +390,6 @@ pub(super) fn pane_restore_targets(
             }
         })
         .collect()
-}
-
-pub(super) fn terminal_restore_sort_key(
-    terminal: &TerminalRef,
-) -> (String, String, String, String, String) {
-    (
-        terminal.daemon_generation.as_str(),
-        terminal.terminal_id.as_str(),
-        terminal.workspace_id.as_str(),
-        terminal
-            .session_id
-            .map_or_else(String::new, |id| id.as_str()),
-        terminal.worktree_id.as_str(),
-    )
 }
 
 /// Project only generic additions when Agent intent persistence is unavailable.

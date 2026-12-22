@@ -9,6 +9,7 @@ use usagi_cli::cli::{InstallerRequest, RunOutcome, TuiRequest};
 use usagi_core::domain::AppInfo;
 use usagi_core::infrastructure::client::{ClientPolicy, DaemonClient};
 use usagi_core::infrastructure::ipc::{ClientError, DaemonReply};
+use usagi_core::infrastructure::paths::DATA_DIR_ENV;
 use usagi_core::usecase::claude_sandbox::{
     self, Platform, SandboxMode, SandboxPlan, SandboxRequest,
 };
@@ -228,6 +229,11 @@ mod action_io {
                 Ok(ExitCode::SUCCESS)
             }
             RunOutcome::Clean { apply, force } => clean::run(out, err, apply, force),
+            RunOutcome::ForgetWorkspace { path, apply } => {
+                let data =
+                    usagi_core::infrastructure::paths::data_dir().map_err(std::io::Error::other)?;
+                clean::forget(out, &data, &path, apply)
+            }
             RunOutcome::CaptureCodexSession => {
                 let stdin = std::io::stdin();
                 let mut input = stdin.lock();
@@ -436,7 +442,11 @@ fn execute_self_update(
     out.flush()?;
     err.flush()?;
     execute_self_update_with(request, out, err, &mut |script, select_version| {
-        let mut command = update_installer_command(select_version, request.restart_agents());
+        let mut command = update_installer_command(
+            select_version,
+            request.restart_agents(),
+            std::env::var_os(DATA_DIR_ENV).as_deref(),
+        )?;
         let mut child = command.spawn()?;
         let write_result = child
             .stdin
@@ -456,7 +466,11 @@ fn execute_self_update(
     })
 }
 
-fn update_installer_command(select_version: bool, restart_agents: bool) -> std::process::Command {
+fn update_installer_command(
+    select_version: bool,
+    restart_agents: bool,
+    home: Option<&std::ffi::OsStr>,
+) -> std::io::Result<std::process::Command> {
     use std::process::{Command, Stdio};
 
     let mut command = Command::new("bash");
@@ -471,13 +485,14 @@ fn update_installer_command(select_version: bool, restart_agents: bool) -> std::
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    super::anchor_relative_data_home(&mut command, home)?;
     if select_version {
         command.arg("--select-version");
     }
     if restart_agents {
         command.arg("--restart-agents");
     }
-    command
+    Ok(command)
 }
 
 type InstallerLauncher<'a> = dyn FnMut(&[u8], bool) -> std::io::Result<std::process::Output> + 'a;
@@ -996,8 +1011,12 @@ fn resolve_manual_memory_root(
 
     let target = workspace_root.canonicalize()?;
     let owner =
-        workspace_state::verified_owner(&data_dir.join("daemon"), &target).map_err(|_| {
-            Error::other("Cannot verify Memory workspace registration. Check root.json.")
+        workspace_state::verified_owner(&data_dir.join("daemon"), &target).map_err(|error| {
+            if error.is::<workspace_state::WorkspaceReplaced>() {
+                Error::other(workspace_state::WorkspaceReplaced)
+            } else {
+                Error::other("Cannot verify Memory workspace registration. Check root.json.")
+            }
         })?;
     let Some(owner) = owner else {
         return Ok(None);
@@ -1581,7 +1600,7 @@ mod tests {
 
     #[test]
     fn managed_installer_environment_is_explicit_and_cwd_independent() {
-        let command = update_installer_command(true, false);
+        let command = update_installer_command(true, false, None).unwrap();
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             ["-s", "--", "--select-version"]
@@ -1601,14 +1620,43 @@ mod tests {
                 "{removed} must be cleared"
             );
         }
-        let no_daemon = update_installer_command(false, false);
+        let no_daemon = update_installer_command(false, false, None).unwrap();
         assert_eq!(no_daemon.get_args().collect::<Vec<_>>(), ["-s", "--"]);
         assert!(no_daemon.get_current_dir().is_some());
-        let restart = update_installer_command(true, true);
+        let restart = update_installer_command(true, true, None).unwrap();
         assert_eq!(
             restart.get_args().collect::<Vec<_>>(),
             ["-s", "--", "--select-version", "--restart-agents"]
         );
+    }
+
+    #[test]
+    fn managed_installer_anchors_only_relative_homes_before_changing_directory() {
+        use std::ffi::OsStr;
+        use usagi_core::infrastructure::paths::{DATA_DIR_ENV, RUNTIME_MODE_ENV};
+
+        let relative = OsStr::new("usagi tools/local");
+        let expected = std::env::current_dir().unwrap().join(relative);
+        for home in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("/tools/./usagi")),
+            Some(relative),
+        ] {
+            let command = update_installer_command(false, true, home).unwrap();
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                ["-s", "--", "--restart-agents"]
+            );
+            let environment = command
+                .get_envs()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(
+                environment.get(OsStr::new(DATA_DIR_ENV)).copied(),
+                (home == Some(relative)).then_some(Some(expected.as_os_str()))
+            );
+            assert!(!environment.contains_key(OsStr::new(RUNTIME_MODE_ENV)));
+        }
     }
 
     #[cfg(unix)]
@@ -2223,6 +2271,20 @@ mod tests {
             super::resolve_manual_memory_root(&data_dir, &outside).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn resolve_manual_memory_root_refuses_a_replaced_project_before_migrating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let root = tmp.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&root).unwrap();
+        usagi_core::infrastructure::workspace_state::resolve(&data.join("daemon"), &root).unwrap();
+        std::fs::rename(&root, tmp.path().join("prior-project")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let error = super::resolve_manual_memory_root(&data, &root).unwrap_err();
+        assert!(error.to_string().contains("Open → Ctrl-X"));
+        assert!(!data.join("agent-memory").exists());
     }
 
     #[test]

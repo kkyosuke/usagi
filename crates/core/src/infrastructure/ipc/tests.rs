@@ -984,22 +984,23 @@ fn the_agent_operation_digest_is_stable_and_domain_separated() {
 
 #[test]
 fn restore_plan_and_history_checkpoint_capabilities_are_advertised_by_default() {
-    use super::{
-        Capability, GenerationRole, server_advertised_capabilities,
-        supports_terminal_history_checkpoint, supports_workspace_restore_plan,
-    };
+    use super::{Capability, GenerationRole, server_advertised_capabilities};
 
     let advertised = server_advertised_capabilities(GenerationRole::Active);
-    assert!(supports_terminal_history_checkpoint(&advertised));
-    assert!(supports_workspace_restore_plan(&advertised));
-    assert!(!supports_terminal_history_checkpoint(&[]));
-    assert!(!supports_workspace_restore_plan(&[]));
-    assert!(supports_terminal_history_checkpoint(&[
-        Capability::TerminalHistoryCheckpoint.wire_name().to_owned()
-    ]));
-    assert!(supports_workspace_restore_plan(&[
-        Capability::WorkspaceRestorePlan.wire_name().to_owned()
-    ]));
+    for (capability, name) in [
+        (
+            Capability::TerminalHistoryCheckpoint,
+            "terminal.history-checkpoint.v1",
+        ),
+        (
+            Capability::WorkspaceRestorePlan,
+            "workspace.restore-plan.v1",
+        ),
+    ] {
+        assert!(capability.is_advertised_by(&advertised));
+        assert!(!capability.is_advertised_by(&[]));
+        assert!(capability.is_advertised_by(&[name.to_owned()]));
+    }
 }
 
 #[test]

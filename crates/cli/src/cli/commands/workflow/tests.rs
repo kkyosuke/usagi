@@ -139,6 +139,29 @@ fn workflow_dry_run_dispatch_and_legacy_digest() {
 }
 
 #[test]
+fn workflow_task_keys_are_session_names_and_flow_ids_keep_their_own_rules() {
+    let mut f = Fixture::new();
+    let task = f.plan["tasks"]["dev"].clone();
+    f.plan["tasks"] = json!({"--help": task});
+    f.agents["runtimes"][0]["session_name"] = json!("--help");
+    f.tools.git(&["branch", "usagi/--help"]).unwrap();
+    assert!(f.invoke().unwrap().contains("sent --help"));
+    assert!(f.calls().starts_with("--help "));
+
+    for (name, accepted) in [
+        ("_name", true),
+        (&"x".repeat(64), true),
+        ("../outside", false),
+        (&"x".repeat(65), false),
+    ] {
+        f.plan["tasks"] = json!({(name): task});
+        let plan: Plan = serde_json::from_value(f.plan.clone()).unwrap();
+        assert_eq!(plan.order().is_ok(), accepted);
+    }
+    assert!(!valid_flow_id("--help"));
+}
+
+#[test]
 fn approve_exact_new_commit_then_review_and_unlock_dependent() {
     let mut f = Fixture::new();
     assert!(f.invoke().unwrap().contains("sent dev"));

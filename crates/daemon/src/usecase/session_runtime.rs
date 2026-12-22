@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use usagi_core::domain::agent::{CallerRef, ProviderResumeReason};
 use usagi_core::domain::id::{
@@ -19,28 +19,25 @@ use usagi_core::domain::id::{
 use usagi_core::domain::role::{EffectiveRoleCatalog, RoleId, SessionRoleTarget};
 use usagi_core::domain::session_lifecycle::{
     AgentPhase, DeletePlan, Failure, FailureStage, LifecycleEvent, ManagedSession,
-    OperationJournal, OperationStatus, SessionBranchScope, SetupPlan, WorkspaceLifecycleState,
-    join_merged_heads, merged_heads, validate_session_name,
+    OperationJournal, OperationStatus, SessionBranchScope, SessionLifecycle, SessionRemovalTarget,
+    SetupPlan, WorkspaceLifecycleState, join_merged_heads, merged_heads, validate_session_name,
 };
 use usagi_core::domain::workspace_layout::session_temporary_branch_directory;
 use usagi_core::infrastructure::git::worktree::repository_unresolved;
 use usagi_core::infrastructure::git::{
     GitRunner, delete_branch, nested_repository_refusal, remove_locked_worktree, remove_worktree,
 };
-use usagi_core::infrastructure::gitignore::migrate_usagi_ignore_rules;
 use usagi_core::infrastructure::ipc::ErrorCode;
 use usagi_core::infrastructure::ipc::SessionAction;
-use usagi_core::infrastructure::paths::{SESSIONS_DIR, STATE_DIR, project_data_dir};
-use usagi_core::infrastructure::persistence::json_file;
+use usagi_core::infrastructure::paths::{SESSIONS_DIR, STATE_DIR};
 use usagi_core::infrastructure::runtime_model::WorkspaceSessionConfig;
 use usagi_core::infrastructure::session_snapshot::{
     SessionListItem, SessionListLifecycle, SessionListSnapshot, SessionRuntimeObservation,
     SessionStatusItem, SessionStatusSnapshot, SessionWorktreeStatus,
 };
-use usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore;
 
 use crate::usecase::session_teardown::{
-    PendingTeardown, TeardownEffect, TeardownJournal, TeardownSignal,
+    PendingTeardown, PendingTeardowns, TeardownEffect, TeardownJournal, TeardownSignal,
 };
 
 /// Display associations, never authorization inputs.
@@ -240,13 +237,64 @@ pub struct SessionScope {
     pub path: PathBuf,
 }
 
+/// The durable lifecycle boundary for one workspace. The root binding and its
+/// state form a single snapshot. Each mutation must lock and validate the
+/// current state, then publish the complete replacement atomically.
+pub trait SessionLifecycleRepository: Send + Sync {
+    /// Read without initializing or adopting a workspace, including before fencing.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot is unreadable or invalid.
+    fn load_with_workspace(&self) -> anyhow::Result<Option<(PathBuf, WorkspaceLifecycleState)>>;
+
+    /// Bind a fresh workspace, importing any prior state before first use.
+    ///
+    /// # Errors
+    /// Returns an error if prior state is invalid or the binding cannot be committed.
+    fn initialize(&self, repository_root: &Path, now: DateTime<Utc>) -> anyhow::Result<()>;
+
+    /// Return the stable root identity, backfilling it under the write lock if absent.
+    ///
+    /// # Errors
+    /// Returns an error if the identity cannot be verified or committed.
+    fn ensure_root_worktree_id(&self) -> anyhow::Result<WorktreeId>;
+
+    /// Commit recovery only against the exact revision that was inspected.
+    ///
+    /// # Errors
+    /// Returns an error on concurrent change or failed commit.
+    fn replace_if_revision(
+        &self,
+        expected_revision: u64,
+        state: &WorkspaceLifecycleState,
+    ) -> anyhow::Result<()>;
+
+    /// Validate ownership, then apply a fenced event under the repository lock.
+    ///
+    /// # Errors
+    /// Returns an error on rejection or failed commit.
+    fn apply(
+        &self,
+        daemon: DaemonGeneration,
+        event: LifecycleEvent,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<WorkspaceLifecycleState>;
+}
+
 /// Filesystem/worktree effects required by the session lifecycle usecase.
 ///
 /// The production implementation lives in `infrastructure`; unit tests inject
 /// deterministic fakes so validation, reconciliation, parsing, and error
 /// mapping remain measurable without touching the host filesystem.
 pub trait SessionWorktreeIo {
-    fn remove_file_best_effort(&self, path: &Path);
+    /// Prepare ignore rules for a repository before reconciling its worktrees.
+    ///
+    /// # Errors
+    /// Returns an error if repository metadata cannot be prepared.
+    fn prepare_repository(&self, _path: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     fn path_occupied(&self, path: &Path) -> bool;
     fn canonical_path(&self, path: &Path) -> Option<PathBuf>;
     fn is_repo_root(&self, path: &Path) -> bool;
@@ -330,7 +378,7 @@ pub struct SessionRuntime {
     data_home: PathBuf,
     root_worktree_id: WorktreeId,
     generation: DaemonGeneration,
-    store: DaemonLifecycleStore,
+    store: Box<dyn SessionLifecycleRepository>,
     create_locks: BTreeMap<OperationId, Weak<Mutex<()>>>,
     git: SharedGit,
     io: Arc<dyn SessionWorktreeIo + Send + Sync>,
@@ -976,14 +1024,12 @@ fn pre_inspect_remove_orphan(
     let name = session_name(payload)?;
     let target = {
         let guard = lock_runtime(runtime)?;
-        let is_integrity_orphan = guard.state()?.sessions.iter().any(|session| {
+        let needs_inspection = guard.state()?.sessions.iter().any(|session| {
             session.name == name
-                && session
-                    .failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.stage == FailureStage::Integrity)
+                && session.lifecycle == SessionLifecycle::Failed
+                && removal_target(session) == SessionRemovalTarget::Orphan
         });
-        is_integrity_orphan.then(|| {
+        needs_inspection.then(|| {
             (
                 guard.git.clone(),
                 guard.repo_root.clone(),
@@ -1013,12 +1059,20 @@ impl SharedSessionTeardown {
 }
 
 impl TeardownJournal for SharedSessionTeardown {
-    fn pending(&self) -> Vec<PendingTeardown> {
-        self.runtime
-            .lock()
-            .ok()
-            .and_then(|runtime| runtime.pending_teardowns().ok())
-            .unwrap_or_default()
+    fn pending(&self) -> PendingTeardowns {
+        if let Ok(runtime) = self.runtime.lock()
+            && let Ok(items) = runtime.pending_teardowns()
+        {
+            PendingTeardowns {
+                items,
+                incomplete: false,
+            }
+        } else {
+            PendingTeardowns {
+                items: Vec::new(),
+                incomplete: true,
+            }
+        }
     }
 
     fn finish(
@@ -1338,80 +1392,35 @@ impl SessionRuntime {
         Ok(self.repo_root.clone())
     }
 
-    /// The workspace root a later [`Self::open`] on `state_dir` will bind.
-    ///
-    /// The daemon must fence the workspace it is about to own *before* it opens
-    /// the runtime and publishes an endpoint, so the fence cannot read the root
-    /// off an opened runtime. This applies the same rule `open` does — a durable
-    /// `repository_root` wins over the startup candidate — so the fenced
-    /// workspace and the owned workspace are always the same one.
+    /// Predict the workspace root before taking its daemon fence. As in
+    /// [`Self::open_at`], an existing durable binding wins over the candidate.
+    /// This lookup never initializes a repository or migrates state.
     ///
     /// # Errors
-    ///
-    /// Returns [`SessionRuntimeError::Storage`] when the durable lifecycle state
-    /// cannot be read.
+    /// Returns [`SessionRuntimeError::Storage`] when the binding cannot be read.
     pub fn bound_workspace_root(
-        state_dir: &Path,
+        store: &dyn SessionLifecycleRepository,
         candidate_repo_root: PathBuf,
     ) -> Result<PathBuf, SessionRuntimeError> {
-        Ok(DaemonLifecycleStore::new(state_dir)
+        Ok(store
             .load_with_workspace()
             .map_err(|_| SessionRuntimeError::Storage)?
             .map_or(candidate_repo_root, |(repository_root, _)| repository_root))
     }
 
-    /// # Errors
-    ///
-    /// Returns an error when the lifecycle state cannot be loaded or initialized.
-    ///
-    /// The root this binds is the one [`Self::bound_workspace_root`] predicts for
-    /// the same `state_dir`; a fixture test pins the two together.
-    ///
-    /// The data home is taken to be the parent of `state_dir`, which holds while
-    /// the state directory is `<data-dir>/daemon`. A workspace state subtree sits
-    /// deeper than that, so a daemon that owns several workspaces opens each one
-    /// through [`Self::open_at`] with the data home spelled out.
-    pub fn open<G: GitRunner + Send + 'static, I: SessionWorktreeIo + Send + Sync + 'static>(
-        candidate_repo_root: PathBuf,
-        state_dir: &Path,
-        generation: DaemonGeneration,
-        git: G,
-        io: I,
-    ) -> Result<Self, SessionRuntimeError> {
-        let data_home = state_dir
-            .parent()
-            .ok_or(SessionRuntimeError::Storage)?
-            .to_path_buf();
-        Self::open_at(
-            candidate_repo_root,
-            state_dir,
-            &data_home,
-            generation,
-            git,
-            io,
-        )
-    }
-
-    /// Open the runtime whose lifecycle document lives in `state_dir`, reading
-    /// the role catalog and teardown guards from `data_home`.
-    ///
-    /// The two are separate because the workspace's state subtree is not a child
-    /// of the data home: `<data-dir>/daemon/w/<digest>` holds the document while
-    /// `<data-dir>` still holds the settings, catalogs, and stores every
-    /// workspace shares.
+    /// Open a fenced workspace using its lifecycle repository. The role catalog
+    /// and teardown guards in `data_home` are shared across workspaces.
     ///
     /// # Errors
-    ///
-    /// Returns an error when the lifecycle state cannot be loaded or initialized.
+    /// Returns an error when lifecycle state cannot be loaded or initialized.
     pub fn open_at<G: GitRunner + Send + 'static, I: SessionWorktreeIo + Send + Sync + 'static>(
         candidate_repo_root: PathBuf,
-        state_dir: &Path,
+        store: impl SessionLifecycleRepository + 'static,
         data_home: &Path,
         generation: DaemonGeneration,
         git: G,
         io: I,
     ) -> Result<Self, SessionRuntimeError> {
-        let store = DaemonLifecycleStore::new(state_dir);
         let data_home = data_home.to_path_buf();
         let repo_root = if let Some((repository_root, mut state)) = store
             .load_with_workspace()
@@ -1425,19 +1434,9 @@ impl SessionRuntime {
             }
             repository_root
         } else {
-            let legacy_lifecycle =
-                project_data_dir(&candidate_repo_root).join("lifecycle-state.json");
-            let state = json_file::read(&legacy_lifecycle)
-                .map_err(|_| SessionRuntimeError::Storage)?
-                .unwrap_or_else(|| WorkspaceLifecycleState::new(WorkspaceId::new(), Utc::now()));
             store
-                .initialize(&state, &candidate_repo_root)
+                .initialize(&candidate_repo_root, Utc::now())
                 .map_err(|_| SessionRuntimeError::Storage)?;
-            // The migrated state is already durable in `sessions.json`; from now
-            // on the `Some(..)` branch wins and the legacy file is never read
-            // again. Removing it is best-effort cleanup, so a failure here must
-            // not fail daemon startup over an otherwise-ignored stale file.
-            io.remove_file_best_effort(&legacy_lifecycle);
             candidate_repo_root
         };
         let root_worktree_id = store
@@ -1448,13 +1447,15 @@ impl SessionRuntime {
             data_home,
             root_worktree_id,
             generation,
-            store,
+            store: Box::new(store),
             create_locks: BTreeMap::new(),
             git: SharedGit(Arc::new(Mutex::new(Box::new(git)))),
             io: Arc::new(io),
         };
         if runtime.io.is_repo_root(&runtime.repo_root) {
-            migrate_usagi_ignore_rules(&runtime.repo_root)
+            runtime
+                .io
+                .prepare_repository(&runtime.repo_root)
                 .map_err(|_| SessionRuntimeError::Storage)?;
         }
         runtime.reconcile()?;
@@ -2419,11 +2420,8 @@ impl SessionRuntime {
                 .map(SessionRemoveStep::Settled);
         }
         let session = existing_session.ok_or(SessionRuntimeError::UnknownSession)?;
-        let integrity_orphan = session
-            .failure
-            .as_ref()
-            .is_some_and(|failure| failure.stage == FailureStage::Integrity);
-        if options.orphan == OrphanRemoveIntent::Purge && !integrity_orphan {
+        let target_kind = removal_target(session);
+        if options.orphan == OrphanRemoveIntent::Purge && target_kind.is_managed() {
             return Err(SessionRuntimeError::InvalidRequest);
         }
         // A removal already in flight owns the worktree effect. Reporting its
@@ -2433,27 +2431,31 @@ impl SessionRuntime {
         if let Some(in_progress) = in_progress_remove(session, &before, self.root_worktree_id) {
             return Ok(in_progress);
         }
-        let orphan_branch =
-            self.orphan_branch_for_remove(session, &name, options.orphan.discards(), pre_orphan)?;
-        let branch_scope = removal_branch_scope(kind, session);
-        let session_id = session.session_id;
+        let orphan_branch = if target_kind == SessionRemovalTarget::Orphan {
+            self.orphan_branch_for_remove(session, options.orphan.discards(), pre_orphan)?
+        } else {
+            None
+        };
+        let delete_plan = DeletePlan {
+            targets: vec![name],
+            force: options.force,
+            delete_branch: true,
+            branch_scope: removal_branch_scope(kind, session),
+            target_kind,
+            branch_name: orphan_branch,
+            force_delete_branch: options.force_delete_branch,
+            merged_head_oid,
+        };
+        let pending = self.planned_teardown(session, operation_id, &delete_plan);
         let operation = journal(operation_id, self.generation, semantic_key);
         let removing = self
             .store
             .apply(
                 self.generation,
                 LifecycleEvent::BeginRemove {
-                    session_id,
+                    session_id: session.session_id,
                     operation,
-                    delete_plan: DeletePlan {
-                        targets: vec![name.clone()],
-                        force: options.force,
-                        delete_branch: true,
-                        branch_scope,
-                        branch_name: orphan_branch.clone(),
-                        force_delete_branch: options.force_delete_branch,
-                        merged_head_oid: merged_head_oid.clone(),
-                    },
+                    delete_plan,
                 },
                 Utc::now(),
             )
@@ -2467,21 +2469,7 @@ impl SessionRuntime {
                 revision: removing.state_revision,
                 body: snapshot(&removing, self.root_worktree_id),
             },
-            pending: Box::new(PendingTeardown {
-                session_id,
-                operation_id,
-                repository_root: self.repo_root.clone(),
-                data_home: self.data_home.clone(),
-                session_container: self.session_container(),
-                session_root: self.session_root(&name),
-                name,
-                force: options.force,
-                delete_branch: true,
-                branch_scope,
-                branch_name: orphan_branch,
-                force_delete_branch: options.force_delete_branch,
-                merged_head_oid,
-            }),
+            pending: Box::new(pending),
         })
     }
 
@@ -2557,24 +2545,37 @@ impl SessionRuntime {
                     == usagi_core::domain::session_lifecycle::SessionLifecycle::Deleting
             })
             .filter_map(|session| {
-                let plan = session.delete_plan.as_ref()?;
-                Some(PendingTeardown {
-                    session_id: session.session_id,
-                    operation_id: session.operation_id?,
-                    repository_root: self.repo_root.clone(),
-                    data_home: self.data_home.clone(),
-                    session_container: self.session_container(),
-                    session_root: self.session_root(&session.name),
-                    name: session.name.clone(),
-                    force: plan.force,
-                    delete_branch: plan.delete_branch,
-                    branch_scope: plan.branch_scope,
-                    branch_name: plan.branch_name.clone(),
-                    force_delete_branch: plan.force_delete_branch,
-                    merged_head_oid: plan.merged_head_oid.clone(),
-                })
+                Some(self.planned_teardown(
+                    session,
+                    session.operation_id?,
+                    session.delete_plan.as_ref()?,
+                ))
             })
             .collect())
+    }
+
+    // Synchronous removal and a later worker drain must honor the same plan.
+    fn planned_teardown(
+        &self,
+        session: &ManagedSession,
+        operation_id: OperationId,
+        plan: &DeletePlan,
+    ) -> PendingTeardown {
+        PendingTeardown {
+            session_id: session.session_id,
+            operation_id,
+            repository_root: self.repo_root.clone(),
+            data_home: self.data_home.clone(),
+            session_container: self.session_container(),
+            session_root: self.session_root(&session.name),
+            name: session.name.clone(),
+            force: plan.force,
+            delete_branch: plan.delete_branch,
+            branch_scope: plan.branch_scope,
+            branch_name: plan.branch_name.clone(),
+            force_delete_branch: plan.force_delete_branch,
+            merged_head_oid: plan.merged_head_oid.clone(),
+        }
     }
 
     /// Records the durable outcome of a teardown whose worktree effect already
@@ -2643,17 +2644,19 @@ impl SessionRuntime {
                     pending.name,
                     worktree_failure_detail(&error)
                 ));
-                let _ = self.store.apply(
-                    self.generation,
-                    LifecycleEvent::Failed {
-                        fence,
-                        failure: Failure {
-                            stage: FailureStage::Delete,
-                            summary: failure.safe_message(),
+                self.store
+                    .apply(
+                        self.generation,
+                        LifecycleEvent::Failed {
+                            fence,
+                            failure: Failure {
+                                stage: FailureStage::Delete,
+                                summary: failure.safe_message(),
+                            },
                         },
-                    },
-                    Utc::now(),
-                );
+                        Utc::now(),
+                    )
+                    .map_err(|_| SessionRuntimeError::Storage)?;
                 Err(failure)
             }
         }
@@ -2749,8 +2752,9 @@ impl SessionRuntime {
 
     fn state(&self) -> Result<WorkspaceLifecycleState, SessionRuntimeError> {
         self.store
-            .load()
+            .load_with_workspace()
             .map_err(|_| SessionRuntimeError::Storage)?
+            .map(|(_, state)| state)
             .ok_or(SessionRuntimeError::Storage)
     }
 
@@ -2862,22 +2866,34 @@ impl SessionRuntime {
     fn orphan_branch_for_remove(
         &self,
         session: &usagi_core::domain::session_lifecycle::ManagedSession,
-        name: &str,
         discard: bool,
         pre_orphan: Option<OrphanDiagnosis>,
     ) -> Result<Option<String>, SessionRuntimeError> {
-        if !session
-            .failure
-            .as_ref()
-            .is_some_and(|failure| failure.stage == FailureStage::Integrity)
-        {
-            return Ok(None);
-        }
+        let name = &session.name;
         let diagnosis = pre_orphan.unwrap_or_else(|| self.inspect_orphan(name));
         if !discard && !diagnosis.safe_to_remove() {
             return Err(SessionRuntimeError::OrphanRecoveryBlocked(
                 diagnosis.summary(name),
             ));
+        }
+        // The previous attempt can have removed the checkout before Git
+        // refused the branch deletion. Keep its exact target across retries,
+        // but never extend a retry to a different checkout's branch.
+        if let Some(plan) = &session.delete_plan {
+            let original = plan.branch_name.as_deref();
+            let current = diagnosis.branch.as_deref();
+            let invalid = original.is_some_and(|branch| !valid_orphan_branch(branch));
+            if invalid || (diagnosis.path_present && current != original) {
+                let reason = if !invalid && original.is_some() && current.is_some() {
+                    "the checked-out branch changed"
+                } else {
+                    "could not verify the original branch"
+                };
+                return Err(SessionRuntimeError::OrphanRecoveryBlocked(format!(
+                    "orphan session \"{name}\": cleanup blocked: {reason}; inspect the session manually before retrying"
+                )));
+            }
+            return Ok(plan.branch_name.clone());
         }
         Ok(diagnosis.branch)
     }
@@ -2992,6 +3008,23 @@ fn inspect_orphan_worktree(
             .and_then(|output| output.stdout.trim().parse().ok())
     });
     (branch, dirty, unmerged_commits)
+}
+
+/// Admission clears the integrity failure. The plan identifies the orphan
+/// both while deletion is in flight and after a failed attempt. Older plans
+/// identify an orphan only by the exact branch they saved for recovery.
+fn removal_target(session: &ManagedSession) -> SessionRemovalTarget {
+    let stage = session.failure.as_ref().map(|failure| &failure.stage);
+    match (session.lifecycle, stage) {
+        (SessionLifecycle::Failed, Some(FailureStage::Integrity)) => SessionRemovalTarget::Orphan,
+        (SessionLifecycle::Deleting, _)
+        | (SessionLifecycle::Failed, Some(FailureStage::Delete)) => match &session.delete_plan {
+            Some(plan) if plan.branch_name.is_some() => SessionRemovalTarget::Orphan,
+            Some(plan) => plan.target_kind,
+            None => SessionRemovalTarget::Managed,
+        },
+        _ => SessionRemovalTarget::Managed,
+    }
 }
 
 fn orphan_failure_summary(

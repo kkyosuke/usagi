@@ -1,5 +1,6 @@
 # Build artifacts
 target/
+/website/dist/
 
 # Test directory
 playground

@@ -6,12 +6,10 @@
 
 <div align="center">
 
-<pre>
-    (\(\&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;
-   (='-')     ╻ ╻ ┏━┓ ┏━┓ ┏━╸ ╻
-  o(_(")(")   ┃ ┃ ┗━┓ ┣━┫ ┃╺┓ ┃
-              ┗━┛ ┗━┛ ╹ ╹ ┗━┛ ╹
-</pre>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="document/assets/usagi-logo.svg">
+  <img src="document/assets/usagi-icon.svg" alt="usagi" height="64">
+</picture>
 
 **AI エージェントの並列開発を、session・worktree・terminal ごと束ねる TUI / CLI**
 
@@ -43,7 +41,7 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 | 困りごと | `usagi` での扱い |
 |---|---|
 | 複数の作業が同じ checkout で衝突する | session ごとに独立した worktree を作る |
-| 並列作業で同じファイルを変更していないか確認したい | [`usagi session overview`](document/04-ipc.md#managed-session-request) で各 session の進捗と重複する変更パスを確認する |
+| 並列作業で同じファイルを変更していないか確認したい | [TUI の `session overview`](document/03-tui.md#overview-と-modal) または [`usagi session overview`](document/04-ipc.md#managed-session-request) で各 session の変更パス数と重複するパスを確認する |
 | Agent と terminal が散らばり、状態を追いにくい | workspace をまたいで TUI から一覧・操作する |
 | project ごとの session 数をひと目で把握したい | [上部の project tab](document/03-tui.md#project-tab-と-workspace-deck) で件数を確認する |
 | 増えた機能や検索対象をまとめて探したい | [統合検索](document/03-tui.md#統合検索)。`Tab` で All / Terminal / Artifact / Current session を切り替える |
@@ -56,6 +54,8 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 | 過去の Memory を探したり管理したりしたい | [Memory 検索](document/03-tui.md#memory-の検索) で検索・閲覧・作成・編集・削除できる。保存上限はメタデータを含めて 320 KiB。[履歴](document/01-overview.md#memory-の履歴と復元) を有効にすると更新・削除前の版を復元できる |
 | 仕様書や変更差分など、確認を頼まれたファイルを開きたい | session 行の [Artifacts アイコンと件数](document/03-tui.md#artifacts)から対象を選び、Enter で開く。`artifact` の横断一覧はプロジェクト直下の成果物も表示し、削除後の保管済み成果物も検索できる |
 
+[MCP で Memory を更新](document/07-mcp.md#memory-の保存先と名前)する際は、`My_Note` と `my-note` のような似た名前も区別できるよう、保存済みの `name` をそのまま指定してください。
+
 `Ctrl-O` → `Ctrl-F` で統合検索を開き、`Tab` で検索対象を切り替えられます。
 小さい画面でも選択中の結果を優先して表示します。
 `Ctrl-O` の次のキーを待つ間は、左下のモード名が `Ctrl-O …` に変わり、操作案内の位置は変わりません。
@@ -63,7 +63,10 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 
 セッション削除時に片付けたいローカルブランチは `usagi-tmp/<セッション名>/<枝名>` で作れます。
 セッション内の Agent は追加のローカルブランチをすべてこの名前で作るように指示されます。
-たとえば `review` セッションなら `git switch -c usagi-tmp/review/experiment` です。通常の削除では未マージの作業を保護します。
+たとえば `review` セッションなら `git switch -c usagi-tmp/review/experiment` です。
+セッションのブランチも一時ブランチも、`git push -u` しただけでは通常の削除で消えません。
+未マージで削除に失敗した場合は、作業元のブランチにマージしてから再試行してください。
+管理記録のない作業ツリーの削除を再試行するときは、前回の失敗後に加えた変更も保護します。
 [セッション削除の仕様](document/05-daemon.md#session-teardown-worker)
 
 確認用ファイルは Agent が `.work/` から `artifact_publish` で公開します。一覧でファイルを選ぶと、Agent が添えた確認点を読めます。
@@ -98,8 +101,14 @@ Director と Garden では、対応する CLI の手動中断、利用制限、�
 Claude Code は対応版で再開直後から更新したロールを使用します。Antigravity CLI の親子会話の扱いは [Agent の再開](document/05-daemon.md#agent-ownership)を参照してください。
 対応する Agent は Claude、Google Antigravity CLI（`agy`）、OpenAI Codex です。通常の shell も同じ画面で利用できます。
 AGY と Codex 0.178.0 以降では、[再開先を指定](document/01-overview.md)して `--headless-prompt` で同じ会話に一度だけ追加の作業を依頼できます。
+[Config](document/03-tui.md#settings-scope-と-workspace-entry) の通常の保存では、`●` が付いた項目だけを更新します。設定の読み込みに失敗した場合は、ファイルを修復してから Config を開き直してください。
+Workspace Config の `Env` で確認・編集できるのは、その workspace に保存した変数だけです。全 workspace 共通の変数は Overview の `env global` で編集できます。
+Overview や Closeup では、[環境変数エディタ](document/03-tui.md#env-editor)を閉じてから `Ctrl-O s` でメモを開けます。
 起動時に環境変数の警告が出た場合は、[Workspace Config の Env に設定できない変数](document/09-env.md#workspace-が-bind-できない変数)を確認してください。
-Closeup の `agent -m <cli>` や Director の新規起動では `.usagi/config.toml` で設定した `<cli>:<model>` 指定にも対応し、`Ctrl-O e` でグローバル / workspace 共通の定型プロンプト（スニペット）を管理・挿入できます。MCP 委譲の設定は
+Closeup の `agent -m <cli>` や Director の新規起動では `.usagi/config.toml` で設定した `<cli>:<model>` 指定にも対応し、`Ctrl-O e` でグローバル / workspace 共通の定型プロンプト（スニペット）を管理・挿入できます。
+[Memory](document/03-tui.md#memory-の検索) や[スニペット](document/03-tui.md#定型プロンプトprompt-snippets)の編集中に別の画面で更新や削除があった場合は、`Ctrl-N` で下書きを引き継ぎ、未使用の名前（スニペットでは ID）を入力して `Ctrl-S` で保存できます。
+[Memory とスニペットの本文](document/03-tui.md#memory-とスニペットの本文入力)に上限を超えるテキストを貼り付けると、下書きを保ったまま上限を表示します。短くして貼り付け直してください。
+MCP 委譲の設定は
 [runtime/model 選択](document/07-mcp.md#runtimemodel-選択)、CLI による機能差は
 [Antigravity CLI の互換範囲](document/02-architecture.md#antigravity-cli-の互換範囲)を参照してください。
 macOS では daemon が [ユーザー用の service context](document/05-daemon.md#macos-の-service-context) を使い、
@@ -134,12 +143,19 @@ curl -fsSL https://raw.githubusercontent.com/KKyosuke/usagi/main/scripts/install
 usagi doctor  # CLI の起動オプション、設定、接続実績、再開準備を確認
 ```
 
+[`USAGI_HOME` に相対パスを指定した場合](document/12-installation.md#更新)、`usagi update` はコマンドを実行したディレクトリを基準に更新先を決めます。
 `usagi update` は、実行中 Agent や複数プロジェクトの端末を継続するため daemon の切り替えを保留した場合も binary の更新成功を表示し、切り替えをバックグラウンドで自動再試行します。
 更新中の中断は非 0 で終了し、旧版へ戻した後も再更新できます。
 切り替えの扱いは [更新](document/12-installation.md#更新) を参照してください。
 Agent の停止・本体更新・daemon 切替・同じ会話での再開をまとめて行う場合は `usagi update --restart-agents` を使います。
 更新中はダウンロード・検証・切替の進捗バーと Agent の再開件数を表示します。
 導入済み binary へ切り替える場合は `usagi daemon restart --restart-agents` を使います。
+別のディレクトリから `usagi daemon restart` を実行しても、稼働中の daemon の応答または起動時の記録から元のワークスペースを確認して再起動します。
+稼働中の daemon の起動先を確認できない場合は、停止前にエラーを返します。
+`usagi daemon start` は接続できることを確認してから成功を表示します。
+削除済みのディレクトリからも `usagi daemon status` と `usagi daemon stop` を実行できます。
+ロックの競合や再起動用の記録の破損が表示された場合は、[停止・再起動時の確認手順](document/05-daemon.md#停止再起動時の確認手順)を参照してください。
+セッションの削除中に daemon を再起動すると、[未完了の削除](document/05-daemon.md#session-teardown-worker)は対象のワークスペースを開いたときに再開します。
 同じ会話への再開では、人への確認依頼と回答、委譲元への完了通知も引き継ぎます。
 同じ会話での作業再開と再開できない場合の扱いは [daemon の Agent 更新](document/05-daemon.md#daemon-restart-による-agent-integration-更新) を参照してください。
 中断タブの再開エラーと再試行の扱いは [TUI の明示 resume](document/03-tui.md#明示-resume-の検証) を参照してください。
@@ -155,6 +171,8 @@ Agent の停止・本体更新・daemon 切替・同じ会話での再開をま�
 usagi open /path/to/project
 ```
 
+`USAGI_HOME` が相対パスなら、[保存先](document/05-daemon.md#単一-daemon-の-2-段-fence)の基準は `usagi open` を実行したディレクトリです。
+
 TUI が開いたら、次の順に進めます。
 
 1. `+ new session` から作業名と base branch を選ぶ。
@@ -162,17 +180,37 @@ TUI が開いたら、次の順に進めます。
 3. [File Preview](document/03-tui.md#file-preview)、[Git diff](document/03-tui.md#git-diff) と PR の状態を確認しながら作業する。Git diff は選択先が Git 作業ツリーのルートのときに表示される。
 
 Agent・terminal の出力では、表のセル内で折り返した URL も[クリックしてブラウザで開けます](document/03-tui.md#live-terminal-の出力表示と入力)。
+文章中の GitHub PR リンクは[PR 一覧](document/03-tui.md#pr-modal-と-browser-effect)に追加されます。リンクの前後で出力が分かれても、一覧が自動で開くことはありません。
+同じ作業の[完了報告](document/07-mcp.md#session-lifecycle-の受理契約)が再送されても、PR 一覧には初回の報告に含まれる URL だけが反映されます。
+
+行末まで文字が埋まっても、カーソルは右端に表示されます。改行やカーソル移動で余分な空行が入らず、上書き位置もずれません。
+折り返した行をコピーすると、全角文字の手前やペインを広げたときにできた余白が除かれ、元の語間の空白は残ります。
+濁点やアクセントが別々に届いた「ガ」「じ」「é」も、再接続後まで正しく表示・検索・コピーできます。
+[端末内のアプリ](document/11-keybindings.md#live-terminal)では、矢印や `Home` / `End` のほか、`Insert` と `F1`〜`F12` も使えます。
+
+ペインを広げると、[画面の保持上限](document/05-daemon.md#terminal-ownership)に合わせて古い出力から履歴が短くなることがあります。
+主画面と代替画面を同時に保持できない場合は、主画面に出力を続けます。
 
 session 作成直後の環境構築は、開いた workspace の Overview から `config` を実行して
-`Session setup` を編集するか、`.usagi/config.toml` の
+[`Session setup`](document/03-tui.md#session-setup-editor) を編集するか、`.usagi/config.toml` の
 [`[session].setup_commands`](document/05-daemon.md#session-作成後の-setup-command) に直接設定できます。
+コマンドの行末に空白を残す場合は、設定ファイルを直接編集してください。
 
 起動時のうさぎと `USAGI` ロゴは Welcome に切り替わっても同じ位置・色のまま表示されます。Welcome は選択中の項目を色と太字で示します。
 Config / Quit はメニューの直下、操作ヒントは画面最下部に表示します。
 次回からは `usagi` の Welcome で `Enter` を押すと、前回の project タブ構成と選択中の project を開けます。
 `o` の Open / add projects では登録済み project・Recent・Directory を切り替え、複数 project の選択や既存ディレクトリの追加ができます。
-フォルダが見つからない project は Projects に `⚠ Folder missing` と表示されます。その行で `Enter` を押すと、登録と履歴から取り除けます。
 Clone は `e`、全体の Config は `c` から開きます。
+
+Projects で `Ctrl-X` を押すと、選んだ project の[登録解除の確認](document/03-tui.md#画面と入力)が開きます。
+`⚠ Folder missing` の行では `Enter` でも確認できます。確定すると、登録と履歴に加えて usagi の全セッションと Memory を削除します。
+元の project と確認できた場合は workspace 設定やメモも削除します。
+リポジトリのファイル、ブランチ、worktree は残ります。同じ場所に別の project を置いた場合は、古い登録を解除してから開き直してください。
+daemon が使用中の場合は、ほかの project への影響を確認してから `usagi daemon stop` を実行し、登録解除をやり直してください。
+
+CLI だけで利用して Projects に表示されない場合も、対象のルートで [`usagi clean --forget .`](document/01-overview.md#プロジェクトを指定して管理データを削除する) を実行すると削除範囲を確認できます。
+表示されたパスとセッション数を確認し、その project の全セッション、Memory、履歴などを削除する場合は `usagi clean --forget . --apply` を実行してください。
+
 サイドバーでは、既定で子 session を親の直下にまとめ、Switch で[表示順を並べ替え](document/03-tui.md#session-sidebar-rows)られます。ワークスペースを開き直しても、その順序を引き継ぎます。
 [Session Garden](document/03-tui.md#session-garden) では、[Agent の状態に沿って動くうさぎ](document/03-tui.md#区画とうさぎ)と庭、project ごとの一覧から作業状況を確認できます。うさぎへマウスを重ねると対応する行を強調し、クリックで Agent を開けます。PR のマージ時には短いお祝いを表示します。
 広いカラー端末の[湖畔の庭](document/assets/session-garden-night.png)では、朝に小鳥が飛び、昼に雲が流れ、夕暮れに小屋の窓が灯ります。夜には月と、ときどき流れ星も見えます。
@@ -183,7 +221,8 @@ Clone は `e`、全体の Config は `c` から開きます。
 中断 Agent の Closeup でも、Ctrl+C は[終了確認](document/03-tui.md)を通します。
 Agent タブと daemon の状態画面では、手動・MCP・daemon の作成元を表示します。
 24 時間使われていない Agent は、会話を保持したまま自動で sleep し、あとから同じ会話を再開できます。待ち時間と無効化は Config の `Agent idle sleep` で設定し、止めたくない session は Switch の `k`（`usagi session keep-alive <name>`）で keep-alive 保護できます（[idle Agent の自動 sleep](document/05-daemon.md#idle-agent-の自動-sleep)）。
-sleep は Agent の process を止めるため、その Agent が起動した dev server や長い build も一緒に終了します。手動で sleep するには Switch の `s` または Overview の `session sleep <name> | --all` を使い、成果物回収は Overview の `session cache` と Workspace Config の `Cache cleanup` から操作できます。
+sleep は Agent の process を止めるため、その Agent が起動した dev server や長い build も一緒に終了します。手動で sleep するには Switch の `s` または Overview の `session sleep <name> | --all` を使い、成果物回収は Overview の `session cache` と Workspace Config の [`Cache cleanup`](document/03-tui.md#cache-cleanup-editor) から操作できます。
+回収対象のディレクトリ名にカンマを含む場合は、`.usagi/config.toml` を直接編集してください。
 24 時間入出力が無く、画面に開いておらず、prompt に戻っていて、background や suspend 中の job も残っていない Terminal の shell は自動で閉じます（keep-alive 保護中の session を除く）。閉じた shell は再開できません。machine を suspend していた時間は 24 時間に数えません。shell 上で `exec` した process は shell と区別できないため、そうした使い方で出力しない process を長時間動かす場合は keep-alive を有効にするか待ち時間を延ばすか `off` にしてください。待ち時間と無効化は Config の `Terminal idle close` で設定します（[idle Terminal の自動 close](document/05-daemon.md#idle-terminal-の自動-close)）。
 同じ session に複数の Agent がある場合は `usagi session agents` で、各 runtime の作成時刻・起動操作・呼び出し元を調べられます。
 記録の読み方と過去データの扱いは [Agent の作成元と起動記録](document/05-daemon.md#agent-の作成元と起動記録)を参照してください。
@@ -193,8 +232,10 @@ sleep は Agent の process を止めるため、その Agent が起動した de
 
 Switch では選択中の session の [メモ](document/03-tui.md#session-memo) が右ペイン上部に表示され、`n` で同じ枠を編集できます。メモは Agent と共有され、長文は画面幅で折り返します。
 `Ctrl-S` で保存した内容は、その session の Agent も MCP の `session_note_get` から読めます。
+Agent が更新したメモも Switch のプレビューに反映されます。編集中なら、下書きを残したまま保存済みの内容を確認できます。
 
-不要になった孤立資源は `usagi clean --dry-run` で確認できます。削除条件と daemon 稼働中の動作は
+不要になった孤立資源は `usagi clean --dry-run` で確認できます。Git の表示設定で隠した未追跡ファイルも、
+無視対象を除いて作業中の変更として扱います。削除条件と daemon 稼働中の動作は
 [孤立資源の削除](document/01-overview.md#孤立資源の削除)を参照してください。
 session の削除状況は一覧から確認できます。時間のかかる worktree 撤去や、削除途中の失敗からの再試行は
 [session teardown worker](document/05-daemon.md#session-teardown-worker)を参照してください。
@@ -215,6 +256,7 @@ Agent は起動前に CLI の認証状態を確認し、確認失敗の理由を
 | [ロール](document/10-session-roles.md#catalog) | Director / Manager / Worker / Reviewer / Planner / Implementer / Tester を必要に応じて使い分けます。`roles.toml` で担当や委譲先を変更できます。 |
 
 Agent は組み込みの MCP server を通じて session の作成・観測・委譲、memory などを扱えます。
+完了報告や Agent 間のメッセージが長いと、指定した件数に達する前に[次のページ](document/07-mcp.md#session-lifecycle-の受理契約)に続く場合があります。
 `initialize` 応答の [`instructions`](document/07-mcp.md#server-instructions) で接続状態に合わせた使い方・権限境界・詳細ガイドへの導線を返すため、外部の MCP クライアントからもそのまま利用できます。
 詳しい操作と authority の境界は [MCP サーバ](document/07-mcp.md) を参照してください。
 
@@ -242,15 +284,36 @@ toolchain は `rust-toolchain.toml` に固定されています。環境構築�
 [開発規約](document/06-conventions.md) を参照してください。
 
 複数のセッションで開発を進めるときは、次のコマンドが使えます。
+いずれも作成時と同じ[セッション名](document/01-overview.md#session-command)を指定できます。
 
 | やりたいこと | コマンドと手順 |
 |---|---|
 | 先行作業の承認後に次の作業やレビューを依頼する | [`usagi session-workflow`](.agents/session-workflow.md) |
 | GitHub Actions の失敗を確認し、担当した Agent に修正を依頼する | [`usagi ci-followup`](.agents/ci-followup.md) |
-| ステージ状態を含む変更を保存し、新しいセッションに復元する | [`usagi session-checkpoint`](.agents/session-checkpoint.md) |
+| ステージ状態と指定した未追跡ファイルを含めて変更を保存し、適用できるか確認してから新しいセッションに復元する | [`usagi session-checkpoint`](.agents/session-checkpoint.md) |
 
 クラウド環境の親ディレクトリの所有権が通常と異なる場合は、
 [`USAGI_TRUST_ROOT` で検査の起点を指定](document/05-daemon.md#private-directory-の検査起点)できます。
+
+### ホームページの確認と公開
+
+リポジトリのルートで [`./website/build.sh`](website/build.sh) を実行し、`website/dist/index.html` をブラウザで開きます。
+「Session Garden」で朝・昼・夕方・夜の表示例を切り替え、拡大表示や静止画でも選んだ時間帯の景色と時刻が一致することを確認します。
+Ruby 3.1 以降と Wrangler CLI があれば、`ruby website/wrangler.rb deploy --dry-run` で公開前の検証もできます。
+
+Cloudflare Workers の設定は [`website/wrangler.yaml`](website/wrangler.yaml) で管理します。
+Wrangler は YAML を直接読めないため、[変換スクリプト](website/wrangler.rb) が同じディレクトリに一時的な JSON を生成して渡します。
+配信対象は `website/dist/` のみです。
+
+1. Cloudflare で `kyosuke.dev` ゾーンを有効にします。初回は `usagi.kyosuke.dev` に既存の DNS レコードや他の Worker の割り当てがないことを確認してください。Wrangler が確認なしで上書きする場合があります。
+2. GitHub の **Settings → Environments → web → Environment secrets** で、アカウント ID を `CLOUDFLARE_ACCOUNT_ID`、下表の権限を持つ API トークンを `CLOUDFLARE_API_TOKEN` として登録します。
+3. **Actions → [Deploy website](.github/workflows/deploy-website.yml) → Run workflow** で `main` を選択します。検証に成功すると、公開ジョブだけが `web` 環境を使って `usagi.kyosuke.dev` に公開します。ホームページ関連の PR では、環境やシークレットを使わずにビルドと検証を行います。
+
+| 操作 | API トークンに必要な権限 |
+|---|---|
+| `usagi-homepage` の新規作成 | 対象アカウントの Workers 製品全体に `Admin` |
+| 作成済みの Worker の更新 | 対象アカウントの Workers 製品全体に `Editor` |
+| カスタムドメインの初回設定・変更・解除 | 上記に加えて `kyosuke.dev` ゾーンに `Zone → Workers Routes → Write` |
 
 ## ライセンス
 

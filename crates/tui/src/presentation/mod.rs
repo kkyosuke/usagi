@@ -580,6 +580,7 @@ impl BackendTargetStorePort for UnavailableBackendPort {
     fn save_notes(
         &mut self,
         _: Target,
+        _: Option<String>,
         _: usagi_core::domain::note::Scratchpad,
         _: usagi_core::domain::id::RequestId,
         completions: Completions,
@@ -776,7 +777,7 @@ enum OpenStep {
     Choose(Vec<PathBuf>),
     ConfirmCleanup,
     RemoveMissing(PathBuf),
-    ConfirmUnregister(PathBuf),
+    ConfirmUnregister(Workspace),
 }
 
 /// Workspace 画面のキー処理結果。
@@ -1259,6 +1260,8 @@ pub fn app_event_from_key(key: Key) -> Option<AppEvent> {
     Some(AppEvent::Key(app_key))
 }
 
+const FORGET_WORKSPACE_MESSAGE: &str = "Remove registration and history.\nDelete usagi sessions, Memory and workspace settings.\nKeep repository files, branches and worktrees.";
+
 fn render_open(height: usize, width: usize, open: &Open, now: DateTime<Utc>) -> Vec<String> {
     let base = open::render(height, width, open, now);
     if let Some(path) = open.unregistering_path() {
@@ -1275,12 +1278,7 @@ fn render_open(height: usize, width: usize, open: &Open, now: DateTime<Utc>) -> 
             width,
             &base,
             open.unregister_confirmation(),
-            ConfirmationView::confirmation(
-                &title,
-                52,
-                heading,
-                "Only the registry entry is removed. Files stay.",
-            ),
+            ConfirmationView::confirmation(&title, 64, heading, FORGET_WORKSPACE_MESSAGE),
         );
     }
     if open.cleanup_confirming() {
@@ -1291,18 +1289,13 @@ fn render_open(height: usize, width: usize, open: &Open, now: DateTime<Utc>) -> 
         let heading = Style::new()
             .fg(Color::White)
             .bold()
-            .paint("Remove missing registry entries?");
+            .paint("Remove all missing projects and their usagi data?");
         return modal::render_confirmation_over(
             height,
             width,
             &base,
             open.cleanup_confirmation(),
-            ConfirmationView::confirmation(
-                &title,
-                52,
-                heading,
-                "Remove missing projects from registration and history.",
-            ),
+            ConfirmationView::confirmation(&title, 64, heading, FORGET_WORKSPACE_MESSAGE),
         );
     }
     base
@@ -1327,6 +1320,34 @@ fn remember_registry_workspace(registry: &mut Vec<Workspace>, opened: &Workspace
         .any(|workspace| workspace.path == opened.path)
     {
         registry.push(opened.clone());
+    }
+}
+
+/// Change all entry screens together, and only after the registry commit.
+fn finish_workspace_removal(
+    result: io::Result<Vec<PathBuf>>,
+    loader: &mut dyn WorkspaceLoader,
+    welcome: &mut Welcome,
+    open: &mut Open,
+    registry: &mut Vec<Workspace>,
+) -> String {
+    match result {
+        Ok(removed) if removed.is_empty() => {
+            refresh_entry_projects(loader, welcome, open, registry);
+            "Workspace changed while confirming. Nothing was removed.".to_owned()
+        }
+        Ok(removed) => {
+            open.remove_paths(&removed);
+            welcome.remove_paths(&removed);
+            remove_registry_paths(registry, &removed);
+            match removed.len() {
+                1 => "Workspace registration removed. Cleared its usagi data.".to_owned(),
+                count => {
+                    format!("{count} workspace registrations removed. Cleared their usagi data.")
+                }
+            }
+        }
+        Err(error) => format!("Could not remove project. {error}"),
     }
 }
 
@@ -2390,6 +2411,7 @@ fn resolve_workspace_help_context(state: WorkspaceHelpState) -> KeyHelpContext {
     if let Some(overlay) = state.overlay {
         return match overlay {
             Overlay::Overview => KeyHelpContext::Overview,
+            Overlay::SessionOverview => KeyHelpContext::SessionOverview,
             Overlay::Daemon => KeyHelpContext::Daemon,
             Overlay::Closeup => KeyHelpContext::CloseupActions,
             Overlay::QuitConfirmation => KeyHelpContext::ExitConfirmation,
@@ -3220,12 +3242,12 @@ fn render_missing_workspace_prompt(
             prompt.paths.len()
         )
     };
-    let message = if prompt.paths.len() == 1 {
-        "Remove its registration and history? Project files stay."
-    } else {
-        "Remove their registrations and history? Project files stay."
-    };
-    let mut view = ConfirmationView::confirmation("Workspace not found", 64, heading, message);
+    let mut view = ConfirmationView::confirmation(
+        "Workspace not found",
+        64,
+        heading,
+        FORGET_WORKSPACE_MESSAGE,
+    );
     view.confirm_label = "remove";
     view.cancel_label = "cancel";
     view.hints = "Enter: select   y: remove   Esc/n: cancel   ←→/Tab: choose";

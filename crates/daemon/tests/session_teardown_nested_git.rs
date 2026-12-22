@@ -194,6 +194,39 @@ fn a_forced_removal_completes_over_a_worktree_git_refuses_to_remove() {
 }
 
 #[test]
+fn unforced_teardown_preserves_untracked_files_hidden_by_git_status() {
+    for fixture in [Fixture::single_repository(), Fixture::new()] {
+        git_ok(
+            &fixture.repository,
+            &["config", "--local", "status.showUntrackedFiles", "no"],
+        );
+        let note = fixture.managed.join("note.txt");
+        fs::write(&note, b"local draft").unwrap();
+
+        // The user's Git still hides the file. Both usagi and Git's internal
+        // check during removal must see it.
+        let raw = std::process::Command::new("git")
+            .current_dir(&fixture.managed)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(raw.status.success());
+        assert_eq!(raw.stdout, b"");
+        let status = SystemGit
+            .run(&fixture.managed, &["status", "--porcelain"])
+            .unwrap();
+        assert!(status.success);
+        assert_eq!(status.stdout, "?? note.txt\n");
+
+        let refusal = fixture.tear_down(false).unwrap_err();
+        assert!(refusal.contains("modified or untracked"), "{refusal}");
+        assert_eq!(fs::read(note).unwrap(), b"local draft");
+        fixture.tear_down(true).unwrap();
+        fixture.assert_removed();
+    }
+}
+
+#[test]
 fn an_unforced_removal_still_refuses_unsaved_work_in_a_nested_worktree() {
     let fixture = Fixture::new();
     let worktree = fixture.nested_clone_with_worktree(false);

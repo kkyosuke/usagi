@@ -15,6 +15,7 @@ mod pull_requests;
 mod rename;
 mod restore_plan;
 mod roles;
+mod session_overview;
 pub use diff::{
     DiffDocument, DiffFile, DiffFileStatus, DiffLine, DiffLineKind, DiffMode, DiffOverlay,
     DiffPaneFocus,
@@ -22,6 +23,7 @@ pub use diff::{
 pub use rename::RenameSessionForm;
 pub use restore_plan::{RestoreItemStatus, RestorePlanEntry, RestorePlanOverlayState};
 pub use roles::{ROLE_EDITOR_VIEWPORT_LINES, RoleEditor, RoleEditorScope};
+pub use session_overview::{SessionOverviewEntry, SessionOverviewOverlay, SessionOverviewReport};
 
 use chrono::{DateTime, Utc};
 
@@ -47,11 +49,10 @@ use usagi_core::domain::presentation_text::{
 };
 use usagi_core::domain::role::RoleId;
 use usagi_core::domain::session_lifecycle::{
-    AgentPhase, FailureStage, SessionLifecycle, SessionLifecycleProjection,
+    AgentPhase, FailureStage, MAX_SESSION_NAME_LEN, SessionLifecycle, SessionLifecycleProjection,
+    SessionNameError, validate_session_name_detailed,
 };
-use usagi_core::domain::settings::{
-    AvailableModels, DefaultModel, EnvBindings, PrAutoOpen, format_env_bindings,
-};
+use usagi_core::domain::settings::{AvailableModels, DefaultModel, EnvBindings, PrAutoOpen};
 use usagi_core::domain::user_decision::{
     UserDecision, UserDecisionAnswer, UserDecisionSelectionMode, UserDecisionStatus,
 };
@@ -85,6 +86,8 @@ pub enum Route {
 pub enum Overlay {
     /// workspace scope の command surface。
     Overview,
+    /// Read-only change counts and shared paths from a single workspace scan.
+    SessionOverview,
     /// daemon health / Agent capacity と安全な lifecycle 操作の surface。
     Daemon,
     /// active target scope の action surface。
@@ -129,8 +132,6 @@ pub enum Overlay {
     Garden,
 }
 
-/// session name に許される最大文字数（表示・path 双方の実害を避ける上限）。
-const MAX_SESSION_NAME_LEN: usize = 64;
 /// Targets that keep a preview history at once.
 const MAX_PREVIEW_RECENT_TARGETS: usize = 8;
 
@@ -313,9 +314,8 @@ impl CreateSessionForm {
     }
 
     /// 入力のたびに name の live validation を反映する。空名は「入力途中」であって
-    /// error にはせず（submit 時にだけ弾く）、不正文字・64 文字超過・既知 worktree との
-    /// 同名は即座に
-    /// 行の下の error として見せる。draft は決して失わない。
+    /// error にはせず（submit 時にだけ弾く）、不正文字・上限超過・既知 worktree との
+    /// 同名は即座に行の下の error として見せる。draft は決して失わない。
     fn revalidate(&mut self) {
         if let Some(parsed) =
             usagi_core::domain::github_source::GitHubSourceRef::parse_inline(&self.name)
@@ -347,7 +347,7 @@ impl CreateSessionForm {
             });
         }
         // 空名は submit 時にだけ弾く（入力途中は error にしない）。非空の name は
-        // 不正文字・64 文字超過・既知 worktree との同名を local validation で拒否する。
+        // 不正文字・上限超過・既知 worktree との同名を local validation で拒否する。
         let name = required_create_value(&self.name, "session name is required")?;
         if let Some(error) = validate_session_name_live(&self.name, &self.existing) {
             return Err(error);
@@ -364,23 +364,19 @@ impl CreateSessionForm {
 }
 
 /// 入力途中でも判定できる name の validation。空名（入力途中）は `None` を返し、
-/// 不正文字・64 文字超過・既知 worktree との同名だけを safe な error にする。
+/// 不正文字・上限超過・既知 worktree との同名だけを safe な error にする。
 /// 返す message は利用者の入力を復唱せず、内部詳細も含めない。
 fn validate_session_name_live(name: &str, existing: &[String]) -> Option<Notice> {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // Messages are short on purpose: they render inline in the 36-column sidebar
-    // row beside the typed name, so a long sentence would just be clipped.
-    if !trimmed
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_')
-    {
-        return Some(Notice::new("invalid character"));
-    }
-    if trimmed.chars().count() > MAX_SESSION_NAME_LEN {
-        return Some(Notice::new("name too long (max 64)"));
+    match validate_session_name_detailed(trimmed) {
+        Err(SessionNameError::Empty) => return None,
+        Err(SessionNameError::InvalidCharacter) => return Some(Notice::new("invalid character")),
+        Err(SessionNameError::TooLong) => {
+            return Some(Notice::new(format!(
+                "name too long (max {MAX_SESSION_NAME_LEN})"
+            )));
+        }
+        Ok(()) => {}
     }
     if existing.iter().any(|current| current == trimmed) {
         // `existing` is supplied from the daemon-authoritative sidebar
@@ -436,11 +432,10 @@ pub struct EnvironmentEditor {
     entries: Vec<EnvironmentEntry>,
     /// Shared Config/Home multiline source editing state.
     source: EnvironmentSourceEditor,
-    initial_source: String,
+    /// Only a successful read can authorize a full replacement. An empty
+    /// snapshot is editable, a missing snapshot (loading or failed) is not.
+    initial_source: Option<String>,
     error: Option<SafeError>,
-    /// `true` while the initial read is in flight, before any values have
-    /// refluxed. Distinguishes "still loading" from "loaded, but empty".
-    loading: bool,
     /// `true` while a save is in flight. Local edits and re-saves are ignored
     /// until the owning port refluxes, so a save can never be double-submitted.
     saving: bool,
@@ -736,9 +731,8 @@ impl EnvironmentEditor {
             scope,
             entries: Vec::new(),
             source: EnvironmentSourceEditor::default(),
-            initial_source: String::new(),
+            initial_source: None,
             error: None,
-            loading: true,
             saving: false,
             close_confirm: None,
         }
@@ -775,7 +769,7 @@ impl EnvironmentEditor {
     /// Whether the initial read is still in flight (no values refluxed yet).
     #[must_use]
     pub const fn is_loading(&self) -> bool {
-        self.loading
+        self.initial_source.is_none() && self.error.is_none()
     }
     /// Whether a save is in flight; the editor rejects edits and re-saves until
     /// it clears.
@@ -786,17 +780,18 @@ impl EnvironmentEditor {
     /// Whether the editor holds unsaved changes relative to the last loaded snapshot.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        !self.loading && self.source.value() != self.initial_source
+        self.initial_source
+            .as_ref()
+            .is_some_and(|initial| self.source.value() != initial)
     }
     /// Active unsaved-draft close confirmation choice, if open.
     #[must_use]
     pub const fn close_confirm(&self) -> Option<NoteCloseChoice> {
         self.close_confirm
     }
-    /// Whether the editor is accepting local edits and saves (neither the
-    /// initial read nor a save is in flight).
-    fn is_busy(&self) -> bool {
-        self.loading || self.saving
+    /// Whether a complete saved snapshot is available for editing.
+    pub(crate) fn can_edit(&self) -> bool {
+        self.initial_source.is_some() && !self.saving
     }
 }
 
@@ -1205,6 +1200,7 @@ pub struct AppState {
     cleanup_queue: Option<CleanupQueueState>,
     remove_queue: Option<RemoveQueueState>,
     restore_plan: Option<RestorePlanOverlayState>,
+    session_overview: Option<SessionOverviewOverlay>,
     preview_overlay: Option<PreviewOverlay>,
     diff_overlay: Option<DiffOverlay>,
     /// Recently opened preview files per target, newest first. The finder shows
@@ -1434,6 +1430,7 @@ impl AppState {
             cleanup_queue: None,
             remove_queue: None,
             restore_plan: None,
+            session_overview: None,
             preview_overlay: None,
             diff_overlay: None,
             preview_recent: Vec::new(),
@@ -1681,6 +1678,10 @@ impl AppState {
     #[must_use]
     pub fn restore_plan(&self) -> Option<&RestorePlanOverlayState> {
         self.restore_plan.as_ref()
+    }
+    #[must_use]
+    pub fn session_overview(&self) -> Option<&SessionOverviewOverlay> {
+        self.session_overview.as_ref()
     }
     /// Open file preview overlay state, including finder and document state.
     #[must_use]
@@ -2523,6 +2524,12 @@ pub enum BackendEvent {
         target: Target,
         error: SafeError,
     },
+    /// The memo changed since the editor read it, including a possible clear.
+    NotesConflict {
+        request_id: RequestId,
+        target: Target,
+        current: Option<String>,
+    },
     /// A successful note write, fenced separately from reads.
     NotesSaved {
         request_id: RequestId,
@@ -2645,6 +2652,12 @@ pub enum BackendEvent {
         filter: PreviewFileFilter,
         result: Result<ArtifactOpenOutcome, SafeError>,
     },
+    /// A missing report is a failed scan, distinct from a successful empty workspace.
+    SessionOverviewFinished {
+        workspace: WorkspaceId,
+        request_id: RequestId,
+        report: Option<SessionOverviewReport>,
+    },
     /// Daemon-authoritative workspace restore plan loaded for the restore modal.
     RestorePlanLoaded {
         workspace: WorkspaceId,
@@ -2716,6 +2729,11 @@ pub enum Effect {
     RefreshSessions {
         workspace: WorkspaceId,
     },
+    /// Opt in to a single background comparison across managed worktrees.
+    LoadSessionOverview {
+        workspace: WorkspaceId,
+        request_id: RequestId,
+    },
     /// workspace scope command を backend adapter に依頼する。
     WorkspaceCommand {
         workspace: WorkspaceId,
@@ -2748,6 +2766,7 @@ pub enum Effect {
     SaveNotes {
         request_id: RequestId,
         target: Target,
+        expected_note: Option<String>,
         scratchpad: Scratchpad,
     },
     /// Read one scope's environment bindings through the settings owner.
@@ -2935,6 +2954,9 @@ pub fn update(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
 /// the foreground (notes, environment) are deliberately left alone; the
 /// projection is what stops drawing them.
 fn reconcile_modal_surfaces(state: &mut AppState) -> Vec<Effect> {
+    if state.overlay != Some(Overlay::SessionOverview) {
+        state.session_overview = None;
+    }
     if state.overlay != Some(Overlay::Prs) {
         state.pr_overlay = None;
     }
@@ -3275,9 +3297,7 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
     match event {
         BackendEvent::DecisionsUnavailable { workspace } => decision::unavailable(state, workspace),
         BackendEvent::SessionFavorites(favorites) => update_session_favorites(state, favorites),
-        BackendEvent::SessionKeepAlives(keep_alives) => {
-            update_session_keep_alives(state, keep_alives)
-        }
+        BackendEvent::SessionKeepAlives(flags) => update_session_keep_alives(state, flags),
         BackendEvent::Decisions {
             workspace,
             decisions,
@@ -3299,6 +3319,7 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
         BackendEvent::RolesError { scope, error } => roles::error(state, scope, &error),
         event @ (BackendEvent::NotesLoaded { .. }
         | BackendEvent::NotesSaved { .. }
+        | BackendEvent::NotesConflict { .. }
         | BackendEvent::NotesError { .. }
         | BackendEvent::SessionNoteObserved { .. }
         | BackendEvent::EnvironmentLoaded { .. }
@@ -3349,6 +3370,11 @@ fn update_backend_event(state: &mut AppState, event: BackendEvent) -> Vec<Effect
         BackendEvent::RuntimePhase { runtime, phase } => {
             update_runtime_phase(state, runtime, phase)
         }
+        BackendEvent::SessionOverviewFinished {
+            workspace,
+            request_id,
+            report,
+        } => session_overview::complete(state, workspace, request_id, report),
         BackendEvent::RestorePlanLoaded { workspace, plan } => {
             restore_plan::apply_restore_plan_loaded(state, workspace, plan)
         }
@@ -3629,6 +3655,11 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
             scratchpad,
             updated_at,
         } => notes::saved(state, *request_id, *target, scratchpad, *updated_at),
+        BackendEvent::NotesConflict {
+            request_id,
+            target,
+            current,
+        } => notes::conflict(state, *request_id, *target, current.as_deref()),
         BackendEvent::NotesError {
             request_id,
             target,
@@ -3647,19 +3678,25 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
             if let Some(editor) = state
                 .environment_editor
                 .as_mut()
-                .filter(|editor| editor.scope == *scope)
+                .filter(|editor| editor.scope == *scope && editor.is_loading())
             {
-                editor.entries.clone_from(entries);
                 let bindings = entries
                     .iter()
                     .map(|entry| (entry.name.clone(), entry.value.clone()))
                     .collect::<EnvBindings>();
-                editor.source.replace(format_env_bindings(&bindings));
-                editor.initial_source = editor.source.value().to_owned();
-                editor.error = None;
-                editor.loading = false;
-                editor.saving = false;
-                editor.close_confirm = None;
+                match EnvironmentSourceEditor::from_bindings(&bindings) {
+                    Ok(source) => {
+                        editor.entries.clone_from(entries);
+                        editor.initial_source = Some(source.value().to_owned());
+                        editor.source = source;
+                    }
+                    Err(message) => {
+                        editor.error = Some(SafeError {
+                            message: SafeMessage::new(message),
+                            error_id: "environment-uneditable".to_owned(),
+                        });
+                    }
+                }
             }
         }
         BackendEvent::EnvironmentSaved {
@@ -3677,12 +3714,10 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
             } else if let Some(editor) = state
                 .environment_editor
                 .as_mut()
-                .filter(|editor| editor.scope == *scope)
+                .filter(|editor| editor.scope == *scope && editor.can_edit())
             {
                 editor.entries.clone_from(entries);
                 editor.error = None;
-                editor.loading = false;
-                editor.saving = false;
                 editor.close_confirm = None;
             }
         }
@@ -3693,7 +3728,6 @@ fn update_editor_backend(state: &mut AppState, event: &BackendEvent) -> bool {
                 .filter(|editor| editor.scope == *scope)
             {
                 editor.error = Some(error.clone());
-                editor.loading = false;
                 editor.saving = false;
                 editor.close_confirm = None;
             }
@@ -4462,6 +4496,7 @@ fn update_overlay(state: &mut AppState, overlay: Overlay, key: AppKey) -> Vec<Ef
         Overlay::Decisions => update_decisions_overlay(state, key),
         Overlay::CleanupQueue => update_cleanup_queue(state, &key),
         Overlay::RemoveSessions => update_remove_queue(state, &key),
+        Overlay::SessionOverview => session_overview::key(state, &key),
         Overlay::RestorePlan => restore_plan::update_restore_plan(state, &key),
         Overlay::QuitConfirmation => match key {
             // Each answer has its own letter so leaving and quitting are never
@@ -4577,12 +4612,14 @@ fn update_environment_overlay(state: &mut AppState, key: &AppKey) -> Vec<Effect>
         };
     }
     if matches!(key, AppKey::Escape) {
-        if let Some(editor) = state.environment_editor.as_mut()
-            && !editor.is_busy()
-            && editor.is_dirty()
-        {
-            editor.close_confirm = Some(NoteCloseChoice::KeepEditing);
-            return Vec::new();
+        if let Some(editor) = state.environment_editor.as_mut() {
+            if editor.is_saving() {
+                return Vec::new();
+            }
+            if editor.is_dirty() {
+                editor.close_confirm = Some(NoteCloseChoice::KeepEditing);
+                return Vec::new();
+            }
         }
         close_environment_overlay(state);
         Vec::new()
@@ -5380,7 +5417,9 @@ fn update_environment_source_key(
         AppKey::SaveEnvironment | AppKey::SaveRoles => {
             Some(save_environment_source(state, environment_open))
         }
-        _ => None,
+        // The open editor owns other keys too. Falling through to OpenNotes
+        // (Ctrl-O s) or OpenEnvironment would replace its draft.
+        _ => Some(Vec::new()),
     }
 }
 
@@ -5430,8 +5469,7 @@ fn save_environment_source(state: &mut AppState, environment_open: bool) -> Vec<
     }]
 }
 
-/// The environment editor when it owns input and accepts edits (no read or save
-/// in flight).
+/// The environment editor when it owns input and accepts edits.
 fn editable_environment(
     state: &mut AppState,
     environment_open: bool,
@@ -5439,7 +5477,7 @@ fn editable_environment(
     state
         .environment_editor
         .as_mut()
-        .filter(|editor| environment_open && !editor.is_busy())
+        .filter(|editor| environment_open && editor.can_edit())
 }
 
 /// The scope named by the `env` command's argument. No argument edits this
@@ -5708,7 +5746,8 @@ fn submit_overview_session(state: &mut AppState, arguments: &str) -> Vec<Effect>
                 },
             )
         }
-        overview::SessionCommand::List | overview::SessionCommand::Overview => {
+        overview::SessionCommand::Overview => session_overview::open(state),
+        overview::SessionCommand::List => {
             state.overlay = None;
             state.notice = Some(Notice::new("Refreshing sessions"));
             vec![Effect::RefreshSessions {

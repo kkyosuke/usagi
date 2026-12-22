@@ -182,6 +182,11 @@ impl InventoryState {
         self.epoch = epoch;
         let mut grouped: Vec<(TerminalLaunchScope, Vec<TerminalRef>)> = Vec::new();
         for terminal in terminals {
+            // The shell renews its watch before draining a bounded slice of
+            // exits each frame. A queued exit is already accounted for.
+            if self.exited.contains(terminal) {
+                continue;
+            }
             let scope = scope_of(terminal);
             if let Some((_, tracked)) = grouped.iter_mut().find(|(known, _)| *known == scope) {
                 if tracked.len() >= MAX_TERMINALS_PER_SCOPE {
@@ -268,11 +273,26 @@ impl InventoryState {
             });
         }
         self.metrics.coalesced = self.metrics.coalesced.saturating_add(coalesced);
-        self.metrics.observations = self
-            .metrics
-            .observations
-            .saturating_add(jobs.len().try_into().unwrap_or(u64::MAX));
         jobs
+    }
+
+    fn current_scope(&self, job: &InventoryJob) -> Option<usize> {
+        if job.epoch != self.epoch {
+            return None;
+        }
+        self.scopes
+            .iter()
+            .position(|watched| watched.scope == job.scope && watched.generation == job.generation)
+    }
+
+    /// A watch may have changed while a previous scope was being fetched.
+    /// Count only observations that still need a request.
+    fn dispatch(&mut self, job: &InventoryJob) -> bool {
+        if self.current_scope(job).is_none() {
+            return false;
+        }
+        self.metrics.observations = self.metrics.observations.saturating_add(1);
+        true
     }
 
     /// Records one observation under the fence it was dispatched with.
@@ -289,15 +309,7 @@ impl InventoryState {
         result: Result<Vec<TerminalInventoryEntry>, ()>,
         now: Duration,
     ) {
-        if job.epoch != self.epoch {
-            self.metrics.fenced_drops = self.metrics.fenced_drops.saturating_add(1);
-            return;
-        }
-        let Some(index) = self
-            .scopes
-            .iter()
-            .position(|watched| watched.scope == job.scope && watched.generation == job.generation)
-        else {
+        let Some(index) = self.current_scope(job) else {
             self.metrics.fenced_drops = self.metrics.fenced_drops.saturating_add(1);
             return;
         };
@@ -394,13 +406,21 @@ fn lock(state: &Mutex<InventoryState>) -> std::sync::MutexGuard<'_, InventorySta
 /// Runs every due observation once. Returns nothing to the caller but the state
 /// updates; the lock is never held across a `fetch` call, so the render thread's
 /// watch and drain never wait on IO.
-fn run_round<N, F>(state: &Mutex<InventoryState>, mut now: N, fetch: &mut F)
+fn run_round<N, F>(state: &Mutex<InventoryState>, stop: &AtomicBool, mut now: N, fetch: &mut F)
 where
     N: FnMut() -> Duration,
     F: FnMut(&InventoryJob) -> Result<Vec<TerminalInventoryEntry>, ()>,
 {
     let jobs = lock(state).begin_round(now());
     for job in jobs {
+        // Drop joins this worker. Finish the current request, then skip the
+        // rest of the round instead of waiting out each scope's deadline.
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if !lock(state).dispatch(&job) {
+            continue;
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch(&job)))
             .unwrap_or(Err(()));
         lock(state).apply(&job, result, now());
@@ -449,7 +469,12 @@ impl TerminalInventoryPump {
         let thread_stop = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
-                run_round(&thread_shared.state, || started.elapsed(), &mut fetch);
+                run_round(
+                    &thread_shared.state,
+                    &thread_stop,
+                    || started.elapsed(),
+                    &mut fetch,
+                );
                 let interval = lock(&thread_shared.state).next_wait(started.elapsed());
                 // Shutdown needs no second check here: dropping the pump sets the
                 // stop flag *and* signals, so a wait started after it returns at
@@ -598,6 +623,7 @@ mod tests {
                 1,
                 "{panes} background panes in one scope cost one request"
             );
+            assert!(state.dispatch(&jobs[0]));
             let live = terminals
                 .iter()
                 .take(MAX_TERMINALS_PER_SCOPE)
@@ -862,6 +888,43 @@ mod tests {
     }
 
     #[test]
+    fn watching_before_each_partial_drain_does_not_requeue_exits() {
+        let mut state = InventoryState::default();
+        let first = terminal();
+        let second = TerminalRef {
+            terminal_id: TerminalId::new(),
+            ..first.clone()
+        };
+        let watched = [first.clone(), second.clone()];
+        state.watch(1, &watched, ms(0));
+        let job = state.begin_round(ms(0)).remove(0);
+        let exited = vec![entry(&first, false), entry(&second, false)];
+        state.apply(&job, Ok(exited.clone()), ms(1));
+
+        // The next frame still lists both tabs when it renews the watch.
+        assert!(!state.watch(1, &watched, ms(16)));
+        assert_eq!(state.begin_round(ms(16)), Vec::new());
+        assert_eq!(state.take_exited(1), vec![first]);
+
+        // A new terminal in the same scope is due immediately. Seeing the
+        // queued terminal's tombstone again must not duplicate its exit.
+        let new = TerminalRef {
+            terminal_id: TerminalId::new(),
+            ..second.clone()
+        };
+        assert!(state.watch(1, &[second.clone(), new.clone()], ms(32)));
+        let job = state.begin_round(ms(32)).remove(0);
+        state.apply(&job, Err(()), ms(33));
+        assert!(!state.watch(1, &[second.clone(), new.clone()], ms(48)));
+        assert_eq!(state.next_wait(ms(48)), BACKOFF_BASE.saturating_sub(ms(15)));
+        let retry = state.begin_round(ms(33) + BACKOFF_BASE).remove(0);
+        state.apply(&retry, Ok(exited), ms(34) + BACKOFF_BASE);
+        assert_eq!(state.take_exited(8), vec![second]);
+        assert_eq!(state.metrics().exits_observed, 2);
+        assert_eq!(state.scopes[0].terminals, vec![new]);
+    }
+
+    #[test]
     fn only_a_degraded_lane_is_summarised_for_the_failure_log() {
         let mut state = InventoryState::default();
         let background = terminal();
@@ -902,6 +965,8 @@ mod tests {
             .expect("the pump thread observes a watched scope");
         let mut exited = Vec::new();
         for _ in 0..200 {
+            // Mirror the shell's watch-then-drain order on every frame.
+            pump.watch(1, std::slice::from_ref(&background));
             exited = pump.take_exited(8);
             if !exited.is_empty() {
                 break;
@@ -952,6 +1017,31 @@ mod tests {
     }
 
     #[test]
+    fn a_round_rechecks_the_watch_and_shutdown_before_each_request() {
+        let state = Mutex::new(InventoryState::default());
+        let stop = AtomicBool::new(false);
+        let mut watched = [terminal(), terminal(), terminal(), terminal()];
+        lock(&state).watch(1, &watched, ms(0));
+        watched[1].terminal_id = TerminalId::new();
+        let mut fetched = Vec::new();
+        run_round(&state, &stop, || ms(1), &mut |job| {
+            fetched.push(job.scope.clone());
+            if fetched.len() == 1 {
+                // Replace the second watch while fetching the first scope.
+                // The third scope must still be observed.
+                let mut guard = state.try_lock().expect("fetch runs outside the watch lock");
+                assert!(guard.watch(1, &watched, ms(1)));
+            } else {
+                // Shutdown during that observation cancels the fourth.
+                stop.store(true, Ordering::Release);
+            }
+            Ok(Vec::new())
+        });
+        assert_eq!(fetched, [scope_of(&watched[0]), scope_of(&watched[2])]);
+        assert_eq!(lock(&state).metrics().observations, 2);
+    }
+
+    #[test]
     fn run_round_uses_post_fetch_timestamp_and_recovers_from_panicking_fetch() {
         let state = Mutex::new(InventoryState::default());
         let background = terminal();
@@ -962,6 +1052,7 @@ mod tests {
         };
         run_round(
             &state,
+            &AtomicBool::new(false),
             || ticks.next().unwrap_or_else(|| ms(300)),
             &mut fetch,
         );
