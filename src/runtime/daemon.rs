@@ -29,6 +29,7 @@ mod workers;
 pub(crate) use managed_update::{ManagedUpdateSync, sync_after_update};
 pub(super) use notifications::FileLedger;
 pub(crate) use pending_update::{complete_deferred_update, schedule_deferred_update};
+pub(super) use recovery::forget_initial_workspace;
 
 use client::{
     ATTEMPTED_REPLACEMENTS, build_observation, connect_client, connect_deadline_client,

@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use crate::domain::pullrequest::PrLink;
 use crate::domain::recent::{LastProjectSet, Recent, Unite, UniteOverview};
 use crate::domain::workspace::{Workspace, WorkspaceOverview, validate_workspace_name};
-use crate::usecase::ports::WorkspaceRepository;
+use crate::usecase::ports::{WorkspaceRegistryTransaction, WorkspaceRepository};
 
 /// Resolve `path` to a registered workspace, registering it when necessary, and
 /// stamp its `updated_at` with `now`.
@@ -113,7 +113,7 @@ pub fn forget_with(
     storage: &impl WorkspaceRepository,
     paths: Option<&[PathBuf]>,
     mut eligible: impl FnMut(&Path) -> Result<bool>,
-    mut purge: impl FnMut(&Workspace) -> Result<()>,
+    purge: impl FnMut(&Workspace) -> Result<()>,
 ) -> Result<Vec<PathBuf>> {
     if paths.is_some_and(<[PathBuf]>::is_empty) {
         return Ok(Vec::new());
@@ -121,40 +121,76 @@ pub fn forget_with(
     storage.transact(|tx| {
         let mut registered = tx.load_workspaces()?;
         let mut targets = Vec::new();
+        let mut selected = HashSet::new();
         for workspace in &registered {
             if paths.is_none_or(|paths| paths.contains(&workspace.path))
                 && eligible(&workspace.path)?
             {
+                anyhow::ensure!(
+                    selected.insert(&workspace.path),
+                    "Ambiguous project registration."
+                );
                 targets.push(workspace);
             }
         }
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        let mut groups = tx.load_unites()?;
-        let last = tx.last_projects()?;
-        let mut removed = Vec::with_capacity(targets.len());
-        for workspace in targets {
-            purge(workspace)?;
-            removed.push(workspace.path.clone());
-        }
-        if groups
-            .iter()
-            .any(|g| g.paths.iter().any(|p| removed.contains(p)))
-        {
-            retain_unite_members(&mut groups, |p| !removed.contains(p));
-            tx.save_unites(&groups)?;
-        }
-        if let Some(mut last) = last
-            && last.paths.iter().any(|p| removed.contains(p))
-        {
-            last.retain_paths(|p| !removed.iter().any(|removed| removed == p));
-            tx.replace_last_projects((!last.paths.is_empty()).then_some(&last))?;
-        }
+        let removed = targets.iter().map(|w| w.path.clone()).collect::<Vec<_>>();
+        forget_history_with(tx, &removed, || targets.into_iter().try_for_each(purge))?;
         registered.retain(|w| !removed.contains(&w.path));
         tx.save_workspaces(&registered)?;
         Ok(removed)
     })
+}
+
+/// Forget a project with daemon state but no registration, under the registry
+/// lock. The caller must recheck ownership in `prepare` and pass the proof and
+/// any writer locks to `finish`. Remove the final proof only in `finish`, so
+/// history persistence failures remain retryable. Neither callback may acquire
+/// the registry lock.
+///
+/// # Errors
+///
+/// Returns an error on a concurrent registration, cleanup or persistence failure.
+pub fn forget_unregistered_with<T>(
+    storage: &impl WorkspaceRepository,
+    root: &Path,
+    prepare: impl FnOnce() -> Result<T>,
+    finish: impl FnOnce(T) -> Result<()>,
+) -> Result<()> {
+    storage.transact(|tx| {
+        anyhow::ensure!(
+            !tx.load_workspaces()?.iter().any(|entry| entry.path == root),
+            "Project registration changed. Preview again before applying."
+        );
+        let pending = forget_history_with(tx, &[root.to_owned()], prepare)?;
+        finish(pending)
+    })
+}
+
+fn forget_history_with<T>(
+    tx: &dyn WorkspaceRegistryTransaction,
+    removed: &[PathBuf],
+    purge: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut groups = tx.load_unites()?;
+    let last = tx.last_projects()?;
+    let pending = purge()?;
+    if groups
+        .iter()
+        .any(|g| g.paths.iter().any(|p| removed.contains(p)))
+    {
+        retain_unite_members(&mut groups, |p| !removed.contains(p));
+        tx.save_unites(&groups)?;
+    }
+    if let Some(mut last) = last
+        && last.paths.iter().any(|p| removed.contains(p))
+    {
+        last.retain_paths(|p| !removed.iter().any(|removed| removed == p));
+        tx.replace_last_projects((!last.paths.is_empty()).then_some(&last))?;
+    }
+    Ok(pending)
 }
 
 /// Two distinct saved decks can become the same ordered deck after a member goes away.
@@ -471,8 +507,9 @@ mod tests {
     use chrono::{DateTime, TimeZone, Utc};
 
     use super::{
-        NewWorkspaceError, NewWorkspaceKind, WorkspaceProbe, forget_with, is_registered, open,
-        preflight_new_workspace, recent, record_last_projects, register, touch_unite,
+        NewWorkspaceError, NewWorkspaceKind, WorkspaceProbe, forget_unregistered_with, forget_with,
+        is_registered, open, preflight_new_workspace, recent, record_last_projects, register,
+        touch_unite,
     };
     use crate::domain::note::Scratchpad;
     use crate::domain::pullrequest::PrLink;
@@ -698,8 +735,30 @@ mod tests {
             .save_workspaces(std::slice::from_ref(&alpha))
             .unwrap();
         fs::write(storage.dir().join("unites.json"), "{ broken").unwrap();
-        assert!(forget_with(&storage, None, ELIGIBLE, |_| panic!("unexpected purge")).is_err());
-        assert_eq!(storage.load_workspaces().unwrap(), [alpha]);
+        let purges = std::cell::Cell::new(0);
+        let remove = || {
+            forget_with(&storage, None, ELIGIBLE, |_| {
+                purges.set(purges.get() + 1);
+                Ok(())
+            })
+        };
+        assert!(remove().is_err());
+        assert_eq!(purges.get(), 0);
+        assert_eq!(
+            storage.load_workspaces().unwrap(),
+            std::slice::from_ref(&alpha)
+        );
+        storage.save_unites(&[]).unwrap();
+        storage
+            .save_workspaces(&[alpha.clone(), alpha.clone()])
+            .unwrap();
+        assert!(remove().is_err());
+        assert_eq!(purges.get(), 0);
+        storage
+            .save_workspaces(std::slice::from_ref(&alpha))
+            .unwrap();
+        assert_eq!(remove().unwrap(), [alpha.path]);
+        assert_eq!(purges.get(), 1);
     }
 
     #[test]
@@ -780,6 +839,73 @@ mod tests {
         forget_with(&storage, None, ELIGIBLE, NO_PURGE).unwrap();
         assert_eq!(storage.load_last_projects().unwrap(), None);
         assert_eq!(storage.load_unites().unwrap(), Vec::<Unite>::new());
+    }
+
+    #[test]
+    fn forgetting_an_unregistered_project_keeps_proof_until_history_is_saved() {
+        use crate::infrastructure::persistence::json_file::{
+            AtomicWriteStage, fail_next_atomic_write,
+        };
+        use std::cell::Cell;
+
+        let (_tmp, storage) = storage();
+        let gone = PathBuf::from("/gone");
+        let keep = workspace("keep", "/keep", ts(1));
+        let last = LastProjectSet {
+            paths: vec![gone.clone(), keep.path.clone()],
+            active: gone.clone(),
+        };
+        storage
+            .save_workspaces(std::slice::from_ref(&keep))
+            .unwrap();
+        storage
+            .save_unites(&[Unite::new(last.paths.clone(), ts(2))])
+            .unwrap();
+        storage.save_last_projects(&last).unwrap();
+
+        let prepared = Cell::new(0);
+        let finished = Cell::new(false);
+        let try_forget = || {
+            forget_unregistered_with(
+                &storage,
+                &gone,
+                || {
+                    prepared.set(prepared.get() + 1);
+                    Ok(&finished)
+                },
+                |proof| {
+                    proof.set(true);
+                    Ok(())
+                },
+            )
+        };
+        fail_next_atomic_write(
+            &storage.dir().join("last-projects.json"),
+            AtomicWriteStage::Rename,
+        );
+        assert!(try_forget().is_err());
+        assert_eq!(prepared.get(), 1);
+        assert!(!finished.get());
+        assert_eq!(storage.load_last_projects().unwrap(), Some(last));
+        let remaining = vec![keep.path.clone()];
+        assert_eq!(
+            storage.load_unites().unwrap(),
+            vec![Unite::new(remaining.clone(), ts(2))]
+        );
+
+        try_forget().unwrap();
+        assert!(finished.get());
+        assert_eq!(
+            storage.load_last_projects().unwrap(),
+            Some(LastProjectSet {
+                paths: remaining,
+                active: keep.path.clone(),
+            })
+        );
+        assert_eq!(storage.load_workspaces().unwrap(), vec![keep]);
+        open(&storage, &gone, ts(3)).unwrap();
+        assert!(try_forget().is_err());
+        assert_eq!(prepared.get(), 2);
     }
 
     #[test]

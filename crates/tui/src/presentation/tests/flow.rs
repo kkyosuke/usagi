@@ -4593,6 +4593,8 @@ fn new_form_and_open_screen_cover_close_confirm_backtab_and_interactive_cleanup(
     assert!(matches!(step_open(&mut open, Key::BackTab), OpenStep::Stay));
     assert!(matches!(step_open(&mut open, Key::BackTab), OpenStep::Stay));
     open.request_unregister();
+    assert!(matches!(step_open(&mut open, Key::Down), OpenStep::Stay));
+    assert_eq!(open.unregistering_path(), Some(Path::new("/tmp/alpha")));
     assert!(!open.unregister_confirm_selected());
     assert!(matches!(step_open(&mut open, Key::Enter), OpenStep::Stay));
     assert!(open.unregistering_path().is_none());

@@ -200,9 +200,13 @@ Config / Quit はメニューの直下、操作ヒントは画面最下部に表
 Clone は `e`、全体の Config は `c` から開きます。
 
 Projects で `Ctrl-X` を押すと、選んだ project の[登録解除の確認](document/03-tui.md#画面と入力)が開きます。
-`⚠ Folder missing` の行では `Enter` でも確認できます。確定すると、登録と履歴に加えて usagi のセッション、Memory、workspace 設定も削除されます。
+`⚠ Folder missing` の行では `Enter` でも確認できます。確定すると、登録と履歴に加えて usagi の全セッションと Memory を削除します。
+元の project と確認できた場合は workspace 設定やメモも削除します。
 リポジトリのファイル、ブランチ、worktree は残ります。同じ場所に別の project を置いた場合は、古い登録を解除してから開き直してください。
 daemon が使用中の場合は、ほかの project への影響を確認してから `usagi daemon stop` を実行し、登録解除をやり直してください。
+
+CLI だけで利用して Projects に表示されない場合も、対象のルートで [`usagi clean --forget .`](document/01-overview.md#プロジェクトを指定して管理データを削除する) を実行すると削除範囲を確認できます。
+表示されたパスとセッション数を確認し、その project の全セッション、Memory、履歴などを削除する場合は `usagi clean --forget . --apply` を実行してください。
 
 サイドバーでは、既定で子 session を親の直下にまとめ、Switch で[表示順を並べ替え](document/03-tui.md#session-sidebar-rows)られます。ワークスペースを開き直しても、その順序を引き継ぎます。
 [Session Garden](document/03-tui.md#session-garden) では、[Agent の状態に沿って動くうさぎ](document/03-tui.md#区画とうさぎ)と庭、project ごとの一覧から作業状況を確認できます。うさぎへマウスを重ねると対応する行を強調し、クリックで Agent を開けます。PR のマージ時には短いお祝いを表示します。

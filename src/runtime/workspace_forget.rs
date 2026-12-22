@@ -6,17 +6,23 @@
 
 mod files;
 mod ledgers;
+pub(super) mod recovery;
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use fs2::FileExt as _;
+use rustix::fs::{FileType, Mode, OFlags, fstat, mkdirat, openat};
 use usagi_core::domain::id::{SessionId, WorkspaceId};
 use usagi_core::domain::session_lifecycle::WorkspaceLifecycleState;
 use usagi_core::domain::workspace::Workspace;
-use usagi_core::infrastructure::paths::WORKSPACE_STATE_DIR;
+use usagi_core::infrastructure::paths::{
+    STATE_DIR, WORKSPACE_FENCE_DIR, WORKSPACE_FENCE_FILE, WORKSPACE_STATE_DIR,
+};
 use usagi_core::infrastructure::store::dispatch::DispatchStore;
 use usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore;
 use usagi_core::infrastructure::store::workspace::Storage;
@@ -57,7 +63,10 @@ pub(super) fn clean_registered(
         storage,
         std::slice::from_ref(&expected.path),
         true,
-        |workspace, id| workspace.created_at == expected.created_at && id == workspace_id,
+        |workspace, target| {
+            workspace.created_at == expected.created_at
+                && target.and_then(Target::id) == workspace_id
+        },
     )?;
     if removed.is_empty() {
         return Err(io::Error::other(CHANGED));
@@ -69,29 +78,31 @@ fn forget_matching(
     storage: &Storage,
     paths: &[PathBuf],
     missing_only: bool,
-    matches: impl Fn(&Workspace, Option<WorkspaceId>) -> bool,
+    matches: impl Fn(&Workspace, Option<&Target>) -> bool,
 ) -> io::Result<Vec<PathBuf>> {
+    let storage = verify_data_home(storage.dir())?;
     let data = storage.dir();
-    verify_data_home(data)?;
     // Keep custody until the registry commit. Acquire it lazily so a missing
     // project which has reappeared is a no-op, even while the daemon runs.
     let mut custody = None;
     forget_with(
-        storage,
+        &storage,
         Some(paths),
         |path| Ok(!missing_only || absent(path)?),
         |registered| {
-            if custody.is_none() {
-                custody = Some(exclude_writers(data)?);
-            }
+            let custody = match &mut custody {
+                Some(held) => held,
+                None => custody.insert(exclude_writers(data)?),
+            };
             let root = &registered.path;
             let target = Target::read(data, root)?;
-            let id = target.as_ref().and_then(Target::id);
-            if !matches(registered, id) || (missing_only && !absent(root)?) {
+            if !matches(registered, target.as_ref()) || (missing_only && !absent(root)?) {
                 return Err(io::Error::other(CHANGED).into());
             }
             if let Some(target) = target {
-                target.purge(data, missing_only)?;
+                target.purge(data, missing_only, custody)?;
+            } else {
+                super::daemon::forget_initial_workspace(data, root)?;
             }
             Ok(())
         },
@@ -107,9 +118,9 @@ pub(super) fn clean_unregistered(
     dir: &Path,
     workspace_id: WorkspaceId,
 ) -> io::Result<()> {
-    verify_data_home(storage.dir())?;
+    let storage = verify_data_home(storage.dir())?;
     let _registry = storage.lock().map_err(io::Error::other)?;
-    let _custody = exclude_writers(storage.dir())?;
+    let mut custody = exclude_writers(storage.dir())?;
     if storage
         .load_workspaces()
         .map_err(io::Error::other)?
@@ -121,11 +132,11 @@ pub(super) fn clean_unregistered(
     let Some(target) = Target::read(storage.dir(), root)? else {
         return Err(io::Error::other(CHANGED));
     };
-    if target.state.dir() != dir || target.id() != Some(workspace_id) {
+    if target.state.dir() != std::path::absolute(dir)? || target.id() != Some(workspace_id) {
         return Err(io::Error::other(CHANGED));
     }
-    clean::ensure_data_unlinked(&storage.dir().join("daemon"), root, dir)?;
-    target.purge(storage.dir(), true)
+    clean::ensure_data_unlinked(&storage.dir().join("daemon"), root, target.state.dir())?;
+    target.purge(storage.dir(), true, &mut custody)
 }
 
 /// Do not follow dangling symlinks or treat an unreadable ancestor as proof
@@ -138,24 +149,35 @@ fn absent(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn verify_data_home(data: &Path) -> io::Result<()> {
+// Resolve a relative USAGI_HOME once, without following links. The registry
+// and the dependent stores must all operate on that same absolute spelling.
+fn verify_data_home(data: &Path) -> io::Result<Storage> {
+    let data = std::path::absolute(data)?;
     let daemon = data.join("daemon");
     if data.canonicalize()? != data || (!absent(&daemon)? && !daemon.symlink_metadata()?.is_dir()) {
         return Err(io::Error::other("Cannot verify project data directory."));
     }
-    Ok(())
+    Ok(Storage::new(data))
+}
+
+struct Custody {
+    _bootstrap: File,
+    _lifecycle: File,
+    singleton: File,
+    projects: Vec<File>,
 }
 
 /// The singleton excludes the serving daemon. Bootstrap and lifecycle custody
 /// also keep a replacement out of the window before it takes the singleton.
 /// A draining predecessor can outlive that lock, so check retained owners too.
-fn exclude_writers(data: &Path) -> io::Result<[File; 3]> {
+fn exclude_writers(data: &Path) -> io::Result<Custody> {
     let daemon = data.join("daemon");
-    let locks = [
-        clean::acquire_exclusive_fence(&daemon.join("bootstrap.lock"), BUSY)?,
-        clean::acquire_exclusive_fence(&daemon.join("lifecycle.lock"), BUSY)?,
-        clean::acquire_daemon_fence(&daemon)?,
-    ];
+    let locks = Custody {
+        _bootstrap: clean::acquire_exclusive_fence(&daemon.join("bootstrap.lock"), BUSY)?,
+        _lifecycle: clean::acquire_exclusive_fence(&daemon.join("lifecycle.lock"), BUSY)?,
+        singleton: clean::acquire_daemon_fence(&daemon)?,
+        projects: Vec::new(),
+    };
     if let Some(registry) = read_registry_document(data).map_err(io::Error::other)? {
         registry
             .validate(DEFAULT_GENERATION_LIMIT)
@@ -179,6 +201,90 @@ fn exclude_writers(data: &Path) -> io::Result<[File; 3]> {
     Ok(locks)
 }
 
+// Re-open the path without following links. The Git directory can change
+// independently of the inode of the workspace root or its metadata.
+fn verify_project_dir(state: &WorkspaceState, path: &Path, held: &File) -> io::Result<()> {
+    let named = files::directory(path)?.ok_or(io::Error::other(CHANGED))?;
+    if !state.matches_original() || !files::same_file(&fstat(held)?, &fstat(&named)?) {
+        return Err(io::Error::other(CHANGED));
+    }
+    Ok(())
+}
+
+fn verify_project_fence(state: &WorkspaceState, held: &File) -> io::Result<()> {
+    let path = state.root().join(STATE_DIR).join(WORKSPACE_FENCE_DIR);
+    let dir = files::directory(&path)?.ok_or(io::Error::other(CHANGED))?;
+    let named =
+        files::named(&dir, OsStr::new(WORKSPACE_FENCE_FILE))?.ok_or(io::Error::other(CHANGED))?;
+    if !state.matches_original() || named.st_nlink != 1 || !files::same_file(&named, &fstat(held)?)
+    {
+        return Err(io::Error::other(CHANGED));
+    }
+    Ok(())
+}
+
+impl Custody {
+    // Other data homes and runtime modes have independent daemon locks but
+    // share this workspace fence. Pin every component before creating a
+    // missing lock, and never create project metadata for an absent root.
+    fn guard_project(&mut self, target: &Target) -> io::Result<Option<&File>> {
+        let state = &target.state;
+        let Some(root) = files::directory(state.root())? else {
+            return Ok(None);
+        };
+        if !state.matches_directory(&root.metadata()?) || !state.matches_original() {
+            return Ok(None);
+        }
+        let Some(stat) = files::named(&root, OsStr::new(STATE_DIR))? else {
+            return Ok(None);
+        };
+        let local = files::verified(&root, OsStr::new(STATE_DIR), &stat, FileType::Directory)?;
+        let path = state.root().join(STATE_DIR);
+        verify_project_dir(state, &path, &local)?;
+        let name = OsStr::new(WORKSPACE_FENCE_DIR);
+        if files::named(&local, name)?.is_none() {
+            // A failed first adoption authorizes no project-local writes.
+            if target.lifecycle.is_none() {
+                return Ok(None);
+            }
+            mkdirat(&local, name, Mode::RWXU)?;
+        }
+        let stat = files::named(&local, name)?.ok_or(io::Error::other(CHANGED))?;
+        let dir = files::verified(&local, name, &stat, FileType::Directory)?;
+        if dir.metadata()?.mode() & 0o7777 != 0o700
+            || dir.metadata()?.uid() != self.singleton.metadata()?.uid()
+        {
+            return Err(io::Error::other("Unsafe workspace fence directory."));
+        }
+        verify_project_dir(state, &path.join(name), &dir)?;
+        let name = OsStr::new(WORKSPACE_FENCE_FILE);
+        let file = match files::named(&dir, name)? {
+            Some(stat) => files::verified(&dir, name, &stat, FileType::RegularFile)?,
+            None if target.lifecycle.is_none() => return Ok(None),
+            None => File::from(openat(
+                &dir,
+                name,
+                OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::RUSR | Mode::WUSR,
+            )?),
+        };
+        if !matches!(file.metadata()?.mode() & 0o7777, 0o600 | 0o644) {
+            return Err(io::Error::other("Unsafe workspace fence permissions."));
+        }
+        // For a production home at <root>/.usagi the singleton already holds
+        // this inode. A second flock would conflict with our own descriptor.
+        if !files::same_file(&fstat(&file)?, &fstat(&self.singleton)?) {
+            file.try_lock_exclusive().map_err(|error| io::Error::new(
+                error.kind(), "Project in use. Run usagi daemon stop in the owning USAGI_HOME and mode, then retry.",
+            ))?;
+        }
+        verify_project_fence(state, &file)?;
+        self.projects.push(file);
+        Ok(self.projects.last())
+    }
+}
+
+#[derive(PartialEq, Eq)]
 struct Target {
     state: WorkspaceState,
     lifecycle: Option<WorkspaceLifecycleState>,
@@ -267,23 +373,48 @@ impl Target {
         Ok(Some(Self { state, lifecycle }))
     }
 
-    fn purge(self, data: &Path, missing_only: bool) -> io::Result<()> {
+    fn purge(&self, data: &Path, missing_only: bool, custody: &mut Custody) -> io::Result<()> {
+        self.purge_contents(data, missing_only, custody)?;
+        self.finish(data)
+    }
+
+    fn purge_contents(
+        &self,
+        data: &Path,
+        missing_only: bool,
+        custody: &mut Custody,
+    ) -> io::Result<()> {
+        let project = if missing_only {
+            None
+        } else {
+            custody.guard_project(self)?
+        };
         let root = self.state.root();
         let daemon = data.join("daemon");
         // An interrupted session teardown is durable history when all writers
         // are gone. Check actual process ownership in the ledgers before any
         // mutation. Never resume that teardown or touch its Git worktree.
-        if let Some(lifecycle) = self.lifecycle {
+        if let Some(lifecycle) = &self.lifecycle {
             let id = lifecycle.workspace_id;
-            ledgers::purge(data, &lifecycle)?;
+            ledgers::purge(data, lifecycle)?;
             DispatchStore::new(&daemon)
-                .forget_workspace(id, &session_ids(&lifecycle))
+                .forget_workspace(id, &session_ids(lifecycle))
                 .map_err(io::Error::other)?;
-            files::purge(data, root, id, (!missing_only).then_some(&self.state))?;
+            if let Some(fence) = project {
+                verify_project_fence(&self.state, fence)?;
+            }
+            files::purge(data, root, id, project.map(|_| &self.state))?;
         }
-        // Leave the ownership proof in place until every dependent store has
-        // succeeded. The registry is committed after this callback returns.
-        remove_daemon_data(&daemon.join(WORKSPACE_STATE_DIR), self.state.dir())
+        super::daemon::forget_initial_workspace(data, root)
+    }
+
+    // Leave the ownership proof in place until every dependent store has
+    // succeeded. The registry is committed after this callback returns.
+    fn finish(&self, data: &Path) -> io::Result<()> {
+        remove_daemon_data(
+            &data.join("daemon").join(WORKSPACE_STATE_DIR),
+            self.state.dir(),
+        )
     }
 }
 

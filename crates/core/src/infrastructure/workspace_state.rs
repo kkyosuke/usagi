@@ -128,7 +128,7 @@ pub struct WorkspaceReplaced;
 
 impl std::fmt::Display for WorkspaceReplaced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The project at this path has changed. Use Open → Ctrl-X to delete the old workspace registration, then reopen the project.")
+        f.write_str("The project at this path has changed. Use Open → Ctrl-X or preview `usagi clean --forget <PATH>` and repeat with --apply before reopening.")
     }
 }
 
@@ -396,9 +396,20 @@ pub fn recorded(daemon_dir: &Path, root: &Path) -> Result<Option<WorkspaceState>
     {
         return Ok(None);
     }
+    recorded_in_slots(root, |owner, attempt| {
+        paths::workspace_state_dir(daemon_dir, owner, attempt)
+    })
+}
+
+/// Use the same slot function for lookup and validation. A shared slot is
+/// legitimate only when each recorded owner maps back to that exact location.
+fn recorded_in_slots(
+    root: &Path,
+    slot: impl Fn(&Path, u32) -> PathBuf,
+) -> Result<Option<WorkspaceState>> {
     let mut matched = None;
     for attempt in 0..MAX_PROBE_ATTEMPTS {
-        let dir = paths::workspace_state_dir(daemon_dir, root, attempt);
+        let dir = slot(root, attempt);
         if !state_directory_exists(&dir)? {
             continue;
         }
@@ -408,7 +419,7 @@ pub fn recorded(daemon_dir: &Path, root: &Path) -> Result<Option<WorkspaceState>
         }
         let record = recorded_root(&dir)?.context("Missing workspace root.json")?;
         // A genuine digest collision maps both roots to the same candidate.
-        if paths::workspace_state_dir(daemon_dir, &record.root, attempt) != dir {
+        if slot(&record.root, attempt) != dir {
             bail!("Misplaced workspace root.json");
         }
         if record.root == root {
@@ -599,6 +610,8 @@ mod tests {
         let error = resolve(daemon.path(), &root).unwrap_err();
         assert!(error.is::<WorkspaceReplaced>());
         assert!(error.to_string().contains("Open → Ctrl-X"));
+        assert!(error.to_string().contains("usagi clean --forget <PATH>"));
+        assert!(error.to_string().contains("--apply"));
         outer.verify_path(&parent.join("other")).unwrap();
         let error = outer.verify_path(&root.join("src")).unwrap_err();
         assert!(error.is::<WorkspaceReplaced>());
@@ -768,6 +781,21 @@ mod tests {
         );
         // The intruder keeps its own subtree untouched.
         assert_eq!(recorded_root(&taken).unwrap().unwrap().root, intruder);
+
+        // With the normal mapping this marker is misplaced. When the roots
+        // genuinely share candidates, each lookup must find only its own one.
+        let misplaced = recorded(daemon.path(), &root).unwrap_err();
+        assert!(
+            misplaced
+                .to_string()
+                .contains("Misplaced workspace root.json")
+        );
+        let shared_slots =
+            |_: &Path, attempt| paths::workspace_state_dir(daemon.path(), &root, attempt);
+        assert_eq!(recorded_in_slots(&root, shared_slots).unwrap(), Some(state));
+        let other = recorded_in_slots(&intruder, shared_slots).unwrap().unwrap();
+        assert_eq!(other.root(), intruder);
+        assert_eq!(other.dir(), taken);
     }
 
     #[test]

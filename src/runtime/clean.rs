@@ -39,6 +39,57 @@ use usagi_daemon::usecase::resources::shard::ShardDocument;
 use crate::runtime::daemon::observe_generation_process;
 use crate::runtime::workspace_forget;
 
+/// Forget one explicitly named workspace without running orphan discovery.
+/// Keep symlinks and parent components visible to the ownership checks, even
+/// when the old directory no longer exists.
+pub(crate) fn forget(
+    out: &mut dyn Write,
+    data: &Path,
+    path: &Path,
+    apply: bool,
+) -> io::Result<ExitCode> {
+    let root = std::path::absolute(path)?;
+    let label = root.to_string_lossy().escape_debug().to_string();
+    let summary = workspace_forget::recovery::forget(data, &root, apply).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Cannot forget project \"{label}\". {error}"),
+        )
+    })?;
+    let action = if apply {
+        "Removed"
+    } else {
+        "Dry run. Would remove"
+    };
+    let scope = if summary.registered {
+        "registered"
+    } else {
+        "CLI-only"
+    };
+    writeln!(
+        out,
+        "{action} usagi data for one {scope} project at \"{label}\"."
+    )?;
+    writeln!(
+        out,
+        "Includes any registration, all sessions ({}), Memory and history.",
+        summary.sessions
+    )?;
+    if summary.local_files {
+        writeln!(out, "Includes verified workspace settings and notes.")?;
+    } else {
+        writeln!(out, "Leaves project-local data untouched.")?;
+    }
+    writeln!(out, "Keeps source files, Git branches and worktrees.")?;
+    if !apply {
+        writeln!(
+            out,
+            "To confirm, run `usagi clean --forget <PATH> --apply` with this exact project path."
+        )?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Discover and optionally remove orphan resources. Discovery is always done
 /// first, so an apply run prints the exact same plan it is about to execute.
 #[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=clean_planner_classifies_all_effects
@@ -1329,6 +1380,104 @@ mod tests {
     use usagi_core::usecase::clean::{CleanCandidate, HelperRole};
     use usagi_daemon::usecase::authority::registry::{GenerationEntry, RegistryDocument};
     use usagi_daemon::usecase::generation::{GenerationRole, ProcessIdentity};
+
+    #[test]
+    fn clean_forget_previews_and_removes_only_the_requested_project() {
+        use chrono::Utc;
+        use std::fs;
+        use usagi_core::domain::{
+            id::WorkspaceId,
+            session_lifecycle::{ManagedSession, WorkspaceLifecycleState},
+            settings::LocalSettings,
+            workspace::Workspace,
+        };
+        use usagi_core::infrastructure::{
+            store::{
+                lifecycle::DaemonLifecycleStore, settings::WorkspaceSettingsStore,
+                workspace::Storage,
+            },
+            workspace_state,
+        };
+        for registered in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let data = base.join("data");
+            let daemon = data.join("daemon");
+            let root = base.join("project with spaces");
+            fs::create_dir(&root).unwrap();
+            super::ensure_private_dir(&data).unwrap();
+            super::ensure_private_dir(&daemon).unwrap();
+            let state = workspace_state::resolve(&daemon, &root).unwrap();
+            let mut lifecycle = WorkspaceLifecycleState::new(WorkspaceId::new(), Utc::now());
+            lifecycle
+                .sessions
+                .push(ManagedSession::adopt_available("push".into(), Utc::now()));
+            DaemonLifecycleStore::new(state.dir())
+                .initialize(&lifecycle, &root)
+                .unwrap();
+
+            let outside = Workspace::new("missing", base.join("unrelated"));
+            let mut workspaces = vec![outside.clone()];
+            if registered {
+                workspaces.push(Workspace::new("project", root.clone()));
+            } else {
+                fs::rename(&root, base.join("old")).unwrap();
+                fs::create_dir(&root).unwrap();
+            }
+            let storage = Storage::new(&data);
+            storage.save_workspaces(&workspaces).unwrap();
+            let settings = WorkspaceSettingsStore::new(&root);
+            settings.save(&LocalSettings::default()).unwrap();
+            fs::write(root.join("source"), "stay").unwrap();
+            let mut out = Vec::new();
+            assert_eq!(
+                super::forget(&mut out, &data, &root, false).unwrap(),
+                ExitCode::SUCCESS
+            );
+            let preview = String::from_utf8(out).unwrap();
+            assert!(preview.contains("Dry run"));
+            assert!(preview.contains("project with spaces"));
+            assert!(preview.contains("all sessions (1), Memory and history"));
+            assert!(preview.contains("Keeps source files, Git branches and worktrees"));
+            assert!(preview.contains("--apply"));
+            assert_eq!(preview.contains("CLI-only"), !registered);
+            assert_eq!(preview.contains("verified workspace settings"), registered);
+            // Close the output just before each newline. An incomplete preview
+            // must propagate the write failure without removing any data.
+            for (end, _) in preview.match_indices('\n') {
+                let mut buffer = vec![0; end];
+                let error =
+                    super::forget(&mut buffer.as_mut_slice(), &data, &root, false).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+                assert_eq!(buffer, &preview.as_bytes()[..end]);
+            }
+            assert_eq!(storage.load_workspaces().unwrap(), workspaces);
+            assert!(settings.path().is_file());
+            assert!(state.dir().is_dir());
+
+            let busy = super::acquire_daemon_fence(&daemon).unwrap();
+            let mut out = Vec::new();
+            let error = super::forget(&mut out, &data, &root, true).unwrap_err();
+            assert!(error.to_string().contains("usagi daemon stop"), "{error}");
+            assert!(error.to_string().contains("project with spaces"));
+            assert_eq!(out, Vec::<u8>::new());
+            assert_eq!(storage.load_workspaces().unwrap(), workspaces);
+            assert!(state.dir().is_dir());
+            drop(busy);
+
+            assert_eq!(
+                super::forget(&mut out, &data, &root, true).unwrap(),
+                ExitCode::SUCCESS
+            );
+            let applied = String::from_utf8(out).unwrap();
+            assert!(applied.contains("Removed usagi data"));
+            assert!(!applied.contains("Dry run"));
+            assert_eq!(storage.load_workspaces().unwrap(), [outside]);
+            assert_eq!(settings.path().is_file(), !registered);
+            assert!(!state.dir().exists());
+            assert_eq!(fs::read_to_string(root.join("source")).unwrap(), "stay");
+        }
+    }
 
     #[test]
     fn registered_cleanup_coalesces_only_its_own_state() {

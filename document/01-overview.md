@@ -55,6 +55,7 @@ shell を同じ pane model で起動できる。画面、キー操作、設定 U
 | `usagi doctor [--fix]` | 必要ツール、settings、既存 daemon を診断し、daemon / Agent lifecycle 以外の修復可能項目だけを修復する |
 | `usagi daemon restart [--restart-agents] [--force]` | daemon を入れ替える。`--restart-agents` は実行中の Agent も中断して同じ会話から作業を続行する。再開条件は [daemon の Agent 更新](05-daemon.md#daemon-restart-による-agent-integration-更新) を参照する |
 | `usagi clean [--dry-run\|--apply [--force]]` | 孤立 workspace data、worktree、branch、process、capacity claim を照合する。既定は dry-run |
+| `usagi clean --forget <PATH> [--dry-run\|--apply]` | [指定したプロジェクトの管理データ](#プロジェクトを指定して管理データを削除する)だけを確認する。`--apply` で削除 |
 | `usagi update [-v \| --select-version] [--restart-agents]` | 最新 release、または `-v` / `--select-version` で選択した release へ更新する（[利用手順](12-installation.md#更新)） |
 | `usagi completion <shell>` | shell 補完スクリプトを標準出力へ生成する（[設定例](12-installation.md#shell-補完)） |
 | `usagi usage --input <project/session/agent=path>...` | [利用量レポート](#利用量レポート) を JSON で出力する |
@@ -101,6 +102,21 @@ Claude は `assistant` の `message.usage` を使い、同一 `message.id` は�
 集計結果と会話 ID はファイル全体の検証後に反映する。日時の不備やトークン数のオーバーフローで
 失敗した場合も、記録を修正して同じ会話 ID で再試行できる。
 集計範囲は指定した記録に限られる。会話途中からの抜粋や履歴が重複する分岐は避ける。
+
+### プロジェクトを指定して管理データを削除する
+
+`usagi session list` など CLI だけで利用したプロジェクトには、TUI の Projects に登録がなくても daemon にセッション情報が残ることがある。
+同じパスに別のプロジェクトを置いて以前の記録が原因で開けないときは、対象のルートで `usagi clean --forget .` を実行する。
+別の場所からは `usagi clean --forget <PATH>` で対象のルートを指定する。相対パスの基準はカレントディレクトリである。
+記録したルートとの一致を確認できないパスや、シンボリックリンク、`..` を含む指定は受け付けない。
+
+既定と `--dry-run` は確認のみで、対象パス、TUI 登録の有無、セッション数、workspace 設定を削除できるかを表示する。
+対象を確認したら、同じパスを指定して `usagi clean --forget <PATH> --apply` を実行する。
+daemon が使用中の場合は、ほかのプロジェクトへの影響を確認し、`usagi daemon stop` で停止してから再試行する。
+
+削除範囲は指定した 1 件の全セッション、Memory、履歴などの usagi 管理データと、登録があればその登録である。
+元のプロジェクトと確認できた場合だけ、対象モードの workspace 設定やメモも削除する。置き換え先のファイル、
+ソースコード、Git ブランチ、worktree は残す。`--forget` では通常の孤立資源の整理を行わず、`--force` は併用できない。
 
 ### 孤立資源の削除
 

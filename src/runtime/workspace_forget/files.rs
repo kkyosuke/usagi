@@ -3,6 +3,7 @@
 
 use fs2::FileExt;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat, unlinkat};
+use serde::Deserialize as _;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufReader};
@@ -13,7 +14,9 @@ use usagi_core::domain::id::{SessionId, WorkspaceId};
 use usagi_core::domain::session_lifecycle::WorkspaceLifecycleState;
 use usagi_core::domain::settings::LocalSettings;
 use usagi_core::domain::workspace_state::WorkspaceState as Annotations;
-use usagi_core::infrastructure::paths::{DataHome, project_data_dir, runtime_mode};
+use usagi_core::infrastructure::paths::{
+    DataHome, RuntimeMode, project_data_dir, project_data_dir_for, runtime_mode,
+};
 use usagi_core::infrastructure::persistence::json_file::FILE_FORMAT_VERSION;
 use usagi_core::infrastructure::workspace_state::WorkspaceState;
 
@@ -27,7 +30,7 @@ fn absolute(path: &Path) -> bool {
 
 // Pin every ancestor, including the data home itself. An absent component is an
 // idempotent retry. A link, file in place of a directory or access error is not.
-fn directory(path: &Path) -> io::Result<Option<File>> {
+pub(super) fn directory(path: &Path) -> io::Result<Option<File>> {
     if !absolute(path) {
         return Err(unsafe_path());
     }
@@ -46,7 +49,7 @@ fn directory(path: &Path) -> io::Result<Option<File>> {
     Ok(Some(dir))
 }
 
-fn same_file(a: &Stat, b: &Stat) -> bool {
+pub(super) fn same_file(a: &Stat, b: &Stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
@@ -61,7 +64,7 @@ fn exact_name(dir: &File, name: &OsStr) -> io::Result<()> {
     Err(unsafe_path())
 }
 
-fn named(dir: &File, name: &OsStr) -> io::Result<Option<Stat>> {
+pub(super) fn named(dir: &File, name: &OsStr) -> io::Result<Option<Stat>> {
     match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => {
             exact_name(dir, name)?;
@@ -72,7 +75,7 @@ fn named(dir: &File, name: &OsStr) -> io::Result<Option<Stat>> {
     }
 }
 
-fn verified(dir: &File, name: &OsStr, stat: &Stat, kind: FileType) -> io::Result<File> {
+pub(super) fn verified(dir: &File, name: &OsStr, stat: &Stat, kind: FileType) -> io::Result<File> {
     let parent = fstat(dir)?;
     if FileType::from_raw_mode(stat.st_mode) != kind
         || (kind == FileType::RegularFile && stat.st_nlink != 1)
@@ -189,19 +192,28 @@ fn owned_json(file: &File, name: &str, id: WorkspaceId) -> io::Result<bool> {
         return Ok(serde_json::from_value::<WorkspaceLifecycleState>(value)
             .is_ok_and(|state| state.workspace_id == id && state.validate().is_ok()));
     }
-    if value["version"] != FILE_FORMAT_VERSION {
+    let Some(fields) = value.as_object() else {
+        return Ok(false);
+    };
+    if value["version"] != FILE_FORMAT_VERSION || fields.len() < 2 {
         return Ok(false);
     }
-    Ok(match name {
-        "settings.json" => {
-            ["default_model", "memory_enabled", "default_branch", "env"]
-                .iter()
-                .any(|key| value.get(*key).is_some())
-                && serde_json::from_value::<LocalSettings>(value).is_ok()
+    // The normal readers tolerate unknown fields and fill missing defaults.
+    // Deletion requires every stored field to survive the project schema.
+    let known = match name {
+        "settings.json" => LocalSettings::deserialize(&value).and_then(serde_json::to_value),
+        "state.json" => Annotations::deserialize(&value).and_then(serde_json::to_value),
+        _ => {
+            return Ok(
+                fields.len() == 2 && Vec::<SessionId>::deserialize(&value["sessions"]).is_ok()
+            );
         }
-        "state.json" => serde_json::from_value::<Annotations>(value).is_ok(),
-        _ => serde_json::from_value::<Vec<SessionId>>(value["sessions"].clone()).is_ok(),
-    })
+    };
+    Ok(known.is_ok_and(|known| {
+        fields
+            .iter()
+            .all(|(key, field)| key == "version" || known.get(key) == Some(field))
+    }))
 }
 
 // Keep project sources, shared catalogs, worktrees and other modes intact.
@@ -211,7 +223,11 @@ fn local_files(
     root: &Path,
     id: WorkspaceId,
     state: &WorkspaceState,
+    user_home: Option<&Path>,
 ) -> io::Result<()> {
+    let Some(user_home) = user_home else {
+        return Ok(());
+    };
     let local = project_data_dir(root);
     if state.root() != root {
         return Ok(());
@@ -231,12 +247,29 @@ fn local_files(
     }
     // A custom USAGI_HOME can make this project's local directory the
     // production data home, even while running in local or development mode.
+    let local_stat = fstat(&dir)?;
     let home = DataHome::from_selected(data_dir, runtime_mode());
     for path in [data_dir, home.base()] {
         if let Some(data) = directory(path)?
-            && same_file(&fstat(&data)?, &fstat(&dir)?)
+            && same_file(&fstat(&data)?, &local_stat)
         {
             return Ok(());
+        }
+    }
+    // HOME can itself be a project while USAGI_HOME points elsewhere.
+    // Follow aliases only for this exclusion check, never for deletion.
+    for mode in [
+        RuntimeMode::Production,
+        RuntimeMode::Development,
+        RuntimeMode::Local,
+    ] {
+        match rustix::fs::stat(project_data_dir_for(user_home, mode)) {
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {}
+            candidate => {
+                if same_file(&candidate?, &local_stat) {
+                    return Ok(());
+                }
+            }
         }
     }
     let _guard = lock_existing(&dir, ".lock")?;
@@ -291,7 +324,13 @@ pub(super) fn purge(
         }
     }
     if let Some(state) = original {
-        local_files(data_dir, root, workspace, state)?;
+        local_files(
+            data_dir,
+            root,
+            workspace,
+            state,
+            dirs::home_dir().as_deref(),
+        )?;
     }
     for path in targets {
         remove_private_dir(&path)?;
@@ -305,7 +344,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
-    use usagi_core::infrastructure::paths::{RuntimeMode, channel_data_dir, project_data_dir_for};
+    use usagi_core::infrastructure::paths::channel_data_dir;
     use usagi_core::infrastructure::persistence::json_file;
     use usagi_core::infrastructure::store::{
         session_favorites::SessionFavoritesStore, settings::WorkspaceSettingsStore,
@@ -455,6 +494,73 @@ mod tests {
         let other = root.with_file_name("old");
         purge(&data, &other, id, Some(&state)).unwrap();
         assert!(WorkspaceSettingsStore::new(other).path().is_file());
+    }
+
+    #[test]
+    fn a_data_home_override_does_not_authorize_removing_conventional_home_files() {
+        let (_tmp, data, root, state) = fixture();
+        let id = WorkspaceId::new();
+        let dir = project_data_dir(&root);
+        let settings = dir.join("settings.json");
+        let global = usagi_core::domain::settings::Settings::default();
+        json_file::write_versioned(&dir, &settings, &global).unwrap();
+        let saved = fs::read(&settings).unwrap();
+        // Even a fully recognized workspace document in the global directory
+        // must survive. Its shape alone cannot authorize removal here.
+        let annotations = dir.join("state.json");
+        WorkspaceStateStore::new(&root)
+            .save(&Annotations::default())
+            .unwrap();
+        let home_alias = root.with_file_name("home");
+        symlink(&root, &home_alias).unwrap();
+        for home in [Some(&root), Some(&home_alias), None] {
+            local_files(&data, &root, id, &state, home.map(PathBuf::as_path)).unwrap();
+            assert_eq!(fs::read(&settings).unwrap(), saved);
+            assert!(annotations.is_file());
+        }
+        // In an ordinary project only the recognized annotations can go.
+        local_files(&data, &root, id, &state, Some(&data)).unwrap();
+        assert!(!annotations.exists());
+        assert_eq!(fs::read(&settings).unwrap(), saved);
+    }
+
+    #[test]
+    fn foreign_fields_and_unknown_settings_are_preserved_in_an_ordinary_project() {
+        let (_tmp, data, root, state) = fixture();
+        let id = WorkspaceId::new();
+        let dir = project_data_dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        let retained = [
+            ("settings.json", r#"{"version":1,"env":{},"foreign":true}"#),
+            (
+                "state.json",
+                r#"{"version":1,"updated_at":"2026-01-01T00:00:00Z","foreign":true}"#,
+            ),
+            (
+                "session-order.json",
+                r#"{"version":1,"sessions":[],"foreign":true}"#,
+            ),
+            ("session-favorites.json", "[]"),
+        ];
+        for (name, bytes) in retained {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        purge(&data, &root, id, Some(&state)).unwrap();
+        for (name, bytes) in retained {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), bytes);
+        }
+        let settings = dir.join("settings.json");
+        for bytes in [
+            r#"{"version":1}"#,
+            r#"{"version":1,"default_model":"unknown"}"#,
+        ] {
+            fs::write(&settings, bytes).unwrap();
+            purge(&data, &root, id, Some(&state)).unwrap();
+            assert_eq!(fs::read_to_string(&settings).unwrap(), bytes);
+        }
+        fs::write(&settings, r#"{"version":1,"memory_enabled":false}"#).unwrap();
+        purge(&data, &root, id, Some(&state)).unwrap();
+        assert!(!settings.exists());
     }
 
     #[test]

@@ -98,6 +98,25 @@ fn workspace_file(data_dir: &Path) -> FsRecordFile {
     }
 }
 
+/// The offline caller has already verified the project and excluded writers.
+/// This restart hint grants no authority over the recorded path or its fence.
+pub(in crate::runtime) fn forget_initial_workspace(data_dir: &Path, root: &Path) -> io::Result<()> {
+    let file = workspace_file(data_dir);
+    let bytes = match file.read() {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if let Ok(saved) = serde_json::from_str::<StartupWorkspace>(&bytes)
+        && saved.root.is_absolute()
+        && saved.root.as_os_str() == root.as_os_str()
+    {
+        file.remove_if(&bytes)?;
+    }
+    Ok(())
+}
+
 pub(super) fn remember_workspace(
     data_dir: &Path,
     owner: &DaemonRecord,
@@ -145,6 +164,49 @@ fn unconfirmed_workspace() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_only_retires_the_exact_startup_hint_even_after_the_project_disappears() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let root = data.join("project");
+        let file = workspace_file(&data);
+        let bytes = serde_json::to_string_pretty(&StartupWorkspace {
+            owner: DaemonRecord::identified(100, "a"),
+            root: root.clone(),
+            device: 1,
+            inode: 2,
+        })
+        .unwrap();
+        file.write(&bytes).unwrap();
+        forget_initial_workspace(&data, &root.with_file_name("other")).unwrap();
+        forget_initial_workspace(&data, &root.join(".")).unwrap();
+        assert_eq!(file.read().unwrap().as_deref(), Some(bytes.as_str()));
+        forget_initial_workspace(&data, &root).unwrap();
+        assert!(file.read().unwrap().is_none());
+        forget_initial_workspace(&data, &root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn forgetting_preserves_unrecognized_startup_data_and_refuses_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let root = data.join("project");
+        let file = workspace_file(&data);
+        file.write("{").unwrap();
+        forget_initial_workspace(&data, &root).unwrap();
+        assert_eq!(file.read().unwrap().as_deref(), Some("{"));
+        std::fs::write(&file.path, [0xff]).unwrap();
+        forget_initial_workspace(&data, &root).unwrap();
+        assert_eq!(std::fs::read(&file.path).unwrap(), [0xff]);
+        let other = data.join("other");
+        std::fs::rename(&file.path, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &file.path).unwrap();
+        assert!(forget_initial_workspace(&data, &root).is_err());
+        assert!(file.path.is_symlink());
+        assert_eq!(std::fs::read(other).unwrap(), [0xff]);
+    }
 
     #[test]
     fn restart_requires_the_same_registration_and_the_original_fence() {

@@ -122,6 +122,8 @@ pub enum RunOutcome {
         /// user changes を含み得る Git resource も削除するか。
         force: bool,
     },
+    /// Preview or remove only the usagi data belonging to one project.
+    ForgetWorkspace { path: PathBuf, apply: bool },
     /// Codex `SessionStart` hook の structured payload を daemon へ渡す。
     CaptureCodexSession,
     /// エージェントのライフサイクルフックが名乗る phase を daemon へ報告する。
@@ -253,12 +255,19 @@ pub enum Command {
         #[arg(long)]
         fix: bool,
     },
-    /// Clean up orphaned workspace data, daemon state, worktrees, and branches
+    /// Clean up orphans or forget the usagi data of one project
     Clean {
+        /// Preview removing one project's usagi data even without a TUI registration
+        ///
+        /// Includes all sessions, Memory, history and verified workspace settings.
+        /// Keeps source files, Git branches and worktrees. Use --apply to delete.
+        /// Cannot be combined with --force.
+        #[arg(long, value_name = "PATH", conflicts_with = "force")]
+        forget: Option<PathBuf>,
         /// List candidates without deleting anything (default)
         #[arg(long, conflicts_with = "apply")]
         dry_run: bool,
-        /// Delete safe orphan candidates (default is dry-run)
+        /// Delete the selected project's usagi data or the safe orphan candidates
         #[arg(long)]
         apply: bool,
         /// Also discard dirty worktrees, unmerged branches, and unarchivable artifacts (requires --apply)
@@ -585,10 +594,15 @@ impl Command {
             Command::Config => Box::new(h::Config),
             Command::Doctor { fix } => Box::new(h::Doctor { fix }),
             Command::Clean {
+                forget,
                 dry_run: _,
                 apply,
                 force,
-            } => Box::new(Clean { apply, force }),
+            } => Box::new(Clean {
+                forget,
+                apply,
+                force,
+            }),
             Command::Update {
                 select_version,
                 restart_agents,
@@ -672,12 +686,19 @@ mod agent_inventory_tests {
 }
 
 struct Clean {
+    forget: Option<PathBuf>,
     apply: bool,
     force: bool,
 }
 
 impl Run for Clean {
     fn run(&self, _out: &mut dyn Write) -> io::Result<RunOutcome> {
+        if let Some(path) = &self.forget {
+            return Ok(RunOutcome::ForgetWorkspace {
+                path: path.clone(),
+                apply: self.apply,
+            });
+        }
         Ok(RunOutcome::Clean {
             apply: self.apply,
             force: self.force,
@@ -1015,6 +1036,7 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["usagi", "clean"]).unwrap().command,
             Some(Command::Clean {
+                forget: None,
                 dry_run: false,
                 apply: false,
                 force: false
@@ -1298,6 +1320,7 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Command::Clean {
+                forget: None,
                 dry_run: false,
                 apply: true,
                 force: true
@@ -1309,6 +1332,7 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Command::Clean {
+                forget: None,
                 dry_run: true,
                 apply: false,
                 force: false
@@ -1342,8 +1366,65 @@ mod tests {
     }
 
     #[test]
+    fn clean_forget_help_explains_the_scope_before_removal() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let result = run(
+            argv(&["usagi", "clean", "--help"]),
+            "test",
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(result, RunOutcome::Exit(0));
+        assert_eq!(err, Vec::<u8>::new());
+        let help = String::from_utf8(out).unwrap();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("--forget <PATH>"));
+        assert!(help.contains("all sessions, Memory, history and verified workspace settings"));
+        assert!(help.contains("Keeps source files, Git branches and worktrees"));
+        assert!(help.contains("Use --apply to delete"));
+    }
+
+    #[test]
+    fn clean_forget_routes_only_one_explicit_path_and_requires_apply_for_removal() {
+        for (flags, apply) in [
+            (vec!["--forget", "project name"], false),
+            (vec!["--forget", "project name", "--dry-run"], false),
+            (vec!["--apply", "--forget", "project name"], true),
+        ] {
+            let command = Cli::try_parse_from(["usagi", "clean"].into_iter().chain(flags))
+                .unwrap()
+                .command
+                .unwrap();
+            let (outcome, output) = super::execute(command);
+            assert_eq!(
+                outcome,
+                RunOutcome::ForgetWorkspace {
+                    path: "project name".into(),
+                    apply
+                }
+            );
+            assert_eq!(output, "");
+        }
+        for flags in [
+            vec!["--forget"],
+            vec!["--forget", ""],
+            vec!["--forget", "--apply"],
+            vec!["--forget", "one", "two"],
+            vec!["--forget", "one", "--forget", "two"],
+            vec!["--forget", "one", "--dry-run", "--apply"],
+            vec!["--forget", "one", "--apply", "--force"],
+            vec!["--apply", "--force", "--forget", "one"],
+        ] {
+            assert!(Cli::try_parse_from(["usagi", "clean"].into_iter().chain(flags)).is_err());
+        }
+    }
+
+    #[test]
     fn clean_becomes_a_typed_composition_request() {
         let (dry_run, output) = super::execute(Command::Clean {
+            forget: None,
             dry_run: false,
             apply: false,
             force: false,
@@ -1358,6 +1439,7 @@ mod tests {
         assert_eq!(output, "");
 
         let (apply, _) = super::execute(Command::Clean {
+            forget: None,
             dry_run: false,
             apply: true,
             force: true,

@@ -229,6 +229,11 @@ mod action_io {
                 Ok(ExitCode::SUCCESS)
             }
             RunOutcome::Clean { apply, force } => clean::run(out, err, apply, force),
+            RunOutcome::ForgetWorkspace { path, apply } => {
+                let data =
+                    usagi_core::infrastructure::paths::data_dir().map_err(std::io::Error::other)?;
+                clean::forget(out, &data, &path, apply)
+            }
             RunOutcome::CaptureCodexSession => {
                 let stdin = std::io::stdin();
                 let mut input = stdin.lock();
