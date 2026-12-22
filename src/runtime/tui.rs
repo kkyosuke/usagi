@@ -406,22 +406,30 @@ impl SettingsEnvironmentStore {
         })
     }
 
-    fn write(&self, scope: EnvScope, bindings: EnvBindings) -> anyhow::Result<()> {
+    fn write(
+        &self,
+        scope: EnvScope,
+        bindings: EnvBindings,
+    ) -> anyhow::Result<(EnvBindings, EnvBindings)> {
         match scope {
             EnvScope::Global => {
                 let _lock = self.global.lock()?;
                 let mut settings = self.global.load_settings()?;
                 settings.env = bindings;
                 self.global.save_settings(&settings)?;
+                Ok((settings.env, EnvBindings::new()))
             }
             EnvScope::Workspace => {
+                // Read everything needed for the reply before committing.
+                // A failed global read must leave the workspace file untouched.
+                let inherited = self.global.load_settings()?.env;
                 let _lock = self.workspace.lock()?;
                 let mut local = self.workspace.load()?;
                 local.env = bindings;
                 self.workspace.save(&local)?;
+                Ok((local.env, inherited))
             }
         }
-        Ok(())
     }
 
     fn safe_error(_reason: impl std::fmt::Display) -> SafeError {
@@ -430,11 +438,12 @@ impl SettingsEnvironmentStore {
             error_id: "environment-settings-error".to_owned(),
         }
     }
-}
 
-impl EnvironmentStorePort for SettingsEnvironmentStore {
-    fn load(&mut self, scope: EnvScope) -> BackendEvent {
-        match self.read(scope) {
+    fn response(
+        scope: EnvScope,
+        result: anyhow::Result<(EnvBindings, EnvBindings)>,
+    ) -> BackendEvent {
+        match result {
             Ok((entries, inherited)) => BackendEvent::EnvironmentLoaded {
                 scope,
                 entries: environment_entries(entries),
@@ -446,18 +455,15 @@ impl EnvironmentStorePort for SettingsEnvironmentStore {
             },
         }
     }
+}
+
+impl EnvironmentStorePort for SettingsEnvironmentStore {
+    fn load(&mut self, scope: EnvScope) -> BackendEvent {
+        Self::response(scope, self.read(scope))
+    }
 
     fn save(&mut self, scope: EnvScope, entries: Vec<EnvironmentEntry>) -> BackendEvent {
-        // Save through the same validation a launch applies, then reflux what
-        // actually landed so the editor mirrors the stored file.
-        let bindings = environment_map(entries);
-        match self.write(scope, bindings) {
-            Ok(()) => EnvironmentStorePort::load(self, scope),
-            Err(error) => BackendEvent::EnvironmentError {
-                scope,
-                error: Self::safe_error(error),
-            },
-        }
+        Self::response(scope, self.write(scope, environment_map(entries)))
     }
 }
 
@@ -4477,6 +4483,42 @@ impl PersistentSettingsPort {
             workspace: None,
         })
     }
+
+    fn workspace_view(mut global: Settings, mut local: LocalSettings) -> Settings {
+        // Only launch merges environment bindings. Config counts and edits
+        // the raw workspace bindings before and after a preferences save.
+        global.env = std::mem::take(&mut local.env);
+        global.with_local(&local)
+    }
+
+    fn write_config(
+        &self,
+        scope: SettingsScope,
+        saved: Option<&Settings>,
+        draft: &Settings,
+    ) -> std::io::Result<Settings> {
+        match scope {
+            SettingsScope::Global => {
+                let _lock = self.storage.lock().map_err(io_error)?;
+                let latest = self.storage.load_settings().map_err(io_error)?;
+                let merged = latest.with_config_changes(saved, draft);
+                self.storage.save_settings(&merged).map_err(io_error)?;
+                Ok(merged)
+            }
+            SettingsScope::Workspace => {
+                let workspace = self
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| io_error("workspace settings require an opened workspace"))?;
+                let _lock = workspace.lock().map_err(io_error)?;
+                let global = self.storage.load_settings().map_err(io_error)?;
+                let latest = workspace.load().map_err(io_error)?;
+                let merged = latest.with_config_changes(saved, draft);
+                workspace.save(&merged).map_err(io_error)?;
+                Ok(Self::workspace_view(global, merged))
+            }
+        }
+    }
 }
 
 impl SettingsPort for PersistentSettingsPort {
@@ -4493,44 +4535,30 @@ impl SettingsPort for PersistentSettingsPort {
         Ok(match scope {
             SettingsScope::Global => self.storage.load_settings().map_err(io_error)?,
             SettingsScope::Workspace => {
-                let mut settings = self.storage.load_settings().map_err(io_error)?;
-                let mut local = self
+                let global = self.storage.load_settings().map_err(io_error)?;
+                let local = self
                     .workspace
                     .as_ref()
                     .map(WorkspaceSettingsStore::load)
                     .transpose()
                     .map_err(io_error)?
                     .unwrap_or_default();
-                // Config counts and replaces the raw workspace bindings. Only
-                // layer the other preferences here, leaving env merging to launch.
-                settings.env = std::mem::take(&mut local.env);
-                settings.with_local(&local)
+                Self::workspace_view(global, local)
             }
         })
     }
 
     fn save(&mut self, scope: SettingsScope, settings: &Settings) -> std::io::Result<()> {
-        match scope {
-            SettingsScope::Global => {
-                let _lock = self.storage.lock().map_err(io_error)?;
-                let latest = self.storage.load_settings().map_err(io_error)?;
-                self.storage
-                    .save_settings(&latest.with_config(settings))
-                    .map_err(io_error)?;
-            }
-            SettingsScope::Workspace => {
-                let workspace = self
-                    .workspace
-                    .as_ref()
-                    .ok_or_else(|| io_error("workspace settings require an opened workspace"))?;
-                let _lock = workspace.lock().map_err(io_error)?;
-                let latest = workspace.load().map_err(io_error)?;
-                workspace
-                    .save(&latest.with_config(settings))
-                    .map_err(io_error)?;
-            }
-        }
-        Ok(())
+        self.write_config(scope, None, settings).map(drop)
+    }
+
+    fn save_config(
+        &mut self,
+        scope: SettingsScope,
+        saved: &Settings,
+        draft: &Settings,
+    ) -> std::io::Result<Settings> {
+        self.write_config(scope, Some(saved), draft)
     }
 
     fn save_environment(
@@ -4926,7 +4954,13 @@ impl FsWorkspaceLoader {
     }
 
     fn initialize_workspace_settings(&self, path: &Path) -> std::io::Result<()> {
-        let defaults = self.storage.load_settings().map_err(io_error)?;
+        let defaults = match self.storage.load_settings() {
+            Ok(settings) => settings,
+            // Let Home use its fallback without pinning it as the local
+            // defaults. A later open can initialize from repaired settings.
+            Err(error) if error.is::<serde_json::Error>() => return Ok(()),
+            Err(error) => return Err(io_error(error)),
+        };
         WorkspaceSettingsStore::new(path)
             .initialize(&LocalSettings::from(&defaults))
             .map_err(io_error)
@@ -10556,6 +10590,15 @@ mod tests {
                     && inherited[0].name == "GH_TOKEN"
         ));
 
+        assert!(matches!(
+            EnvironmentStorePort::load(&mut store, EnvScope::Global),
+            BackendEvent::EnvironmentLoaded { scope: EnvScope::Global, entries, inherited }
+                if entries.len() == 1
+                    && entries[0].name == "GH_TOKEN"
+                    && entries[0].value == "op://Private/GitHub/token"
+                    && inherited.is_empty()
+        ));
+
         // The writes landed in the two settings files, and the global save left
         // the rest of the settings file intact.
         assert_eq!(
@@ -10874,6 +10917,140 @@ mod tests {
     }
 
     #[test]
+    fn global_config_merges_distinct_edits_and_the_last_edit_to_the_same_field_wins() {
+        let data = tempfile::tempdir().unwrap();
+        let mut port = PersistentSettingsPort {
+            storage: Storage::new(data.path()),
+            workspace: None,
+        };
+        let mut other = PersistentSettingsPort {
+            storage: Storage::new(data.path()),
+            workspace: None,
+        };
+        let mut first = super::Config::load(&mut port);
+        let mut second = super::Config::load(&mut other);
+        first.cycle_theme(true);
+        second.cycle_theme(false);
+        second.cycle_agent_idle_sleep(true);
+        assert!(second.commit_save(&mut other));
+        let env = BTreeMap::from([("GLOBAL".to_owned(), "updated".to_owned())]);
+        other.save_environment(SettingsScope::Global, &env).unwrap();
+
+        assert!(first.commit_save(&mut port));
+        let stored = other.read(SettingsScope::Global).unwrap();
+        assert_eq!(stored.theme, Theme::Dark);
+        assert_eq!(
+            stored.agent_idle_sleep_hours,
+            second.settings().agent_idle_sleep_hours
+        );
+        assert_eq!(stored.env, env);
+        assert_eq!(first.settings(), &stored);
+        assert!(!first.is_dirty());
+    }
+
+    #[test]
+    fn workspace_config_keeps_concurrent_edits_and_missing_overrides_across_saves() {
+        use usagi_core::domain::settings::DefaultModel;
+        use usagi_tui::usecase::application::controller::BranchChoice;
+
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = WorkspaceSettingsStore::new(workspace.path());
+        store.save(&LocalSettings::default()).unwrap();
+        let mut port = PersistentSettingsPort {
+            storage: Storage::new(data.path()),
+            workspace: Some(WorkspaceSettingsStore::new(workspace.path())),
+        };
+        let open = |port: &mut PersistentSettingsPort| {
+            super::Config::load_workspace_with_available_models_and_branches(
+                port,
+                super::AvailableAgentModels::all(),
+                &[BranchChoice {
+                    label: "topic".into(),
+                    refname: "refs/heads/topic".into(),
+                }],
+            )
+        };
+        let mut memory = open(&mut port);
+        let mut branch = open(&mut port);
+        memory.cycle_memory_enabled();
+        branch.cycle_default_branch(true);
+        assert!(branch.commit_save(&mut port));
+        let saved = store.load().unwrap();
+        assert_eq!(saved.default_branch.as_deref(), Some("refs/heads/topic"));
+        assert_eq!(saved.default_model, None);
+        assert_eq!(saved.memory_enabled, None);
+
+        let global = Settings {
+            default_model: DefaultModel::Agy,
+            env: BTreeMap::from([("GLOBAL".into(), "inherited".into())]),
+            ..Settings::default()
+        };
+        port.storage.save_settings(&global).unwrap();
+        let env = BTreeMap::from([("LOCAL".to_owned(), "fresh".to_owned())]);
+        port.save_environment(SettingsScope::Workspace, &env)
+            .unwrap();
+        port.save_workspace_setup_commands(&["cargo fetch".into()])
+            .unwrap();
+        assert!(memory.commit_save(&mut port));
+        assert_eq!(memory.settings(), open(&mut port).settings());
+        assert_eq!(memory.settings().default_model, DefaultModel::Agy);
+        assert_eq!(memory.settings().default_branch, saved.default_branch);
+        assert_eq!(memory.settings().env, env);
+        assert!(!memory.is_dirty());
+
+        // An explicit switch to current checkout removes the local ref.
+        branch.reset_save();
+        branch.cycle_default_branch(true);
+        assert!(branch.commit_save(&mut port));
+        assert_eq!(branch.settings(), open(&mut port).settings());
+        assert_eq!(
+            store.load().unwrap(),
+            LocalSettings {
+                memory_enabled: Some(false),
+                env,
+                ..LocalSettings::default()
+            }
+        );
+        assert_eq!(port.storage.load_settings().unwrap(), global);
+        assert_eq!(
+            port.read_workspace_setup_commands().unwrap(),
+            ["cargo fetch"]
+        );
+    }
+
+    #[test]
+    fn workspace_config_does_not_save_fallback_values_after_global_read_failure() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = WorkspaceSettingsStore::new(workspace.path());
+        let local = LocalSettings {
+            default_branch: Some("refs/heads/main".to_owned()),
+            memory_enabled: Some(false),
+            ..LocalSettings::default()
+        };
+        store.save(&local).unwrap();
+        let mut port = PersistentSettingsPort {
+            storage: Storage::new(data.path()),
+            workspace: Some(WorkspaceSettingsStore::new(workspace.path())),
+        };
+        let broken = data.path().join("settings.json");
+        std::fs::write(&broken, "{ broken").unwrap();
+        let mut form = super::Config::load_workspace_with_available_models_and_branches(
+            &mut port,
+            super::AvailableAgentModels::all(),
+            &[],
+        );
+        form.cycle_default_model();
+        assert!(!form.commit_save(&mut port));
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{ broken");
+        assert_eq!(store.load().unwrap(), local);
+        port.storage.save_settings(&Settings::default()).unwrap();
+        assert!(!form.commit_save(&mut port));
+        assert_eq!(store.load().unwrap(), local);
+    }
+
+    #[test]
     fn workspace_config_environment_keeps_global_bindings_out_of_the_editor_and_file() {
         use usagi_tui::presentation::views::config::{AvailableAgentModels, Config, render};
 
@@ -10959,6 +11136,46 @@ mod tests {
             port.read(SettingsScope::Workspace).unwrap().env,
             BTreeMap::from([("ONE".to_owned(), "first\nOTHER=second".to_owned())])
         );
+    }
+
+    #[test]
+    fn settings_environment_store_failed_inheritance_read_prevents_a_workspace_write() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut store = SettingsEnvironmentStore::new(data.path().to_owned(), workspace.path());
+        let original = LocalSettings {
+            memory_enabled: Some(false),
+            env: BTreeMap::from([("PROJECT".to_owned(), "original".to_owned())]),
+            ..LocalSettings::default()
+        };
+        store.workspace.save(&original).unwrap();
+        let before = std::fs::read(store.workspace.path()).unwrap();
+        assert!(matches!(
+            store.load(EnvScope::Workspace),
+            BackendEvent::EnvironmentLoaded { .. }
+        ));
+        let draft = vec![EnvironmentEntry {
+            name: "PROJECT".to_owned(),
+            value: "changed".to_owned(),
+        }];
+        let path = data.path().join("settings.json");
+        std::fs::write(&path, "{ broken").unwrap();
+        assert!(matches!(
+            store.save(EnvScope::Workspace, draft.clone()),
+            BackendEvent::EnvironmentError { .. }
+        ));
+        assert_eq!(std::fs::read(store.workspace.path()).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+
+        store.global.save_settings(&Settings::default()).unwrap();
+        assert!(matches!(
+            store.save(EnvScope::Workspace, draft.clone()),
+            BackendEvent::EnvironmentLoaded { entries, inherited, .. }
+                if entries == draft && inherited.is_empty()
+        ));
+        let saved = store.workspace.load().unwrap();
+        assert_eq!(saved.memory_enabled, original.memory_enabled);
+        assert_eq!(saved.env["PROJECT"], "changed");
     }
 
     #[test]
@@ -11072,6 +11289,47 @@ mod tests {
         let source = std::fs::read_to_string(config_path).unwrap();
         assert!(source.contains("# retained"));
         assert!(source.contains("models = [\"sonnet\"]"));
+    }
+
+    #[test]
+    fn workspace_settings_initialization_defers_only_invalid_global_json() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let loader = FsWorkspaceLoader::new(Storage::new(data.path()));
+        let store = WorkspaceSettingsStore::new(workspace.path());
+        let path = data.path().join("settings.json");
+        std::fs::write(&path, "{ broken").unwrap();
+        loader
+            .initialize_workspace_settings(workspace.path())
+            .unwrap();
+        assert!(!store.path().exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+
+        let repaired = Settings {
+            memory_enabled: false,
+            ..Settings::default()
+        };
+        loader.storage.save_settings(&repaired).unwrap();
+        loader
+            .initialize_workspace_settings(workspace.path())
+            .unwrap();
+        assert_eq!(store.load().unwrap(), LocalSettings::from(&repaired));
+        let before = std::fs::read(store.path()).unwrap();
+        std::fs::write(&path, "{ broken").unwrap();
+        loader
+            .initialize_workspace_settings(workspace.path())
+            .unwrap();
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unreadable.path().join("settings.json")).unwrap();
+        let loader = FsWorkspaceLoader::new(Storage::new(unreadable.path()));
+        assert!(
+            loader
+                .initialize_workspace_settings(workspace.path())
+                .is_err()
+        );
     }
 
     #[test]
