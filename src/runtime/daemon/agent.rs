@@ -15,20 +15,19 @@ use super::agent_provisioning;
 
 use super::{
     AGENT_RUNTIME_LIMIT, AdapterRegistry, AdmissionGate, AgentConcurrencyGauge,
-    AgentIntegrationRevision, AgentProfileId, AgentPty, AgentPtyObservation, AgentReadinessProbe,
-    AgentRuntime, AgentTerminalActor, AgyAdapter, Arc, BTreeMap, BTreeSet, BackgroundWorker,
-    ClaudeAdapter, ClientPolicy, ClientWorkspace, CodexAdapter, CurrentLocatorFile,
-    DECISION_MAINTENANCE_TICK, DEFAULT_GENERATION_LIMIT, DaemonRequest, DaemonRestartAgent,
-    DaemonRestartAgentPlan, DefaultModel, Deserialize, DiscardJournal, DispatchStore, Duration,
-    ErrorLog, FailureTransitionLog, FileWorkspaceFences, GenerationRegistry,
-    GenerationRegistryFile, GenerationRole, Geometry, LeaseClass, LockResult, Mutex, MutexGuard,
-    OpenedTenant, OperationId, PENDING_DAEMON_AGENT_RESTART_MAX_BYTES,
-    PENDING_DAEMON_AGENT_RESTART_SCHEMA, PENDING_DAEMON_AGENT_RESTART_TICK, Path, PathBuf,
-    ReadinessPolicy, RootAgentRuntime, RootClaudeProvisioner, RootCodexProvisioner,
-    RuntimeHydration, Serialize, SessionScopeResolver, ShardedAgentStore, SharedAgentRuntime,
-    SharedSessionRuntime, SharedUserEnvironment, ShutdownRequest, SpawnProvision, SpawnedChildren,
-    SyncSender, SystemAgentReadiness, TenantRegistry, TenantRuntimeOpener, TerminalOutcome,
-    TerminalPipelineMetrics, TrySendError, UserDecisionStore, WorkspaceId, Workspaces,
+    AgentIntegrationRevision, AgentProfileId, AgentPty, AgentReadinessProbe, AgentRuntime,
+    AgentTerminalActor, AgyAdapter, Arc, BTreeMap, BTreeSet, BackgroundWorker, ClaudeAdapter,
+    ClientPolicy, ClientWorkspace, CodexAdapter, CurrentLocatorFile, DECISION_MAINTENANCE_TICK,
+    DEFAULT_GENERATION_LIMIT, DaemonRequest, DaemonRestartAgent, DaemonRestartAgentPlan,
+    DefaultModel, Deserialize, DiscardJournal, DispatchStore, Duration, ErrorLog,
+    FailureTransitionLog, FileWorkspaceFences, GenerationRegistry, GenerationRegistryFile,
+    GenerationRole, Geometry, LeaseClass, LockResult, Mutex, MutexGuard, OpenedTenant, OperationId,
+    PENDING_DAEMON_AGENT_RESTART_MAX_BYTES, PENDING_DAEMON_AGENT_RESTART_SCHEMA,
+    PENDING_DAEMON_AGENT_RESTART_TICK, Path, PathBuf, ReadinessPolicy, RootAgentRuntime,
+    RootClaudeProvisioner, RootCodexProvisioner, RuntimeHydration, Serialize, SessionScopeResolver,
+    ShardedAgentStore, SharedAgentRuntime, SharedSessionRuntime, SharedUserEnvironment,
+    ShutdownRequest, SpawnProvision, SpawnedChildren, SystemAgentReadiness, TenantRegistry,
+    TenantRuntimeOpener, TerminalOutcome, UserDecisionStore, WorkspaceId, Workspaces,
     hydrate_runtime_state, implicit_bound_workspace, known_sessions, observe_generation_process,
     open_runtime_state, open_session_runtime, pending_daemon_agent_restart_path, recover_rollover,
     repair_agent_codex_arg0_permissions, resolve_sandbox_cache_dir, run_agent_readiness,
@@ -457,23 +456,6 @@ pub(super) fn provisioned_agent_command(
     argv.extend(provision.arguments().iter().cloned());
     argv.extend(durable_argv.iter().cloned());
     (program, argv)
-}
-
-#[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=root_ipc_fixture_codex_survives_disconnect_and_replays_final
-pub(super) fn send_agent_observation(
-    sender: &SyncSender<AgentPtyObservation>,
-    observation: AgentPtyObservation,
-    bytes: usize,
-    metrics: &TerminalPipelineMetrics,
-) -> Result<(), ()> {
-    match sender.try_send(observation) {
-        Ok(()) => Ok(()),
-        Err(TrySendError::Full(observation)) => {
-            metrics.observe_backpressure(bytes);
-            sender.send(observation).map_err(|_| ())
-        }
-        Err(TrySendError::Disconnected(_)) => Err(()),
-    }
 }
 
 /// Removes Agent records whose managed session was already retired by an

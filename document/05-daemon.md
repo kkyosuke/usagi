@@ -1923,6 +1923,10 @@ poll pump の複数 lane を開くが、いずれも同じ `ClientId` を宣言�
 PTY が新しい size を拒否した場合は確定 geometry を変えない。client が PTY の取っていない size で
 decode し始めないためで、次の契機で再試行する。exit 済み terminal は最終 screen をそのまま保つ。
 
+通常の terminal と Agent の PTY は、入力先として完全な `TerminalRef` を保持する。書き込みのたびに
+`TerminalId` で transport を引き、daemon generation・workspace・session・worktree も一致する場合だけ入力を渡す。
+resize と解放も同じ条件で所有者を照合する。
+
 terminal resize は registry の revision と geometry を更新する。terminal exit は final output を append
 してから exited state を記録するため、ownership を early release しない。reader が child を reap し、owner が
 exit を registry と durable runtime record へ commit した後（exit 後の store write が失敗した場合は

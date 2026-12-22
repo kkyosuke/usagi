@@ -7,14 +7,15 @@ use usagi_daemon::infrastructure::pty::{ReapOutcome, reap_in_background};
 use super::{
     Arc, AtomicU64, BTreeMap, ChildRelease, DurableLaunchSnapshot, ErrorLog,
     GENERIC_TERMINAL_LIMIT, GenericPtySpawner, GenericTerminalRuntime, Geometry, LoginShellProfile,
-    Mutex, Ordering, PTY_OBSERVATION_QUEUE_ITEMS, Path, PathBuf, ProcessIdentity, PtySpawner,
-    PtyTerminal, PtyWriteError, PtyWriter, Receiver, ResolvedTerminalScope, ShardedTerminalStore,
-    SharedTerminalRuntime, SharedUserEnvironment, ShutdownOnUnexpectedWorkerExit, ShutdownRequest,
-    SpawnFailure, SpawnProvision, SpawnedChildren, Storage, SyncSender, TerminalProfileResolver,
-    TerminalRef, TerminalScopeResolveError, TerminalScopeResolver, TerminalStoreSnapshot,
-    TerminateReapError, TrySendError, UnixChildProbe, Workspaces, hydrate_runtime_state,
-    open_runtime_state, provisioned_agent_command, public_terminal_environment, resolved_os_user,
-    send_agent_observation, with_user_environment,
+    Mutex, MutexGuard, Ordering, PTY_OBSERVATION_QUEUE_ITEMS, Path, PathBuf, ProcessIdentity,
+    PtySpawner, PtyTerminal, PtyWriteError, PtyWriter, Receiver, ResolvedTerminalScope,
+    ShardedTerminalStore, SharedTerminalRuntime, SharedUserEnvironment,
+    ShutdownOnUnexpectedWorkerExit, ShutdownRequest, SpawnFailure, SpawnProvision, SpawnedChildren,
+    Storage, SyncSender, TerminalId, TerminalProfileResolver, TerminalRef,
+    TerminalScopeResolveError, TerminalScopeResolver, TerminalStoreSnapshot, TerminateReapError,
+    TrySendError, UnixChildProbe, Workspaces, hydrate_runtime_state, open_runtime_state,
+    provisioned_agent_command, public_terminal_environment, resolved_os_user,
+    with_user_environment,
 };
 
 pub(super) struct TrustedLoginShell {
@@ -182,8 +183,7 @@ impl TerminalPipelineMetrics {
 /// rendered plan, drains output to the Agent owner, and reaps the child to
 /// commit a durable exit — never a client-driven process.
 pub(super) struct AgentPty {
-    pub(super) terminals: BTreeMap<String, OwnedPty>,
-    pub(super) selected: Option<String>,
+    pub(super) terminals: PtyTransports,
     pub(super) observations: SyncSender<AgentPtyObservation>,
     pub(super) metrics: Arc<TerminalPipelineMetrics>,
     pub(super) environment: BTreeMap<String, String>,
@@ -191,9 +191,9 @@ pub(super) struct AgentPty {
     pub(super) shutdown: Arc<ShutdownRequest>,
 }
 
-pub(super) struct OwnedPty {
-    pub(super) terminal: TerminalRef,
-    pub(super) pty: Arc<Mutex<PtyTerminal>>,
+struct OwnedPty {
+    terminal: TerminalRef,
+    pty: Arc<Mutex<PtyTerminal>>,
 }
 
 pub(super) fn daemon_pty_failure_entry(
@@ -235,22 +235,77 @@ pub(super) fn pending_reap_entry(
     })
 }
 
-pub(super) fn release_owned_pty(
-    terminals: &mut BTreeMap<String, OwnedPty>,
-    selected: &mut Option<String>,
-    terminal: &TerminalRef,
-) -> bool {
-    let key = terminal.terminal_id.as_str();
-    let owned = terminals
-        .get(&key)
-        .is_some_and(|entry| entry.terminal.fences(terminal));
-    if owned {
-        terminals.remove(&key);
-        if selected.as_ref() == Some(&key) {
-            *selected = None;
-        }
+/// `TerminalId` indexes the transport. Only the full reference authorizes an
+/// operation, even when ownership changed after the writer chose its target.
+#[derive(Default)]
+pub(super) struct PtyTransports {
+    by_id: BTreeMap<TerminalId, OwnedPty>,
+    selected: Option<TerminalRef>,
+}
+
+impl PtyTransports {
+    const UNAPPLIED: PtyWriteError = PtyWriteError { applied_prefix: 0 };
+
+    fn register(&mut self, terminal: &TerminalRef, pty: PtyTerminal) -> Arc<Mutex<PtyTerminal>> {
+        let pty = Arc::new(Mutex::new(pty));
+        self.by_id.insert(
+            terminal.terminal_id,
+            OwnedPty {
+                terminal: terminal.clone(),
+                pty: Arc::clone(&pty),
+            },
+        );
+        pty
     }
-    owned
+
+    fn get(&self, terminal: &TerminalRef) -> Option<&Arc<Mutex<PtyTerminal>>> {
+        self.by_id
+            .get(&terminal.terminal_id)
+            .filter(|entry| entry.terminal.fences(terminal))
+            .map(|entry| &entry.pty)
+    }
+
+    fn lock(&self, terminal: &TerminalRef) -> Result<MutexGuard<'_, PtyTerminal>, PtyWriteError> {
+        self.get(terminal)
+            .ok_or(Self::UNAPPLIED)?
+            .lock()
+            .or(Err(Self::UNAPPLIED))
+    }
+
+    fn select(&mut self, terminal: &TerminalRef) {
+        self.selected = Some(terminal.clone());
+    }
+
+    fn write_all(&self, bytes: &[u8]) -> Result<(), PtyWriteError> {
+        let terminal = self.selected.as_ref().ok_or(Self::UNAPPLIED)?;
+        self.lock(terminal)?.write_all(bytes)
+    }
+
+    fn resize(&self, terminal: &TerminalRef, geometry: Geometry) -> Result<(), PtyWriteError> {
+        self.lock(terminal)?
+            .resize(geometry)
+            .or(Err(Self::UNAPPLIED))
+    }
+
+    fn release(&mut self, terminal: &TerminalRef) -> bool {
+        if self.get(terminal).is_none() {
+            return false;
+        }
+        self.by_id.remove(&terminal.terminal_id);
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| selected.terminal_id == terminal.terminal_id)
+        {
+            self.selected = None;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
 }
 
 impl AgentPty {
@@ -263,8 +318,7 @@ impl AgentPty {
         let (observations, receiver) = mpsc::sync_channel(PTY_OBSERVATION_QUEUE_ITEMS);
         (
             Self {
-                terminals: BTreeMap::new(),
-                selected: None,
+                terminals: PtyTransports::default(),
                 observations,
                 metrics,
                 environment,
@@ -354,18 +408,10 @@ impl PtySpawner for AgentPty {
                 return Err(SpawnFailure::Ambiguous);
             }
         };
-        let pty = Arc::new(Mutex::new(pty));
-        self.terminals.insert(
-            terminal.terminal_id.as_str(),
-            OwnedPty {
-                terminal: terminal.clone(),
-                pty: Arc::clone(&pty),
-            },
-        );
+        let exit_pty = self.terminals.register(terminal, pty);
         let observations = self.observations.clone();
         let metrics = Arc::clone(&self.metrics);
         let output_terminal = terminal.clone();
-        let exit_pty = Arc::clone(&pty);
         let shutdown = Arc::clone(&self.shutdown);
         // The identity is observed before the watcher owns it, so the token this
         // thread carries is the very one the exit observation hands back. Every
@@ -384,7 +430,7 @@ impl PtySpawner for AgentPty {
                 }
                 let observation =
                     AgentPtyObservation::Output(output_terminal.clone(), bytes[..count].to_vec());
-                if send_agent_observation(&observations, observation, count, &metrics).is_err() {
+                if send_pty_observation(&observations, observation, count, &metrics).is_err() {
                     return;
                 }
             }
@@ -417,15 +463,7 @@ impl PtySpawner for AgentPty {
     }
 
     fn terminate_reap(&mut self, terminal: &TerminalRef) -> Result<(), TerminateReapError> {
-        let key = terminal.terminal_id.as_str();
-        let pty = Arc::clone(
-            &self
-                .terminals
-                .get(&key)
-                .filter(|entry| entry.terminal.fences(terminal))
-                .ok_or(TerminateReapError)?
-                .pty,
-        );
+        let pty = Arc::clone(self.terminals.get(terminal).ok_or(TerminateReapError)?);
         let outcome = pty
             .lock()
             .map_err(|_| TerminateReapError)?
@@ -435,15 +473,14 @@ impl PtySpawner for AgentPty {
             ErrorLog::record(&entry);
             drop(reap_in_background(pty));
         }
-        release_owned_pty(&mut self.terminals, &mut self.selected, terminal);
+        self.terminals.release(terminal);
         Ok(())
     }
 }
 
-#[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=root_ipc_fixture_codex_survives_disconnect_and_replays_final
 impl PtyWriter for AgentPty {
     fn select_terminal(&mut self, terminal: &TerminalRef) {
-        self.selected = Some(terminal.terminal_id.as_str());
+        self.terminals.select(terminal);
     }
     fn pause_before_submit(&mut self) {
         // A heuristic, not a guarantee: `write_all` returns when the kernel
@@ -453,35 +490,13 @@ impl PtyWriter for AgentPty {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
     fn resize(&mut self, terminal: &TerminalRef, geometry: Geometry) -> Result<(), PtyWriteError> {
-        let Some(entry) = self
-            .terminals
-            .get(&terminal.terminal_id.as_str())
-            .filter(|entry| entry.terminal.fences(terminal))
-        else {
-            return Err(PtyWriteError { applied_prefix: 0 });
-        };
-        entry
-            .pty
-            .lock()
-            .map_err(|_| PtyWriteError { applied_prefix: 0 })?
-            .resize(geometry)
-            .map_err(|_| PtyWriteError { applied_prefix: 0 })
+        self.terminals.resize(terminal, geometry)
     }
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), PtyWriteError> {
-        let Some(key) = self.selected.as_ref() else {
-            return Err(PtyWriteError { applied_prefix: 0 });
-        };
-        let Some(terminal) = self.terminals.get(key) else {
-            return Err(PtyWriteError { applied_prefix: 0 });
-        };
-        terminal
-            .pty
-            .lock()
-            .map_err(|_| PtyWriteError { applied_prefix: 0 })?
-            .write_all(bytes)
+        self.terminals.write_all(bytes)
     }
     fn release(&mut self, terminal: &TerminalRef) -> bool {
-        release_owned_pty(&mut self.terminals, &mut self.selected, terminal)
+        self.terminals.release(terminal)
     }
 }
 
@@ -498,8 +513,7 @@ pub(super) enum PtyObservation {
 }
 
 pub(super) struct DaemonPty {
-    pub(super) terminals: BTreeMap<String, OwnedPty>,
-    pub(super) selected: Option<String>,
+    pub(super) terminals: PtyTransports,
     pub(super) observations: SyncSender<PtyObservation>,
     pub(super) metrics: Arc<TerminalPipelineMetrics>,
     pub(super) children: Arc<SpawnedChildren>,
@@ -515,8 +529,7 @@ impl DaemonPty {
         let (observations, receiver) = mpsc::sync_channel(PTY_OBSERVATION_QUEUE_ITEMS);
         (
             Self {
-                terminals: BTreeMap::new(),
-                selected: None,
+                terminals: PtyTransports::default(),
                 observations,
                 metrics,
                 children,
@@ -581,18 +594,10 @@ impl GenericPtySpawner for DaemonPty {
                 return Err(SpawnFailure::Ambiguous);
             }
         };
-        let pty = Arc::new(Mutex::new(pty));
-        self.terminals.insert(
-            terminal.terminal_id.as_str(),
-            OwnedPty {
-                terminal: terminal.clone(),
-                pty: Arc::clone(&pty),
-            },
-        );
+        let exit_pty = self.terminals.register(terminal, pty);
         let output_sender = self.observations.clone();
         let metrics = Arc::clone(&self.metrics);
         let output_terminal = terminal.clone();
-        let exit_pty = Arc::clone(&pty);
         let shutdown = Arc::clone(&self.shutdown);
         // As in the Agent spawner: the watcher thread owns the release token, so
         // the proof lives exactly as long as this child does.
@@ -646,14 +651,10 @@ impl GenericPtySpawner for DaemonPty {
     ) -> Result<(), usagi_daemon::usecase::generic_terminal::GenericTerminateReapError> {
         use usagi_daemon::usecase::generic_terminal::GenericTerminateReapError;
 
-        let key = terminal.terminal_id.as_str();
         let pty = Arc::clone(
-            &self
-                .terminals
-                .get(&key)
-                .filter(|entry| entry.terminal.fences(terminal))
-                .ok_or(GenericTerminateReapError)?
-                .pty,
+            self.terminals
+                .get(terminal)
+                .ok_or(GenericTerminateReapError)?,
         );
         let outcome = pty
             .lock()
@@ -664,35 +665,26 @@ impl GenericPtySpawner for DaemonPty {
             ErrorLog::record(&entry);
             drop(reap_in_background(pty));
         }
-        release_owned_pty(&mut self.terminals, &mut self.selected, terminal);
+        self.terminals.release(terminal);
         Ok(())
     }
 
     fn shell_is_foreground(&mut self, terminal: &TerminalRef) -> Option<bool> {
         self.terminals
-            .get(&terminal.terminal_id.as_str())
-            .filter(|entry| entry.terminal.fences(terminal))?
-            .pty
+            .get(terminal)?
             .lock()
             .ok()?
             .shell_is_foreground()
     }
 
     fn shell_is_alone(&mut self, terminal: &TerminalRef) -> Option<bool> {
-        self.terminals
-            .get(&terminal.terminal_id.as_str())
-            .filter(|entry| entry.terminal.fences(terminal))?
-            .pty
-            .lock()
-            .ok()?
-            .shell_is_alone()
+        self.terminals.get(terminal)?.lock().ok()?.shell_is_alone()
     }
 }
 
-#[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=real_pty_generic_terminal_survives_normal_quit_and_tui_sigkill_without_respawn
-pub(super) fn send_pty_observation(
-    sender: &SyncSender<PtyObservation>,
-    observation: PtyObservation,
+pub(super) fn send_pty_observation<T>(
+    sender: &SyncSender<T>,
+    observation: T,
     bytes: usize,
     metrics: &TerminalPipelineMetrics,
 ) -> Result<(), ()> {
@@ -700,51 +692,24 @@ pub(super) fn send_pty_observation(
         Ok(()) => Ok(()),
         Err(TrySendError::Full(observation)) => {
             metrics.observe_backpressure(bytes);
-            sender.send(observation).map_err(|_| ())
+            sender.send(observation).or(Err(()))
         }
         Err(TrySendError::Disconnected(_)) => Err(()),
     }
 }
 
-#[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=real_pty_entry_resize_quit_and_reattach_restore_terminal
 impl PtyWriter for DaemonPty {
-    fn select_terminal(&mut self, terminal: &usagi_core::domain::id::TerminalRef) {
-        self.selected = Some(terminal.terminal_id.as_str());
+    fn select_terminal(&mut self, terminal: &TerminalRef) {
+        self.terminals.select(terminal);
     }
-    fn resize(
-        &mut self,
-        terminal: &usagi_core::domain::id::TerminalRef,
-        geometry: Geometry,
-    ) -> Result<(), PtyWriteError> {
-        let Some(entry) = self
-            .terminals
-            .get(&terminal.terminal_id.as_str())
-            .filter(|entry| entry.terminal.fences(terminal))
-        else {
-            return Err(PtyWriteError { applied_prefix: 0 });
-        };
-        entry
-            .pty
-            .lock()
-            .map_err(|_| PtyWriteError { applied_prefix: 0 })?
-            .resize(geometry)
-            .map_err(|_| PtyWriteError { applied_prefix: 0 })
+    fn resize(&mut self, terminal: &TerminalRef, geometry: Geometry) -> Result<(), PtyWriteError> {
+        self.terminals.resize(terminal, geometry)
     }
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), PtyWriteError> {
-        let Some(key) = self.selected.as_ref() else {
-            return Err(PtyWriteError { applied_prefix: 0 });
-        };
-        let Some(terminal) = self.terminals.get(key) else {
-            return Err(PtyWriteError { applied_prefix: 0 });
-        };
-        terminal
-            .pty
-            .lock()
-            .map_err(|_| PtyWriteError { applied_prefix: 0 })?
-            .write_all(bytes)
+        self.terminals.write_all(bytes)
     }
     fn release(&mut self, terminal: &TerminalRef) -> bool {
-        release_owned_pty(&mut self.terminals, &mut self.selected, terminal)
+        self.terminals.release(terminal)
     }
 }
 
@@ -919,4 +884,102 @@ pub(super) fn new_terminal_runtime(
     )
     .map_err(|_| std::io::Error::other("invalid generic terminal snapshot"))?;
     Ok(Arc::new(Mutex::new(runtime)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use usagi_core::domain::id::{DaemonGeneration, SessionId, WorkspaceId, WorktreeId};
+
+    #[test]
+    fn agent_pty_only_delivers_writes_for_the_full_current_reference() {
+        let (mut writer, _) = AgentPty::new(
+            BTreeMap::new(),
+            Arc::new(TerminalPipelineMetrics::default()),
+            Arc::new(SpawnedChildren::default()),
+            Arc::new(ShutdownRequest::new()),
+        );
+        let rejected = Err(PtyWriteError { applied_prefix: 0 });
+        assert_eq!(writer.write_all(b"unselected"), rejected);
+
+        let terminal = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            terminal_id: TerminalId::new(),
+            workspace_id: WorkspaceId::new(),
+            session_id: Some(SessionId::new()),
+            worktree_id: WorktreeId::new(),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let shell = |command: &str| {
+            PtyTerminal::spawn_with(
+                "/bin/sh",
+                &["-c".into(), command.into()],
+                &[],
+                directory.path(),
+                Geometry { cols: 80, rows: 24 },
+            )
+            .unwrap()
+        };
+        // Select a valid owner and replace it before the next write.
+        let previous = TerminalRef {
+            daemon_generation: DaemonGeneration::new(),
+            ..terminal.clone()
+        };
+        let old = writer.terminals.register(&previous, shell("exit 0"));
+        writer.select_terminal(&previous);
+        assert_eq!(old.lock().unwrap().wait().unwrap(), 0);
+        let pty = writer.terminals.register(
+            &terminal,
+            shell("read -r line && test \"$line\" = accepted"),
+        );
+        assert_eq!(writer.write_all(b"previous"), rejected);
+
+        let geometry = Geometry { cols: 91, rows: 37 };
+        for stale in [
+            previous.clone(),
+            TerminalRef {
+                workspace_id: WorkspaceId::new(),
+                ..terminal.clone()
+            },
+            TerminalRef {
+                session_id: None,
+                ..terminal.clone()
+            },
+            TerminalRef {
+                worktree_id: WorktreeId::new(),
+                ..terminal.clone()
+            },
+            TerminalRef {
+                terminal_id: TerminalId::new(),
+                ..terminal.clone()
+            },
+        ] {
+            writer.select_terminal(&stale);
+            assert_eq!(writer.write_all(b"stale"), rejected);
+            assert_eq!(writer.resize(&stale, geometry), rejected);
+            assert!(!writer.release(&stale));
+        }
+
+        writer.select_terminal(&terminal);
+        assert!(!writer.release(&previous));
+        writer.resize(&terminal, geometry).unwrap();
+        writer.write_all(b"accepted").unwrap();
+        writer.pause_before_submit();
+        writer.write_all(b"\r").unwrap();
+
+        // The shell checks the entire line, including any wrongly delivered prefix.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pty.lock().unwrap().try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = pty.lock().unwrap().try_wait().unwrap();
+        pty.lock().unwrap().terminate_reap().unwrap();
+        assert_eq!(status, Some(0));
+        assert!(writer.release(&terminal));
+        assert!(writer.terminals.is_empty());
+        assert!(writer.terminals.selected.is_none());
+        assert!(!writer.release(&terminal));
+        assert_eq!(writer.write_all(b"released"), rejected);
+    }
 }

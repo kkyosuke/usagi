@@ -10389,8 +10389,16 @@ fn generic_pty_reports_child_exit_after_the_shell_exits() {
         Arc::clone(&shutdown),
     );
 
+    // A selection made before registration must not reach another generation
+    // that later appears under the same terminal ID.
+    let previous = TerminalRef {
+        daemon_generation: DaemonGeneration::new(),
+        ..terminal.clone()
+    };
+    pty.select_terminal(&previous);
     pty.spawn(&launch, &terminal, Geometry { cols: 80, rows: 24 })
         .unwrap();
+    let stale_write = pty.write_all(b":\n");
     pty.resize(&terminal, Geometry { cols: 91, rows: 37 })
         .unwrap();
     pty.select_terminal(&terminal);
@@ -10410,6 +10418,13 @@ fn generic_pty_reports_child_exit_after_the_shell_exits() {
         }
     }
     assert!(!shutdown.is_requested());
+    assert_eq!(stale_write, Err(PtyWriteError { applied_prefix: 0 }));
+    assert!(pty.release(&terminal));
+    assert!(!pty.release(&terminal));
+    assert_eq!(
+        pty.write_all(b"after exit"),
+        Err(PtyWriteError { applied_prefix: 0 })
+    );
 }
 
 /// A wall clock the idle-close test moves by hand.
@@ -10640,9 +10655,13 @@ fn full_pty_observation_queue_backpressures_without_reordering() {
         worktree_id: WorktreeId::new(),
     };
     let (sender, receiver) = mpsc::sync_channel(1);
-    sender
-        .send(PtyObservation::Output(terminal.clone(), vec![1]))
-        .unwrap();
+    send_pty_observation(
+        &sender,
+        PtyObservation::Output(terminal.clone(), vec![1]),
+        1,
+        &metrics,
+    )
+    .unwrap();
     let blocked_sender = sender;
     let blocked_metrics = Arc::clone(&metrics);
     let blocked_terminal = terminal.clone();
@@ -10657,6 +10676,7 @@ fn full_pty_observation_queue_backpressures_without_reordering() {
         blocked_sender
             .send(PtyObservation::Exited(blocked_terminal, 0, None))
             .unwrap();
+        blocked_sender
     });
 
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -10676,7 +10696,10 @@ fn full_pty_observation_queue_backpressures_without_reordering() {
         receiver.recv().unwrap(),
         PtyObservation::Exited(actual, 0, None) if actual == terminal
     ));
-    producer.join().unwrap();
+    let sender = producer.join().unwrap();
+    drop(receiver);
+    assert!(send_pty_observation(&sender, PtyObservation::Shutdown, 0, &metrics).is_err());
+    assert_eq!(metrics.backpressured_bytes.load(Ordering::Relaxed), 7);
 }
 
 /// A [`ChildProcessProbe`] the test writes the OS's answers into.
