@@ -9176,6 +9176,7 @@ fn cold_start_uses_the_running_handshakes_implicit_workspace_rule() {
         assert_eq!(refusal.side_effect, SideEffect::None);
         assert!(refusal.message.contains("Open → Ctrl-X"));
         assert!(refusal.message.contains("usagi clean --forget <PATH>"));
+        assert!(!refusal.message.contains(".;"));
     }
     assert!(!plain.join(".usagi").exists());
 }
