@@ -585,6 +585,36 @@ fn cold_restart_keeps_the_initial_workspace_across_channels() {
 }
 
 #[test]
+fn opening_a_project_keeps_the_callers_relative_data_home() {
+    let _guard = daemon_fixture::heavy_e2e_lock();
+    let fixture = daemon_fixture::short_dir("open-");
+    let caller = fixture.path().canonicalize().unwrap();
+    let project = caller.join("repo");
+    std::fs::create_dir(&project).unwrap();
+    git(&project, &["init", "-q"]);
+    let output = daemon_fixture::usagi_command(
+        Path::new("r"),
+        Channel::Local,
+        &caller,
+        &["open".as_ref(), "repo".as_ref()],
+    )
+    .env("USAGI_TRUST_ROOT", &caller)
+    .output()
+    .unwrap();
+    // Reap both possible launches even if the child resolved r inside repo.
+    let misplaced = project.join("r").exists();
+    daemon_fixture::reap(&caller.join("r"));
+    daemon_fixture::reap(&project.join("r"));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        caller
+            .join("r/local/daemon/initial-workspace.json")
+            .is_file()
+    );
+    assert!(!misplaced);
+}
+
+#[test]
 fn cold_restart_keeps_a_relative_home_when_switching_workspace() {
     let _guard = daemon_fixture::heavy_e2e_lock();
     // Both possible homes are fixtures so even a misdirected launch is reaped.

@@ -128,7 +128,7 @@ pub struct WorkspaceReplaced;
 
 impl std::fmt::Display for WorkspaceReplaced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The project at this path has changed. Use Open → Ctrl-X or preview `usagi clean --forget <PATH>` and repeat with --apply before reopening.")
+        f.write_str("The project at this path has changed. Use Open → Ctrl-X or preview `usagi clean --forget <PATH>` and repeat with --apply before reopening")
     }
 }
 

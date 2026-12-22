@@ -4051,11 +4051,15 @@ fn declaring_the_opened_workspace_selects_it_for_every_later_connection() {
 
 #[test]
 fn a_lifecycle_start_runs_in_the_workspace_being_opened() {
+    use std::ffi::OsStr;
+
     let exe = PathBuf::from("/usr/bin/usagi");
-    let start = lifecycle_command(&exe, &["daemon", "start"], None);
+    let home = OsStr::new("usagi tools/local");
+    let start = lifecycle_command(&exe, &["daemon", "start"], None, Some(home)).unwrap();
     // Without a selection the child inherits this process's directory, which
     // is what a plain `usagi daemon start` means.
     assert_eq!(start.get_current_dir(), None);
+    assert!(start.get_envs().next().is_none());
     assert_eq!(
         start.get_args().collect::<Vec<_>>(),
         vec!["daemon", "start"]
@@ -4066,8 +4070,14 @@ fn a_lifecycle_start_runs_in_the_workspace_being_opened() {
     // fresh daemon would bind this process's directory and then refuse the
     // very connection that started it.
     let opened = PathBuf::from("/workspace/root");
-    let restart = lifecycle_command(&exe, &["daemon", "restart"], Some(opened.clone()));
+    let restart =
+        lifecycle_command(&exe, &["daemon", "restart"], Some(&opened), Some(home)).unwrap();
     assert_eq!(restart.get_current_dir(), Some(opened.as_path()));
+    let base = std::env::current_dir().unwrap().join(home);
+    assert_eq!(
+        restart.get_envs().collect::<Vec<_>>(),
+        [(OsStr::new(paths::DATA_DIR_ENV), Some(base.as_os_str()))]
+    );
     // Development consumes a build-mismatch trigger with a *planned*
     // replacement: the live-runtime guard decides between a cold transition
     // and a seamless rollover, so no `--force` override is passed and a
@@ -9157,6 +9167,18 @@ fn cold_start_uses_the_running_handshakes_implicit_workspace_rule() {
         cold_start_workspace(&daemon, &bound(&removed_child), None, None).unwrap(),
         plain
     );
+
+    std::fs::rename(&plain, directory.path().join("original")).unwrap();
+    std::fs::create_dir_all(plain.join(".git")).unwrap();
+    for workspace in [bound(&plain), bound(&child), selected] {
+        let refusal = cold_start_workspace(&daemon, &workspace, None, None).unwrap_err();
+        assert!(is_workspace_mismatch(&refusal));
+        assert_eq!(refusal.side_effect, SideEffect::None);
+        assert!(refusal.message.contains("Open → Ctrl-X"));
+        assert!(refusal.message.contains("usagi clean --forget <PATH>"));
+        assert!(!refusal.message.contains(".;"));
+    }
+    assert!(!plain.join(".usagi").exists());
 }
 
 #[test]
