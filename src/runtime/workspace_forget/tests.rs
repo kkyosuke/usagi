@@ -13,7 +13,7 @@ use usagi_core::domain::{
 use usagi_core::infrastructure::{
     ipc::BuildIdentity, persistence::store_lock::StoreLock, store::settings::WorkspaceSettingsStore,
 };
-use usagi_core::usecase::workspace::register;
+use usagi_core::usecase::workspace::{record_last_projects, register};
 use usagi_daemon::infrastructure::{
     session_lifecycle::FileSessionLifecycle,
     session_worktree::{SystemGit, SystemSessionWorktreeIo},
@@ -124,12 +124,11 @@ fn check_replacement(path_only: bool) {
     storage
         .save_unites(&[Unite::new(group.clone(), Utc::now())])
         .unwrap();
-    storage
-        .save_last_projects(&LastProjectSet {
-            paths: group,
-            active: old.path.clone(),
-        })
-        .unwrap();
+    let last = LastProjectSet {
+        paths: group,
+        active: old.path.clone(),
+    };
+    record_last_projects(&storage, &last, |_| true).unwrap();
     fs::rename(&old.path, old.path.with_file_name("original")).unwrap();
     fs::create_dir(&old.path).unwrap();
     let settings = WorkspaceSettingsStore::new(&old.path);

@@ -283,7 +283,6 @@ pub fn record_last_projects(
     projects: &LastProjectSet,
     current: impl Fn(&Workspace) -> bool,
 ) -> Result<()> {
-    anyhow::ensure!(projects.is_valid(), "invalid last project set");
     storage.transact(|tx| {
         check_deck(&tx.load_workspaces()?, &projects.paths, current)?;
         tx.replace_last_projects(Some(projects))
@@ -807,7 +806,7 @@ mod tests {
         let projected = super::recent_for_workspaces(&storage, vec![keep.clone()]);
         assert_eq!(projected.len(), 2);
         assert_eq!(projected[0].updated_at(), Some(ts(4)));
-        storage.save_last_projects(&last).unwrap();
+        record_last_projects(&storage, &last, |_| true).unwrap();
 
         let selected = std::slice::from_ref(&gone.path);
         assert!(
@@ -847,6 +846,7 @@ mod tests {
         use crate::infrastructure::persistence::json_file::{
             AtomicWriteStage, fail_next_atomic_write,
         };
+        use crate::usecase::ports::WorkspaceRepository;
         use std::cell::Cell;
 
         let (_tmp, storage) = storage();
@@ -862,7 +862,9 @@ mod tests {
         storage
             .save_unites(&[Unite::new(last.paths.clone(), ts(2))])
             .unwrap();
-        storage.save_last_projects(&last).unwrap();
+        storage
+            .transact(|tx| tx.replace_last_projects(Some(&last)))
+            .unwrap();
 
         let prepared = Cell::new(0);
         let finished = Cell::new(false);
@@ -924,7 +926,7 @@ mod tests {
             paths: group.paths.clone(),
             active: "/beta".into(),
         };
-        storage.save_last_projects(&deck).unwrap();
+        record_last_projects(&storage, &deck, |_| true).unwrap();
 
         let selected = Some(std::slice::from_ref(&gone.path));
         assert_eq!(

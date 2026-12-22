@@ -127,7 +127,7 @@ mod tests {
         store::lifecycle::DaemonLifecycleStore,
         workspace_state::{self, WorkspaceState},
     };
-    use usagi_core::usecase::workspace::open;
+    use usagi_core::usecase::{ports::WorkspaceRepository, workspace::open};
     use usagi_daemon::infrastructure::unix_transport::ensure_private_dir;
 
     use super::*;
@@ -163,7 +163,9 @@ mod tests {
         };
         let group = Unite::new(last.paths.clone(), Utc::now());
         storage.save_unites(std::slice::from_ref(&group)).unwrap();
-        storage.save_last_projects(&last).unwrap();
+        storage
+            .transact(|tx| tx.replace_last_projects(Some(&last)))
+            .unwrap();
         fs::rename(root, root.with_file_name("moved")).unwrap();
         fs::create_dir_all(root.join(".usagi/sessions/push")).unwrap();
         let keep = root.join(".usagi/sessions/push/work");

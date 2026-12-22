@@ -148,6 +148,7 @@ pub trait WorkspaceRegistryTransaction {
     ///
     /// Returns an error when Unite storage cannot be written.
     fn save_unites(&self, unites: &[Unite]) -> Result<()>;
+
     /// Read the saved tab order under the registry lock.
     ///
     /// # Errors
@@ -157,7 +158,8 @@ pub trait WorkspaceRegistryTransaction {
     /// Replace the saved deck, or clear it after its last member is removed.
     ///
     /// # Errors
-    /// Returns an error if the change cannot be persisted.
+    /// Reject invalid decks without modifying saved history. Return an error
+    /// if the change cannot be persisted.
     fn replace_last_projects(
         &self,
         projects: Option<&crate::domain::recent::LastProjectSet>,
