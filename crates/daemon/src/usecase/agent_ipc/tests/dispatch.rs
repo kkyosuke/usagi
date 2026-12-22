@@ -3830,3 +3830,122 @@ fn exercise_stopped_turns(runtime: &mut AgentRuntime, cred: &str) {
     runtime.report_agent_phase(cred, AgentPhase::Ready).unwrap();
     assert!(!runtime.submitted_turns.contains_key(&id));
 }
+
+fn compact_acknowledged_reports(store: &DispatchStore, caller: &CallerRef) {
+    // Eight individually valid reports plus their metadata exceed the 4 MiB
+    // journal limit. ACK the first filler too so compaction can free enough space.
+    for i in 0..8 {
+        store
+            .append_inbox(
+                caller,
+                InboxMessage {
+                    run_id: OperationId::new(),
+                    from: WorkerRef {
+                        session_id: Some(SessionId::new()),
+                        agent_id: AgentId::new(),
+                    },
+                    kind: InboxKind::Completed,
+                    summary: "x".repeat(512 * 1024),
+                    result: None,
+                    created_at: Utc::now(),
+                    read: false,
+                },
+            )
+            .unwrap();
+        if i == 0 {
+            let page = store.inbox_page(caller, None, 100, true, None).unwrap();
+            store.ack_inbox(caller, page.next_cursor).unwrap();
+        }
+    }
+}
+
+#[test]
+fn compacted_reports_stay_final_on_retry_and_worker_exit() {
+    use usagi_core::domain::agent::StructuredResult;
+
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(fixture.path().join("claude"), "fixture").unwrap();
+    let mut runtime = runtime_with_fixture(FixtureLocator(fixture.path().to_path_buf()));
+    runtime.dispatch = DispatchStore::new(fixture.path());
+    let scope = FakeScope(Ok(configured_scope(fixture.path())));
+    let director = root_intent(None);
+    runtime
+        .launch(&OperationId::new().to_string(), &director, &scope)
+        .unwrap();
+    let credential = runtime.mcp_callers.keys().next().unwrap().clone();
+    runtime
+        .report_agent_phase(&credential, AgentPhase::Ready)
+        .unwrap();
+    let caller = runtime.mcp_dispatch_context(&credential).unwrap().caller;
+
+    let mut workers = Vec::new();
+    for (kind, expected) in [
+        (InboxKind::Completed, RunStatus::Completed),
+        (InboxKind::Failed, RunStatus::Failed),
+        (InboxKind::NoReport, RunStatus::NoReport),
+    ] {
+        let id = OperationId::new();
+        let intent = DispatchIntent {
+            workspace: director.workspace,
+            session_name: format!("worker-{}", workers.len()),
+            caller: caller.clone(),
+            agent: DispatchAgentIntent::New {
+                runtime: AgentProfileId::new("claude").unwrap(),
+                model: ModelSelector::new("test").unwrap(),
+            },
+            prompt: "finish".into(),
+        };
+        let worker = runtime
+            .dispatch(&id.to_string(), &intent, SessionId::new(), &scope)
+            .unwrap();
+        let credential = runtime
+            .mcp_callers
+            .iter()
+            .find(|(_, worker)| worker.operation == id)
+            .unwrap()
+            .0
+            .clone();
+        if kind == InboxKind::NoReport {
+            for _ in 0..2 {
+                runtime
+                    .report_agent_phase(&credential, AgentPhase::Ended)
+                    .unwrap();
+            }
+        } else {
+            assert!(
+                runtime
+                    .report_from_mcp(&credential, Some(id), kind, "first".into(), None)
+                    .unwrap()
+                    .accepted
+            );
+        }
+        let run = runtime.dispatch_store().run(id).unwrap().unwrap();
+        assert_eq!(run.status, expected);
+        workers.push((run, credential, worker.terminal));
+    }
+
+    compact_acknowledged_reports(runtime.dispatch_store(), &caller);
+    let retained = runtime.dispatch_store().inbox(&caller).unwrap();
+    pty_mut(&mut runtime).writes.clear();
+    for (run, credential, terminal) in workers {
+        assert!(retained.iter().all(|msg| msg.run_id != run.run_id));
+        assert!(runtime.mcp_dispatch_context(&credential).is_some());
+        for kind in [InboxKind::Completed, InboxKind::Failed] {
+            let result = (kind == InboxKind::Completed).then(|| StructuredResult {
+                pr: Some("https://github.com/fixture/report/pull/2".into()),
+                ..Default::default()
+            });
+            let retry = runtime
+                .report_from_mcp(&credential, Some(run.run_id), kind, "retry".into(), result)
+                .unwrap();
+            assert!(!retry.accepted);
+            assert!(retry.committed.is_none());
+        }
+        runtime.exit(&terminal, 0).unwrap();
+        assert_eq!(runtime.dispatch_store().run(run.run_id).unwrap(), Some(run));
+    }
+    assert_eq!(pty(&runtime).writes, [] as [u8; 0]);
+    let after = runtime.dispatch_store().inbox(&caller).unwrap();
+    assert_eq!(after.len(), retained.len());
+    assert_eq!(after, retained);
+}

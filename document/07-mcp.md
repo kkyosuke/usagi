@@ -438,9 +438,13 @@ unread stateへ収束し、retention済みcursorはexpiredとして拒否する�
 worker のセッションを特定し、PR 一覧にその URL を登録する。TUI のサイドバーと PR 画面は同じ一覧を参照する。
 短縮参照や不正な値は inbox にだけ残す。
 
-PR 一覧の更新に失敗しても完了報告は inbox に残り、再試行可能なエラーを返す。`agent_complete` の再送時は
-`result` を省略しても初回の URL で登録を再試行する。再送で別の URL を登録したり、初回の報告にない PR を
-追加したりすることはできない。現在の run に属さない報告と `agent_fail` は PR 一覧を変更しない。
+PR 一覧の更新に失敗しても完了報告は inbox に残り、再試行可能なエラーを返す。報告が inbox に残っている間は、
+`agent_complete` の再送時に `result` を省略しても初回の URL で登録を再試行する。再送で別の URL を登録したり、
+初回の報告にない PR を追加したりすることはできない。現在の run に属さない報告と `agent_fail` は PR 一覧を変更しない。
+
+ACK 済みの報告が[保持上限](05-daemon.md#durable-store-の-retention)により inbox から削除されても、終了済みの
+run とその binding が残っていれば、再送には `already_reported: true` を返す。報告の再作成、caller への再通知、
+PR 一覧の更新は行わない。
 
 `result.artifact` に artifacts/ を基準とした掲載ファイルの相対パスを指定すると、完了報告の代表成果として TUI から開ける。省略したときは有効な `result.pr` が代表成果になる。
 

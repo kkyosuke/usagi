@@ -1359,7 +1359,7 @@ inventory へ投影する。明示的な artifact field なので自動表示候
 使わず、inbox に最初に保存された `Completed` report を読み直して同じ URL の投影だけを冪等に再試行する。late report、
 `agent_fail`、session を持たない root worker、canonical URL へ変換できない短縮参照や不正値は inventory を変更しない。
 inbox delivery は成果報告の authority、PR inventory は補助 projection であるため、projection の保存失敗は完了報告を
-巻き戻さない。ただし tool response は retryable error とし、同じ report の再送で保存済み artifact を再投影できる。
+巻き戻さない。ただし tool response は retryable error とし、報告が inbox に残っている間は再送で保存済み artifact を再投影できる。
 
 **検出は output の受理と同じ critical section では行わない**。PTY observer が runtime lock 内で行うのは journal への
 commit だけで、lock を解放した後に同じ bytes を bounded queue へ submit する。scan と durable write は専用の
@@ -2492,6 +2492,9 @@ caller credential を受け取る。claim は kernel 由来の peer PID / 親 PI
 この事前許可も spawn 時 argv に限り、durable snapshot や IPC response には残らない。
 
 [`dispatch` request](04-ipc.md#dispatch-request) はこの launch 経路を再実装せずに合成する。daemon は session を lifecycle 経由で upsert し、worker Agent と `DispatchRun` / caller↔worker binding を durable registry に保存してから同じ runtime で prompt を起動する。PTY exit の durable commit 後、Completed / Failed inbox delivery が無ければ caller inbox に NoReport を一度だけ配送する。対話 CLI はターン終了後もプロセスが生き続けるため、委譲済み worker が未報告のまま `Stop`（`AgentPhase::Ended`）を報告した場合も保護する: 自身がアクティブな子 run や未読の子報告を持たない限り、1 回目の未報告 `Ended` で当該 worker PTY へ `agent_complete` / `agent_fail` を促すリマインダーを 1 度だけ送り（書き込み失敗時は既送信にしない）、2 回目の未報告 `Ended` で `InboxKind::NoReport` を確定し run を `NoReport`・agent を `Idle` へ遷移させて caller を起こす。完了・失敗・`NoReport` の caller 通知は phase-gated で行い、live caller が `Running` / `Waiting` の間や、exact resume 直後の Claude / Codex が `SessionStart`（`Ready`）を報告する前は PTY へ衝突送信せず inbox に保持し、`Ready` / `Ended` 到達時に即時配送する（`SessionStart` フックを持たない Antigravity は `None` phase でも未読通知をブロックしない）。PTY wake に添える `Summary:` preview は ANSI escape・制御文字（`Ctrl-C` 等）・Unicode 双方向制御文字・改行を除去・空白正規化し最大 200 文字（超過時は末尾に `…` を付与、空になる場合は `(see inbox)`）の安全な 1 行へサニタイズした上で末尾の Enter だけを送信し、原文の `summary` は durable な `agent_inbox` に無改変で保持する。また pre-spawn の role 解決で `roles.toml` の読み込みまたは解決に失敗した場合は、ファイル本文や `instructions` を含まない安全な診断理由を `ErrorLog` へ記録した上で fail-closed に拒否する。completion と exit は同じ `CompletionFence` を照合するため、late と wrong-generation は state や inbox を変更しない。duplicate completion は inbox を増やさず、最初に確定した message の kind を権威として run / agent status の冪等な遷移だけを再実行する。run と agent の遷移は同じ dispatch registry lock 内で行い、agent は `current_run` が報告対象 run と一致する場合だけ解放するため、同じ Agent identity を再利用した後続 run を旧 report が上書きしない。これにより inbox 保存後の registry 保存失敗を同じ report の再送で収束させ、再送 payload による outcome の差し替えは許さない。
+
+ACK 済みの報告が inbox から削除された後は、dispatch registry の `Completed` / `Failed` / `NoReport` を
+確定済みの結果として扱う。報告を再送しても結果を変更せず、worker の PTY が終了しても `NoReport` を追加しない。
 
 Agent の workspace ownership と新しい prompt queue は `dispatch-workspaces.json` に保存する。`dispatch.json` の schema を
 変えないため、planned rollover 中に旧 draining generation が Agent exit を whole-snapshot 保存しても ownership を消さない。
