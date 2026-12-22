@@ -68,9 +68,8 @@ use agent::{
     clear_pending_daemon_agent_restart, current_agent_integrations, live_tenant_inventory,
     open_agent_runtime, planned_agent_workspace_root, provisioned_agent_command,
     read_pending_daemon_agent_restart, reconcile_removed_session_agents,
-    restore_pending_daemon_agents, retained_startup_root, send_agent_observation,
-    start_daemon_agent_restart_recovery, start_decision_maintenance,
-    write_pending_daemon_agent_restart,
+    restore_pending_daemon_agents, retained_startup_root, start_daemon_agent_restart_recovery,
+    start_decision_maintenance, write_pending_daemon_agent_restart,
 };
 
 use workers::{

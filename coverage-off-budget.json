@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "total": 526,
+  "total": 522,
   "owners": {
     "core": 16,
-    "daemon": 364,
+    "daemon": 360,
     "root-cli": 37,
     "tui": 109
   },
@@ -67,7 +67,7 @@
     "src/runtime/cli.rs": 10,
     "src/runtime/clipboard.rs": 1,
     "src/runtime/daemon.rs": 47,
-    "src/runtime/daemon/agent.rs": 18,
+    "src/runtime/daemon/agent.rs": 17,
     "src/runtime/daemon/agent_provisioning.rs": 22,
     "src/runtime/daemon/agent_provisioning/agy.rs": 2,
     "src/runtime/daemon/agent_provisioning/agy/alias.rs": 1,
@@ -80,7 +80,7 @@
     "src/runtime/daemon/ipc_accept.rs": 19,
     "src/runtime/daemon/managed_update.rs": 1,
     "src/runtime/daemon/notifications.rs": 2,
-    "src/runtime/daemon/pty.rs": 11,
+    "src/runtime/daemon/pty.rs": 8,
     "src/runtime/daemon/secure_path.rs": 4,
     "src/runtime/daemon/service_context.rs": 1,
     "src/runtime/daemon/session_cache.rs": 10,
