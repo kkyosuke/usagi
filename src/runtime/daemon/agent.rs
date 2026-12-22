@@ -117,8 +117,28 @@ impl TenantWorkspaces {
 
     /// The startup workspace this generation still answers for at `root`, if it
     /// is that workspace. See [`retained_startup_root`].
-    pub(super) fn retained_startup(&self, root: &Path) -> Option<PathBuf> {
-        retained_startup_root(&self.initial, root)
+    pub(super) fn retained_startup(
+        &self,
+        root: &Path,
+    ) -> Result<Option<PathBuf>, usagi_core::infrastructure::ipc::ProtocolError> {
+        let Some(retained) = retained_startup_root(&self.initial, root) else {
+            return Ok(None);
+        };
+        match workspace_state::verified_owner(&self.daemon_dir, root) {
+            Ok(Some(owner)) if owner.root() == retained => Ok(Some(retained)),
+            Ok(_) => Err(self.replaced_generation_refusal()),
+            Err(error) => Err(self.workspace_refusal(&error)),
+        }
+    }
+
+    fn workspace_refusal(
+        &self,
+        error: &dyn std::fmt::Display,
+    ) -> usagi_core::infrastructure::ipc::ProtocolError {
+        usagi_core::infrastructure::ipc::workspace_refusal_serving(
+            &error.to_string(),
+            &self.served(),
+        )
     }
 
     /// The refusal for a workspace this generation holds no authority to open.
@@ -151,6 +171,7 @@ impl TenantWorkspaces {
             .tenants
             .adopted()
             .iter()
+            .filter(|tenant| tenant.verify().is_ok())
             .map(|tenant| paths::wire_workspace_root(tenant.root()))
             .collect();
         served.sort_unstable();
@@ -192,8 +213,10 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
             // authority over it now, or refuses that workspace alone.
             Some(ClientWorkspace::Selected { root }) => {
                 let root = Self::canonical(root)?;
-                if self.tenants.tenant(&root).is_some() {
-                    return Ok(paths::wire_workspace_root(&root));
+                match self.tenants.checked_tenant(&root) {
+                    Ok(Some(_)) => return Ok(paths::wire_workspace_root(&root)),
+                    Ok(None) => {}
+                    Err(error) => return Err(self.workspace_refusal(&error)),
                 }
                 // One read, not a check followed by an `adopt`: between the two
                 // the sweep could give this very workspace back, and the `adopt`
@@ -201,7 +224,7 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
                 if !self.may_open() {
                     // `selected` names one workspace and only that one, so the
                     // retained startup root answers only for itself.
-                    return match self.retained_startup(&root) {
+                    return match self.retained_startup(&root)? {
                         Some(retained) if retained == root => Ok(paths::wire_workspace_root(&root)),
                         _ => Err(self.replaced_generation_refusal()),
                     };
@@ -213,10 +236,7 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
                     // The refused root is the one this daemon could *not* take,
                     // so naming it as the workspace served would contradict the
                     // sentence it is appended to.
-                    usagi_core::infrastructure::ipc::workspace_refusal_serving(
-                        &error.to_string(),
-                        &self.served(),
-                    )
+                    self.workspace_refusal(&error)
                 })?;
                 Ok(paths::wire_workspace_root(&root))
             }
@@ -238,13 +258,15 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
             Some(ClientWorkspace::Bound { root }) => {
                 let declared =
                     paths::canonical_workspace_root(root).unwrap_or_else(|_| PathBuf::from(root));
-                if let Some(owner) = self.tenants.owner_of(&declared) {
-                    return Ok(paths::wire_workspace_root(owner.root()));
+                match self.tenants.checked_owner_of(&declared) {
+                    Ok(Some(owner)) => return Ok(paths::wire_workspace_root(owner.root())),
+                    Ok(None) => {}
+                    Err(error) => return Err(self.workspace_refusal(&error)),
                 }
                 if !self.may_open() {
                     // The held tenants were already consulted just above; only
                     // the workspace this process was started in is left.
-                    return match self.retained_startup(&declared) {
+                    return match self.retained_startup(&declared)? {
                         Some(root) => Ok(paths::wire_workspace_root(&root)),
                         None => Err(self.replaced_generation_refusal()),
                     };
@@ -268,12 +290,9 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
                 //    considered, never an ancestor ([`adoptable_workspace_root`]).
                 let opening = implicit_bound_workspace(&self.daemon_dir, &declared)
                     .ok_or_else(|| unopened_bound_workspace_refusal(&declared, &self.served()))?;
-                self.tenants.adopt(&opening).map_err(|error| {
-                    usagi_core::infrastructure::ipc::workspace_refusal_serving(
-                        &error.to_string(),
-                        &self.served(),
-                    )
-                })?;
+                self.tenants
+                    .adopt(&opening)
+                    .map_err(|error| self.workspace_refusal(&error))?;
                 Ok(paths::wire_workspace_root(&opening))
             }
         }
@@ -981,6 +1000,7 @@ pub(super) fn planned_agent_workspace_roots(
         if let Some(lifecycle) = lifecycle
             && workspaces.contains(&lifecycle.workspace_id)
         {
+            state.verify().map_err(std::io::Error::other)?;
             let root = paths::canonical_workspace_root(state.root())
                 .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
             if root != state.root() || roots.insert(lifecycle.workspace_id, root).is_some() {

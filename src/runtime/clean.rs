@@ -1,6 +1,6 @@
 //! Production IO adapter for `usagi clean`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +9,8 @@ use std::process::ExitCode;
 use fs2::FileExt;
 use serde::Deserialize;
 use usagi_core::domain::daemon::DaemonRecord;
-use usagi_core::domain::id::DaemonGeneration;
+use usagi_core::domain::id::{DaemonGeneration, WorkspaceId};
+use usagi_core::domain::workspace::Workspace;
 use usagi_core::infrastructure::error_log::ErrorLog;
 use usagi_core::infrastructure::git::{
     GitOutput, GitRunner, confined_git_command, delete_branch, list_worktrees,
@@ -36,6 +37,7 @@ use usagi_daemon::usecase::resources::durable::assess_claims;
 use usagi_daemon::usecase::resources::shard::ShardDocument;
 
 use crate::runtime::daemon::observe_generation_process;
+use crate::runtime::workspace_forget;
 
 /// Discover and optionally remove orphan resources. Discovery is always done
 /// first, so an apply run prints the exact same plan it is about to execute.
@@ -51,7 +53,8 @@ pub(crate) fn run(
         writeln!(err, "clean: incomplete inventory: {warning}")?;
     }
     let planned = usagi_core::usecase::clean::plan_with_withheld(&discovery.inventory);
-    let candidates = planned.candidates;
+    let mut candidates = planned.candidates;
+    coalesce_project_data(&mut candidates);
     let withheld = usagi_core::usecase::clean::describe_withheld(&planned.withheld);
     let kept = usagi_core::usecase::clean::kept_claims(&discovery.inventory);
     if candidates.is_empty() {
@@ -100,7 +103,7 @@ pub(crate) fn run(
             protected += 1;
             continue;
         }
-        match apply_candidate(candidate, &storage, force) {
+        match apply_candidate(candidate, &storage, &discovery, force) {
             Ok(()) => removed += 1,
             Err(error) => {
                 writeln!(err, "clean: failed {}: {error}", describe(candidate))?;
@@ -179,20 +182,37 @@ fn clean_exit_code(failed: usize) -> ExitCode {
 struct Discovery {
     inventory: CleanInventory,
     warnings: Vec<String>,
+    registrations: BTreeMap<PathBuf, Workspace>,
+    identities: BTreeMap<PathBuf, WorkspaceId>,
+}
+
+/// A registered path and its lifecycle are one deletion. A failed unregister
+/// must never be followed by an independent attempt to erase its state.
+fn coalesce_project_data(candidates: &mut Vec<CleanCandidate>) {
+    let mut registered = BTreeSet::new();
+    for candidate in &*candidates {
+        if let CleanCandidate::Workspace { path } = candidate {
+            registered.insert(path.clone());
+        }
+    }
+    candidates.retain(|candidate| {
+        !matches!(candidate, CleanCandidate::Data { root, .. } if registered.contains(root))
+    });
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=clean_planner_classifies_all_effects
 fn discover() -> io::Result<Discovery> {
     let storage = Storage::open_default().map_err(io::Error::other)?;
-    let registered = storage
-        .load_workspaces()
-        .map_err(io::Error::other)?
-        .into_iter()
-        .map(|workspace| RegisteredWorkspace {
+    let mut registrations = BTreeMap::new();
+    let mut identities = BTreeMap::new();
+    let mut registered = Vec::new();
+    for workspace in storage.load_workspaces().map_err(io::Error::other)? {
+        registered.push(RegisteredWorkspace {
             exists: path_node_may_exist(&workspace.path),
-            path: workspace.path,
-        })
-        .collect();
+            path: workspace.path.clone(),
+        });
+        registrations.insert(workspace.path.clone(), workspace);
+    }
     let daemon_dir = paths::data_dir().map_err(io::Error::other)?.join("daemon");
     let states = workspace_state::adopted(&daemon_dir).map_err(io::Error::other)?;
     let mut daemon_data = Vec::with_capacity(states.len());
@@ -206,15 +226,27 @@ fn discover() -> io::Result<Discovery> {
         let root_exists = path_node_may_exist(state.root());
         let trusted_repository = state.root().is_absolute()
             && state.root().is_dir()
+            && state.verify().is_ok()
             && std::fs::canonicalize(state.root()).is_ok_and(|root| root == state.root());
         let mut unreadable = false;
-        let mut sessions = match DaemonLifecycleStore::new(state.dir()).session_names() {
-            Ok(Some(names)) => Some(names),
+        let mut sessions = match DaemonLifecycleStore::new(state.dir()).load() {
+            Ok(Some(lifecycle)) => {
+                identities.insert(state.root().to_path_buf(), lifecycle.workspace_id);
+                let mut names = BTreeSet::new();
+                for session in lifecycle.sessions {
+                    names.insert(session.name);
+                }
+                Some(names)
+            }
             Ok(None) => {
-                warnings.push(format!(
-                    "{} has no lifecycle document",
-                    state.root().display()
-                ));
+                // A registered but missing root can still be forgotten after
+                // a failed adoption wrote only its registration marker.
+                if root_exists || !registrations.contains_key(state.root()) {
+                    warnings.push(format!(
+                        "{} has no lifecycle document",
+                        state.root().display()
+                    ));
+                }
                 None
             }
             Err(error) => {
@@ -264,6 +296,8 @@ fn discover() -> io::Result<Discovery> {
         ));
     }
     Ok(Discovery {
+        registrations,
+        identities,
         inventory: CleanInventory {
             claims,
             processes: discover_processes(&daemon_dir),
@@ -276,22 +310,30 @@ fn discover() -> io::Result<Discovery> {
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=clean_planner_classifies_all_effects
-fn apply_candidate(candidate: &CleanCandidate, storage: &Storage, force: bool) -> io::Result<()> {
+fn apply_candidate(
+    candidate: &CleanCandidate,
+    storage: &Storage,
+    discovery: &Discovery,
+    force: bool,
+) -> io::Result<()> {
     match candidate {
-        CleanCandidate::Workspace { path } => {
-            if path_node_may_exist(path) {
-                return Err(io::Error::other("workspace path exists again"));
-            }
-            usagi_core::usecase::workspace::remove(storage, std::slice::from_ref(path))
-                .map_err(io::Error::other)?;
-            Ok(())
-        }
-        CleanCandidate::Data { root, dir } => {
-            let daemon_dir = paths::data_dir().map_err(io::Error::other)?.join("daemon");
-            let _daemon_fence = acquire_daemon_fence(&daemon_dir)?;
-            ensure_data_unlinked(&daemon_dir, root, dir)?;
-            remove_daemon_data(&daemon_dir.join(paths::WORKSPACE_STATE_DIR), dir)
-        }
+        CleanCandidate::Workspace { path } => workspace_forget::clean_registered(
+            storage,
+            discovery
+                .registrations
+                .get(path)
+                .ok_or(io::Error::other("missing registration in cleanup plan"))?,
+            discovery.identities.get(path).copied(),
+        ),
+        CleanCandidate::Data { root, dir } => workspace_forget::clean_unregistered(
+            storage,
+            root,
+            dir,
+            *discovery
+                .identities
+                .get(root)
+                .ok_or(io::Error::other("missing workspace ID in cleanup plan"))?,
+        ),
         CleanCandidate::Worktree {
             root,
             workspace,
@@ -669,7 +711,7 @@ fn helper_process_gone(pid: u32, start_identity: &str) -> bool {
         .is_ok_and(|observed| observed == start_identity)
 }
 
-fn ensure_data_unlinked(daemon_dir: &Path, root: &Path, dir: &Path) -> io::Result<()> {
+pub(super) fn ensure_data_unlinked(daemon_dir: &Path, root: &Path, dir: &Path) -> io::Result<()> {
     if !root.is_absolute() || path_node_may_exist(root) {
         return Err(io::Error::other(
             "workspace root exists again or has an untrusted spelling",
@@ -721,21 +763,6 @@ fn ensure_managed_worktree(
     Ok(())
 }
 
-fn remove_daemon_data(container: &Path, dir: &Path) -> io::Result<()> {
-    if dir.parent() != Some(container) {
-        return Err(io::Error::other(
-            "daemon data target is outside the workspace-state container",
-        ));
-    }
-    let metadata = std::fs::symlink_metadata(dir)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(io::Error::other(
-            "daemon data target is not a real directory",
-        ));
-    }
-    std::fs::remove_dir_all(dir)
-}
-
 /// Re-read the lifecycle documents immediately before a planned removal.
 ///
 /// `branch_repository` is the repository holding a planned branch. A branch is
@@ -761,6 +788,7 @@ fn ensure_unlinked(root: &Path, name: &str, branch_repository: Option<&Path>) ->
         .into_iter()
         .find(|state| state.root() == root)
         .ok_or_else(|| io::Error::other("workspace lifecycle state is unavailable"))?;
+    state.verify().map_err(io::Error::other)?;
     let lifecycle = DaemonLifecycleStore::new(state.dir())
         .load()
         .map_err(io::Error::other)?
@@ -785,13 +813,13 @@ fn acquire_workspace_fence(root: &Path) -> io::Result<File> {
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=cleanup_fence_rejects_contention_and_insecure_nodes
-fn acquire_daemon_fence(daemon_dir: &Path) -> io::Result<File> {
+pub(super) fn acquire_daemon_fence(daemon_dir: &Path) -> io::Result<File> {
     let path = daemon_dir.join("daemon.lock");
-    acquire_exclusive_fence(&path, "daemon is running; stop it and retry data cleanup")
+    acquire_exclusive_fence(&path, workspace_forget::BUSY)
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=root-cli expires=2027-01-31 tests=cleanup_fence_rejects_contention_and_insecure_nodes
-fn acquire_exclusive_fence(path: &Path, contention: &str) -> io::Result<File> {
+pub(super) fn acquire_exclusive_fence(path: &Path, contention: &str) -> io::Result<File> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("cleanup fence has no parent"))?;
@@ -866,7 +894,9 @@ fn verify_fence_node(path: &Path, file: &File) -> io::Result<()> {
 
 fn describe(candidate: &CleanCandidate) -> String {
     match candidate {
-        CleanCandidate::Workspace { path } => format!("workspace {}", path.display()),
+        CleanCandidate::Workspace { path } => {
+            format!("workspace {} and its usagi data", path.display())
+        }
         CleanCandidate::Data { root, dir } => {
             format!(
                 "data {} (missing workspace {})",
@@ -1287,8 +1317,8 @@ mod tests {
         AccountedProcess, GitOutput, GitRunner, acquire_exclusive_fence, clean_exit_code,
         collect_accounted_processes, describe, ensure_data_unlinked, ensure_managed_worktree,
         parse_helper_argv, parse_helper_processes, parse_macos_procargs2, parse_proc_cmdline,
-        remove_daemon_data,
     };
+    use crate::runtime::workspace_forget::remove_daemon_data;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
@@ -1299,6 +1329,24 @@ mod tests {
     use usagi_core::usecase::clean::{CleanCandidate, HelperRole};
     use usagi_daemon::usecase::authority::registry::{GenerationEntry, RegistryDocument};
     use usagi_daemon::usecase::generation::{GenerationRole, ProcessIdentity};
+
+    #[test]
+    fn registered_cleanup_coalesces_only_its_own_state() {
+        let registered = CleanCandidate::Workspace {
+            path: "/missing".into(),
+        };
+        let owned = CleanCandidate::Data {
+            root: "/missing".into(),
+            dir: "/data/one".into(),
+        };
+        let orphan = CleanCandidate::Data {
+            root: "/missing-other".into(),
+            dir: "/data/two".into(),
+        };
+        let mut candidates = vec![owned, registered.clone(), orphan.clone()];
+        super::coalesce_project_data(&mut candidates);
+        assert_eq!(candidates, [registered, orphan]);
+    }
 
     /// A `ps` listing is the first filter before kernel `argv` verification,
     /// so it is read conservatively: another user's process, this process, a
@@ -2370,7 +2418,7 @@ not a process line
         std::fs::create_dir(&missing_root).unwrap();
         assert!(ensure_data_unlinked(daemon.path(), &missing_root, state.dir()).is_err());
 
-        let container = daemon.path().join("owned");
+        let container = daemon.path().canonicalize().unwrap().join("owned");
         std::fs::create_dir(&container).unwrap();
         let target = container.join("target");
         std::fs::create_dir(&target).unwrap();

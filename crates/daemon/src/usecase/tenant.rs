@@ -193,8 +193,7 @@ pub struct Tenant<R> {
 
 #[derive(Debug, PartialEq, Eq)]
 struct TenantIdentity<R> {
-    root: PathBuf,
-    state_dir: PathBuf,
+    state: workspace_state::WorkspaceState,
     workspace_id: WorkspaceId,
     runtime: R,
 }
@@ -203,13 +202,44 @@ impl<R> Tenant<R> {
     /// The canonical workspace root this tenant owns.
     #[must_use]
     pub fn root(&self) -> &Path {
-        &self.shared.root
+        self.shared.state.root()
     }
 
     /// The state subtree holding this workspace's lifecycle document.
     #[must_use]
     pub fn state_dir(&self) -> &Path {
-        &self.shared.state_dir
+        self.shared.state.dir()
+    }
+
+    /// Check the physical project identity captured at adoption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdoptError::Storage`] if the directory has been replaced or
+    /// cannot be verified. Always perform this IO outside the registry lock.
+    pub fn verify(&self) -> Result<(), AdoptError> {
+        self.shared
+            .state
+            .verify()
+            .map_err(|error| AdoptError::Storage(error.to_string()))
+    }
+
+    /// Check a bound path against its closest recorded owner too. A nested
+    /// registration may have idled out while this parent remained held.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a replaced project even when only a parent tenant remains.
+    pub fn verify_path(&self, path: &Path) -> Result<(), AdoptError> {
+        self.shared
+            .state
+            .verify_path(path)
+            .map_err(|error| AdoptError::Storage(error.to_string()))
+    }
+
+    fn verified(self) -> Result<Self, AdoptError> {
+        self.verify()?;
+        Ok(self)
     }
 
     /// The durable workspace identity, as requests fence on it.
@@ -372,11 +402,24 @@ where
                     )));
                 }
                 entry.use_epoch = entry.use_epoch.wrapping_add(1);
-                return Ok(entry.tenant.clone());
+                let tenant = entry.tenant.clone();
+                drop(held);
+                return tenant.verified();
             }
             if held.len() >= self.limit {
                 return Err(AdoptError::LimitReached { limit: self.limit });
             }
+        }
+        // Acquiring a fence can create a lock inside the project. Refuse a
+        // replacement before touching it, then recheck during fenced adoption.
+        if let Some(state) =
+            workspace_state::recorded(&self.daemon_dir, workspace_root).map_err(|error| {
+                AdoptError::Storage(format!("Cannot verify workspace root.json. {error:#}"))
+            })?
+        {
+            state
+                .verify()
+                .map_err(|error| AdoptError::Storage(error.to_string()))?;
         }
         // The fence is taken before any workspace state is opened or written,
         // so a refused workspace leaves this daemon exactly as it was.
@@ -404,14 +447,30 @@ where
     /// resolves to its workspace rather than to an ancestor of it.
     #[must_use]
     pub fn owner_of(&self, path: &Path) -> Option<Tenant<O::Runtime>> {
+        self.checked_owner_of(path).ok().flatten()
+    }
+
+    /// Resolve the closest held ancestor before checking its identity, so a
+    /// replaced child never falls through to its parent's lifecycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdoptError::Storage`] for an unverified retained workspace.
+    pub fn checked_owner_of(&self, path: &Path) -> Result<Option<Tenant<O::Runtime>>, AdoptError> {
         let mut held = self.lock();
-        let entry = held
+        let Some(entry) = held
             .values_mut()
             .filter(|entry| !entry.retiring)
             .filter(|entry| path.starts_with(entry.tenant.root()))
-            .max_by_key(|entry| entry.tenant.root().components().count())?;
+            .max_by_key(|entry| entry.tenant.root().components().count())
+        else {
+            return Ok(None);
+        };
         entry.use_epoch = entry.use_epoch.wrapping_add(1);
-        Some(entry.tenant.clone())
+        let tenant = entry.tenant.clone();
+        drop(held);
+        tenant.verify_path(path)?;
+        Ok(Some(tenant))
     }
 
     /// The tenant holding `workspace_id`, which is how a fenced request names
@@ -424,21 +483,38 @@ where
             .filter(|entry| !entry.retiring)
             .find(|entry| entry.tenant.workspace_id() == workspace_id)?;
         entry.use_epoch = entry.use_epoch.wrapping_add(1);
-        Some(entry.tenant.clone())
+        let tenant = entry.tenant.clone();
+        drop(held);
+        tenant.verified().ok()
     }
 
     /// The tenant adopted for exactly `workspace_root`.
     #[must_use]
     pub fn tenant(&self, workspace_root: &Path) -> Option<Tenant<O::Runtime>> {
-        let mut held = self.lock();
-        let entry = held
-            .get_mut(workspace_root)
-            .filter(|entry| !entry.retiring)?;
-        entry.use_epoch = entry.use_epoch.wrapping_add(1);
-        Some(entry.tenant.clone())
+        self.checked_tenant(workspace_root).ok().flatten()
     }
 
-    /// Every adopted workspace, ordered by root so an inventory is stable.
+    /// Distinguish a missing tenant from a stale one during a handshake.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdoptError::Storage`] for an unverified retained workspace.
+    pub fn checked_tenant(
+        &self,
+        workspace_root: &Path,
+    ) -> Result<Option<Tenant<O::Runtime>>, AdoptError> {
+        let mut held = self.lock();
+        let Some(entry) = held.get_mut(workspace_root).filter(|entry| !entry.retiring) else {
+            return Ok(None);
+        };
+        entry.use_epoch = entry.use_epoch.wrapping_add(1);
+        let tenant = entry.tenant.clone();
+        drop(held);
+        tenant.verified().map(Some)
+    }
+
+    /// Administrative inventory retains stale tenants so their fences and
+    /// resources can still be observed and retired.
     #[must_use]
     pub fn adopted(&self) -> Vec<Tenant<O::Runtime>> {
         self.with_held(|held| {
@@ -705,8 +781,7 @@ where
             .map_err(|error| AdoptError::Storage(error.to_string()))?;
         let tenant = Tenant {
             shared: std::sync::Arc::new(TenantIdentity {
-                root: workspace_root.to_path_buf(),
-                state_dir: state.dir().to_path_buf(),
+                state,
                 workspace_id: opened.workspace_id,
                 runtime: opened.runtime,
             }),
@@ -795,6 +870,9 @@ where
 
     fn all(&self) -> Vec<Tenant<SharedSessionRuntime>> {
         self.adopted()
+            .into_iter()
+            .filter(|tenant| tenant.verify().is_ok())
+            .collect()
     }
 }
 
@@ -935,6 +1013,63 @@ mod tests {
             Some(tenant)
         );
         assert_eq!(registry.by_workspace_id(WorkspaceId::new()), None);
+    }
+
+    #[test]
+    fn a_replaced_retained_child_cannot_route_by_root_descendant_or_durable_id() {
+        let daemon = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let parent = project.path().canonicalize().unwrap();
+        let root = parent.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let (registry, live) = fixture(daemon.path(), WorkspaceFenceOutcome::Acquired, 8);
+        let outer = registry.adopt_initial(&parent).unwrap();
+        let original = registry.adopt(&root).unwrap();
+        std::fs::write(root.join("ordinary-edit"), "unchanged project").unwrap();
+        assert_eq!(registry.adopt(&root).unwrap(), original);
+
+        std::fs::rename(&root, parent.join("prior-project")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let candidate = root.join("src");
+        for error in [
+            registry.adopt(&root).unwrap_err(),
+            registry.checked_tenant(&root).unwrap_err(),
+            registry.checked_owner_of(&candidate).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("Open → Ctrl-X"));
+        }
+        assert!(registry.tenant(&root).is_none());
+        assert!(registry.owner_of(&candidate).is_none());
+        assert!(registry.by_workspace_id(original.workspace_id()).is_none());
+        assert_eq!(registry.tenant(&parent).unwrap(), outer);
+        assert_eq!(registry.adopted().len(), 2);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        assert!(registry.retire(&root));
+        assert!(
+            registry
+                .checked_owner_of(&candidate)
+                .unwrap_err()
+                .to_string()
+                .contains("Ctrl-X")
+        );
+        assert!(
+            registry
+                .adopt(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("Ctrl-X")
+        );
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+
+        let (restart, _) = fixture(daemon.path(), WorkspaceFenceOutcome::Acquired, 8);
+        assert!(
+            restart
+                .adopt_initial(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("Ctrl-X")
+        );
+        assert_eq!(restart.adopted(), [] as [Tenant<String>; 0]);
     }
 
     #[test]

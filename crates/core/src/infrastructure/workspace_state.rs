@@ -14,11 +14,15 @@
 //! miss — the caller probes the next candidate — so two workspaces can never
 //! share one lifecycle document, whatever their digests do.
 
+use std::fs::Metadata;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::infrastructure::git::workspace_repositories::read_linked_git_pointer;
 use crate::infrastructure::paths;
 use crate::infrastructure::persistence::json_file;
 
@@ -42,6 +46,7 @@ const MAX_PROBE_ATTEMPTS: u32 = 16;
 pub struct WorkspaceState {
     root: PathBuf,
     dir: PathBuf,
+    identity: Option<WorkspaceIdentity>,
 }
 
 impl WorkspaceState {
@@ -56,13 +61,166 @@ impl WorkspaceState {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+
+    /// Check a retained registration before using its lifecycle. Path-only
+    /// records remain readable until adoption can capture their first identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceReplaced`] if this root no longer has its recorded
+    /// identity, or an error if the directory cannot be inspected.
+    pub fn verify(&self) -> Result<()> {
+        if let Some(identity) = self.identity {
+            identity.verify(WorkspaceIdentity::observe(&self.root)?)?;
+        }
+        Ok(())
+    }
+
+    /// Validate a bound descendant before using a held parent. A nested
+    /// workspace can have its own registration even after its tenant idles out.
+    ///
+    /// # Errors
+    ///
+    /// Rejects stale or unverified registrations between this root and the path.
+    pub fn verify_path(&self, path: &Path) -> Result<()> {
+        self.verify()?;
+        if self.identity.is_some() && path != self.root {
+            let daemon = self
+                .dir
+                .parent()
+                .and_then(Path::parent)
+                .context("Invalid workspace state location")?;
+            for nested in path.ancestors() {
+                if nested == self.root {
+                    break;
+                }
+                if let Some(child) = recorded(daemon, nested)? {
+                    child.verify()?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the current project still matches positive, persisted evidence.
+    /// A path-only record is never permission to delete project-local files.
+    #[must_use]
+    pub fn matches_original(&self) -> bool {
+        self.identity.is_some()
+            && self.identity == WorkspaceIdentity::observe(&self.root).ok().flatten()
+    }
+
+    /// Match a pinned directory descriptor before operating relative to it.
+    /// Use [`Self::matches_original`] as well to check the Git identity.
+    #[must_use]
+    pub fn matches_directory(&self, metadata: &Metadata) -> bool {
+        metadata.is_dir()
+            && self
+                .identity
+                .is_some_and(|identity| identity.directory == DirectoryIdentity::of(metadata))
+    }
 }
 
-/// The `root.json` payload. Only the root is recorded: everything else about a
-/// workspace lives in the lifecycle document beside it.
+/// The canonical path no longer denotes the project that owns the saved state.
+#[derive(Debug)]
+pub struct WorkspaceReplaced;
+
+impl std::fmt::Display for WorkspaceReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The project at this path has changed. Use Open → Ctrl-X to delete the old workspace registration, then reopen the project.")
+    }
+}
+
+impl std::error::Error for WorkspaceReplaced {}
+
+/// Directory creation time distinguishes a quickly reused inode where supported.
+/// Modification and status-change times also change during ordinary editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct DirectoryIdentity {
+    device: u64,
+    inode: u64,
+    created: Option<SystemTime>,
+}
+
+impl DirectoryIdentity {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            created: metadata.created().ok(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct WorkspaceIdentity {
+    directory: DirectoryIdentity,
+    git_common: Option<DirectoryIdentity>,
+}
+
+impl WorkspaceIdentity {
+    fn observe(root: &Path) -> Result<Option<Self>> {
+        let metadata = match root.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => metadata,
+            Ok(_) => bail!("Invalid workspace directory"),
+            // Legacy migration also preserves state for roots that are gone.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Some(Self {
+            directory: DirectoryIdentity::of(&metadata),
+            git_common: git_common_identity(root),
+        }))
+    }
+
+    fn verify(self, current: Option<Self>) -> Result<()> {
+        // Initializing Git in an existing plain directory is allowed. Once
+        // observed, the common directory must survive branch and remote edits.
+        if let Some(current) = current
+            && self.directory == current.directory
+            && (self.git_common.is_none() || self.git_common == current.git_common)
+        {
+            return Ok(());
+        }
+        Err(WorkspaceReplaced.into())
+    }
+}
+
+fn git_common_identity(root: &Path) -> Option<DirectoryIdentity> {
+    let marker = root.join(".git");
+    let metadata = marker.symlink_metadata().ok()?;
+    if metadata.is_dir() {
+        return Some(DirectoryIdentity::of(&metadata));
+    }
+    // Linked worktree pointer files can be rewritten without changing the
+    // repository. Persist neither the pointer text nor the external path.
+    let git = read_linked_git_pointer(&marker, Some("gitdir:"), root)?;
+    let common = read_linked_git_pointer(&git.join("commondir"), None, &git).unwrap_or(git);
+    let metadata = common.symlink_metadata().ok()?;
+    metadata
+        .is_dir()
+        .then_some(DirectoryIdentity::of(&metadata))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct RecordedRoot {
     root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<WorkspaceIdentity>,
+    // Adding a first observation to an old record must retain other metadata.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl RecordedRoot {
+    fn into_state(self, dir: PathBuf) -> WorkspaceState {
+        WorkspaceState {
+            root: self.root,
+            dir,
+            identity: self.identity,
+        }
+    }
 }
 
 /// The `lifecycle-migration.json` payload, written once when a legacy document
@@ -94,37 +252,30 @@ const LEGACY_ROOT_FIELD: &str = "repository_root";
 pub fn resolve(daemon_dir: &Path, workspace_root: &Path) -> Result<WorkspaceState> {
     for attempt in 0..MAX_PROBE_ATTEMPTS {
         let dir = paths::workspace_state_dir(daemon_dir, workspace_root, attempt);
-        match recorded_root(&dir)? {
-            // A subtree that already names this workspace is the answer, and a
-            // free candidate becomes it.
-            Some(recorded) if recorded == workspace_root => {
-                return Ok(WorkspaceState {
-                    root: recorded,
-                    dir,
-                });
-            }
-            // A subtree that names another workspace is a digest collision:
-            // the next candidate is tried rather than the state shared.
-            Some(_) => {}
-            None => {
-                create_private_dir(&dir)?;
-                let path = dir.join(paths::WORKSPACE_STATE_ROOT_FILE);
-                let recorded = RecordedRoot {
+        let (mut record, creating) = match recorded_root(&dir)? {
+            Some(record) if record.root != workspace_root => continue,
+            Some(record) => (record, false),
+            None => (
+                RecordedRoot {
                     root: workspace_root.to_path_buf(),
-                };
-                // The context is built eagerly, and the call that consumes it is
-                // kept to one line. A lazy context would be a closure this crate
-                // cannot make fail on demand, and a `?` on a line of its own is
-                // only ever reached by the failure — both are invisible to a
-                // suite that never sees this write fail.
-                let failure = format!("could not record the root in {}", dir.display());
-                json_file::write_atomic(&dir, &path, &recorded).context(failure)?;
-                return Ok(WorkspaceState {
-                    root: workspace_root.to_path_buf(),
-                    dir,
-                });
-            }
+                    identity: None,
+                    extra: serde_json::Map::new(),
+                },
+                true,
+            ),
+        };
+        let current = WorkspaceIdentity::observe(workspace_root)?;
+        if let Some(identity) = record.identity {
+            identity.verify(current)?;
         }
+        if creating || record.identity != current {
+            record.identity = current;
+            create_private_dir(&dir)?;
+            let path = dir.join(paths::WORKSPACE_STATE_ROOT_FILE);
+            let failure = format!("could not record the root in {}", dir.display());
+            json_file::write_atomic(&dir, &path, &record).context(failure)?;
+        }
+        return Ok(record.into_state(dir));
     }
     bail!(
         "no free daemon state subtree for the workspace {}",
@@ -188,8 +339,8 @@ fn adopted_in(container: &Path) -> Result<Vec<WorkspaceState>> {
         }
         // A directory without a recorded root has no authority yet: a partially
         // created subtree must not be mistaken for an adopted workspace.
-        if let Some(root) = recorded_root(&dir)? {
-            adopted.push(WorkspaceState { root, dir });
+        if let Some(record) = recorded_root(&dir)? {
+            adopted.push(record.into_state(dir));
         }
     }
     adopted.sort_by(|left, right| left.root.cmp(&right.root));
@@ -225,38 +376,58 @@ pub fn owner(daemon_dir: &Path, candidate: &Path) -> Result<Option<WorkspaceStat
 /// Rejects incomplete, misplaced or ambiguous registrations.
 pub fn verified_owner(daemon_dir: &Path, candidate: &Path) -> Result<Option<WorkspaceState>> {
     for root in candidate.ancestors() {
-        let mut matched = None;
-        for attempt in 0..MAX_PROBE_ATTEMPTS {
-            let dir = paths::workspace_state_dir(daemon_dir, root, attempt);
-            match dir.symlink_metadata() {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-                Ok(meta) if !meta.is_dir() => bail!("Invalid workspace state directory"),
-                Ok(_) => {}
-            }
-            let marker = dir.join(paths::WORKSPACE_STATE_ROOT_FILE);
-            if !marker.symlink_metadata()?.is_file() {
-                bail!("Invalid workspace root.json");
-            }
-            let recorded = recorded_root(&dir)?.context("Missing workspace root.json")?;
-            // A genuine digest collision maps both roots to the same candidate.
-            if paths::workspace_state_dir(daemon_dir, &recorded, attempt) != dir {
-                bail!("Misplaced workspace root.json");
-            }
-            let owns_root = recorded == root;
-            if owns_root && matched.is_some() {
-                bail!("Ambiguous workspace registration");
-            }
-            matched = matched.or(owns_root.then_some(WorkspaceState {
-                root: recorded,
-                dir,
-            }));
-        }
-        if matched.is_some() {
-            return Ok(matched);
+        if let Some(state) = recorded(daemon_dir, root)? {
+            state.verify()?;
+            return Ok(Some(state));
         }
     }
     Ok(None)
+}
+
+/// Read the registration for exactly this root, including a stale registration
+/// awaiting removal. Never opens a lifecycle, creates a subtree or adopts a root.
+///
+/// # Errors
+///
+/// Rejects incomplete, misplaced, linked or ambiguous registrations.
+pub fn recorded(daemon_dir: &Path, root: &Path) -> Result<Option<WorkspaceState>> {
+    if !state_directory_exists(daemon_dir)?
+        || !state_directory_exists(&daemon_dir.join(paths::WORKSPACE_STATE_DIR))?
+    {
+        return Ok(None);
+    }
+    let mut matched = None;
+    for attempt in 0..MAX_PROBE_ATTEMPTS {
+        let dir = paths::workspace_state_dir(daemon_dir, root, attempt);
+        if !state_directory_exists(&dir)? {
+            continue;
+        }
+        let marker = dir.join(paths::WORKSPACE_STATE_ROOT_FILE);
+        if !marker.symlink_metadata()?.is_file() {
+            bail!("Invalid workspace root.json");
+        }
+        let record = recorded_root(&dir)?.context("Missing workspace root.json")?;
+        // A genuine digest collision maps both roots to the same candidate.
+        if paths::workspace_state_dir(daemon_dir, &record.root, attempt) != dir {
+            bail!("Misplaced workspace root.json");
+        }
+        if record.root == root {
+            if matched.is_some() {
+                bail!("Ambiguous workspace registration");
+            }
+            matched = Some(record.into_state(dir));
+        }
+    }
+    Ok(matched)
+}
+
+fn state_directory_exists(dir: &Path) -> Result<bool> {
+    match dir.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+        Ok(meta) if !meta.is_dir() => bail!("Invalid workspace state directory"),
+        Ok(_) => Ok(true),
+    }
 }
 
 /// Move a legacy `<daemon-dir>/sessions.json` into the subtree of the workspace
@@ -347,11 +518,10 @@ pub fn migrate_legacy(daemon_dir: &Path) -> Result<Option<WorkspaceState>> {
 
 /// The canonical root a subtree records, or `None` when the subtree does not
 /// exist or has no recorded root yet.
-fn recorded_root(dir: &Path) -> Result<Option<PathBuf>> {
+fn recorded_root(dir: &Path) -> Result<Option<RecordedRoot>> {
     let path = dir.join(paths::WORKSPACE_STATE_ROOT_FILE);
-    Ok(json_file::read::<RecordedRoot>(&path)
-        .with_context(|| format!("could not read {}", path.display()))?
-        .map(|recorded| recorded.root))
+    json_file::read_bounded(&path, 64 * 1024)
+        .with_context(|| format!("could not read {}", path.display()))
 }
 
 /// Create a subtree with the daemon-private mode its parent already uses.
@@ -399,6 +569,177 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_directory_cannot_inherit_sessions_or_its_parents_memory() {
+        let daemon = daemon_dir();
+        let project = tempfile::tempdir().unwrap();
+        let parent = project.path().canonicalize().unwrap();
+        let root = parent.join("project");
+        let old = parent.join("old");
+        std::fs::create_dir(&root).unwrap();
+        let outer = resolve(daemon.path(), &parent).unwrap();
+        assert_eq!(recorded(daemon.path(), &root).unwrap(), None);
+        let state = resolve(daemon.path(), &root).unwrap();
+        let marker = state.dir().join(paths::WORKSPACE_STATE_ROOT_FILE);
+        let lifecycle = state.dir().join(LEGACY_STATE_FILE);
+        std::fs::write(&lifecycle, "push").unwrap();
+        let before = std::fs::read(&marker).unwrap();
+        let pinned = std::fs::File::open(&root).unwrap();
+
+        std::fs::write(root.join("notes"), "an ordinary edit").unwrap();
+        assert_eq!(resolve(daemon.path(), &root).unwrap(), state);
+        assert!(state.matches_original());
+        assert!(state.matches_directory(&pinned.metadata().unwrap()));
+        outer.verify_path(&root.join("src")).unwrap();
+
+        std::fs::rename(&root, &old).unwrap();
+        assert!(!state.matches_original());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        assert!(!state.matches_directory(&root.metadata().unwrap()));
+        assert!(!state.matches_original());
+        let error = resolve(daemon.path(), &root).unwrap_err();
+        assert!(error.is::<WorkspaceReplaced>());
+        assert!(error.to_string().contains("Open → Ctrl-X"));
+        outer.verify_path(&parent.join("other")).unwrap();
+        let error = outer.verify_path(&root.join("src")).unwrap_err();
+        assert!(error.is::<WorkspaceReplaced>());
+        let child = verified_owner(daemon.path(), &root.join("src")).unwrap_err();
+        assert!(child.is::<WorkspaceReplaced>());
+        assert_eq!(verified_owner(daemon.path(), &parent).unwrap(), Some(outer));
+        assert_eq!(recorded(daemon.path(), &root).unwrap(), Some(state));
+        assert_eq!(std::fs::read(marker).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(lifecycle).unwrap(), "push");
+    }
+
+    #[test]
+    fn a_new_creation_time_distinguishes_a_reused_directory_inode() {
+        let mut identity = WorkspaceIdentity {
+            directory: DirectoryIdentity {
+                device: 1,
+                inode: 2,
+                created: Some(SystemTime::UNIX_EPOCH),
+            },
+            git_common: None,
+        };
+        let old = identity;
+        identity.directory.created =
+            Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1));
+        assert!(
+            old.verify(Some(identity))
+                .unwrap_err()
+                .is::<WorkspaceReplaced>()
+        );
+    }
+
+    #[test]
+    fn git_initialization_and_branch_edits_preserve_a_workspace_but_replacing_git_does_not() {
+        let daemon = daemon_dir();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let plain = resolve(daemon.path(), &root).unwrap();
+        let git = root.join(".git");
+        std::fs::create_dir(&git).unwrap();
+        plain.verify().unwrap();
+        assert!(!plain.matches_original());
+        let initialized = resolve(daemon.path(), &root).unwrap();
+        assert_eq!(initialized.dir(), plain.dir());
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/next").unwrap();
+        std::fs::write(git.join("config"), "private-remote").unwrap();
+        assert_eq!(resolve(daemon.path(), &root).unwrap(), initialized);
+        assert!(initialized.matches_original());
+        let marker = initialized.dir().join(paths::WORKSPACE_STATE_ROOT_FILE);
+        assert!(
+            !std::fs::read_to_string(marker)
+                .unwrap()
+                .contains("private-remote")
+        );
+
+        std::fs::rename(&git, root.join("prior-git")).unwrap();
+        std::fs::create_dir(&git).unwrap();
+        assert!(!initialized.matches_original());
+        assert!(
+            resolve(daemon.path(), &root)
+                .unwrap_err()
+                .is::<WorkspaceReplaced>()
+        );
+    }
+
+    #[test]
+    fn linked_worktrees_use_the_common_directory_without_storing_its_path() {
+        let daemon = daemon_dir();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().join("worktree");
+        let common = project.path().join("private-origin");
+        let admin = common.join("worktrees/item");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&admin).unwrap();
+        let pointer = root.join(".git");
+        std::fs::write(&pointer, "gitdir: ../private-origin/worktrees/item\n").unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let state = resolve(daemon.path(), &root).unwrap();
+        let marker = state.dir().join(paths::WORKSPACE_STATE_ROOT_FILE);
+        assert!(
+            !std::fs::read_to_string(marker)
+                .unwrap()
+                .contains("private-origin")
+        );
+        std::fs::write(&pointer, format!("gitdir: {}\n", admin.display())).unwrap();
+        state.verify().unwrap();
+        std::fs::rename(&common, project.path().join("old")).unwrap();
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        assert!(state.verify().unwrap_err().is::<WorkspaceReplaced>());
+    }
+
+    #[test]
+    fn path_only_registrations_gain_a_proof_only_on_adoption() {
+        let daemon = daemon_dir();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let dir = paths::workspace_state_dir(daemon.path(), &root, 0);
+        let marker = dir.join(paths::WORKSPACE_STATE_ROOT_FILE);
+        assert_eq!(
+            recorded(&daemon.path().join("missing"), &root).unwrap(),
+            None
+        );
+        assert!(!daemon.path().join("missing").exists());
+        assert_eq!(recorded(daemon.path(), &root).unwrap(), None);
+        assert!(!dir.exists());
+        create_private_dir(&dir).unwrap();
+        let legacy = serde_json::json!({"root": root, "extra": 7}).to_string();
+        std::fs::write(&marker, &legacy).unwrap();
+        let original = verified_owner(daemon.path(), &root).unwrap().unwrap();
+        assert!(!original.matches_original());
+        assert!(!original.matches_directory(&root.metadata().unwrap()));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), legacy);
+
+        let adopted = resolve(daemon.path(), &root).unwrap();
+        assert_eq!(adopted.dir(), dir);
+        assert!(adopted.matches_original());
+        let persisted = recorded_root(&dir).unwrap().unwrap();
+        assert_eq!(persisted.extra["extra"], 7);
+        assert_eq!(recorded(daemon.path(), &root).unwrap(), Some(adopted));
+    }
+
+    #[test]
+    fn registration_inspection_refuses_links_and_unusable_directories() {
+        use std::os::unix::fs::symlink;
+
+        let daemon = daemon_dir();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let link = daemon.path().join("link");
+        symlink(daemon.path(), &link).unwrap();
+        assert!(recorded(&link, root).is_err());
+        let container = daemon.path().join(paths::WORKSPACE_STATE_DIR);
+        symlink(root, &container).unwrap();
+        assert!(recorded(daemon.path(), root).is_err());
+        let invalid = Path::new("invalid\0path");
+        assert!(recorded(invalid, root).is_err());
+        assert!(WorkspaceIdentity::observe(invalid).is_err());
+        assert!(WorkspaceIdentity::observe(&link).is_err());
+    }
+
+    #[test]
     fn a_taken_candidate_is_probed_past_rather_than_shared() {
         let daemon = daemon_dir();
         let root = PathBuf::from("/workspace/one");
@@ -413,6 +754,8 @@ mod tests {
             &taken.join(paths::WORKSPACE_STATE_ROOT_FILE),
             &RecordedRoot {
                 root: intruder.clone(),
+                identity: None,
+                extra: serde_json::Map::new(),
             },
         )
         .unwrap();
@@ -424,7 +767,7 @@ mod tests {
             paths::workspace_state_dir(daemon.path(), &root, 1)
         );
         // The intruder keeps its own subtree untouched.
-        assert_eq!(recorded_root(&taken).unwrap(), Some(intruder));
+        assert_eq!(recorded_root(&taken).unwrap().unwrap().root, intruder);
     }
 
     #[test]
@@ -439,6 +782,8 @@ mod tests {
                 &dir.join(paths::WORKSPACE_STATE_ROOT_FILE),
                 &RecordedRoot {
                     root: PathBuf::from(format!("/workspace/other/{attempt}")),
+                    identity: None,
+                    extra: serde_json::Map::new(),
                 },
             )
             .unwrap();

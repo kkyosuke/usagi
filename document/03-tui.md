@@ -72,10 +72,23 @@ Open / add projects は `Tab` で Projects / Recent / Directory を切り替え�
 Recent は単体 workspace と保存済み Unite deck の履歴を検索して開く。Directory は既存ディレクトリを入力し、
 共通の open 経路で canonicalize・登録して開く。入力エラーは画面上に表示し、入力を保持する。
 project を離れて Welcome に戻ると保存済み履歴を読み直すため、同じ起動中に追加した project やグループも Recent に現れる。
+Projects の `Ctrl-X` は選択中の登録を 1 件だけ解除する確認を開く。ほかの行のマークは削除対象に含めない。
 ディレクトリの消失を確認できた登録は Projects に残し、タブ列に警告アイコンと件数、行には `⚠ Folder missing` を表示する。
-該当行を選んで `Enter` を押すと、その場所を再確認し、まだ見つからない場合にその登録と Unite・前回のタブ履歴から該当パスを取り除く。
-ほかの行のマークは削除対象に含めない。フィルタが空のときに `C` で一括整理を確定した場合は、フォルダが消失した全登録を同様に整理する。
-残ったメンバーと順序が同じ Unite 履歴は、最終利用時刻が新しい方にまとめる。Recent・Home の `+ Open`・再開候補には既存のメンバーを順序通り表示する。整理する前にフォルダを元に戻せば次の読み込みで通常の行に戻る。
+該当行での `Enter` はその 1 件、フィルタが空のときの `C` は一覧内でフォルダが消失した全登録の削除確認を開く。
+どの確認も初期選択はキャンセルで、`Esc` または `n` で中止できる。欠損を理由に削除する場合は確定時に消失を再確認する。
+フォルダを元に戻せば次の読み込みで通常の行に戻る。Recent・Home の `+ Open`・再開候補には既存のメンバーを順序通り表示する。
+
+登録解除を確定すると、対象の usagi セッション、復帰情報、Memory、通知などの管理データを削除し、
+Unite と前回のタブ履歴から該当パスを取り除く。残ったメンバーと順序が同じ Unite 履歴は、最終利用時刻が新しい方にまとめる。
+元のディレクトリと確認できた場合は、現在の実行モードの workspace 設定、メモ、セッションの表示順・お気に入りも削除する。
+リポジトリのファイル、ブランチ、worktree、共有設定は残す。フォルダの消失や置き換え、古い登録などで元のディレクトリを確認できない場合は、
+その場所のファイルに触れない。パスが同じでも別のプロジェクトへの置き換えを検知した場合は、以前のセッションを開かず、
+Open の `Ctrl-X` で古い登録を解除するよう案内する。解除後に開くと新規登録になる。
+
+daemon が使用中の場合は登録を残して画面に通知する。ほかの project への影響を確認して `usagi daemon stop` を実行し、
+再度登録解除を確定する。削除途中の失敗でも登録を残し、同じ操作で再試行できる。
+ほかの画面で同じパスを登録し直した場合は、古い確認から新しい登録を削除できない。古いタブ構成から履歴の書き戻しも行わない。
+
 New と Config はそれぞれの backend port を通じて作成・保存し、失敗時は入力中の draft を保持する。
 
 前回の作業は user-data scope の `last-projects.json` に project の順序と active path を versioned/atomic に保存する。
@@ -198,7 +211,7 @@ subscription をすべて drop してから次の factory を呼ぶ。drop は d
 再選択時は daemon inventory と durable tab intent から同じ runtime へ attach する。
 
 2 件以上の ordered canonical path は user-data scope の versioned/atomic `unites.json` に保存する。同じ順序は touch し、Recent では registry の
-workspace overview と read-time join して `Recent::Unite` を組み立てる。unregister / missing member は読み取り時に除外し、0 件は表示しない。
+workspace overview と read-time join して `Recent::Unite` を組み立てる。登録解除時に保存済みのメンバーも整理する。未登録・欠損メンバーは読み取り時にも除外し、0 件は表示しない。
 破損または future version の Unite store は single-workspace Recent を壊さず、保存済み Unite card の選択は同じ tab 順を再構築する。
 
 Home を開く入口は direct workspace、Welcome の再開、Open の選択、New の作成成功で共通である。
@@ -1894,9 +1907,8 @@ footer 行は body-composition kit の `footer` helper を通す。
 Open、Recent、Unite は選択 path を開く前に同じ read-only preflight を通す。`NotFound` または
 directory ではない path があれば
 対象 path（複数なら件数）を `Workspace not found` confirmation に表示し、通常の open はまだ開始しない。
-`Remove` は effect 直前に欠損を再検証して workspace registry entry だけを削除する。ディレクトリが
-復活していれば登録を保ち、permission error など `NotFound` 以外の観測失敗は削除 authority にしない。
-daemon lifecycle data の削除はこの確認に含めず、`clean --apply` の責務に保つ。
+`Remove` は確定直前に登録と欠損を再検証し、[Projects の登録解除](#画面と入力)と同じ範囲の管理データを削除する。
+ディレクトリが復活した場合や同じ場所にファイルやリンクがある場合は欠損として削除しない。権限エラーなどで消失を確認できないときも登録を保つ。
 
 Home の [exit prompt](#workspace-の離脱と終了) は 2 択ではないため `render_choice_over` を使うが、
 ボタンの幅と focus 表示は `confirmation_buttons` と同じ `choice_buttons` を通るので、2 択と 3 択の

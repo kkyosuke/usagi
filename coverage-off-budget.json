@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "total": 527,
+  "total": 526,
   "owners": {
     "core": 16,
     "daemon": 364,
     "root-cli": 37,
-    "tui": 110
+    "tui": 109
   },
   "paths": {
     "crates/cli/src/mcp/serve.rs": 4,
@@ -28,7 +28,6 @@
     "crates/tui/src/presentation/live_terminal.rs": 1,
     "crates/tui/src/presentation/mod.rs": 1,
     "crates/tui/src/presentation/tests/director.rs": 1,
-    "crates/tui/src/presentation/tests/flow.rs": 1,
     "crates/tui/src/presentation/tests/garden.rs": 1,
     "crates/tui/src/presentation/tests/home.rs": 1,
     "crates/tui/src/presentation/tests/mod.rs": 1,

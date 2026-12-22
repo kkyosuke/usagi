@@ -30,18 +30,18 @@ use super::{
     director_drawer_projection, director_header_status, dismiss_pr_modal_on_project_bar_click,
     drain_pane_completions_into_runtime, drain_pane_launches, drain_session_completions,
     drain_session_refresh, enqueue_pane_launch, enter_workspace, enter_workspace_deck,
-    entry_help_context, fail_terminal_launch, focus_workspace_drawer_from_pointer,
-    foreground_terminal_geometry, garden_fits, garden_shell_owned_wake,
-    handle_interrupted_removal_confirmation, home_header_action_at,
+    entry_help_context, fail_terminal_launch, finish_workspace_removal,
+    focus_workspace_drawer_from_pointer, foreground_terminal_geometry, garden_fits,
+    garden_shell_owned_wake, handle_interrupted_removal_confirmation, home_header_action_at,
     intercept_live_terminal_control, managed_background_terminal,
     managed_background_terminal_geometry, new_project_notice, open_director_from_new_button,
     open_director_organization_session, open_failure_notice, open_from_registry,
     opens_workspace_help, prepare_activation_settings, prepare_batch_settings,
     prepare_deck_workspace, prepare_workspace_deck, project_bar, project_controller_sessions,
     relative_time_clock, remember_registry_workspace, remember_workspace_controller_state,
-    remove_registry_paths, render_home, render_home_at, render_missing_workspace_prompt,
-    render_open, restore_workspace_closeup, restore_workspace_controller_state,
-    retarget_drawer_chords, right_pane_tab_at, route_garden_input, route_pr_modal_click,
+    render_home, render_home_at, render_missing_workspace_prompt, render_open,
+    restore_workspace_closeup, restore_workspace_controller_state, retarget_drawer_chords,
+    right_pane_tab_at, route_garden_input, route_pr_modal_click,
     route_workspace_input_before_reducer, run_workspace_config, save_config_responsive,
     save_config_source_responsive, scroll_key_help, select_right_pane_tab, session_name_for,
     sidebar_pointer_event, spawn_garden_observation_job, spawn_restore_job, step_config, step_new,
@@ -2809,21 +2809,16 @@ pub(crate) fn run_screen_graph_with_backend_and_notice(
                 Key::Char('y' | 'Y') | Key::Enter
                     if explicit_remove || prompt.confirmation.is_confirm_selected() =>
                 {
-                    let paths = prompt.paths.clone();
+                    let mut expected = open.workspaces();
+                    expected.retain(|workspace| prompt.paths.contains(&workspace.path));
                     missing_workspace_prompt = None;
-                    let notice = match loader.cleanup_missing(Some(&paths)) {
-                        Ok(removed) => {
-                            open.remove_paths(&removed);
-                            welcome.remove_paths(&removed);
-                            remove_registry_paths(&mut registry, &removed);
-                            match removed.len() {
-                                0 => "Workspace changed while confirming; nothing was removed. Try again.".to_owned(),
-                                1 => "Workspace registration removed.".to_owned(),
-                                count => format!("{count} workspace registrations removed."),
-                            }
-                        }
-                        Err(error) => format!("Could not remove project: {error}"),
-                    };
+                    let notice = finish_workspace_removal(
+                        loader.cleanup_missing(&expected),
+                        loader,
+                        &mut welcome,
+                        &mut open,
+                        &mut registry,
+                    );
                     if screen == Screen::Welcome {
                         welcome.set_notice(Some(notice));
                     } else {
@@ -3005,46 +3000,28 @@ pub(crate) fn run_screen_graph_with_backend_and_notice(
                     screen = Screen::Welcome;
                 }
                 OpenStep::RemoveMissing(path) => {
-                    match loader.cleanup_missing(Some(std::slice::from_ref(&path))) {
-                        Ok(removed) if removed.is_empty() => {
-                            super::refresh_entry_projects(
-                                loader,
-                                &mut welcome,
-                                &mut open,
-                                &mut registry,
-                            );
-                            open.set_notice(Some("Project changed. Nothing was removed.".into()));
-                        }
-                        Ok(removed) => {
-                            open.remove_paths(&removed);
-                            welcome.remove_paths(&removed);
-                            remove_registry_paths(&mut registry, &removed);
-                        }
-                        Err(error) => {
-                            open.set_notice(Some(format!("Could not remove project: {error}")));
-                        }
-                    }
+                    missing_workspace_prompt = Some(MissingWorkspacePrompt::new(vec![path]));
                 }
                 OpenStep::ConfirmCleanup => {
                     open.cancel_cleanup();
-                    match loader.cleanup_missing(None) {
-                        Ok(removed) => {
-                            open.remove_paths(&removed);
-                            welcome.remove_paths(&removed);
-                            remove_registry_paths(&mut registry, &removed);
-                        }
-                        Err(error) => {
-                            open.set_notice(Some(format!(
-                                "Could not clean missing projects: {error}"
-                            )));
-                        }
-                    }
+                    let notice = finish_workspace_removal(
+                        loader.cleanup_missing(&open.workspaces()),
+                        loader,
+                        &mut welcome,
+                        &mut open,
+                        &mut registry,
+                    );
+                    open.set_notice(Some(notice));
                 }
-                OpenStep::ConfirmUnregister(path) => {
-                    let removed = loader.unregister(&[path])?;
-                    open.remove_paths(&removed);
-                    welcome.remove_paths(&removed);
-                    remove_registry_paths(&mut registry, &removed);
+                OpenStep::ConfirmUnregister(workspace) => {
+                    let notice = finish_workspace_removal(
+                        loader.unregister(&[workspace]),
+                        loader,
+                        &mut welcome,
+                        &mut open,
+                        &mut registry,
+                    );
+                    open.set_notice(Some(notice));
                 }
             },
             Screen::New => match step_new(&mut new_form, key) {

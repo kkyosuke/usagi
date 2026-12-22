@@ -27,6 +27,7 @@ use crate::infrastructure::persistence::{json_file, store_lock::StoreLock};
 use crate::infrastructure::store::lifecycle::DaemonLifecycleStore;
 use crate::infrastructure::workspace_state;
 
+mod forget;
 mod messages;
 
 const REGISTRY_FILE: &str = "dispatch.json";
@@ -2307,6 +2308,8 @@ impl Clone for DispatchStore {
 
 #[cfg(test)]
 mod tests {
+    mod forget;
+
     use super::*;
     use crate::domain::agent::{InboxKind, StructuredResult, WorkerRef};
     use chrono::TimeZone;

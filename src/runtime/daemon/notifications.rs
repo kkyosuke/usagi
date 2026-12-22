@@ -40,14 +40,17 @@ struct SnapshotOutcome {
     partial: bool,
 }
 
-struct FileLedger(PathBuf);
+pub(in crate::runtime) struct FileLedger(pub(in crate::runtime) PathBuf);
+
+impl FileLedger {
+    pub(in crate::runtime) fn path(&self) -> PathBuf {
+        self.0.join("desktop-notifications.json")
+    }
+}
 
 impl NotificationStore for FileLedger {
     fn load(&self) -> Result<Ledger> {
-        Ok(
-            json_file::read_bounded(&self.0.join("desktop-notifications.json"), LEDGER_BYTES)?
-                .unwrap_or_default(),
-        )
+        Ok(json_file::read_bounded(&self.path(), LEDGER_BYTES)?.unwrap_or_default())
     }
     fn save(&self, ledger: &Ledger) -> Result<()> {
         // write_atomic writes pretty JSON followed by a newline. Bound those
@@ -55,7 +58,7 @@ impl NotificationStore for FileLedger {
         if serde_json::to_vec_pretty(ledger)?.len() >= LEDGER_BYTES {
             bail!("notification checkpoint capacity exceeded");
         }
-        json_file::write_atomic(&self.0, &self.0.join("desktop-notifications.json"), ledger)
+        json_file::write_atomic(&self.0, &self.path(), ledger)
     }
 }
 

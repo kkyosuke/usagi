@@ -1014,8 +1014,12 @@ fn resolve_manual_memory_root(
 
     let target = workspace_root.canonicalize()?;
     let owner =
-        workspace_state::verified_owner(&data_dir.join("daemon"), &target).map_err(|_| {
-            Error::other("Cannot verify Memory workspace registration. Check root.json.")
+        workspace_state::verified_owner(&data_dir.join("daemon"), &target).map_err(|error| {
+            if error.is::<workspace_state::WorkspaceReplaced>() {
+                Error::other(workspace_state::WorkspaceReplaced)
+            } else {
+                Error::other("Cannot verify Memory workspace registration. Check root.json.")
+            }
         })?;
     let Some(owner) = owner else {
         return Ok(None);
@@ -2270,6 +2274,20 @@ mod tests {
             super::resolve_manual_memory_root(&data_dir, &outside).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn resolve_manual_memory_root_refuses_a_replaced_project_before_migrating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let root = tmp.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&root).unwrap();
+        usagi_core::infrastructure::workspace_state::resolve(&data.join("daemon"), &root).unwrap();
+        std::fs::rename(&root, tmp.path().join("prior-project")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let error = super::resolve_manual_memory_root(&data, &root).unwrap_err();
+        assert!(error.to_string().contains("Open → Ctrl-X"));
+        assert!(!data.join("agent-memory").exists());
     }
 
     #[test]

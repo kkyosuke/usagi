@@ -201,6 +201,37 @@ impl UserDecisionStore {
     pub fn path(&self) -> PathBuf {
         self.dir.join(FILE)
     }
+    /// Offline unregistration removes the workspace's answers together with
+    /// their questions. The shared idempotency filter cannot be split by owner.
+    pub fn forget_workspace(&self, workspace: WorkspaceId) -> Result<()> {
+        let _lock = StoreLock::acquire(&self.dir)?;
+        let mut state = self.load()?;
+        let mut removed = std::collections::BTreeSet::new();
+        state.decisions.retain(|decision| {
+            if decision.owner.workspace_id == workspace {
+                removed.insert(decision.decision_id);
+                return false;
+            }
+            true
+        });
+        if removed.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !state
+                .decisions
+                .iter()
+                .any(|item| removed.contains(&item.decision_id)),
+            "decision ID belongs to more than one workspace"
+        );
+        state
+            .events
+            .retain(|event| !removed.contains(&event.decision_id));
+        // General retention could evict unrelated decisions. Only remove the
+        // rows above, which cannot increase this validated document's charge.
+        json_file::write_atomic(&self.dir, &self.path(), &state)
+    }
+
     pub fn get(&self, workspace: WorkspaceId, id: UserDecisionId) -> Result<Option<UserDecision>> {
         Ok(self
             .load()?
@@ -993,6 +1024,47 @@ mod tests {
                 Err(UserDecisionError::InvalidRequest)
             );
             assert!(!store.path().exists());
+        }
+    }
+
+    #[test]
+    fn forget_workspace_removes_decisions_and_answers_by_exact_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = UserDecisionStore::new(tmp.path());
+        let target = item();
+        let sibling = item();
+        let mut pending = item();
+        pending.owner.workspace_id = target.owner.workspace_id;
+        store.create(pending).unwrap().unwrap();
+        for decision in [&target, &sibling] {
+            store.create(decision.clone()).unwrap().unwrap();
+            store
+                .resolve(
+                    decision.owner.workspace_id,
+                    decision.decision_id,
+                    UserDecisionAnswer::Option {
+                        option_id: "a".into(),
+                        comment: None,
+                    },
+                    Utc::now(),
+                )
+                .unwrap()
+                .unwrap();
+        }
+        let original = store.load().unwrap();
+        let mut conflict = original.clone();
+        conflict.decisions[2].decision_id = target.decision_id;
+        json_file::write_atomic(tmp.path(), &store.path(), &conflict).unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+        assert!(store.forget_workspace(target.owner.workspace_id).is_err());
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+
+        json_file::write_atomic(tmp.path(), &store.path(), &original).unwrap();
+        for _ in 0..2 {
+            store.forget_workspace(target.owner.workspace_id).unwrap();
+            let retained = store.load().unwrap();
+            assert_eq!(retained.decisions, original.decisions[2..]);
+            assert_eq!(retained.events, original.events[1..]);
         }
     }
 

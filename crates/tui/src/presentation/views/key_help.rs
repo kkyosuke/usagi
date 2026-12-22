@@ -148,23 +148,23 @@ impl Context {
                 ("type / paste", "edit filter"),
                 ("Tab / Shift-Tab", "Projects / Recent / Directory"),
                 ("Space", "mark project"),
-                ("Ctrl-X", "unregister selected"),
-                ("C", "clean missing registrations (empty filter)"),
+                ("Ctrl-X", "review removal of project and usagi data"),
+                ("C", "review missing projects (empty filter)"),
                 (
                     "Enter",
-                    "open project or remove a missing registration and its history",
+                    "open project or review removal of a missing project",
                 ),
                 ("Esc", "back"),
             ],
             Self::OpenUnregister | Self::MissingWorkspace => &[
                 ("← → / Tab / Shift-Tab", "choose remove or cancel"),
                 ("Enter", "confirm selected choice"),
-                ("y / n / Esc", "remove registration / cancel"),
+                ("y / n / Esc", "remove project data / cancel"),
             ],
             Self::OpenCleanup => &[
                 ("← → / Tab / Shift-Tab", "choose clean or cancel"),
                 ("Enter", "confirm selected choice"),
-                ("y / n / Esc", "clean registrations / cancel"),
+                ("y / n / Esc", "clear data of missing projects / cancel"),
             ],
             Self::New => &[
                 ("↑ / ↓", "select field"),

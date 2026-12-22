@@ -114,6 +114,27 @@ impl Default for Ledger {
     }
 }
 
+impl Ledger {
+    fn validate(&self) -> Result<()> {
+        if self.version != 1 || self.subjects.len() > MAX_SUBJECTS {
+            bail!("unsupported notification ledger");
+        }
+        Ok(())
+    }
+
+    /// Forget the private notification history of one unregistered workspace.
+    ///
+    /// # Errors
+    /// Returns an error for an unsupported ledger.
+    pub fn forget_workspace(&mut self, workspace: WorkspaceId) -> Result<bool> {
+        self.validate()?;
+        let before = self.subjects.len();
+        let prefix = format!("{workspace}:");
+        self.subjects.retain(|key, _| !key.starts_with(&prefix));
+        Ok(self.subjects.len() != before)
+    }
+}
+
 pub trait NotificationStore {
     /// # Errors
     /// Fails on unreadable or unsupported durable state.
@@ -156,9 +177,7 @@ pub fn deliver_with_completeness(
     notifier: &mut dyn DesktopNotifier,
 ) -> Result<usize> {
     let previous = store.load()?;
-    if previous.version != 1 || previous.subjects.len() > MAX_SUBJECTS {
-        bail!("unsupported notification ledger");
-    }
+    previous.validate()?;
     let keys: BTreeSet<_> = observations.iter().map(|item| item.key.as_str()).collect();
     if observations.len() > MAX_SUBJECTS || keys.len() != observations.len() {
         bail!("invalid notification snapshot");
@@ -238,6 +257,28 @@ mod tests {
         let mut pr = PrEntry::new(canonicalize("https://github.com/acme/app/pull/1").unwrap());
         pr.head_oid = Some("a".repeat(40));
         pr
+    }
+
+    #[test]
+    fn forget_workspace_only_removes_matching_notification_keys() {
+        let target = WorkspaceId::new();
+        let sibling = WorkspaceId::new();
+        let mut ledger = Ledger::default();
+        for id in [target, sibling] {
+            let item = Observation::decision(id, UserDecisionId::new(), "Decision");
+            ledger.subjects.insert(item.key, State::Decision);
+            let pr = Observation::pull_request(id, &pr(), "Review");
+            ledger.subjects.insert(pr.key, State::Quiet);
+        }
+        assert!(ledger.forget_workspace(target).unwrap());
+        assert!(!ledger.forget_workspace(target).unwrap());
+        assert_eq!(ledger.subjects.len(), 2);
+        assert!(
+            ledger
+                .subjects
+                .keys()
+                .all(|key| key.starts_with(&format!("{sibling}:")))
+        );
     }
 
     #[test]

@@ -29,8 +29,8 @@ use usagi_core::{
     infrastructure::persistence::json_file,
 };
 
-const MAX_VISIBILITY_FILE_BYTES: usize = 256 * 1024;
-const VISIBILITY_FILE_NAME: &str = "terminal-visibility.json";
+pub const MAX_VISIBILITY_FILE_BYTES: usize = 256 * 1024;
+pub const VISIBILITY_FILE_NAME: &str = "terminal-visibility.json";
 
 #[derive(Default)]
 struct VisibilityAuthority {

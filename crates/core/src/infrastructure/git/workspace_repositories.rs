@@ -302,7 +302,7 @@ fn collect(
     Ok(())
 }
 
-fn read_linked_git_pointer(
+pub(crate) fn read_linked_git_pointer(
     path: &Path,
     prefix: Option<&str>,
     relative_to: &Path,

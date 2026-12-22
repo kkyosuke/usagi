@@ -27,6 +27,7 @@ mod terminal_search;
 mod workers;
 
 pub(crate) use managed_update::{ManagedUpdateSync, sync_after_update};
+pub(super) use notifications::FileLedger;
 pub(crate) use pending_update::{complete_deferred_update, schedule_deferred_update};
 
 use client::{
@@ -480,7 +481,7 @@ fn is_same_child(recorded: &ChildIdentity, start_identity: &str, process_group: 
 ///
 /// The ledger only ever compares it against its own recorded seals, so a coarse
 /// monotonic-enough reading is all its windows need.
-struct SystemLogicalClock;
+pub(super) struct SystemLogicalClock;
 
 impl LogicalClock for SystemLogicalClock {
     fn now(&self) -> u64 {
@@ -755,6 +756,7 @@ fn connection_workspace(
                 None if retained_startup_root(initial.root(), &root).as_deref()
                     == Some(root.as_path()) =>
                 {
+                    initial.verify().ok()?;
                     initial.clone()
                 }
                 None => return None,
@@ -767,7 +769,10 @@ fn connection_workspace(
             };
             match workspaces.owner_of_path(&root) {
                 Some(tenant) => tenant,
-                None if retained_startup_root(initial.root(), &root).is_some() => initial.clone(),
+                None if retained_startup_root(initial.root(), &root).is_some() => {
+                    initial.verify_path(&root).ok()?;
+                    initial.clone()
+                }
                 None => return None,
             }
         }
@@ -3159,6 +3164,8 @@ fn bound_workspace_root(daemon_dir: &Path, candidate: &Path) -> std::io::Result<
     else {
         return Ok(candidate);
     };
+    // Reject reuse before a cold start can create a fence in the replacement.
+    owner.verify().map_err(std::io::Error::other)?;
     // Within an adopted subtree the durable document still has the last word: it
     // is the root the runtime will adopt.
     SessionRuntime::bound_workspace_root(

@@ -2626,6 +2626,7 @@ struct FakeLoader {
     missing_calls: Vec<Vec<PathBuf>>,
     unregistered: Vec<PathBuf>,
     unregister_calls: usize,
+    unregister_result: Option<Result<Vec<PathBuf>, &'static str>>,
     created: Vec<NewRequest>,
     fail: bool,
     /// Stands in for the daemon refusing to adopt or describe the workspace
@@ -2795,21 +2796,24 @@ impl WorkspaceLoader for FakeLoader {
             .collect())
     }
 
-    fn cleanup_missing(&mut self, paths: Option<&[PathBuf]>) -> io::Result<Vec<PathBuf>> {
+    fn cleanup_missing(&mut self, expected: &[Workspace]) -> io::Result<Vec<PathBuf>> {
         self.cleanup_calls += 1;
-        if let Some(paths) = paths {
-            self.cleanup_candidates.push(paths.to_vec());
-        }
+        self.cleanup_candidates
+            .push(expected.iter().map(|w| w.path.clone()).collect());
         self.cleanup_error.map_or_else(
             || Ok(self.cleanup_removed.clone()),
             |error| Err(io::Error::other(error)),
         )
     }
 
-    fn unregister(&mut self, paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    fn unregister(&mut self, expected: &[Workspace]) -> io::Result<Vec<PathBuf>> {
         self.unregister_calls += 1;
-        self.unregistered.extend_from_slice(paths);
-        Ok(paths.to_vec())
+        let paths = expected.iter().map(|w| w.path.clone()).collect::<Vec<_>>();
+        self.unregistered.extend_from_slice(&paths);
+        self.unregister_result
+            .take()
+            .unwrap_or(Ok(paths))
+            .map_err(io::Error::other)
     }
 
     fn dispatch_create(&mut self, effect: WorkspaceCreateEffect) -> io::Result<()> {
