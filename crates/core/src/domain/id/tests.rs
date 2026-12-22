@@ -69,6 +69,87 @@ fn resource_ids_round_trip_through_canonical_text_and_serde() {
 }
 
 #[test]
+fn ids_keep_the_same_wire_text_for_display_and_serde() {
+    let text = "018f1234-5678-7abc-9def-0123456789ab";
+    let json = r#""018f1234-5678-7abc-9def-0123456789ab""#;
+    let escaped = r#""018\u00661234-5678-7abc-9def-0123456789ab""#;
+    let resource = WorkspaceId::parse(text).unwrap();
+    let operation = OperationId::parse(text).unwrap();
+
+    assert_eq!(resource.as_str(), text);
+    assert_eq!(operation.as_str(), text);
+    assert_eq!(format!("{resource:>42.8}"), text);
+    assert_eq!(format!("{operation:>42.8}"), text);
+    assert_eq!(serde_json::to_string(&resource).unwrap(), json);
+    assert_eq!(serde_json::to_string(&operation).unwrap(), json);
+    assert_eq!(
+        serde_json::from_str::<WorkspaceId>(escaped).unwrap(),
+        resource
+    );
+    assert_eq!(
+        serde_json::from_reader::<_, OperationId>(escaped.as_bytes()).unwrap(),
+        operation
+    );
+    assert_eq!(
+        serde_json::from_value::<OperationId>(text.into()).unwrap(),
+        operation
+    );
+}
+
+#[test]
+fn id_deserialization_accepts_utf8_bytes_and_rejects_invalid_strings() {
+    use serde::Deserialize;
+    use serde::de::value::{BytesDeserializer, Error};
+
+    let text = "550e8400-e29b-41d4-a716-446655440000";
+    let bytes = BytesDeserializer::<Error>::new(text.as_bytes());
+    assert_eq!(
+        WorkspaceId::deserialize(bytes).unwrap(),
+        WorkspaceId::parse(text).unwrap()
+    );
+    let invalid = BytesDeserializer::<Error>::new(&[0xff]);
+    assert!(
+        WorkspaceId::deserialize(invalid)
+            .unwrap_err()
+            .to_string()
+            .contains("expected a string")
+    );
+    assert!(
+        serde_json::from_str::<OperationId>("42")
+            .unwrap_err()
+            .to_string()
+            .contains("expected a string")
+    );
+}
+
+#[test]
+fn operation_id_rejects_noncanonical_text_before_checking_the_version() {
+    for (text, error) in [
+        ("not-an-id", IdParseError::InvalidUuid),
+        (
+            "550E8400-E29B-41D4-A716-446655440000",
+            IdParseError::NonCanonical,
+        ),
+        (
+            "550e8400e29b41d4a716446655440000",
+            IdParseError::NonCanonical,
+        ),
+        (
+            "550e8400-e29b-41d4-a716-446655440000",
+            IdParseError::WrongVersion {
+                expected: 7,
+                actual: Some(4),
+            },
+        ),
+    ] {
+        assert_eq!(OperationId::parse(text).unwrap_err(), error);
+        let json = serde_json::to_string(text).unwrap();
+        let wire_error = serde_json::from_str::<OperationId>(&json).unwrap_err();
+        assert_eq!(wire_error.to_string(), error.to_string());
+    }
+}
+
+#[test]
 fn ids_reject_invalid_and_noncanonical_input() {
     assert_eq!(
         WorkspaceId::parse("not-an-id"),

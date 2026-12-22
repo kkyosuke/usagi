@@ -44,10 +44,12 @@ client の復旧契約を扱う。特定の request を実装するときも、�
 
 ## identity と fence
 
-v2 の resource identity は lowercase canonical UUID の newtype である。表示名、path、PID、
+v2 の resource identity は UUID の newtype である。wire 上では小文字の 16 進数を
+8-4-4-4-12 桁にハイフンで区切った文字列を使う。表示名、path、PID、
 daemon 内 counter は属性であり、effect を行う resource key ではない。`WorkspaceId`、`SessionId`、
 `WorktreeId`、`TerminalId`、`AgentRuntimeId`、`AgentResumeSourceId`、`DaemonGeneration` は resource
 incarnation ごとに新規発行される。`OperationId` は UUIDv7 の durable intent identity である。
+受信時は UUID の構文、表記の順に検証し、`OperationId` ではさらにバージョンを検証する。
 `AgentContinuationRef` は provider conversation lineage ごとの daemon-issued public identity であり、
 live runtime、中断した resume source、resume 後の replacement runtime に共通する。provider-native ID
 とは別の opaque UUID であり、新しい conversation lineage へ再利用しない。
