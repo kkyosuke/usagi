@@ -83,11 +83,16 @@ pub type AvailableAgentModels = usagi_core::domain::settings::AvailableModels;
 struct ScopeSettings {
     saved: Settings,
     draft: Settings,
+    loaded: bool,
 }
 
 impl ScopeSettings {
     fn is_dirty(&self) -> bool {
         self.draft != self.saved
+    }
+
+    fn can_save(&self) -> bool {
+        self.loaded && self.is_dirty()
     }
 }
 
@@ -140,6 +145,9 @@ impl Config {
         available_models: AvailableAgentModels,
     ) -> Self {
         let (saved, mut error) = read_scope(port, scope);
+        // A failed settings read leaves display defaults, never a write
+        // baseline. The independent config.toml editors read their own data.
+        let loaded = error.is_none();
         let setup_commands = if scope == SettingsScope::Workspace {
             match port.read_workspace_setup_commands() {
                 Ok(commands) => commands,
@@ -177,7 +185,11 @@ impl Config {
         Self {
             scope,
             field,
-            settings: ScopeSettings { saved, draft },
+            settings: ScopeSettings {
+                saved,
+                draft,
+                loaded,
+            },
             available_models,
             branches: Vec::new(),
             notice: error,
@@ -339,7 +351,9 @@ impl Config {
     /// Returns the latest save or load feedback, if any.
     #[must_use]
     pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref()
+        self.notice.as_deref().or_else(|| {
+            (!self.settings.loaded).then_some("Settings unavailable. Reopen Config before saving.")
+        })
     }
 
     /// Cycle the selected scope's theme. Either arrow direction uses the same
@@ -820,7 +834,7 @@ impl Config {
     /// Returns whether the focused row is the enabled Save action.
     #[must_use]
     pub fn can_save(&self) -> bool {
-        self.field == Field::Save && self.is_dirty()
+        self.field == Field::Save && self.settings.can_save()
     }
 
     /// Begin a save: enter the loading phase so the caller can draw a `Saving`
@@ -859,27 +873,32 @@ impl Config {
     /// back to `Idle`, keeps the draft dirty, and surfaces a safe error so the
     /// user can retry. Returns false without touching the port when not dirty.
     pub fn commit_save(&mut self, port: &mut dyn SettingsPort) -> bool {
-        let Some((scope, draft)) = self.save_request() else {
+        let Some((scope, saved, draft)) = self.save_request() else {
             self.save_phase = SavePhase::Idle;
             return false;
         };
-        let result = port.save(scope, &draft);
-        self.finish_save(draft, result)
+        self.finish_save(port.save_config(scope, &saved, &draft))
     }
 
     /// Snapshot the pending settings write so the caller may persist it on a
     /// worker without borrowing this render model.
     #[must_use]
-    pub fn save_request(&self) -> Option<(SettingsScope, Settings)> {
-        self.is_dirty()
-            .then(|| (self.scope, self.current().draft.clone()))
+    pub fn save_request(&self) -> Option<(SettingsScope, Settings, Settings)> {
+        self.settings.can_save().then(|| {
+            (
+                self.scope,
+                self.settings.saved.clone(),
+                self.settings.draft.clone(),
+            )
+        })
     }
 
     /// Settle a settings write performed by the caller.
-    pub fn finish_save(&mut self, draft: Settings, result: std::io::Result<()>) -> bool {
+    pub fn finish_save(&mut self, result: std::io::Result<Settings>) -> bool {
         match result {
-            Ok(()) => {
-                self.current_mut().saved = draft;
+            Ok(merged) => {
+                self.settings.draft.clone_from(&merged);
+                self.settings.saved = merged;
                 self.save_phase = SavePhase::Done;
                 self.close_confirm = None;
                 self.notice = None;
@@ -1166,7 +1185,7 @@ fn save_action(config: &Config) -> String {
         select::action(
             config.save_label(),
             config.field() == Field::Save,
-            config.is_dirty() || config.save_phase == SavePhase::Done,
+            config.settings.can_save() || config.save_phase == SavePhase::Done,
         )
     }
 }
@@ -2674,6 +2693,75 @@ mod tests {
         assert!(!frame.contains("Scope:"));
         assert!(frame.contains("Memory") && frame.contains("off"));
         assert!(frame.contains('●'));
+        assert!(frame.contains("Reopen Config"));
+
+        // A second process repaired the file. Only a fresh Config can
+        // establish a baseline, even if the user tries the close prompt.
+        port.fail_read = None;
+        port.workspace.default_branch = Some("refs/heads/topic".to_owned());
+        let original = port.workspace.clone();
+        assert!(!config.begin_save_dirty());
+        assert!(!config.can_save());
+        assert!(!config.begin_save());
+        assert!(config.save_request().is_none());
+        assert!(!config.commit_save(&mut port));
+        assert_eq!(port.workspace, original);
+
+        let mut reopened =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        reopened.cycle_memory_enabled();
+        assert!(reopened.begin_save_dirty());
+        assert!(reopened.commit_save(&mut port));
+        assert!(!port.workspace.memory_enabled);
+        assert_eq!(port.workspace.default_branch, original.default_branch);
+    }
+
+    #[test]
+    fn config_load_errors_block_only_the_affected_settings_write() {
+        let mut port = FakeSettingsPort {
+            fail_read: Some(SettingsScope::Global),
+            fail_setup_read: true,
+            ..FakeSettingsPort::default()
+        };
+        let mut global = Config::load(&mut port);
+        global.cycle_theme(true);
+        port.fail_read = None;
+        assert!(!global.commit_save(&mut port));
+        assert_eq!(port.global, Settings::default());
+
+        let mut local =
+            Config::load_workspace_with_available_models(&mut port, AvailableAgentModels::all());
+        assert!(local.notice().unwrap().contains("setup unavailable"));
+        local.cycle_memory_enabled();
+        assert!(local.commit_save(&mut port));
+        assert!(!port.workspace.memory_enabled);
+    }
+
+    #[test]
+    fn config_retries_merge_only_current_edits_and_display_the_merged_result() {
+        let mut port = FakeSettingsPort::default();
+        let mut form = dirty_on_save_row(&mut port);
+        form.cycle_icon_mode();
+        form.cycle_icon_mode();
+        port.fail_read = Some(SettingsScope::Global);
+        assert!(form.begin_save());
+        assert!(!form.commit_save(&mut port));
+        assert!(form.is_dirty());
+        assert_eq!(form.settings().theme, Theme::Dark);
+
+        port.fail_read = None;
+        port.global.theme = Theme::Light;
+        port.global.icon_mode = IconMode::Text;
+        port.global.env.insert("OTHER".into(), "latest".into());
+        assert!(form.begin_save());
+        assert!(form.commit_save(&mut port));
+        assert_eq!(port.global.theme, Theme::Dark);
+        assert_eq!(port.global.icon_mode, IconMode::Text);
+        assert_eq!(port.global.env["OTHER"], "latest");
+        assert_eq!(form.settings(), &port.global);
+        assert!(!form.is_dirty());
+        assert!(form.save_request().is_none());
+        assert!(!form.commit_save(&mut port));
     }
 
     #[test]
@@ -3019,6 +3107,13 @@ mod tests {
             port.workspace.default_branch.as_deref(),
             Some("refs/remotes/origin/main")
         );
+        config.reset_save();
+        config.cycle_default_branch(true);
+        port.workspace.memory_enabled = false;
+        assert!(config.commit_save(&mut port));
+        assert_eq!(port.workspace.default_branch, None);
+        assert!(!port.workspace.memory_enabled);
+        assert_eq!(config.settings(), &port.workspace);
     }
 
     #[test]

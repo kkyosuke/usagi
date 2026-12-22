@@ -28,9 +28,8 @@ env は 2 層で持つ。global は全 workspace が継承し、workspace はそ
   サブディレクトリを含む。
 - どちらも `name → value` の map で、名前順に並ぶ。値は**平文**か**secret reference**のいずれか
   （[binding の書式と検証](#binding-の書式と検証)）。**解決済みの secret は保存しない**。
-- settings file は Config の設定と共有する。Config 画面の保存は scope lock 内で最新 file を読み直し、global / workspace
-  どちらの `env` も保持する。Workspace Config は Agent / Memory の値だけを書き換え、実効値の merge 結果を
-  workspace ファイルへ写し取らない（詳しい field ownership は [TUI](03-tui.md#settings-scope-と-workspace-entry)を正本とする）。
+- settings file は Config の設定と共有する。[通常の Config 保存](03-tui.md#settings-scope-と-workspace-entry)では global / workspace の
+  どちらの `env` も保持し、継承した変数を workspace ファイルへコピーしない。
 
 ## binding の書式と検証
 
@@ -95,6 +94,8 @@ Overview の `env global` も同じ global settings を編集する。workspace 
 Closeup の `env` から編集する。
 Config、Overview、Closeup は editor を開く直前に対象 scope の最新値を複数行 textarea へ読み、対象 scope の `env` だけを全置換保存する。
 Workspace Config、Overview の workspace editor、Closeup は global binding を表示・変更しない。
+Overview と Closeup で workspace の変数を保存するときは、書き込み前に継承元の global 設定を読み取る。
+読み取りに失敗すると workspace の設定を変更せずに下書きを保持する。保存成功時は書き込んだ値をそのまま返す。
 
 ## secret の解決
 

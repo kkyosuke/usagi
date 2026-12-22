@@ -496,13 +496,15 @@ TUI settings の保存先と解決順序は次のとおりである。この節�
 | Workspace | 対象 repository の `.usagi/settings.json`（development mode は `.usagi/dev/settings.json`、local mode は `.usagi/local/settings.json`） | Agent・Base branch・Memory を保持する。workspace 登録時に Global の初期値を一度コピーし、以後の Global 変更は反映しない。欠損 field は Global を継承する |
 | Workspace session setup | 対象 repository の `.usagi/config.toml` | session worktree 作成直後に順番に実行する command 列と `[session.cache_cleanup]` ポリシーを保持する。Global scope はなく、新規 session の admission 時や cache 掃除時に読み取る |
 
-Config の保存は対象 scope の cross-process lock 内で最新 settings を読み直し、画面が所有する field だけを draft から
-merge して atomic write する。Global Config は Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・Terminal idle close・PR auto-open・Agent・Memory を所有し、Environment 行の
+通常の Config 保存は対象 scope の cross-process lock 内で最新 settings を読み直し、開いた時点の値と異なる項目（`●`）だけを更新して atomic write する。
+別の画面で変更した他の項目は保持し、Workspace で Global を継承している項目は変更しない限り継承を続ける。
+同じ項目を複数の Config で変更した場合は最後に保存した値を採用する。保存に失敗した場合は下書きを保持し、再試行時も最新の設定に変更を反映する。
+
+Global Config は Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・Terminal idle close・PR auto-open・Agent・Memory を所有し、Environment 行の
 editor は global `env` だけを同じ scope lock 下で保存する。通常の Config 保存は `env` を保持する。
 Workspace Config は Agent・Base branch・Memory、workspace `env`、session setup command、cache cleanup policy を所有する。workspace の Environment editor は
 workspace scope だけを読み書きし、global `env` を表示・変更しない。
 Session setup editor は `.usagi/config.toml` の `[session].setup_commands` だけを、Cache cleanup editor は `[session.cache_cleanup]` だけを atomic に置換し、コメントと `[agents]` を含む他の TOML 設定を保持する。
-同じ owned field を複数の Config が並行して変更した場合は、lock を取得して最後に保存を完了した draft を採用する。
 
 Icons は global-only の `icon_mode`、Terminal PTYs は global-only の `terminal_max_concurrent`、Agent idle sleep は global-only の `agent_idle_sleep_hours`、Agent は `default_model`、Base branch は fully-qualified Git ref の `default_branch`、Memory は `memory_enabled` として保存する。Terminal PTYs は次の daemon generation の起動時に反映され、値域と resource policy は [daemon の capacity pool](05-daemon.md#capacity-pool) を正本とする。Agent idle sleep は daemon を再起動せずに反映され、条件と値域は [idle Agent の自動 sleep](05-daemon.md#idle-agent-の自動-sleep) を正本とする。Terminal idle close は global-only の `terminal_idle_close_hours` として保存し、同じく daemon を再起動せずに反映される。条件と値域は [idle Terminal の自動 close](05-daemon.md#idle-terminal-の自動-close) を正本とする。
 `icon_mode` は `nerd_font`（既定）または `text` である。端末から利用者が設定した font の glyph coverage を
@@ -530,9 +532,10 @@ MCP server は起動時に解決した Memory の実効値を tool 公開・実�
 
 Workspace 設定の保存は project store の cross-process lock を取得し、version envelope を付けた local
 settings 形式へ temp file、fsync、rename の順で atomic write する。形式 migration は発生しない。壊れた JSON や
-読み取り不能なファイルは Config では load error とし、既定 draft と error notice を表示して保存前の値を暗黙に
-上書きしない。Home entry は workspace local の読み取り失敗時に Global、Global も読めない場合は core の既定値へ
-縮退し、設定ファイルの破損だけで workspace を開けなくしない。
+読み取り不能な `settings.json` は Config を開いた時にエラーと既定値を表示し、通常の保存を受け付けない。修復後は Config を開き直す。
+Home entry は workspace local の読み取り失敗時に Global、Global も読めない場合は core の既定値へ縮退する。
+Global の JSON を解析できない場合も workspace は開ける。既存の Workspace 設定は保持し、未作成なら初期値のコピーは
+Global を正常に読み込めるようになってから次に workspace を開くまで保留する。
 
 direct workspace、Welcome の Open / 再開、New の作成成功は、snapshot の workspace path を identity として
 settings port を毎回束縛し直す。次に Global とその workspace の Local を解決し、effective な Icons と Modal mode を

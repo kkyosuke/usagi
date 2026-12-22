@@ -44,17 +44,16 @@ pub(super) fn save_config_responsive(
         play_config_save_wave(term, form, base)?;
         return Ok(form.commit_save(settings));
     }
-    let Some((scope, draft)) = form.save_request() else {
+    let Some((scope, saved, draft)) = form.save_request() else {
         return Ok(false);
     };
+    let save = || settings.save_config(scope, &saved, &draft);
     let result = if let Some(base) = base {
-        run_config_save_loading(term, form, base, || settings.save(scope, &draft))
+        run_config_save_loading(term, form, base, save)
     } else {
-        run_workspace_loading(term, "Saving settings…", false, || {
-            settings.save(scope, &draft)
-        })
+        run_workspace_loading(term, "Saving settings…", false, save)
     };
-    Ok(form.finish_save(draft, result))
+    Ok(form.finish_save(result))
 }
 
 /// Persist a workspace Config draft without replacing its Home-owned modal.

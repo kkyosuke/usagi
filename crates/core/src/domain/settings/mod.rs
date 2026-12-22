@@ -719,24 +719,37 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Replace the fields owned by the Config surface, keeping settings owned
-    /// by dedicated editors and runtime integrations.
-    ///
-    /// Config saves merge their draft into the latest persisted document. This
-    /// prevents a Config modal opened earlier from rolling back a concurrent
-    /// environment or local-LLM update. If another Config writer changed the
-    /// same owned field, the writer that saves last deliberately wins.
+    /// Apply only fields changed since Global Config opened to the latest document.
+    /// A complete replacement has no baseline. Neither operation owns `env`.
     #[must_use]
-    pub fn with_config(mut self, settings: &Self) -> Self {
-        self.theme = settings.theme;
-        self.icon_mode = settings.icon_mode;
-        self.modal_selection_mode = settings.modal_selection_mode;
-        self.pr_auto_open = settings.pr_auto_open;
-        self.terminal_max_concurrent = settings.terminal_max_concurrent;
-        self.agent_idle_sleep_hours = settings.agent_idle_sleep_hours;
-        self.terminal_idle_close_hours = settings.terminal_idle_close_hours;
-        self.default_model = settings.default_model;
-        self.memory_enabled = settings.memory_enabled;
+    pub fn with_config_changes(mut self, saved: Option<&Self>, draft: &Self) -> Self {
+        if saved.is_none_or(|s| s.theme != draft.theme) {
+            self.theme = draft.theme;
+        }
+        if saved.is_none_or(|s| s.icon_mode != draft.icon_mode) {
+            self.icon_mode = draft.icon_mode;
+        }
+        if saved.is_none_or(|s| s.modal_selection_mode != draft.modal_selection_mode) {
+            self.modal_selection_mode = draft.modal_selection_mode;
+        }
+        if saved.is_none_or(|s| s.pr_auto_open != draft.pr_auto_open) {
+            self.pr_auto_open = draft.pr_auto_open;
+        }
+        if saved.is_none_or(|s| s.terminal_max_concurrent != draft.terminal_max_concurrent) {
+            self.terminal_max_concurrent = draft.terminal_max_concurrent;
+        }
+        if saved.is_none_or(|s| s.agent_idle_sleep_hours != draft.agent_idle_sleep_hours) {
+            self.agent_idle_sleep_hours = draft.agent_idle_sleep_hours;
+        }
+        if saved.is_none_or(|s| s.terminal_idle_close_hours != draft.terminal_idle_close_hours) {
+            self.terminal_idle_close_hours = draft.terminal_idle_close_hours;
+        }
+        if saved.is_none_or(|s| s.default_model != draft.default_model) {
+            self.default_model = draft.default_model;
+        }
+        if saved.is_none_or(|s| s.memory_enabled != draft.memory_enabled) {
+            self.memory_enabled = draft.memory_enabled;
+        }
         self
     }
 
@@ -793,10 +806,23 @@ impl LocalSettings {
     /// The Config snapshot can be stale, and other callers can pass effective
     /// settings with inherited bindings. Keep the latest local map in either case.
     #[must_use]
-    pub fn with_config(mut self, settings: &Settings) -> Self {
-        self.default_model = Some(settings.default_model);
-        self.default_branch.clone_from(&settings.default_branch);
-        self.memory_enabled = Some(settings.memory_enabled);
+    pub fn with_config(self, settings: &Settings) -> Self {
+        self.with_config_changes(None, settings)
+    }
+
+    /// Compare effective values, but apply edits to the raw local settings so
+    /// an untouched inherited choice stays absent. Clearing a branch is an edit.
+    #[must_use]
+    pub fn with_config_changes(mut self, saved: Option<&Settings>, draft: &Settings) -> Self {
+        if saved.is_none_or(|s| s.default_model != draft.default_model) {
+            self.default_model = Some(draft.default_model);
+        }
+        if saved.is_none_or(|s| s.default_branch != draft.default_branch) {
+            self.default_branch.clone_from(&draft.default_branch);
+        }
+        if saved.is_none_or(|s| s.memory_enabled != draft.memory_enabled) {
+            self.memory_enabled = Some(draft.memory_enabled);
+        }
         self
     }
 }
