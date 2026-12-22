@@ -117,10 +117,13 @@ pub struct InboxCursor {
     pub next_sequence: u64,
 }
 
-/// One bounded inbox query result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One bounded inbox query result. Only the selected end cursor goes on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxPage {
     pub messages: Vec<InboxMessage>,
+    /// Resume after each report if the transport can only return a prefix.
+    /// Filters and compaction can leave gaps in the retained sequences.
+    pub message_cursors: Vec<InboxCursor>,
     pub next_cursor: InboxCursor,
     pub has_more: bool,
 }
@@ -1797,6 +1800,7 @@ impl DispatchStore {
             let next_sequence = cursor.map_or(ack.next_sequence, |value| value.next_sequence);
             return Ok(InboxPage {
                 messages: Vec::new(),
+                message_cursors: Vec::new(),
                 next_cursor: InboxCursor { next_sequence },
                 has_more: false,
             });
@@ -1830,22 +1834,28 @@ impl DispatchStore {
             .collect::<Vec<_>>();
         let has_more = selected.len() > limit;
         let page_entries = &selected[..selected.len().min(limit)];
-        let mut records = self.read_inbox_records(caller, page_entries)?;
-        for record in &mut records {
-            record.message.read = record.message.read || record.sequence < ack.next_sequence;
-        }
-        let next_sequence = if has_more {
-            records
+        let records = self.read_inbox_records(caller, page_entries)?;
+        let (messages, message_cursors): (Vec<_>, Vec<_>) = records
+            .into_iter()
+            .map(|mut record| {
+                let next_sequence = record.sequence + 1;
+                record.message.read |= record.sequence < ack.next_sequence;
+                (record.message, InboxCursor { next_sequence })
+            })
+            .unzip();
+        let next_cursor = if has_more {
+            *message_cursors
                 .last()
                 .context("dispatch inbox page cursor has no returned record")?
-                .sequence
-                + 1
         } else {
-            end.max(start)
+            InboxCursor {
+                next_sequence: end.max(start),
+            }
         };
         Ok(InboxPage {
-            messages: records.into_iter().map(|record| record.message).collect(),
-            next_cursor: InboxCursor { next_sequence },
+            messages,
+            message_cursors,
+            next_cursor,
             has_more,
         })
     }
