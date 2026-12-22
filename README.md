@@ -54,6 +54,8 @@ AI エージェントを並列に使うと、branch、terminal、作業状況、
 | 過去の Memory を探したり管理したりしたい | [Memory 検索](document/03-tui.md#memory-の検索) で検索・閲覧・作成・編集・削除できる。保存上限はメタデータを含めて 320 KiB。[履歴](document/01-overview.md#memory-の履歴と復元) を有効にすると更新・削除前の版を復元できる |
 | 仕様書や変更差分など、確認を頼まれたファイルを開きたい | session 行の [Artifacts アイコンと件数](document/03-tui.md#artifacts)から対象を選び、Enter で開く。`artifact` の横断一覧はプロジェクト直下の成果物も表示し、削除後の保管済み成果物も検索できる |
 
+[MCP で Memory を更新](document/07-mcp.md#memory-の保存先と名前)する際は、`My_Note` と `my-note` のような似た名前も区別できるよう、保存済みの `name` をそのまま指定してください。
+
 `Ctrl-O` → `Ctrl-F` で統合検索を開き、`Tab` で検索対象を切り替えられます。
 小さい画面でも選択中の結果を優先して表示します。
 `Ctrl-O` の次のキーを待つ間は、左下のモード名が `Ctrl-O …` に変わり、操作案内の位置は変わりません。

@@ -296,13 +296,11 @@ TUI と MCP の Memory 検索は、検索語がある場合、各 worker が Mar
 `memory_get` で指定名と正規化した名前のファイルが見つからない場合も、同じ走査で宣言名が一致する
 候補だけを保持し、宣言名・実ファイル名の昇順で先頭の 1 件を返す。
 
-summary が報告する `file` は、その entry を実際に読み取った source file の名前である。entry の field から
-導出する canonical 名（`<name>.md`）は次の write 先を決める write
-target であって、読み手への報告名ではない。store を経由せず Markdown を直接置いた source、および title
-変更後まだ書き戻していない source では両者がずれるため、報告名を実 file に固定し、読み手が存在しない path を
-掴まないようにする。`index.json` の `file` も同じ実 file 名を保持し、rename は `source_fingerprint` の
-入力に含まれるので cache は自動で rebuild される。canonical 化自体は維持し、次の write が entry を canonical
-名へ書き直して同 identity の stale sibling を削除する。
+summary と `index.json` の `file` は実際に読み取った source file の名前である。
+手作業でファイル名を変更すると、本文の `name` から導く `<name>.md` と異なる場合がある。
+rename は `source_fingerprint` の入力に含まれるため cache は自動で再構築される。
+[MCP の保存](07-mcp.md#memory-の保存先と名前) と [TUI の編集](03-tui.md#memory-の検索) は
+ファイル名と `name` が一致する Memory だけを更新する。
 
 mutation は store lock 下で次の順序に分ける。
 

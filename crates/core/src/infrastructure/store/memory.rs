@@ -348,9 +348,35 @@ struct LockedMemoryStore<'a> {
     lock: StoreLock,
 }
 
+// A case- or Unicode-insensitive filesystem can resolve two spellings to
+// the same entry. Distinct hard links share an inode, but an atomic rename
+// would replace just one of them, so they are not interchangeable.
+#[cfg(unix)]
+fn same_source(dir: &Path, selected: &str, declared: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = |name: &str| fs::symlink_metadata(dir.join(memory_file_name(name).ok()?)).ok();
+    matches!(
+        (metadata(selected), metadata(declared)),
+        (Some(a), Some(b)) if a.is_file() && a.nlink() == 1 && a.dev() == b.dev() && a.ino() == b.ino()
+    )
+}
+
+#[cfg(not(unix))]
+fn same_source(_: &Path, _: &str, _: &str) -> bool {
+    false
+}
+
 impl MemoryTransaction for LockedMemoryStore<'_> {
     fn get(&self, name: &str) -> Result<Option<Memory>> {
-        self.store.read_locked(name)
+        let current = self.store.read_locked(name)?;
+        if let Some(memory) = &current {
+            anyhow::ensure!(
+                name == memory.name || same_source(self.store.dir(), name, &memory.name),
+                "Cannot save Memory whose filename differs from its name"
+            );
+        }
+        Ok(current)
     }
 
     fn save(&self, memory: &Memory) -> Result<()> {
@@ -822,6 +848,66 @@ mod tests {
         assert!(toc.contains("- [A fact](a-fact.md) — project\n"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn memory_save_and_index_reads_reject_fifos_without_waiting_for_a_writer() {
+        use crate::usecase::memory::{MemoryPatch, save_partial};
+        use rustix::fs::{Mode, OFlags, open};
+        use std::time::Duration;
+
+        fn check_fifo(path: &Path, probe: impl FnOnce() -> Result<()> + Send) {
+            let native = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: The NUL-terminated path remains live throughout mkfifo.
+            assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
+            let result = std::thread::scope(|scope| {
+                let (sent, received) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    let _ = sent.send(probe());
+                });
+                let result = received.recv_timeout(Duration::from_secs(3));
+                // If a blocking read regresses, release open() and then signal
+                // EOF before the scope joins the reader.
+                let flags = OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC;
+                drop(open(path, flags, Mode::empty()).unwrap());
+                result
+            });
+            let error = result.expect("FIFO read waited for a writer").unwrap_err();
+            assert!(format!("{error:#}").contains("not a regular file"));
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(tmp.path());
+        let sibling = memory("my-note", "Original");
+        store.write(&sibling).unwrap();
+        let patch = MemoryPatch {
+            title: Some("Changed".into()),
+            ..Default::default()
+        };
+        check_fifo(&store.dir().join("My Note.md"), || {
+            save_partial(&store, "My Note", patch, sibling.created_at).map(drop)
+        });
+        assert_eq!(store.read("my-note").unwrap(), Some(sibling));
+        assert_eq!(store.summaries().unwrap().len(), 1);
+        fs::remove_file(store.index_path()).unwrap();
+        check_fifo(&store.index_path(), || store.summaries().map(drop));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_write_aliases_must_resolve_to_a_single_directory_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let source = dir.join("note.md");
+        std::fs::write(&source, "source").unwrap();
+        assert!(same_source(dir, "note", "note"));
+        assert!(!same_source(dir, "note", "missing"));
+        assert!(!same_source(dir, "note", "../note"));
+        std::os::unix::fs::symlink(&source, dir.join("link.md")).unwrap();
+        assert!(!same_source(dir, "note", "link"));
+        std::fs::hard_link(&source, dir.join("other.md")).unwrap();
+        assert!(!same_source(dir, "note", "other"));
+    }
+
     #[test]
     fn write_same_name_overwrites_in_place() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1058,6 +1144,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = MemoryStore::new(tmp.path());
         store.write(&memory("one", "One")).unwrap();
+        fs::write(store.index_path(), [0xff]).unwrap();
+        let error = store.summaries().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::InvalidData
+        );
         fs::remove_file(store.index_path()).unwrap();
         fs::create_dir(store.index_path()).unwrap();
 

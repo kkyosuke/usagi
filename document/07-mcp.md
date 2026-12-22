@@ -17,6 +17,7 @@
   - [Agent が作成した session の authority](#agent-が作成した-session-の-authority)
   - [User decision](#user-decision)
   - [session lifecycle の受理契約](#session-lifecycle-の受理契約)
+  - [Memory の保存先と名前](#memory-の保存先と名前)
   - [同じ session の Agent 間通信](#同じ-session-の-agent-間通信)
 - [tool descriptor と追加手順](#tool-descriptor-と追加手順)
 - [resource 面](#resource-面)
@@ -548,17 +549,32 @@ durable journal にその由来が記録されており、dispatch store にそ�
 同じ operation id での retry は二重作成しない。create は lifecycle journal から、dispatch は記録済みの結末から
 replay される。
 
+### Memory の保存先と名前
+
 memory の store 系 tool は、`usagi-core` usecase に store root と実時計を束縛する薄い adapter である。
 daemon が起動した Agent の MCP child は、OS process lineage で claim した
 credential と同時に、`memory` tool family が有効な場合に限り memory 用の workspace 共有 root を受け取り、接続中は固定する（`memory_enabled = false` のときは `agent-memory/<workspace-id>` を作成・sandbox マウントせず、claim 応答でも `memory_root` を省略する）。
 memory root は Git 追跡外の daemon data home `agent-memory/<workspace-id>` であり、同じ workspace の
 root/session caller が共有する。provider が MCP child を
-別の cwd から起動しても保存先は変わらない。手動の未認証 `usagi mcp` は Memory が無効なとき保存先の解決・移行を省略し、他の tool の提供を続ける。Memory が有効で、カレントディレクトリ（または `USAGI_WORKSPACE_ROOT`）が採用済み workspace またはその配下の session worktree に属する場合は同じ `agent-memory/<workspace-id>` へ解決し、未初期化のときは旧 `<repo>/.usagi/memory/` を一度だけ atomic に移行する。移行に失敗した場合、手動 MCP は起動を中止する。保存先へのアクセスを確認してから再起動すると移行を再試行できる。未採用ディレクトリまたは store root を返さない旧 daemon 接続時だけ互換経路として cwd を使う。成功時は usecase の結果 JSON を MCP の text content に入れて
-返し、作成・更新・削除は応答前に store root 配下の source Markdown へ永続化される。`memory_save` / `memory_get` は TUI と共通の上限（name 128 文字 / title 256 文字 / body 256 KiB、保存時は関連名などのメタデータを含む Markdown 全体で 320 KiB）と正規・非正規ファイル名フォールバックに従い、派生 index / TOC
-の refresh failure は committed source の成功応答を error に変えず、dirty marker により次の
-read で自己修復する。commit point と retry の正本は
-[2. アーキテクチャ](02-architecture.md#markdown-永続化の-commit-contract)を参照。
-`memory_get` は対象が無ければ `null`、delete は `deleted: boolean` を返す。
+別の cwd から起動しても保存先は変わらない。手動の未認証 `usagi mcp` は Memory が無効なとき保存先の解決・移行を省略し、他の tool の提供を続ける。Memory が有効で、カレントディレクトリ（または `USAGI_WORKSPACE_ROOT`）が採用済み workspace またはその配下の session worktree に属する場合は同じ `agent-memory/<workspace-id>` へ解決し、未初期化のときは旧 `<repo>/.usagi/memory/` を一度だけ atomic に移行する。移行に失敗した場合、手動 MCP は起動を中止する。保存先へのアクセスを確認してから再起動すると移行を再試行できる。未採用ディレクトリまたは store root を返さない旧 daemon 接続時だけ互換経路として cwd を使う。
+
+| tool | 対象の選び方 |
+|---|---|
+| `memory_get` | 指定名のファイル、正規化した名前のファイル、本文の `name` が一致するファイルの順に探す。見つからなければ `null` を返す |
+| `memory_save` | 指定名のファイルを優先する。存在しなければ名前を slug 化して更新または新規作成する |
+| `memory_delete` | 指定名のファイルだけを削除し、`deleted: boolean` を返す |
+
+`memory_save` は書込ロック中に、読み込んだファイルと本文の `name` から決まる保存先が同じことを確認する。
+たとえば `My_Note.md` と `my-note.md` があり、`name` に `My_Note` を指定すると、更新対象は `My_Note.md` だけである。
+大文字・小文字や Unicode の表記が異なっても、ファイルシステムが同一の項目として扱う場合は元の `name` を維持する。
+本文の `name` が別のファイルや別名のハードリンクを指す場合や、読み込みに失敗した場合は保存を中止する。
+指定先が名前付きパイプなどの通常ファイル以外なら、データの到着を待たずにエラーを返す。
+記号だけの入力から既存の `note.md` を更新することはできない。更新するには `note` と指定する。
+
+保存上限は [TUI の Memory 編集](03-tui.md#memory-の検索) と共通である。成功時は usecase の結果 JSON を MCP の text content に入れて
+返し、作成・更新・削除は応答前に store root 配下の source Markdown へ永続化される。派生 index / TOC の更新に失敗しても
+保存は成功として扱い、次の読み込み時に修復する。commit point と再試行の正本は
+[2. アーキテクチャ](02-architecture.md#markdown-永続化の-commit-contract)を参照する。
 検索は query 省略で全件を返す。更新・削除前の版の保持は人間が [Memory の履歴と復元](01-overview.md#memory-の履歴と復元) で設定する。
 
 TUI の人間回答面、Agent の所有権、回答の受信確認は [User decision](#user-decision) を参照する。

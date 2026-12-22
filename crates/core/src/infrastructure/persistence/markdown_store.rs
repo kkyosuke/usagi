@@ -302,8 +302,7 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     #[allow(clippy::unused_self)] // trait 実装と署名を揃えるため、`self` を取る。
     pub(crate) fn read_existing_path(&self, path: &Path) -> Result<E::Entry> {
         ensure_not_symlink(path)?;
-        let text =
-            fs::read_to_string(path).context(format!("failed to read {}", path.display()))?;
+        let text = read_regular_text(path).context(format!("failed to read {}", path.display()))?;
         E::Entry::from_markdown(&text)
             .with_context(|| format!("failed to parse {}", path.display()))
     }
@@ -480,7 +479,7 @@ impl<E: MarkdownEntry> MarkdownStore<E> {
     fn load_index(&self) -> Result<Option<MarkdownIndex<E>>> {
         let index_path = self.index_path();
         ensure_not_symlink(&index_path)?;
-        let text = match fs::read_to_string(&index_path) {
+        let text = match read_regular_text(&index_path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -540,6 +539,27 @@ fn path_is_genuinely_missing(path: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+// A point lookup can reach a FIFO before a directory scan has classified
+// it. Opening the file must not wait for a writer while holding a store lock.
+pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+fn read_regular_text(path: &Path) -> std::io::Result<String> {
+    std::io::read_to_string(open_regular_file(path)?)
 }
 
 pub(crate) fn ensure_not_symlink(path: &Path) -> Result<()> {

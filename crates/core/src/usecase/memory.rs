@@ -15,7 +15,7 @@ use crate::domain::memory::{
     MAX_MEMORY_BODY_BYTES, MAX_MEMORY_NAME_CHARS, MAX_MEMORY_TITLE_CHARS, Memory, MemorySummary,
     MemoryType, slugify,
 };
-use crate::usecase::ports::MemoryRepository;
+use crate::usecase::ports::{MemoryRepository, MemoryTransaction};
 
 fn validate_memory_fields(
     name: &str,
@@ -38,8 +38,8 @@ fn validate_memory_fields(
     Ok(())
 }
 
-/// The fields supplied when saving a memory. `name` is slugified into the
-/// filename-safe identity by [`save`]; the timestamps are assigned there.
+/// The fields supplied when saving a memory. [`save`] slugifies new names
+/// and assigns the timestamps.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct NewMemory {
     pub name: String,
@@ -71,18 +71,59 @@ pub struct MemoryFilter {
     pub kind: Option<MemoryType>,
 }
 
-/// Save a memory: slugify its name, then create it or overwrite the existing
-/// memory with that name. `created_at` is preserved from an existing memory (so
+// Resolve the write target under the same lock as the mutation. The
+// transaction verifies that an existing name still addresses its source.
+fn save_target(
+    transaction: &dyn MemoryTransaction,
+    name: &str,
+) -> Result<(String, Option<Memory>)> {
+    let slug = slugify(name);
+    // New names can contain separators or be too long for a single filename
+    // (e.g. 128 Japanese characters). Only probe possible exact names.
+    let exact = if name == slug
+        || matches!(name, "" | "." | "..")
+        || name.contains(['/', '\\', '\0'])
+    {
+        None
+    } else {
+        match transaction.get(name) {
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|source| source.kind() == std::io::ErrorKind::InvalidFilename) =>
+            {
+                None
+            }
+            result => result?,
+        }
+    };
+    let existing = if exact.is_some() {
+        exact
+    } else {
+        let existing = transaction.get(&slug)?;
+        // Like get(), don't let punctuation alone alias an unrelated note.md.
+        anyhow::ensure!(
+            existing.is_none() || name.chars().any(char::is_alphanumeric),
+            "Use the exact Memory name to update an existing note"
+        );
+        existing
+    };
+    let target = existing.as_ref().map_or(slug, |memory| memory.name.clone());
+    Ok((target, existing))
+}
+
+/// Update the exact existing name, falling back to its slug for an update
+/// or creation. `created_at` is preserved from an existing memory (so
 /// a save is an edit, not a re-creation) or stamped `now` for a new one;
 /// `updated_at` is always `now`. Returns the saved memory.
 ///
 /// # Errors
 ///
-/// Returns an error when the store cannot be read or written.
+/// Returns an error if the filename and name disagree, a field is invalid,
+/// or the store cannot be read or written.
 pub fn save(store: &impl MemoryRepository, spec: NewMemory, now: DateTime<Utc>) -> Result<Memory> {
-    let name = slugify(&spec.name);
     store.transact(|transaction| {
-        let existing = transaction.get(&name)?;
+        let (name, existing) = save_target(transaction, &spec.name)?;
         validate_memory_fields(&name, &spec.title, &spec.body, existing.is_none())?;
         let created_at = existing.map_or(now, |existing| existing.created_at);
         let memory = Memory {
@@ -156,22 +197,23 @@ pub fn list(store: &impl MemoryRepository) -> Result<Vec<MemorySummary>> {
     store.summaries()
 }
 
-/// Partially update an existing memory or create one. New memories require a
-/// title; omitted fields take their domain defaults.
+/// Partially update an existing memory or create one using the same target
+/// selection as [`save`]. New memories require a title and omitted fields
+/// take their domain defaults.
 ///
 /// # Errors
 ///
-/// Returns an error when a new memory has no title, exceeds shared size limits,
-/// or persistence fails.
+/// Returns an error when a new memory has no title, a shared size limit is
+/// exceeded, the filename and name disagree, or persistence fails.
 pub fn save_partial(
     store: &impl MemoryRepository,
     name: &str,
     patch: MemoryPatch,
     now: DateTime<Utc>,
 ) -> Result<Memory> {
-    let slug = slugify(name);
     store.transact(|transaction| {
-        let (memory, is_new) = if let Some(mut memory) = transaction.get(&slug)? {
+        let (name, existing) = save_target(transaction, name)?;
+        let (memory, is_new) = if let Some(mut memory) = existing {
             if let Some(title) = patch.title {
                 memory.title = title;
             }
@@ -189,7 +231,7 @@ pub fn save_partial(
         } else {
             (
                 Memory {
-                    name: slug,
+                    name,
                     title: patch.title.ok_or_else(|| {
                         anyhow::anyhow!("`title` is required when creating a new memory")
                     })?,
@@ -422,6 +464,88 @@ mod tests {
         let unchanged = save_partial(&store, "fact", MemoryPatch::default(), ts(23)).unwrap();
         assert_eq!(unchanged.title, "New");
         assert_eq!(unchanged.kind, MemoryType::Feedback);
+    }
+
+    #[test]
+    fn saves_preserve_an_exact_name_without_touching_the_slug_sibling() {
+        let (_tmp, store) = store();
+        let sibling = save(&store, spec("my-note", "Other"), ts(20)).unwrap();
+        let mut mixed = sibling.clone();
+        mixed.name = "My_Note".into();
+        mixed.title = "Exact".into();
+        mixed.related = vec!["first".into()];
+        store.write(&mixed).unwrap();
+
+        let patch = MemoryPatch {
+            body: Some("New body".into()),
+            ..Default::default()
+        };
+        let edited = save_partial(&store, "My_Note", patch, ts(21)).unwrap();
+        assert_eq!(edited.name, "My_Note");
+        assert_eq!(edited.title, "Exact");
+        assert_eq!(edited.related, mixed.related);
+        assert_eq!(edited.body, "New body");
+        assert_eq!(get(&store, "My_Note").unwrap(), Some(edited));
+        let replaced = save(&store, spec("My_Note", "Replaced"), ts(22)).unwrap();
+        assert_eq!(replaced.name, "My_Note");
+        assert_eq!(replaced.created_at, mixed.created_at);
+        assert_eq!(get(&store, "My_Note").unwrap(), Some(replaced));
+        assert_eq!(get(&store, "my-note").unwrap(), Some(sibling));
+    }
+
+    #[test]
+    fn saves_refuse_to_follow_a_renamed_files_declared_name() {
+        let (_tmp, store) = store();
+        save(&store, spec("plan", "Original"), ts(20)).unwrap();
+        let original = store.dir().join("plan.md");
+        let renamed = store.dir().join("old-name.md");
+        std::fs::rename(&original, &renamed).unwrap();
+        save(&store, spec("plan", "Unrelated"), ts(21)).unwrap();
+        let before = [&original, &renamed].map(|file| std::fs::read(file).unwrap());
+
+        // Both the exact and normalized lookup find old-name.md. Its metadata
+        // must never be allowed to redirect the write to plan.md.
+        for name in ["old-name", "Old Name!"] {
+            let patch = MemoryPatch {
+                body: Some("New body".into()),
+                ..Default::default()
+            };
+            let err = save_partial(&store, name, patch, ts(22)).unwrap_err();
+            assert!(err.to_string().contains("filename"));
+            assert!(save(&store, spec(name, "Updated"), ts(22)).is_err());
+        }
+        assert_eq!(
+            [&original, &renamed].map(|file| std::fs::read(file).unwrap()),
+            before
+        );
+    }
+
+    #[test]
+    fn saves_only_fall_back_for_missing_exact_sources() {
+        use crate::domain::memory::MAX_MEMORY_NAME_CHARS;
+
+        let (_tmp, store) = store();
+        for name in [
+            "設".repeat(MAX_MEMORY_NAME_CHARS),
+            "API/CLI".into(),
+            "My Note".into(),
+            "Fact".into(),
+        ] {
+            let created = save(&store, spec(&name, "Title"), ts(20)).unwrap();
+            assert_eq!(created.name, super::slugify(&name));
+            let updated = save_partial(&store, &name, MemoryPatch::default(), ts(21)).unwrap();
+            assert_eq!(updated.name, created.name);
+            assert_eq!(updated.created_at, created.created_at);
+        }
+
+        let before = get(&store, "my-note").unwrap();
+        std::fs::write(store.dir().join("My Note.md"), "invalid").unwrap();
+        let err = save_partial(&store, "My Note", MemoryPatch::default(), ts(22)).unwrap_err();
+        assert!(err.is::<ParseMemoryError>());
+        assert_eq!(get(&store, "my-note").unwrap(), before);
+        let note = save(&store, spec("note", "Keep"), ts(20)).unwrap();
+        assert!(save_partial(&store, "!!!", MemoryPatch::default(), ts(21)).is_err());
+        assert_eq!(get(&store, "note").unwrap(), Some(note));
     }
 
     /// `search` builds its own summaries from a lenient scan, so it must name
