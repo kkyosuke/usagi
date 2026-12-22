@@ -420,6 +420,12 @@ daemon 起動時に `failed/integrity` として採用された orphan は通常
 `purge_orphan: true` を対で送ると回収できる。削除失敗後の再試行も含め、対象の検証は
 [5. daemon の session teardown worker](05-daemon.md#session-teardown-worker) に従う。
 
+`agent_inbox` と [`agent_messages`](#同じ-session-の-agent-間通信) の `limit`（既定 100 件）は 1 ページの件数の上限である。
+応答全体が [IPC frame の上限](04-ipc.md#frame-と-handshake) に収まるよう、メッセージを分割せずに件数を減らす。
+`agent_inbox` は `has_more` が `true` の間、`next_cursor` を次の `cursor` に指定する。
+`agent_messages` は最後に返った `message_id`（`next_cursor`）を次の `after` に指定し、空のページで読み取りを終える。
+先頭の 1 件も収まらない場合、daemon はそのメッセージを飛ばさず `ResourceExhausted` を返す。どちらの読み取りも ACK を進めない。
+
 dispatch 系は credential から caller と current run を復元する。`session_dispatch` は session を作成または再利用し、
 その session worktree で worker PTY を起動して run/agent/binding を durable に保存する。worker の
 `agent_complete` / `agent_fail` は保存済み binding の caller inbox へ配送され、`agent_inbox` は認証済み caller 自身の

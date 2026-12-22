@@ -244,6 +244,7 @@ Agent は起動前に CLI の認証状態を確認し、確認失敗の理由を
 | [ロール](document/10-session-roles.md#catalog) | Director / Manager / Worker / Reviewer / Planner / Implementer / Tester を必要に応じて使い分けます。`roles.toml` で担当や委譲先を変更できます。 |
 
 Agent は組み込みの MCP server を通じて session の作成・観測・委譲、memory などを扱えます。
+完了報告や Agent 間のメッセージが長いと、指定した件数に達する前に[次のページ](document/07-mcp.md#session-lifecycle-の受理契約)に続く場合があります。
 `initialize` 応答の [`instructions`](document/07-mcp.md#server-instructions) で接続状態に合わせた使い方・権限境界・詳細ガイドへの導線を返すため、外部の MCP クライアントからもそのまま利用できます。
 詳しい操作と authority の境界は [MCP サーバ](document/07-mcp.md) を参照してください。
 
