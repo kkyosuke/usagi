@@ -9839,6 +9839,8 @@ mod tests {
     #[test]
     fn saved_project_loader_prunes_unregistered_members_without_rewriting_the_deck() {
         use usagi_core::domain::recent::LastProjectSet;
+        use usagi_core::usecase::ports::WorkspaceRepository;
+
         let temporary = tempfile::tempdir().unwrap();
         let mut loader = FsWorkspaceLoader::new(Storage::new(temporary.path()));
         assert!(loader.last_projects().unwrap().is_none());
@@ -9853,7 +9855,10 @@ mod tests {
             ],
             active: deleted.path.clone(),
         };
-        loader.storage.save_last_projects(&saved).unwrap();
+        loader
+            .storage
+            .transact(|tx| tx.replace_last_projects(Some(&saved)))
+            .unwrap();
         loader
             .storage
             .save_workspaces(&[alpha.clone(), deleted])

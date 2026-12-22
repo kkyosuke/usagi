@@ -92,6 +92,7 @@ daemon が使用中の場合は登録を残して画面に通知する。ほか�
 New と Config はそれぞれの backend port を通じて作成・保存し、失敗時は入力中の draft を保持する。
 
 前回の作業は user-data scope の `last-projects.json` に project の順序と active path を versioned/atomic に保存する。
+タブに相対パスや重複したパスがある場合や、active path がタブに含まれない場合は、保存済みの履歴を上書きしない。
 Recent の timestamp とは独立し、再開で同じタブ順と active project を復元する。登録解除された member は復元対象から除き、
 active が除かれた場合は残った先頭へ戻す。保存のない既存環境は最新の Recent を最初の再開候補にする。
 再開は project を開く操作であり、停止中の Agent の自動起動は行わない。
