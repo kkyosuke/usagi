@@ -506,6 +506,56 @@ fn reconnect_racing_an_in_flight_restore_schedules_one_fresh_observation() {
 }
 
 #[test]
+fn restore_inventory_preserves_canonical_uuid_order_and_breaks_exact_ties_by_kind_then_live() {
+    const LOW: &str = "9fffffff-ffff-4fff-bfff-ffffffffffff";
+    const HIGH: &str = "a0000000-0000-4000-8000-000000000000";
+    let terminal = |generation, id, workspace, session: Option<&str>, worktree| TerminalRef {
+        daemon_generation: DaemonGeneration::parse(generation).unwrap(),
+        terminal_id: TerminalId::parse(id).unwrap(),
+        workspace_id: WorkspaceId::parse(workspace).unwrap(),
+        session_id: session.map(|value| SessionId::parse(value).unwrap()),
+        worktree_id: WorktreeId::parse(worktree).unwrap(),
+    };
+    // Canonical text order. A later field deliberately runs backwards when
+    // an earlier field changes, and the root's empty session precedes any UUID.
+    let refs = [
+        terminal(LOW, LOW, LOW, None, HIGH),
+        terminal(LOW, LOW, LOW, Some(LOW), LOW),
+        terminal(LOW, LOW, LOW, Some(LOW), HIGH),
+        terminal(LOW, LOW, LOW, Some(HIGH), LOW),
+        terminal(LOW, LOW, HIGH, None, LOW),
+        terminal(LOW, HIGH, LOW, None, LOW),
+        terminal(HIGH, LOW, LOW, None, LOW),
+    ];
+    let mut expected = Vec::new();
+    for terminal in &refs {
+        for kind in [TerminalKind::Agent, TerminalKind::Terminal] {
+            for live in [false, true] {
+                expected.push(TerminalInventoryEntry {
+                    terminal: terminal.clone(),
+                    kind,
+                    live,
+                });
+            }
+        }
+    }
+    let mut entries = expected.iter().rev().cloned().collect::<Vec<_>>();
+    entries.push(expected[1].clone());
+    let targets = crate::presentation::pane_restore_targets(
+        refs[0].workspace_id,
+        &BTreeSet::new(),
+        AgentTabProjection::default(),
+        &entries,
+        None,
+        Vec::new(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(targets[0].selected.as_ref(), Some(&refs[0]));
+    crate::presentation::normalize_terminal_inventory(&mut entries);
+    assert_eq!(entries, expected);
+}
+
+#[test]
 #[allow(clippy::too_many_lines)] // One fixture covers scope fencing and duplicate normalization.
 fn restore_scope_change_rejects_snapshot_and_exact_duplicates_normalize_once() {
     let workspace = WorkspaceId::new();

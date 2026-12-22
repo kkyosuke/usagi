@@ -787,6 +787,11 @@ fn daemon_restart_plan_includes_every_workspace_before_stopping_any() {
     let plan = agent.plan_daemon_restart_agents(&expected, false).unwrap();
 
     assert_eq!(plan.agents.len(), 2);
+    assert!(
+        plan.agents
+            .iter()
+            .is_sorted_by_key(|agent| agent.runtime.agent_runtime_id.as_str())
+    );
     assert_eq!(
         plan.agents
             .iter()
@@ -846,6 +851,7 @@ fn daemon_restart_interruption_reports_only_the_partial_stop_for_rollback() {
             &plan
                 .agents
                 .iter()
+                .rev()
                 .map(|item| item.runtime.clone())
                 .collect::<Vec<_>>(),
             false,

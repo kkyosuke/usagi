@@ -456,7 +456,7 @@ impl AgentRuntime {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        agents.sort_by_key(|item| item.runtime.agent_runtime_id.as_str());
+        agents.sort_by_key(|item| item.runtime.agent_runtime_id);
         let selected = agents
             .iter()
             .map(|item| item.runtime.agent_runtime_id)
@@ -488,11 +488,11 @@ impl AgentRuntime {
         let mut planned = plan
             .agents
             .iter()
-            .map(|item| item.runtime.clone())
+            .map(|item| &item.runtime)
             .collect::<Vec<_>>();
-        let mut requested = selected.to_vec();
-        planned.sort_by_key(|runtime| runtime.agent_runtime_id.as_str());
-        requested.sort_by_key(|runtime| runtime.agent_runtime_id.as_str());
+        let mut requested = selected.iter().collect::<Vec<_>>();
+        planned.sort_by_key(|runtime| runtime.agent_runtime_id);
+        requested.sort_by_key(|runtime| runtime.agent_runtime_id);
         if requested.len() != selected.len() || requested != planned {
             return Err(Box::new(DaemonRestartInterruptionError::before_effect(
                 ProtocolError::new(

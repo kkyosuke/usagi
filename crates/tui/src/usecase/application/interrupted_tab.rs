@@ -34,7 +34,8 @@ use usagi_core::domain::agent::{
     ProviderResumeReason,
 };
 use usagi_core::domain::id::{
-    AgentContinuationRef, OperationId, SessionId, TerminalContinuationRef, TerminalRef, WorkspaceId,
+    AgentContinuationRef, DaemonGeneration, OperationId, SessionId, TerminalContinuationRef,
+    TerminalId, TerminalRef, WorkspaceId,
 };
 use usagi_core::domain::restore_plan::{
     RestoreContinuationRef, RestoreItemKind, RestoreResumeTarget, WorkspaceRestorePlan,
@@ -232,8 +233,8 @@ pub fn project(
         let source = sources.get(&item.runtime.agent_runtime_id).copied();
         let tab = tab(item, source);
         // Two interrupted records may share one lineage after a resume that was
-        // itself interrupted. Keep the resumable one, then the newest exact ref,
-        // so the choice is deterministic instead of inventory-order dependent.
+        // itself interrupted. Prefer a resumable row, then the greater
+        // (generation, terminal ID) pair. A full tie keeps the first row.
         match candidates.get(&item.continuation) {
             Some(current) if !supersedes(&tab, current) => {}
             _ => {
@@ -256,9 +257,9 @@ pub fn project(
                 .get(&tab.continuation)
                 .copied()
                 .unwrap_or(usize::MAX),
-            tab.session_id.map(|session| session.as_str()),
+            tab.session_id,
             terminal_sort_key(&tab.last_terminal),
-            tab.continuation.as_str(),
+            tab.continuation,
         )
     });
     InterruptedProjection { tabs }
@@ -319,11 +320,8 @@ fn supersedes(candidate: &InterruptedTab, current: &InterruptedTab) -> bool {
     )
 }
 
-fn terminal_sort_key(terminal: &TerminalRef) -> (String, String) {
-    (
-        terminal.daemon_generation.as_str(),
-        terminal.terminal_id.as_str(),
-    )
+fn terminal_sort_key(terminal: &TerminalRef) -> (DaemonGeneration, TerminalId) {
+    (terminal.daemon_generation, terminal.terminal_id)
 }
 
 /// One explicit resume request for exactly one interrupted tab.
@@ -663,8 +661,7 @@ pub fn decode_history_screen(
 mod tests {
     use super::*;
     use usagi_core::domain::id::{
-        AgentResumeSourceId, AgentRuntimeId, AgentRuntimeRef, DaemonGeneration, TerminalId,
-        WorktreeId,
+        AgentResumeSourceId, AgentRuntimeId, AgentRuntimeRef, WorktreeId,
     };
 
     struct Scope {
@@ -1261,6 +1258,40 @@ mod tests {
             vec![other.available()],
         );
         assert!(!projected(&inventory, workspace).tabs[0].resumable());
+    }
+
+    #[test]
+    fn interrupted_terminal_ties_ignore_worktree_for_both_tab_order_and_replacement() {
+        const LOW: &str = "9fffffff-ffff-4fff-bfff-ffffffffffff";
+        const HIGH: &str = "a0000000-0000-4000-8000-000000000000";
+        let workspace = WorkspaceId::new();
+        let root = Scope::root(workspace);
+        let mut first = Lineage::new(&root, ProviderKind::Claude);
+        first.continuation = AgentContinuationRef::parse(LOW).unwrap();
+        first.terminal.worktree_id = WorktreeId::parse(HIGH).unwrap();
+        let mut second = Lineage::new(&root, ProviderKind::Claude);
+        second.continuation = AgentContinuationRef::parse(HIGH).unwrap();
+        second.terminal = TerminalRef {
+            worktree_id: WorktreeId::parse(LOW).unwrap(),
+            ..first.terminal.clone()
+        };
+        // Equal generation and terminal ID keep the first row of one lineage.
+        // Between lineages the continuation breaks the tie, even across worktrees.
+        let mut tied = second.runtime(AgentRuntimeInventoryState::Interrupted);
+        tied.runtime.terminal = first.terminal.clone();
+        let inventory = inventory(
+            workspace,
+            vec![
+                second.runtime(AgentRuntimeInventoryState::Interrupted),
+                tied,
+                first.runtime(AgentRuntimeInventoryState::Interrupted),
+            ],
+            Vec::new(),
+        );
+        let tabs = projected(&inventory, workspace).tabs;
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].continuation, first.continuation);
+        assert_eq!(tabs[1].last_terminal, second.terminal);
     }
 
     #[test]
