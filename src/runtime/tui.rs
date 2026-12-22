@@ -10590,6 +10590,15 @@ mod tests {
                     && inherited[0].name == "GH_TOKEN"
         ));
 
+        assert!(matches!(
+            EnvironmentStorePort::load(&mut store, EnvScope::Global),
+            BackendEvent::EnvironmentLoaded { scope: EnvScope::Global, entries, inherited }
+                if entries.len() == 1
+                    && entries[0].name == "GH_TOKEN"
+                    && entries[0].value == "op://Private/GitHub/token"
+                    && inherited.is_empty()
+        ));
+
         // The writes landed in the two settings files, and the global save left
         // the rest of the settings file intact.
         assert_eq!(
