@@ -1,6 +1,6 @@
 //! flow の presentation 振る舞いを固定するテスト。
 
-#![coverage(off)] // coverage: reason=composition owner=tui expires=2027-01-31 tests=module_unit_contract
+#![coverage(on)] // 親テストモジュールの計測除外をここで解除する。
 
 use super::*;
 use crate::presentation::{Welcome, remember_project_deck};
@@ -123,26 +123,28 @@ fn drawer_new_root_completion_commits_one_selected_exact_tab_across_reopen() {
         [] as [Effect; 0]
     );
     let effects = runtime.handle_key(Key::Enter);
-    let [
-        effect @ Effect::LaunchAgent {
+    let operation_id = runtime
+        .state()
+        .director_launching()
+        .expect("drawer confirmation must track the pending launch");
+    assert_eq!(
+        effects,
+        [Effect::LaunchAgent {
+            workspace,
             session: None,
             operation_id,
-            profile: Some(profile),
-            ..
-        },
-    ] = effects.as_slice()
-    else {
-        panic!("drawer confirmation must emit one explicit root launch: {effects:?}");
-    };
-    assert_eq!(profile.as_str(), "claude");
-    runtime.on_effect(effect);
-    let mut pending = std::collections::HashMap::from([(*operation_id, Target::Root(workspace))]);
+            profile: Some(AgentProfileId::new("claude").unwrap()),
+            model: None,
+        }]
+    );
+    runtime.on_effect(&effects[0]);
+    let mut pending = std::collections::HashMap::from([(operation_id, Target::Root(workspace))]);
 
     ui.pane_completion_sender
         .send(crate::presentation::PaneLaunchCompletion {
             launch_id: crate::presentation::PANE_LAUNCH_UNADMITTED,
             outcome: crate::presentation::PaneLaunchOutcome::Agent {
-                operation: *operation_id,
+                operation: operation_id,
                 result: Ok(AgentPaneAdmission {
                     terminal: terminal.clone(),
                     continuation: Some(continuation),
@@ -2690,7 +2692,7 @@ fn new_form_enter_clones_and_opens_the_workspace() {
 }
 
 #[test]
-fn missing_project_row_announces_cleanup_and_enter_only_removes_the_selected_registration() {
+fn missing_project_row_confirms_removal_of_only_the_selected_registration() {
     for (error, removed, expected) in [
         (None, vec![PathBuf::from("/tmp/gone")], "Enter open"),
         (None, Vec::new(), "Nothing was removed"),
@@ -2711,7 +2713,10 @@ fn missing_project_row_announces_cleanup_and_enter_only_removes_the_selected_reg
             Key::Char(' '),
             Key::Down,
             Key::Char(' '),
+            Key::Enter, // Review removal.
+            Key::Enter, // Default Cancel.
             Key::Enter,
+            Key::Char('y'),
             Key::Quit,
         ]);
         let mut settings = WorkspaceBindingSettingsPort::default();
@@ -2732,6 +2737,12 @@ fn missing_project_row_announces_cleanup_and_enter_only_removes_the_selected_reg
             None,
         )
         .unwrap();
+        assert_eq!(loader.cleanup_calls, 1);
+        assert!(
+            term.frames
+                .iter()
+                .any(|frame| frame.join("\n").contains("Workspace not found"))
+        );
         assert_eq!(
             loader.cleanup_candidates,
             vec![vec![PathBuf::from("/tmp/gone")]]
@@ -2745,7 +2756,7 @@ fn missing_project_row_announces_cleanup_and_enter_only_removes_the_selected_reg
         assert!(term.frames.iter().any(|frame| {
             frame
                 .join("\n")
-                .contains("Folder missing · Enter to remove")
+                .contains("Folder missing · Enter to review removal")
         }));
         let final_frame = term.frames.last().unwrap().join("\n");
         assert!(final_frame.contains(expected), "{final_frame}");
@@ -2954,7 +2965,7 @@ fn open_unregister_requires_confirmation_and_only_passes_the_selected_path_to_lo
         Key::Char('o'),
         Key::Down,
         Key::CtrlX,
-        Key::Char('c'),
+        Key::Escape,
         Key::Quit,
     ]);
     let mut cancel_loader = FakeLoader::default();
@@ -2971,9 +2982,12 @@ fn open_unregister_requires_confirmation_and_only_passes_the_selected_path_to_lo
     assert!(
         cancel.frames[3]
             .join("\n")
-            .contains("Only the registry entry is removed. Files stay.")
+            .contains("Delete usagi sessions, Memory and workspace settings.")
     );
-    assert!(cancel.frames[3].join("\n").contains("beta"));
+    let warning = cancel.frames[3].join("\n");
+    assert!(warning.contains("Keep repository files, branches and worktrees."));
+    assert!(warning.contains("Remove registration and history."));
+    assert!(warning.contains("beta"));
 
     let mut confirm = FakeTerminal::with_keys(&[
         Key::Char('o'),
@@ -3012,6 +3026,31 @@ fn open_unregister_requires_confirmation_and_only_passes_the_selected_path_to_lo
         .find(|frame| frame.contains("Add workspace"))
         .expect("the project add overlay opens");
     assert!(!add.contains("beta"));
+}
+
+#[test]
+fn unregister_errors_stay_in_open_and_changed_entries_are_refreshed() {
+    for (outcome, notice, expected) in [
+        (
+            Err("Run usagi daemon stop, then retry."),
+            "usagi daemon stop",
+            "alpha",
+        ),
+        (Ok(Vec::new()), "Nothing was removed", "replacement"),
+    ] {
+        let mut loader = FakeLoader {
+            unregister_result: Some(outcome),
+            entry_registry: vec![ws("replacement")],
+            ..FakeLoader::default()
+        };
+        let mut term =
+            FakeTerminal::with_keys(&[Key::Char('o'), Key::CtrlX, Key::Char('y'), Key::Quit]);
+        run(&mut term, vec![ws("alpha")], Vec::new(), now(), &mut loader).unwrap();
+        let last = term.frames.last().unwrap().join("\n");
+        assert!(last.contains(notice) && last.contains(expected), "{last}");
+        assert_eq!(loader.unregister_calls, 1);
+        assert_eq!(loader.opened, Vec::<PathBuf>::new());
+    }
 }
 
 #[test]
@@ -3612,13 +3651,13 @@ fn every_workspace_entry_returns_to_welcome_without_restarting() {
             .iter()
             .skip(from)
             .position(|frame| frame.contains(workspace))
-            .unwrap_or_else(|| panic!("{workspace} opens"))
+            .expect("the requested workspace opens")
             + from;
         let welcome = frames
             .iter()
             .skip(home + 1)
             .position(|frame| frame.contains("Clone repository"))
-            .unwrap_or_else(|| panic!("leaving {workspace} draws Welcome"))
+            .expect("leaving the workspace draws Welcome")
             + home
             + 1;
         assert!(
@@ -3636,41 +3675,21 @@ fn every_workspace_entry_returns_to_welcome_without_restarting() {
 /// Recent, Open, New — propagates it the same way.
 #[test]
 fn a_settings_binding_failure_while_opening_a_workspace_propagates() {
-    struct UnbindableSettings;
-
-    impl SettingsPort for UnbindableSettings {
-        fn select_workspace(&mut self, _workspace_root: &Path) -> io::Result<()> {
-            Err(io::Error::other("settings directory is unavailable"))
-        }
-
-        fn read(
-            &mut self,
-            _scope: usagi_core::usecase::settings::SettingsScope,
-        ) -> io::Result<Settings> {
-            Ok(Settings::default())
-        }
-
-        fn save(
-            &mut self,
-            _scope: usagi_core::usecase::settings::SettingsScope,
-            _settings: &Settings,
-        ) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     let cases = [
         (
+            "/tmp/first",
             vec![Key::Char('r')],
             Vec::new(),
             vec![recent_at("first", now())],
         ),
         (
+            "/tmp/listed",
             vec![Key::Char('o'), Key::Enter],
             vec![ws("listed")],
             Vec::new(),
         ),
         (
+            "/tmp/x",
             vec![
                 Key::Char('e'),
                 Key::Right,
@@ -3683,7 +3702,11 @@ fn a_settings_binding_failure_while_opening_a_workspace_propagates() {
         ),
     ];
 
-    for (keys, workspaces, recent) in cases {
+    for (path, keys, workspaces, recent) in cases {
+        let mut settings = WorkspaceBindingSettingsPort {
+            refuse: Some(path.into()),
+            ..WorkspaceBindingSettingsPort::default()
+        };
         let mut term = FakeTerminal::with_keys(&keys);
         let mut loader = FakeLoader::default();
         let mut factory = CountingBackendFactory::new();
@@ -3695,13 +3718,15 @@ fn a_settings_binding_failure_while_opening_a_workspace_propagates() {
             now(),
             Start::Welcome,
             &mut loader,
-            &mut UnbindableSettings,
+            &mut settings,
             &mut factory,
             AvailableAgentModels::all(),
         )
         .unwrap_err();
 
-        assert_eq!(error.to_string(), "settings directory is unavailable");
+        assert_eq!(error.to_string(), "workspace settings are unreadable");
+        assert_eq!(settings.selected, [PathBuf::from(path)]);
+        assert_eq!(settings.saves, [] as [(SettingsScope, Settings); 0]);
         // The failure happened before any daemon port was created, so nothing
         // was established for a workspace that never opened.
         assert_eq!(factory.drops_at_create, [] as [usize; 0]);
@@ -4568,6 +4593,8 @@ fn new_form_and_open_screen_cover_close_confirm_backtab_and_interactive_cleanup(
     assert!(matches!(step_open(&mut open, Key::BackTab), OpenStep::Stay));
     assert!(matches!(step_open(&mut open, Key::BackTab), OpenStep::Stay));
     open.request_unregister();
+    assert!(matches!(step_open(&mut open, Key::Down), OpenStep::Stay));
+    assert_eq!(open.unregistering_path(), Some(Path::new("/tmp/alpha")));
     assert!(!open.unregister_confirm_selected());
     assert!(matches!(step_open(&mut open, Key::Enter), OpenStep::Stay));
     assert!(open.unregistering_path().is_none());
@@ -4576,14 +4603,14 @@ fn new_form_and_open_screen_cover_close_confirm_backtab_and_interactive_cleanup(
     assert!(matches!(step_open(&mut open, Key::Right), OpenStep::Stay));
     assert!(matches!(
         step_open(&mut open, Key::Enter),
-        OpenStep::ConfirmUnregister(ref p) if p == Path::new("/tmp/alpha")
+        OpenStep::ConfirmUnregister(ref registration) if registration.path == Path::new("/tmp/alpha")
     ));
 
     open.request_unregister();
     assert!(!open.unregister_confirm_selected());
     assert!(matches!(
         step_open(&mut open, Key::Char('y')),
-        OpenStep::ConfirmUnregister(ref p) if p == Path::new("/tmp/alpha")
+        OpenStep::ConfirmUnregister(ref registration) if registration.path == Path::new("/tmp/alpha")
     ));
 
     open.request_cleanup();
@@ -4638,7 +4665,7 @@ fn app_event_from_key_live_input_terminal_io_and_narrow_director_occlusion_work(
         Key::BackTab
     );
     assert_eq!(
-        key_to_terminal_bytes_for_mode(Key::BackTab, false),
+        key_to_terminal_bytes_for_mode(Key::BackTab, None),
         Some(b"\x1b[Z".to_vec())
     );
 

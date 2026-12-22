@@ -24,6 +24,15 @@ use crate::usecase::ports::{WorkspaceRegistryTransaction, WorkspaceRepository};
 const WORKSPACES_FILE: &str = "workspaces.json";
 const SETTINGS_FILE: &str = "settings.json";
 const UNITES_FILE: &str = "unites.json";
+const LAST_PROJECTS_FILE: &str = "last-projects.json";
+
+fn validate_last_projects(projects: Option<&LastProjectSet>) -> Result<()> {
+    anyhow::ensure!(
+        projects.is_none_or(LastProjectSet::is_valid),
+        "invalid last project set"
+    );
+    Ok(())
+}
 
 /// The `workspaces.json` payload, borrowed for writes so the list need not be
 /// cloned into an owned wrapper just to stamp the version envelope.
@@ -156,23 +165,9 @@ impl Storage {
     /// # Errors
     /// Returns an error for unreadable, unsupported, or invalid data.
     pub fn load_last_projects(&self) -> Result<Option<LastProjectSet>> {
-        let saved: Option<LastProjectSet> =
-            json_file::read_supported_version(&self.dir.join("last-projects.json"))?;
-        anyhow::ensure!(
-            saved.as_ref().is_none_or(LastProjectSet::is_valid),
-            "invalid last project set"
-        );
+        let saved = json_file::read_supported_version(&self.dir.join(LAST_PROJECTS_FILE))?;
+        validate_last_projects(saved.as_ref())?;
         Ok(saved)
-    }
-
-    /// Atomically save the last committed deck under the shared store lock.
-    ///
-    /// # Errors
-    /// Returns an error for invalid data or a failed write.
-    pub fn save_last_projects(&self, projects: &LastProjectSet) -> Result<()> {
-        anyhow::ensure!(projects.is_valid(), "invalid last project set");
-        let _lock = self.lock()?;
-        json_file::write_versioned(&self.dir, &self.dir.join("last-projects.json"), projects)
     }
 
     /// Load the per-user settings used by the TUI Config screen. Missing files
@@ -224,12 +219,14 @@ impl WorkspaceRegistryTransaction for LockedWorkspaceRegistry<'_> {
     fn save_unites(&self, unites: &[Unite]) -> Result<()> {
         self.storage.save_unites(unites)
     }
+
     fn last_projects(&self) -> Result<Option<LastProjectSet>> {
         self.storage.load_last_projects()
     }
 
     fn replace_last_projects(&self, projects: Option<&LastProjectSet>) -> Result<()> {
-        let path = self.storage.dir.join("last-projects.json");
+        validate_last_projects(projects)?;
+        let path = self.storage.dir.join(LAST_PROJECTS_FILE);
         if let Some(projects) = projects {
             json_file::write_versioned(&self.storage.dir, &path, projects)
         } else {
@@ -281,28 +278,30 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let storage = Storage::new(temp.path());
         assert_eq!(storage.load_last_projects().unwrap(), None);
-        let projects = crate::domain::recent::LastProjectSet {
+        let projects = LastProjectSet {
             paths: vec!["/alpha".into(), "/beta".into()],
             active: "/beta".into(),
         };
-        storage.save_last_projects(&projects).unwrap();
+        let replace =
+            |deck: &LastProjectSet| storage.transact(|tx| tx.replace_last_projects(Some(deck)));
+        replace(&projects).unwrap();
         assert_eq!(
             storage.load_last_projects().unwrap(),
             Some(projects.clone())
         );
         let mut invalid = projects.clone();
         invalid.active = "/gone".into();
-        assert!(storage.save_last_projects(&invalid).is_err());
+        assert!(replace(&invalid).is_err());
         invalid.active = "/alpha".into();
         invalid.paths.push("/alpha".into());
-        assert!(storage.save_last_projects(&invalid).is_err());
+        assert!(replace(&invalid).is_err());
         invalid.paths = vec!["relative".into()];
         invalid.active = "relative".into();
-        assert!(storage.save_last_projects(&invalid).is_err());
+        assert!(replace(&invalid).is_err());
         invalid.paths.clear();
-        assert!(storage.save_last_projects(&invalid).is_err());
+        assert!(replace(&invalid).is_err());
         assert_eq!(storage.load_last_projects().unwrap(), Some(projects));
-        let file = temp.path().join("last-projects.json");
+        let file = temp.path().join(LAST_PROJECTS_FILE);
         std::fs::write(&file, r#"{"version":1,"paths":[],"active":"/alpha"}"#).unwrap();
         assert!(storage.load_last_projects().is_err());
         std::fs::write(
@@ -311,7 +310,7 @@ mod tests {
         )
         .unwrap();
         assert!(storage.load_last_projects().is_err());
-        std::fs::write(temp.path().join("last-projects.json"), "broken").unwrap();
+        std::fs::write(file, "broken").unwrap();
         assert!(storage.load_last_projects().is_err());
     }
 

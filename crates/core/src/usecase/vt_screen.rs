@@ -25,16 +25,17 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use unicode_width::UnicodeWidthChar;
+use unicode_normalization::char::{compose, is_combining_mark};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod checkpoint;
 
 pub use checkpoint::{
     ActiveBuffer, BufferCheckpoint, CELLS_PER_TERMINAL_MAX, CHECKPOINT_BYTES_MAX, COLS_MAX,
-    CellRun, CheckpointError, DecoderCheckpoint, DecoderPhase, Geometry, MouseProtocolEncoding,
-    MouseProtocolMode, PARAMS_MAX, ROWS_MAX, RowCheckpoint, SCHEMA_VERSION, SCROLLBACK_MAX,
-    STYLE_BYTES_MAX, STYLES_MAX, SYNCHRONIZED_OUTPUT_MAX, ScreenCheckpoint, UTF8_NEEDED_MAX,
-    UTF8_PENDING_MAX,
+    CellRun, CheckpointError, CombiningMarks, DecoderCheckpoint, DecoderPhase, Geometry,
+    MouseProtocolEncoding, MouseProtocolMode, PARAMS_MAX, ROWS_MAX, RowCheckpoint, SCHEMA_VERSION,
+    SCROLLBACK_MAX, STYLE_BYTES_MAX, STYLES_MAX, SYNCHRONIZED_OUTPUT_MAX, ScreenCheckpoint,
+    UTF8_NEEDED_MAX, UTF8_PENDING_MAX,
 };
 
 /// A retained-row coordinate change produced by one VT scroll operation.
@@ -100,32 +101,58 @@ enum Phase {
     Charset,
 }
 
+// A thin shared pointer leaves room for two inline marks without increasing
+// the per-cell footprint. Only a change of SGR needs a new style allocation.
+type Style = Option<Arc<String>>;
+
 /// One terminal cell and the SGR state that was active when it was written.
-///
-/// Fields are private; the rendering face reads them through the accessors so
-/// the cell representation (raw SGR string today, interned in a later phase)
-/// stays owned by this parser.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Cell {
     ch: char,
-    style: Option<Arc<str>>,
+    marks: CombiningMarks,
+    style: Style,
     continuation: bool,
     wrapped: bool,
+    wrap_padding: bool,
 }
 
 impl Cell {
-    /// The character in this cell. Continuation cells of a wide glyph carry
+    /// The base character of this cell. Continuation cells of a wide glyph carry
     /// `'\0'`; callers filter them via [`Self::continuation`].
     #[must_use]
     pub const fn ch(&self) -> char {
         self.ch
     }
 
+    /// All scalars printed in this cell, including any uncomposed marks.
+    /// Callers skip continuation cells as for [`Self::ch`].
+    pub fn chars(&self) -> impl Iterator<Item = char> {
+        std::iter::once(self.ch).chain(self.marks.into_iter().flatten())
+    }
+
+    // Live input and untrusted checkpoint runs share the same admission rules.
+    // Never let a mark change the grid width, even via a variation selector.
+    fn add_mark(&mut self, mark: char) {
+        if self.continuation || self.ch == ' ' || !is_zero_width_mark(mark) {
+            return;
+        }
+        if self.marks[0].is_none()
+            && let Some(ch) = compose_same_width(self.ch, mark)
+        {
+            self.ch = ch;
+        } else if let Some(index) = self.marks.iter().position(Option::is_none) {
+            let glyph: String = self.chars().chain(std::iter::once(mark)).collect();
+            if Some(glyph.width()) == self.ch.width() {
+                self.marks[index] = Some(mark);
+            }
+        }
+    }
+
     /// The complete SGR state active when this cell was written, as an ANSI
     /// escape string (empty for the default style).
     #[must_use]
     pub fn style(&self) -> &str {
-        self.style.as_deref().unwrap_or("")
+        self.style.as_deref().map_or("", String::as_str)
     }
 
     /// Whether this cell is the trailing half of a wide (double-width) glyph.
@@ -144,15 +171,27 @@ impl Cell {
     fn blank() -> Self {
         Self {
             ch: ' ',
+            marks: CombiningMarks::default(),
             style: None,
             continuation: false,
             wrapped: false,
+            // Keep generated blanks distinct from printed spaces even before
+            // the next glyph decides whether this row will wrap.
+            wrap_padding: true,
         }
     }
 }
 
-fn intern_style(style: String) -> Option<Arc<str>> {
-    (!style.is_empty()).then(|| Arc::from(style))
+pub(super) fn is_zero_width_mark(ch: char) -> bool {
+    is_combining_mark(ch) && ch.width() == Some(0)
+}
+
+pub(super) fn compose_same_width(base: char, mark: char) -> Option<char> {
+    compose(base, mark).filter(|composed| composed.width() == base.width())
+}
+
+fn intern_style(style: String) -> Style {
+    (!style.is_empty()).then(|| Arc::new(style))
 }
 
 /// The primary screen state saved while a full-screen application owns the
@@ -165,10 +204,42 @@ struct ScreenBuffer {
     scrollback_origin: u64,
     cursor_row: usize,
     cursor_col: usize,
-    style: Option<Arc<str>>,
+    style: Style,
     saved_cursor: Option<(usize, usize)>,
     scroll_top: usize,
     scroll_bottom: usize,
+}
+
+/// Retention available to a screen for one output or resize operation.
+/// The owner admits the current visible grid(s) before applying the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenCellBudget {
+    /// Combined allowance for all grids and scrollback.
+    pub cells: usize,
+    /// The part of the allowance that scrollback may occupy.
+    pub history: usize,
+}
+
+impl ScreenCellBudget {
+    const UNBOUNDED: Self = Self {
+        cells: usize::MAX,
+        history: usize::MAX,
+    };
+
+    fn history_rows(self, grid_rows: usize, cols: usize) -> usize {
+        (self.cells / cols)
+            .saturating_sub(grid_rows)
+            .min(self.history / cols)
+    }
+}
+
+/// Budget effects of one PTY chunk, including transitions inside a synchronized frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenBudgetEvents {
+    /// Rows evicted by the cell budget, excluding ordinary history ring rollover.
+    pub trimmed_rows: usize,
+    /// Alternate-screen requests ignored because the second grid did not fit.
+    pub alternate_refusals: usize,
 }
 
 /// A fixed-size character grid updated from a raw terminal byte stream.
@@ -196,7 +267,7 @@ pub struct VtScreen {
     /// The total length of the multibyte sequence currently being assembled.
     utf8_needed: usize,
     /// The complete SGR state to apply to subsequently printed cells.
-    style: Option<Arc<str>>,
+    style: Style,
     /// Cursor position saved by DECSC (`ESC 7`) or SCP (`CSI s`).
     saved_cursor: Option<(usize, usize)>,
     /// Inclusive DECSTBM scroll region. Codex reserves its composer outside
@@ -222,6 +293,9 @@ pub struct VtScreen {
     /// The primary screen while a full-screen program (for example Codex)
     /// renders into the active alternate buffer.
     primary_screen: Option<Box<ScreenBuffer>>,
+    /// Transient owner policy for the current chunk, never checkpoint state.
+    output_budget: ScreenCellBudget,
+    budget_events: ScreenBudgetEvents,
     /// Row-coordinate changes collected during the current `advance` call.
     /// Every public advance path drains this before returning, so parser state
     /// and checkpoints never retain an unbounded event log.
@@ -406,6 +480,8 @@ impl VtScreen {
             synchronized_output: None,
             replaying_synchronized_output: false,
             primary_screen: None,
+            output_budget: ScreenCellBudget::UNBOUNDED,
+            budget_events: ScreenBudgetEvents::default(),
             retained_row_motions: Vec::new(),
         }
     }
@@ -424,10 +500,27 @@ impl VtScreen {
         self.advance_with_replies_and_row_motions(bytes).0
     }
 
+    /// Applies output under the owner's current allowance. Enforcing this at
+    /// scroll and buffer transitions also bounds a single large chunk. If a
+    /// switch is refused, a client decoding raw bytes needs a new checkpoint.
+    #[must_use]
+    pub fn advance_with_budget(
+        &mut self,
+        bytes: &[u8],
+        budget: ScreenCellBudget,
+    ) -> (Vec<u8>, ScreenBudgetEvents) {
+        self.output_budget = budget;
+        self.budget_events.trimmed_rows =
+            self.trim_for_geometry(budget, self.rows, self.cols, self.buffer_count());
+        let replies = self.advance_with_replies(bytes);
+        self.output_budget = ScreenCellBudget::UNBOUNDED;
+        (replies, std::mem::take(&mut self.budget_events))
+    }
+
     /// Applies output and returns both terminal-protocol replies and the exact
     /// retained-row moves performed by VT scroll commands.
     ///
-    /// The daemon uses [`Self::advance_with_replies`] because it owns no local
+    /// The daemon uses [`Self::advance_with_budget`] because it owns no local
     /// selection. The TUI consumes this richer result to move an existing
     /// highlight with the Agent's alternate-screen transcript.
     #[must_use]
@@ -480,17 +573,38 @@ impl VtScreen {
     /// width duplicates rows. Resize the decoded cells instead: cells outside
     /// the new viewport are clipped and existing history keeps its row count.
     pub fn resize(&mut self, rows: usize, cols: usize) {
+        self.resize_with_budget(rows, cols, ScreenCellBudget::UNBOUNDED);
+    }
+
+    /// Resizes a preflighted grid, discarding excess history at its old
+    /// width before expanding any cells. Returns the number of rows dropped.
+    pub fn resize_with_budget(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        budget: ScreenCellBudget,
+    ) -> usize {
         let rows = rows.clamp(1, ROWS_MAX as usize);
         let cols = cols.clamp(1, COLS_MAX as usize);
+        let dropped = self.trim_for_geometry(budget, rows, cols, self.buffer_count());
         if (self.rows, self.cols) == (rows, cols) {
-            return;
+            return dropped;
         }
 
+        // Both grids can change aspect ratio at once. Remove surplus rows
+        // before widening, and narrow all surviving rows before adding height.
         let old_rows = self.rows;
-        self.grid = resize_grid(std::mem::take(&mut self.grid), rows, cols);
-        for row in &mut self.scrollback {
+        self.grid.truncate(rows);
+        if let Some(primary) = &mut self.primary_screen {
+            primary.grid.truncate(rows);
+        }
+        for row in self.grid.iter_mut().chain(&mut self.scrollback) {
             resize_row(row, cols);
         }
+        if let Some(primary) = &mut self.primary_screen {
+            resize_buffer(primary, rows, cols, old_rows);
+        }
+        self.grid.resize_with(rows, || vec![Cell::blank(); cols]);
         self.rows = rows;
         self.cols = cols;
         self.cursor_row = self.cursor_row.min(rows - 1);
@@ -508,9 +622,7 @@ impl VtScreen {
             self.scroll_top = 0;
             self.scroll_bottom = rows - 1;
         }
-        if let Some(primary) = &mut self.primary_screen {
-            resize_buffer(primary, rows, cols, old_rows);
-        }
+        dropped
     }
 
     /// The visible grid: `rows` rows, each `cols` cells wide.
@@ -592,7 +704,7 @@ impl VtScreen {
     ///
     /// A holder that must bound memory (the daemon owns one screen per
     /// terminal) measures retention with this and reclaims it with
-    /// [`trim_scrollback`](Self::trim_scrollback), instead of reaching into the
+    /// [`trim_to_cells`](Self::trim_to_cells), instead of reaching into the
     /// cell representation itself.
     #[must_use]
     pub fn retained_cells(&self) -> usize {
@@ -611,37 +723,66 @@ impl VtScreen {
     /// keep drawable.
     #[must_use]
     pub fn history_cells(&self) -> usize {
-        let saved = self
-            .primary_screen
-            .as_ref()
-            .map_or(0, |primary| primary.scrollback.len());
         self.scrollback
             .len()
-            .saturating_add(saved)
+            .saturating_add(self.saved_history_rows())
             .saturating_mul(self.cols)
+    }
+
+    fn saved_history_rows(&self) -> usize {
+        self.primary_screen
+            .as_ref()
+            .map_or(0, |primary| primary.scrollback.len())
     }
 
     /// Drops the oldest scrollback rows until the screen retains at most
     /// `max_cells` cells, and returns how many rows were dropped.
     ///
-    /// Only history is reclaimed, oldest first, and each buffer keeps an equal
-    /// share of the surviving history. The visible grids, cursor, styles, scroll
+    /// Only history is reclaimed, oldest first. The two buffers divide history
+    /// evenly, with any unused share going to the other buffer.
+    /// The visible grids, cursor, styles, scroll
     /// region and decoder state are untouched, so the screen stays a faithful
     /// authority for everything still retained. A `max_cells` below the visible
     /// grids drops all history and stops there: the grids are the floor.
     pub fn trim_to_cells(&mut self, max_cells: usize) -> usize {
-        let buffers = 1 + usize::from(self.primary_screen.is_some());
-        let grid_rows = self
-            .rows
-            .saturating_add(self.primary_screen.as_ref().map_or(0, |p| p.grid.len()));
-        let history_rows = (max_cells / self.cols).saturating_sub(grid_rows);
-        let keep_rows = history_rows / buffers;
-        let mut dropped = trim_rows(&mut self.scrollback, keep_rows);
+        self.trim_for_geometry(
+            ScreenCellBudget {
+                cells: max_cells,
+                history: usize::MAX,
+            },
+            self.rows,
+            self.cols,
+            self.buffer_count(),
+        )
+    }
+
+    fn buffer_count(&self) -> usize {
+        1 + usize::from(self.primary_screen.is_some())
+    }
+
+    fn trim_for_geometry(
+        &mut self,
+        budget: ScreenCellBudget,
+        rows: usize,
+        cols: usize,
+        buffers: usize,
+    ) -> usize {
+        let history_rows = budget.history_rows(rows * buffers, cols);
+        let saved = self.saved_history_rows();
+        if self.scrollback.len() + saved <= history_rows {
+            return 0;
+        }
+        // Give either buffer the other's unused share. On alternate entry
+        // all history still belongs to the primary, which is about to be saved.
+        let keep_live = (history_rows / buffers)
+            .max(history_rows.saturating_sub(saved))
+            .min(self.scrollback.len());
+        let mut dropped = trim_rows(&mut self.scrollback, keep_live);
         self.scrollback_origin = self
             .scrollback_origin
             .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
         if let Some(primary) = &mut self.primary_screen {
-            let primary_dropped = trim_rows(&mut primary.scrollback, keep_rows);
+            let primary_dropped = trim_rows(&mut primary.scrollback, history_rows - keep_live);
             primary.scrollback_origin = primary
                 .scrollback_origin
                 .saturating_add(u64::try_from(primary_dropped).unwrap_or(u64::MAX));
@@ -654,7 +795,7 @@ impl VtScreen {
     /// empty cursor cell that carries no cell style of its own.
     #[must_use]
     pub fn cursor_style(&self) -> &str {
-        self.style.as_deref().unwrap_or("")
+        self.style.as_deref().map_or("", String::as_str)
     }
 
     /// Returns the complete visible grid without trimming trailing spaces.
@@ -687,14 +828,26 @@ impl VtScreen {
     /// following row must not insert a newline.
     #[must_use]
     pub fn soft_wraps_with_scrollback(&self) -> Vec<bool> {
-        self.scrollback
-            .iter()
-            .chain(&self.grid)
-            .map(|row| row.iter().any(Cell::wrapped))
+        self.rows_with_wrap_ends()
+            .map(|(_, end)| end.is_some())
             .collect()
     }
 
-    /// The zero-based cursor position, clamped inside the grid.
+    /// Retained rows with the exclusive column at which to join the next
+    /// row, or None for a hard break. Only a suffix of marked blanks is
+    /// padding: a later cursor edit can make earlier blanks interior spaces.
+    pub fn rows_with_wrap_ends(&self) -> impl Iterator<Item = (&[Cell], Option<usize>)> {
+        self.scrollback.iter().chain(&self.grid).map(|row| {
+            let end = row
+                .iter()
+                .any(Cell::wrapped)
+                .then(|| row.len() - row.iter().rev().take_while(|c| c.wrap_padding).count());
+            (row.as_slice(), end)
+        })
+    }
+
+    /// The zero-based cursor position. A column equal to the screen width
+    /// denotes a pending wrap at the last visible cell.
     #[must_use]
     pub const fn cursor(&self) -> (usize, usize) {
         (self.cursor_row, self.cursor_col)
@@ -760,7 +913,7 @@ impl VtScreen {
             0x1b => self.phase = Phase::Escape,
             b'\r' => self.cursor_col = 0,
             b'\n' => self.line_feed(),
-            0x08 => self.cursor_col = self.cursor_col.saturating_sub(1),
+            0x08 => self.cursor_back(1),
             b'\t' => self.tab(),
             0x20..=0x7e => self.print(byte as char),
             // BEL, DEL and other C0 controls have no grid effect here.
@@ -874,8 +1027,12 @@ impl VtScreen {
                 .params
                 .bytes()
                 .any(|byte| matches!(byte, 0x20..=0x2f | b'<'..=b'?')) => {}
-            'A' => self.cursor_row = self.cursor_row.saturating_sub(self.nonzero_param(0, 1)),
+            'A' => {
+                self.cancel_pending_wrap();
+                self.cursor_row = self.cursor_row.saturating_sub(self.nonzero_param(0, 1));
+            }
             'B' => {
+                self.cancel_pending_wrap();
                 self.cursor_row = self
                     .cursor_row
                     .saturating_add(self.nonzero_param(0, 1))
@@ -887,7 +1044,7 @@ impl VtScreen {
                     .saturating_add(self.nonzero_param(0, 1))
                     .min(self.cols - 1);
             }
-            'D' => self.cursor_col = self.cursor_col.saturating_sub(self.nonzero_param(0, 1)),
+            'D' => self.cursor_back(self.nonzero_param(0, 1)),
             'G' => {
                 self.cursor_col = self
                     .nonzero_param(0, 1)
@@ -895,6 +1052,7 @@ impl VtScreen {
                     .min(self.cols - 1);
             }
             'd' => {
+                self.cancel_pending_wrap();
                 self.cursor_row = self
                     .nonzero_param(0, 1)
                     .saturating_sub(1)
@@ -1007,8 +1165,12 @@ impl VtScreen {
         if end < row.len() && row[end].continuation {
             clear_glyph_at(row, end);
         }
+        // A surviving wrap belongs to the margin, not to the cell DCH
+        // shifts left. Checkpoint restore discards interior wrap markers.
+        let wrapped = end < self.cols && std::mem::take(&mut row[self.cols - 1].wrapped);
         row.drain(start..end);
         row.extend(std::iter::repeat_with(Cell::blank).take(count));
+        row[self.cols - 1].wrapped = wrapped;
     }
 
     /// Applies ECH: replace cells at the cursor with blanks without moving the
@@ -1025,7 +1187,19 @@ impl VtScreen {
 
     fn print(&mut self, ch: char) {
         let width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if !crate::domain::presentation_text::presentation_character_is_safe(ch) || width == 0 {
+        if !crate::domain::presentation_text::presentation_character_is_safe(ch) {
+            return;
+        }
+        // The cursor may be one past the right margin. Attach to the preceding
+        // glyph before processing a pending wrap, skipping its trailing cell.
+        if width == 0 {
+            if let Some(cell) = self.grid[self.cursor_row][..self.cursor_col]
+                .iter_mut()
+                .rev()
+                .find(|cell| !cell.continuation)
+            {
+                cell.add_mark(ch);
+            }
             return;
         }
         // A pane can legitimately shrink to one column. A glyph wider than
@@ -1040,7 +1214,16 @@ impl VtScreen {
             (ch, width)
         };
         if self.cursor_col >= self.cols || self.cursor_col + width > self.cols {
-            self.grid[self.cursor_row][self.cols - 1].wrapped = true;
+            let row = &mut self.grid[self.cursor_row];
+            let edge = self.cols - 1;
+            if !row[edge].wrapped && row[edge].wrap_padding {
+                // Only the final blank is skipped by a wide glyph. Keep
+                // gaps to its left created by tabs or cursor positioning.
+                for gap in row[..edge].iter_mut().rev().take_while(|c| c.wrap_padding) {
+                    gap.wrap_padding = false;
+                }
+            }
+            row[edge].wrapped = true;
             self.cursor_col = 0;
             self.line_feed();
         }
@@ -1051,22 +1234,39 @@ impl VtScreen {
         );
         self.grid[self.cursor_row][self.cursor_col] = Cell {
             ch,
+            marks: CombiningMarks::default(),
             style: self.style.clone(),
             continuation: false,
             wrapped: false,
+            wrap_padding: false,
         };
         for column in 1..width {
             self.grid[self.cursor_row][self.cursor_col + column] = Cell {
                 ch: '\0',
+                marks: CombiningMarks::default(),
                 style: self.style.clone(),
                 continuation: true,
                 wrapped: false,
+                wrap_padding: false,
             };
         }
         self.cursor_col += width;
     }
 
+    /// Explicit movement starts at the visible cursor, even after printing
+    /// into the last column. Non-moving sequences such as SGR and DSR keep
+    /// the pending wrap for the next printable character.
+    fn cancel_pending_wrap(&mut self) {
+        self.cursor_col = self.cursor_col.min(self.cols - 1);
+    }
+
+    fn cursor_back(&mut self, count: usize) {
+        self.cancel_pending_wrap();
+        self.cursor_col = self.cursor_col.saturating_sub(count);
+    }
+
     fn line_feed(&mut self) {
+        self.cancel_pending_wrap();
         if self.cursor_row == self.scroll_bottom {
             self.scroll_region_up(1);
         } else if self.cursor_row + 1 < self.rows {
@@ -1094,6 +1294,24 @@ impl VtScreen {
         self.cursor_col = 0;
     }
 
+    /// Only rows leaving a top-anchored primary region become history.
+    /// Drop a displaced row before allocating its replacement, including
+    /// when the visible grid consumes the entire allowance.
+    fn retain_scrolled_row(&mut self, row: Vec<Cell>) -> bool {
+        if self.primary_screen.is_some() || self.scroll_top > 0 {
+            return false;
+        }
+        let limit = self
+            .output_budget
+            .history_rows(self.rows, self.cols)
+            .min(SCROLLBACK_MAX);
+        let evicted = append_scrollback(&mut self.scrollback, row, limit) || limit == 0;
+        if evicted && limit < SCROLLBACK_MAX {
+            self.budget_events.trimmed_rows += 1;
+        }
+        evicted
+    }
+
     fn scroll_region_up(&mut self, count: usize) {
         for _ in 0..count.min(self.scroll_bottom - self.scroll_top + 1) {
             let buffer = self.active_buffer();
@@ -1101,12 +1319,7 @@ impl VtScreen {
             let retained_top = retained_offset.saturating_add(self.scroll_top);
             let retained_bottom = retained_offset.saturating_add(self.scroll_bottom);
             let row = self.grid.remove(self.scroll_top);
-            // A region anchored at row zero is transcript history; a lower
-            // region is a transient full-screen UI.
-            if self.primary_screen.is_none()
-                && self.scroll_top == 0
-                && append_scrollback(&mut self.scrollback, row, SCROLLBACK_MAX)
-            {
+            if self.retain_scrolled_row(row) {
                 self.scrollback_origin = self.scrollback_origin.saturating_add(1);
                 // The history ring was already full. Its oldest retained row
                 // disappeared and every surviving retained coordinate moved up
@@ -1163,6 +1376,7 @@ impl VtScreen {
     /// DECSTBM to insert transcript history without moving its composer/status
     /// rows outside the active region.
     fn reverse_index(&mut self) {
+        self.cancel_pending_wrap();
         if self.cursor_row == self.scroll_top {
             self.scroll_down(1);
         } else {
@@ -1264,6 +1478,12 @@ impl VtScreen {
         if self.primary_screen.is_some() {
             return;
         }
+        if 2 * self.rows * self.cols > self.output_budget.cells {
+            self.budget_events.alternate_refusals += 1;
+            return;
+        }
+        self.budget_events.trimmed_rows +=
+            self.trim_for_geometry(self.output_budget, self.rows, self.cols, 2);
         self.primary_screen = Some(Box::new(ScreenBuffer {
             grid: std::mem::take(&mut self.grid),
             scrollback: std::mem::take(&mut self.scrollback),
@@ -1375,16 +1595,20 @@ fn encode_row(row: &[Cell], styles: &mut StyleInterner) -> RowCheckpoint {
             Some(last)
                 if last.style_id == style_id
                     && last.ch == cell.ch
+                    && last.marks == cell.marks
                     && last.continuation == cell.continuation
-                    && last.wrapped == cell.wrapped =>
+                    && last.wrapped == cell.wrapped
+                    && last.wrap_padding == cell.wrap_padding =>
             {
                 last.repeat += 1;
             }
             _ => runs.push(CellRun {
                 style_id,
                 ch: cell.ch,
+                marks: cell.marks,
                 continuation: cell.continuation,
                 wrapped: cell.wrapped,
+                wrap_padding: cell.wrap_padding,
                 repeat: 1,
             }),
         }
@@ -1425,11 +1649,7 @@ fn validate_row(
 /// Expands an already-validated [`RowCheckpoint`] into sanitized cells. Passing
 /// `styles: None` leaves every cell unstyled so plain-text search avoids
 /// allocating or cloning SGR strings.
-fn expand_validated_row(
-    row: &RowCheckpoint,
-    cols: usize,
-    styles: Option<&[Option<Arc<str>>]>,
-) -> Vec<Cell> {
+fn expand_validated_row(row: &RowCheckpoint, cols: usize, styles: Option<&[Style]>) -> Vec<Cell> {
     let mut cells = Vec::with_capacity(cols);
     for run in &row.runs {
         let ch = if run.continuation {
@@ -1442,12 +1662,17 @@ fn expand_validated_row(
             ' '
         };
         let style = styles.and_then(|table| table[run.style_id as usize].clone());
-        let cell = Cell {
+        let mut cell = Cell {
             ch,
+            marks: CombiningMarks::default(),
             style,
             continuation: run.continuation,
             wrapped: run.wrapped,
+            wrap_padding: run.wrap_padding && run.ch == ' ' && !run.continuation,
         };
+        for mark in run.marks.into_iter().flatten() {
+            cell.add_mark(mark);
+        }
         for _ in 0..run.repeat {
             cells.push(cell.clone());
         }
@@ -1467,7 +1692,7 @@ pub(crate) fn decode_validated_row_unstyled(row: &RowCheckpoint, cols: usize) ->
 fn decode_row(
     row: &RowCheckpoint,
     cols: usize,
-    styles: &[Option<Arc<str>>],
+    styles: &[Style],
 ) -> Result<Vec<Cell>, CheckpointError> {
     validate_row(row, cols, styles.len())?;
     Ok(expand_validated_row(row, cols, Some(styles)))
@@ -1492,6 +1717,7 @@ fn sanitize_decoded_row(cells: &mut [Cell]) {
                 col += 2;
             } else {
                 cells[col].ch = '\u{fffd}';
+                cells[col].marks = CombiningMarks::default();
                 col += 1;
             }
         } else {
@@ -1612,7 +1838,7 @@ impl VtScreen {
     pub fn from_checkpoint(cp: &ScreenCheckpoint) -> Result<Self, CheckpointError> {
         let geometry = cp.validated_geometry()?;
         let (rows, cols) = (geometry.rows, geometry.cols);
-        let styles: Vec<Option<Arc<str>>> = cp
+        let styles: Vec<Style> = cp
             .styles
             .iter()
             .map(|style| intern_style(SgrState::from_style(style).canonical()))
@@ -1695,7 +1921,7 @@ struct DecodedBuffer {
     scrollback_origin: u64,
     cursor_row: usize,
     cursor_col: usize,
-    style: Option<Arc<str>>,
+    style: Style,
     saved_cursor: Option<(usize, usize)>,
     scroll_top: usize,
     scroll_bottom: usize,
@@ -1722,7 +1948,7 @@ fn buffer_checkpoint_from(buffer: &ScreenBuffer, styles: &mut StyleInterner) -> 
             .saved_cursor
             .map(|(row, col)| (row as u32, col as u32)),
         scroll_region: (buffer.scroll_top as u32, buffer.scroll_bottom as u32),
-        style_id: styles.intern(buffer.style.as_deref().unwrap_or("")),
+        style_id: styles.intern(buffer.style.as_deref().map_or("", String::as_str)),
     }
 }
 
@@ -1784,7 +2010,7 @@ fn decode_buffer(
     buffer: &BufferCheckpoint,
     rows: usize,
     cols: usize,
-    styles: &[Option<Arc<str>>],
+    styles: &[Style],
 ) -> Result<DecodedBuffer, CheckpointError> {
     validate_buffer_header(buffer, rows, cols, styles.len())?;
     let (top, bottom) = buffer.scroll_region;
@@ -1826,10 +2052,11 @@ fn check_cursor((row, col): (u32, u32), rows: usize, cols: usize) -> Result<(), 
 
 /// Non-continuation characters of a row as a `String` (wide-glyph continuation
 /// cells dropped, trailing spaces kept).
-fn row_text(row: &[Cell]) -> String {
+#[must_use]
+pub fn row_text(row: &[Cell]) -> String {
     row.iter()
         .filter(|cell| !cell.continuation)
-        .map(|cell| cell.ch)
+        .flat_map(Cell::chars)
         .collect()
 }
 
@@ -1860,8 +2087,12 @@ fn append_scrollback(rows: &mut VecDeque<Vec<Cell>>, row: Vec<Cell>, max_rows: u
 
 fn resize_row(row: &mut Vec<Cell>, cols: usize) {
     let wrapped = row.iter().any(Cell::wrapped);
+    // Row capacity backs the cell budget. Avoid amortized doubling on a
+    // one-column growth and give clipped cells back on shrink.
     row.truncate(cols);
+    row.reserve_exact(cols - row.len());
     row.resize(cols, Cell::blank());
+    row.shrink_to_fit();
     for cell in row.iter_mut() {
         cell.wrapped = false;
     }
@@ -1886,6 +2117,7 @@ fn resize_row(row: &mut Vec<Cell>, cols: usize) {
                 continue;
             }
             row[column].ch = '\u{fffd}';
+            row[column].marks = CombiningMarks::default();
         }
         column += 1;
     }
@@ -1917,20 +2149,11 @@ fn clear_glyph_at(row: &mut [Cell], column: usize) {
     }
 }
 
-fn resize_grid(mut grid: Vec<Vec<Cell>>, rows: usize, cols: usize) -> Vec<Vec<Cell>> {
-    grid.truncate(rows);
-    for row in &mut grid {
-        resize_row(row, cols);
-    }
-    grid.resize_with(rows, || vec![Cell::blank(); cols]);
-    grid
-}
-
 fn resize_buffer(buffer: &mut ScreenBuffer, rows: usize, cols: usize, old_rows: usize) {
-    buffer.grid = resize_grid(std::mem::take(&mut buffer.grid), rows, cols);
-    for row in &mut buffer.scrollback {
+    for row in buffer.grid.iter_mut().chain(&mut buffer.scrollback) {
         resize_row(row, cols);
     }
+    buffer.grid.resize_with(rows, || vec![Cell::blank(); cols]);
     buffer.cursor_row = buffer.cursor_row.min(rows - 1);
     buffer.cursor_col = buffer.cursor_col.min(cols - 1);
     buffer.saved_cursor = buffer
@@ -2029,6 +2252,106 @@ mod tests {
     }
 
     #[test]
+    fn budgeted_resize_keeps_exact_row_capacity_in_both_buffers() {
+        let mut checkpoint =
+            built(2, 8, &[b"a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b7\x1b[?1049halt"]).checkpoint();
+        // The wire format permits history on both buffers.
+        checkpoint
+            .alternate
+            .as_mut()
+            .unwrap()
+            .scrollback
+            .clone_from(&checkpoint.primary.scrollback);
+        let mut screen = VtScreen::from_checkpoint(&checkpoint).unwrap();
+        let budget = ScreenCellBudget {
+            cells: 8 * 9,
+            history: 4 * 9,
+        };
+        for (height, width, dropped) in [(2, 9, 4), (4, 3, 0), (2, 8, 0), (2, 9, 0)] {
+            assert_eq!(screen.resize_with_budget(height, width, budget), dropped);
+            let primary = screen.primary_screen.as_ref().unwrap();
+            let mut allocated_cells = 0;
+            for row in screen
+                .grid
+                .iter()
+                .chain(&screen.scrollback)
+                .chain(&primary.grid)
+                .chain(&primary.scrollback)
+            {
+                assert_eq!((row.len(), row.capacity()), (width, width));
+                allocated_cells += row.capacity();
+            }
+            assert_eq!(allocated_cells, screen.retained_cells());
+            assert!(allocated_cells <= budget.cells);
+            assert_eq!(
+                (screen.scrollback_origin, primary.scrollback_origin),
+                (2, 2)
+            );
+        }
+        assert_eq!(rows_with_scrollback(&screen), ["c", "d", "alt"]);
+        screen.advance(b"\x1b[?1049l\x1b8");
+        assert_eq!(rows_with_scrollback(&screen), ["c", "d", "e", "f"]);
+        assert_eq!(screen.cursor(), (1, 1));
+    }
+
+    #[test]
+    fn alternate_entry_and_resize_preserve_every_saved_row_that_fits() {
+        let mut screen = built(2, 4, &[b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh"]);
+        let budget = ScreenCellBudget {
+            cells: 32,
+            history: 24,
+        };
+        // Six lines of history fill the primary allowance. Two visible
+        // alternate rows displace just two, leaving all four slots usable.
+        let (_, events) = screen.advance_with_budget(b"\x1b[?1049h", budget);
+        assert_eq!(events.trimmed_rows, 2);
+        assert_eq!(screen.retained_cells(), 32);
+        assert_eq!(screen.saved_history_rows(), 4);
+        assert_eq!(screen.resize_with_budget(2, 5, budget), 2);
+        assert_eq!(screen.retained_cells(), 30);
+        screen.advance(b"\x1b[?1049l");
+        assert_eq!(screen.scrollback_origin(), 4);
+        assert_eq!(rows_with_scrollback(&screen), ["e", "f", "g", "h"]);
+    }
+
+    #[test]
+    fn output_budget_tracks_evictions_even_within_one_chunk() {
+        let mut screen = VtScreen::new(2, 4);
+        let budget = ScreenCellBudget {
+            cells: 16,
+            history: 7,
+        };
+        let (_, events) = screen.advance_with_budget(b"a\r\nb\r\nc\r\nd\r\ne", budget);
+        assert_eq!(events.trimmed_rows, 2);
+        assert_eq!(rows_with_scrollback(&screen), ["c", "d", "e"]);
+        // A transient switch must make room even if the chunk ends on primary.
+        let (_, events) = screen.advance_with_budget(b"\x1b[?47halt\x1b[?47l", budget);
+        assert_eq!(events.trimmed_rows, 1);
+        assert_eq!(events.alternate_refusals, 0);
+        assert_eq!(rows_with_scrollback(&screen), ["d", "e"]);
+        assert_eq!(screen.scrollback_origin(), 3);
+
+        let (_, events) = screen.advance_with_budget(
+            b"\r\nf\x1b[?1047h",
+            ScreenCellBudget {
+                cells: 8,
+                history: 0,
+            },
+        );
+        assert_eq!(events.trimmed_rows, 1);
+        assert_eq!(events.alternate_refusals, 1);
+        assert_eq!(screen.scrollback_origin(), 4);
+        assert_eq!(rows_with_scrollback(&screen), ["e", "f"]);
+        // The operation's policy and counters do not leak into the next feed.
+        screen.advance(b"\x1b[?1047h");
+        assert_eq!(screen.active_buffer(), ActiveBuffer::Alternate);
+        assert_eq!(
+            screen.advance_with_budget(b"", budget).1,
+            ScreenBudgetEvents::default()
+        );
+    }
+
+    #[test]
     fn resize_covers_same_size_alternate_buffer_growth_and_helpers() {
         let mut screen = VtScreen::new(3, 4);
         screen.advance(b"one\r\ntwo\r\nthree\r\nfour");
@@ -2115,11 +2438,134 @@ mod tests {
     }
 
     #[test]
+    fn wrap_padding_survives_rle_and_resize_without_changing_the_grid() {
+        let mut screen = built(2, 4, &["ab 界".as_bytes()]);
+        let first_end = |screen: &VtScreen| screen.rows_with_wrap_ends().next().unwrap().1;
+        for width in [4, 8, 6, 9] {
+            screen.resize(2, width);
+            assert_eq!(screen.cursor(), (1, 2));
+            assert_eq!(screen.cells()[0], format!("{:<width$}", "ab"));
+            assert_eq!(first_end(&screen), Some(3));
+            assert_roundtrip(&screen);
+        }
+
+        let mut legacy = serde_json::to_value(screen.checkpoint()).unwrap();
+        let runs = legacy["primary"]["grid"][0]["runs"].as_array_mut().unwrap();
+        assert!(runs[2].get("wrap_padding").is_none());
+        assert!(runs[2].get("wrapped").is_none());
+        assert_eq!(runs[3]["wrap_padding"], true);
+        assert_eq!(runs[3]["repeat"], 5);
+        assert_eq!(runs[4]["wrapped"], true);
+        runs[3]["wrapped"] = false.into();
+        let mixed: CellRun = serde_json::from_value(runs[3].clone()).unwrap();
+        assert!(mixed.wrap_padding && !mixed.wrapped);
+
+        // Earlier checkpoints wrote an explicit false on every other run.
+        for run in runs {
+            let fields = run.as_object_mut().unwrap();
+            fields.remove("wrap_padding");
+            fields.entry("wrapped").or_insert(false.into());
+        }
+        let legacy = VtScreen::from_checkpoint(&serde_json::from_value(legacy).unwrap()).unwrap();
+        assert_eq!(first_end(&legacy), Some(9));
+        assert_eq!(legacy.cells(), screen.cells());
+
+        let mut checkpoint = screen.checkpoint();
+        let last = checkpoint.primary.grid[0].runs.last_mut().unwrap();
+        last.ch = 'X';
+        let restored = VtScreen::from_checkpoint(&checkpoint).unwrap();
+        assert_eq!(first_end(&restored), Some(9));
+    }
+
+    #[test]
+    fn a_wide_wrap_keeps_printed_spaces_after_cursor_motion_or_resize() {
+        for (width, prefix, height, expected) in [
+            (4, "abc ", 3, 4),
+            (4, "abc", 3, 3),
+            (4, "abc \x1b[4G", 2, 4),
+            (4, "a\x1b[4G", 2, 3),
+            (6, "abc ", 2, 4),
+            (6, "abc", 2, 3),
+        ] {
+            let mut screen = built(2, width, &[prefix.as_bytes()]);
+            screen.resize(height, 4);
+            assert_eq!(screen.cursor(), (0, 3));
+            assert_roundtrip(&screen);
+            let mut restored = VtScreen::from_checkpoint(&screen.checkpoint()).unwrap();
+            restored.advance("界".as_bytes());
+            assert_eq!(restored.cursor(), (1, 2));
+            assert_eq!(
+                restored.rows_with_wrap_ends().next().unwrap().1,
+                Some(expected),
+                "{width} columns, {prefix:?}"
+            );
+            assert_roundtrip(&restored);
+        }
+    }
+
+    #[test]
+    fn deleting_before_wrap_padding_keeps_the_boundary_at_the_right_edge() {
+        let mut screen = built(2, 4, &["ab 界".as_bytes()]);
+        screen.resize(2, 7);
+        screen.advance(b"\x1b[1;2H\x1b[P");
+        assert_eq!(screen.cells()[0], "a      ");
+        assert!(screen.grid()[0][6].wrapped());
+        assert_eq!(screen.rows_with_wrap_ends().next().unwrap().1, Some(2));
+        assert_roundtrip(&screen);
+    }
+
+    #[test]
     fn explicit_newline_after_a_full_row_is_not_an_auto_wrap() {
         let mut screen = VtScreen::new(2, 3);
         screen.advance(b"abc\r\nd");
         assert_eq!(rows(&screen), vec!["abc", "d"]);
         assert_eq!(screen.soft_wraps_with_scrollback(), vec![false, false]);
+    }
+
+    #[test]
+    fn explicit_motion_after_a_full_row_starts_at_the_last_visible_cell() {
+        let mut screen = VtScreen::new(3, 4);
+        screen.advance(b"\x1b[2;1Habcd");
+        let checkpoint = screen.checkpoint();
+        for (motion, expected) in [
+            ("\n", ["", "abcd", "   X"]),
+            ("\x1b[B", ["", "abcd", "   X"]),
+            ("\x1b[A", ["   X", "abcd", ""]),
+            ("\x1b[1d", ["   X", "abcd", ""]),
+            ("\x1bM", ["   X", "abcd", ""]),
+            ("\x08", ["", "abXd", ""]),
+            ("\x1b[D", ["", "abXd", ""]),
+            ("\x1b[2D", ["", "aXcd", ""]),
+        ] {
+            let mut restored = VtScreen::from_checkpoint(&checkpoint).unwrap();
+            restored.advance(motion.as_bytes());
+            restored.advance(b"X");
+            assert_eq!(rows(&restored), expected, "{motion:?}");
+            assert_eq!(restored.soft_wraps_with_scrollback(), [false; 3]);
+        }
+    }
+
+    #[test]
+    fn full_width_glyphs_keep_their_marks_and_only_printing_causes_a_soft_wrap() {
+        let mut full = VtScreen::new(1, 4);
+        full.advance("abカ".as_bytes());
+        full.advance("\u{3099}".as_bytes());
+        assert_eq!(full.advance_with_replies(b"\x1b[6n"), b"\x1b[1;4R");
+
+        let mut newline = full.clone();
+        newline.advance(b"\nX");
+        assert_eq!(newline.cells_with_scrollback(), ["abガ", "   X"]);
+        assert_eq!(newline.soft_wraps_with_scrollback(), [false, false]);
+
+        let mut overwrite = full.clone();
+        overwrite.advance(b"\x08X");
+        assert_eq!(overwrite.cells(), ["abX "]);
+        assert!(!overwrite.grid()[0][3].continuation());
+
+        full.advance(b"\x1b[31mX");
+        assert_eq!(full.cells_with_scrollback(), ["abガ", "X   "]);
+        assert_eq!(full.soft_wraps_with_scrollback(), [true, false]);
+        assert_eq!(full.grid()[0][0].style(), "\x1b[31m");
     }
 
     #[test]
@@ -2135,6 +2581,95 @@ mod tests {
         assert_eq!(grid[0][1].ch(), 'あ');
         assert!(!grid[0][1].continuation());
         assert!(grid[0][2].continuation());
+    }
+
+    #[test]
+    fn combining_marks_survive_every_pty_and_checkpoint_split_including_pending_wrap() {
+        let bytes = "\x1b[31mカ\u{3099}し\u{3099}は\u{309a}e\u{301}q\u{301}カ\u{3099}".as_bytes();
+        let mut live = VtScreen::new(2, 10);
+        for split in 0..=bytes.len() {
+            let mut restored = VtScreen::from_checkpoint(&live.checkpoint()).unwrap();
+            restored.advance(&bytes[split..]);
+            assert_eq!(rows(&restored), ["ガじぱéq\u{301}ガ", ""], "split {split}");
+            assert_eq!(restored.cursor(), (0, 10));
+            assert_eq!(restored.grid()[0][8].ch(), 'ガ');
+            assert_eq!(restored.grid()[0][8].style(), "\x1b[31m");
+            assert!(restored.grid()[0][9].continuation());
+            assert!(!restored.grid()[0][9].wrapped());
+            if split < bytes.len() {
+                live.advance(&bytes[split..=split]);
+            }
+        }
+        live.advance(b"X");
+        assert_eq!(rows(&live), ["ガじぱéq\u{301}ガ", "X"]);
+        assert!(live.grid()[0][9].wrapped());
+        assert_roundtrip(&live);
+    }
+
+    #[test]
+    fn fixed_size_marks_follow_glyphs_through_rle_scrollback_edits_and_clipping() {
+        assert!(std::mem::size_of::<Cell>() <= 24);
+        let mut screen = VtScreen::new(1, 5);
+        screen.advance("q\u{301}q\u{301}q\u{300}界\u{301}".as_bytes());
+        screen.advance("\u{308}".repeat(10_000).as_bytes());
+        assert_eq!(screen.cells(), ["q\u{301}q\u{301}q\u{300}界\u{301}\u{308}"]);
+        let checkpoint = screen.checkpoint();
+        assert_eq!(checkpoint.primary.grid[0].runs[0].repeat, 2);
+        assert_eq!(checkpoint.primary.grid[0].runs[1].repeat, 1);
+        assert_roundtrip(&screen);
+        screen.advance(b"\r\n");
+        assert_eq!(
+            screen.cells_with_scrollback()[0],
+            "q\u{301}q\u{301}q\u{300}界\u{301}\u{308}"
+        );
+        assert_roundtrip(&screen);
+        screen.resize(1, 4);
+        assert_eq!(
+            screen.cells_with_scrollback()[0],
+            "q\u{301}q\u{301}q\u{300}�"
+        );
+        screen.advance("q\u{301}界\u{301}\rX\x1b[3G\x1b[X".as_bytes());
+        assert_eq!(screen.cells(), ["X   "]);
+        assert_roundtrip(&screen);
+    }
+
+    #[test]
+    fn marks_need_a_base_and_must_preserve_width_and_presentation_safety() {
+        let mut screen = VtScreen::new(2, 6);
+        screen
+            .advance("\u{301}e\u{200d}\u{e0001}\u{202e}❤\u{fe0f} \u{301}x\r\n\u{3099}".as_bytes());
+        assert_eq!(rows(&screen), ["e❤ x", ""]);
+        assert_eq!(screen.cursor(), (1, 0));
+        assert_roundtrip(&screen);
+
+        let mut cp = built(1, 4, &["e界q".as_bytes()]).checkpoint();
+        let runs = &mut cp.primary.grid[0].runs;
+        runs[0].marks = [Some('\u{1b}'), Some('\u{202e}')];
+        runs[1].marks = [Some('X'), Some('\u{e0001}')];
+        runs[2].marks = [Some('\u{301}'), None];
+        runs[3].marks = [Some('\u{200d}'), Some('\u{301}')];
+        let restored = VtScreen::from_checkpoint(&cp).unwrap();
+        assert_eq!(restored.cells(), ["e界q\u{301}"]);
+        assert_eq!(restored.grid()[0][2].marks, [None, None]);
+        assert_roundtrip(&restored);
+    }
+
+    #[test]
+    fn marks_are_optional_for_checkpoint_peers_and_have_a_fixed_wire_bound() {
+        #[derive(serde::Deserialize)]
+        struct LegacyRun {
+            ch: char,
+            repeat: u32,
+        }
+        let cp = built(1, 2, &["q\u{301}é".as_bytes()]).checkpoint();
+        let mut json = serde_json::to_value(&cp).unwrap();
+        let runs = &mut json["primary"]["grid"][0]["runs"];
+        assert_eq!(runs[0]["marks"], serde_json::json!(["\u{301}", null]));
+        assert!(runs[1].get("marks").is_none());
+        let legacy: LegacyRun = serde_json::from_value(runs[0].clone()).unwrap();
+        assert_eq!((legacy.ch, legacy.repeat), ('q', 1));
+        runs[0]["marks"] = serde_json::json!(["x", "y", "z"]);
+        assert!(serde_json::from_value::<ScreenCheckpoint>(json).is_err());
     }
 
     #[test]
@@ -2347,9 +2882,11 @@ mod tests {
         let row = |ch| {
             vec![Cell {
                 ch,
+                marks: CombiningMarks::default(),
                 style: None,
                 continuation: false,
                 wrapped: false,
+                wrap_padding: false,
             }]
         };
 
@@ -2543,14 +3080,18 @@ mod tests {
         // terminal advertises DCH: BS moves over the final character and CSI P
         // removes it. psql's input buffer was correct, but ignoring CSI P left
         // the old character visible in the TUI checkpoint.
-        let mut screen = VtScreen::new(1, 12);
-        screen.advance(b"demo=> abc\x08\x1b[P");
-        assert_eq!(rows(&screen), vec!["demo=> ab"]);
-        assert_eq!(screen.cursor(), (0, 9));
+        // With 12 columns the final 'e' fills the last cell. CUB then
+        // starts one column earlier than it does with space after 'e'.
+        for (cols, expected, column) in [(12, "demo=> ade", 8), (13, "demo=> abe", 9)] {
+            let mut screen = VtScreen::new(1, cols);
+            screen.advance(b"demo=> abc\x08\x1b[P");
+            assert_eq!(rows(&screen), vec!["demo=> ab"]);
+            assert_eq!(screen.cursor(), (0, 9));
 
-        screen.advance(b"cde\x1b[3D\x1b[2P");
-        assert_eq!(rows(&screen), vec!["demo=> abe"]);
-        assert_eq!(screen.cursor(), (0, 9));
+            screen.advance(b"cde\x1b[3D\x1b[2P");
+            assert_eq!(rows(&screen), vec![expected]);
+            assert_eq!(screen.cursor(), (0, column));
+        }
     }
 
     #[test]
@@ -2837,7 +3378,7 @@ mod tests {
 
         // Schema-v1 checkpoints may carry the old append-log representation;
         // the next update folds it into the same canonical semantic state.
-        screen.style = Some(Arc::from("\u{1b}[31m\u{1b}[1m"));
+        screen.style = intern_style("\u{1b}[31m\u{1b}[1m".to_owned());
         screen.advance(b"\x1b[4mD");
         assert_eq!(screen.grid()[0][3].style(), "\u{1b}[1;4;31m");
 
@@ -3057,8 +3598,10 @@ mod tests {
                     runs: vec![CellRun {
                         style_id: 0,
                         ch: ' ',
+                        marks: CombiningMarks::default(),
                         continuation: false,
                         wrapped: false,
+                        wrap_padding: false,
                         repeat: 1,
                     }],
                 }],
@@ -3231,8 +3774,10 @@ mod tests {
             runs: vec![CellRun {
                 style_id: 9,
                 ch: ' ',
+                marks: CombiningMarks::default(),
                 continuation: false,
                 wrapped: false,
+                wrap_padding: false,
                 repeat: 1,
             }],
         }];
@@ -3249,15 +3794,19 @@ mod tests {
                 CellRun {
                     style_id: 0,
                     ch: ' ',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
+                    wrap_padding: false,
                     repeat: u32::MAX,
                 },
                 CellRun {
                     style_id: 0,
                     ch: ' ',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
+                    wrap_padding: false,
                     repeat: u32::MAX,
                 },
             ],
@@ -3331,8 +3880,10 @@ mod tests {
                 runs: vec![CellRun {
                     style_id: 0,
                     ch: ' ',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
+                    wrap_padding: false,
                     repeat: 1
                 }],
             };
@@ -3432,10 +3983,10 @@ mod tests {
         );
         assert_eq!(screen.history_cells(), screen.retained_cells() - 4 * 6);
 
-        // Each buffer keeps an equal share of the surviving history.
+        // The saved primary uses the one available row of history.
         let dropped = screen.trim_to_cells(5 * 6);
         assert!(dropped > 0);
-        assert!(screen.retained_cells() <= 5 * 6);
+        assert_eq!(screen.retained_cells(), 5 * 6);
 
         // Below the two grids, all history in both buffers is gone.
         screen.trim_to_cells(0);
@@ -3538,12 +4089,12 @@ mod tests {
     }
 
     #[test]
-    fn control_strings_esc_intermediates_and_unsafe_or_zero_width_chars_are_filtered() {
+    fn control_strings_esc_intermediates_and_unsafe_chars_are_filtered_before_composition() {
         let mut screen = VtScreen::new(1, 8);
         screen.advance(
             b"\x1bP1$r0m\x1b\\\x1b_Gi=1;payload\x1b\\\x1b^pm\x07\x1bXsos\x18\x1bXsub\x1a\x1b#8\x1b$B\x1b$(B\x1b(\x1b[32mA\xc2\x9b\xe2\x80\xaee\xcc\x81B",
         );
-        assert_eq!(rows(&screen), vec!["AeB"]);
+        assert_eq!(rows(&screen), vec!["AéB"]);
         assert_eq!(screen.cursor(), (0, 3));
     }
 
@@ -3556,47 +4107,59 @@ mod tests {
                 CellRun {
                     style_id: 0,
                     ch: 'X',
+                    marks: CombiningMarks::default(),
                     continuation: true,
                     wrapped: true,
+                    wrap_padding: false,
                     repeat: 1,
                 },
                 // Valid wide glyph pair at cols 1..=2 with bogus non-last `wrapped`.
                 CellRun {
                     style_id: 0,
                     ch: 'あ',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: true,
+                    wrap_padding: false,
                     repeat: 1,
                 },
                 CellRun {
                     style_id: 0,
                     ch: 'Y',
+                    marks: CombiningMarks::default(),
                     continuation: true,
                     wrapped: true,
+                    wrap_padding: false,
                     repeat: 1,
                 },
                 // Unsafe C1 control at col 3.
                 CellRun {
                     style_id: 0,
                     ch: '\u{9b}',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
+                    wrap_padding: false,
                     repeat: 1,
                 },
                 // Zero-width char at col 4.
                 CellRun {
                     style_id: 0,
                     ch: '\u{301}',
+                    marks: CombiningMarks::default(),
                     continuation: false,
                     wrapped: false,
+                    wrap_padding: false,
                     repeat: 1,
                 },
                 // Unpaired wide glyph at final col 5.
                 CellRun {
                     style_id: 0,
                     ch: '漢',
+                    marks: [Some('\u{301}'), None],
                     continuation: false,
                     wrapped: true,
+                    wrap_padding: false,
                     repeat: 1,
                 },
             ],

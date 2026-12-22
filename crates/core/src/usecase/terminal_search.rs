@@ -1,6 +1,9 @@
 //! Bounded search of semantic terminal cells, shared by the daemon and TUI.
 
-use super::vt_screen::{ActiveBuffer, Geometry, ScreenCheckpoint};
+use super::vt_screen::{
+    ActiveBuffer, Cell, Geometry, ScreenCheckpoint, compose_same_width, is_zero_width_mark,
+    row_text,
+};
 use crate::domain::id::{SessionId, TerminalRef, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +78,25 @@ pub fn valid_query(query: &str) -> bool {
     !query.is_empty() && query.chars().count() <= QUERY_MAX && !query.chars().any(char::is_control)
 }
 
+/// Apply the same pairwise composition as the VT, so a decomposed query also
+/// matches the displayed form. Leave other scalars and the wire query intact.
+#[must_use]
+pub fn composed_query(query: &str) -> String {
+    let mut text = String::with_capacity(query.len());
+    for ch in query.chars() {
+        if is_zero_width_mark(ch)
+            && let Some(base) = text.chars().next_back()
+            && let Some(composed) = compose_same_width(base, ch)
+        {
+            text.pop();
+            text.push(composed);
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
 impl TerminalSearchResult {
     #[must_use]
     pub fn unavailable(terminal: TerminalRef, kind: SearchTerminalKind) -> Self {
@@ -105,6 +127,7 @@ impl TerminalSearchResult {
         if checkpoint.validate().is_err() || !valid_query(query) {
             return;
         }
+        let query = composed_query(query);
         let cols = checkpoint.geometry.cols as usize;
         let active_buffer = checkpoint.alternate.as_ref().unwrap_or(&checkpoint.primary);
         self.unavailable = false;
@@ -117,7 +140,7 @@ impl TerminalSearchResult {
         // each scanned row (unstyled) up to the shared budget.
         for row in 0..self.retained_rows {
             let cells = decoded_row_cells(active_buffer, row, cols);
-            let bytes = cells.iter().map(|cell| cell.ch().len_utf8()).sum::<usize>();
+            let bytes = cells.iter().map(cell_bytes).sum::<usize>();
             if budget.exhausted() || budget.bytes.saturating_add(bytes) > BYTES_MAX {
                 self.limited = true;
                 break;
@@ -126,21 +149,33 @@ impl TerminalSearchResult {
             budget.bytes += bytes;
             self.scanned_rows += 1;
             let text = cells_text(&cells);
-            for (byte, found) in text.match_indices(query) {
+            // A partial hit ending inside a marked cell may overlap the next
+            // whole-cell hit. Only skip past matches that we actually accept.
+            // Starts and ends each advance monotonically, but independently.
+            let mut start_column = cell_columns(&cells);
+            let mut end_column = cell_columns(&cells);
+            let mut next = 0;
+            while let Some(offset) = text[next..].find(&query) {
+                let byte = next + offset;
+                let (Some(column), Some(end)) =
+                    (start_column(byte), end_column(byte + query.len()))
+                else {
+                    next = text.ceil_char_boundary(byte + 1);
+                    continue;
+                };
                 if budget.matches >= MATCHES_MAX {
                     self.limited = true;
                     break;
                 }
-                let column = cell_column(&cells, byte);
-                let end_column = cell_column(&cells, byte + found.len()).saturating_sub(1);
+                next = byte + query.len();
                 self.matches.push(OutputMatch {
                     row,
                     column,
-                    end_column,
+                    end_column: end.saturating_sub(1),
                     before: row.checked_sub(1).map_or_else(String::new, |prev| {
                         context(&cells_text(&decoded_row_cells(active_buffer, prev, cols)))
                     }),
-                    text: match_context(&text, byte, found.len()),
+                    text: match_context(&text, byte, query.len()),
                     after: if row + 1 < self.retained_rows {
                         context(&cells_text(&decoded_row_cells(
                             active_buffer,
@@ -157,26 +192,31 @@ impl TerminalSearchResult {
     }
 }
 
-// String display width can combine adjacent emoji into one grapheme. The VT
-// stores each scalar in its own cells, so use those cells as the column authority.
-fn cell_column(cells: &[super::vt_screen::Cell], mut byte: usize) -> usize {
-    for (column, cell) in cells.iter().enumerate() {
-        if cell.continuation() {
-            continue;
+fn cell_bytes(cell: &Cell) -> usize {
+    cell.chars().map(char::len_utf8).sum()
+}
+
+// The grid owns column widths. A byte offset inside a cell (e.g. between the
+// base and an accent) cannot be selected independently by the TUI. Match
+// endpoints arrive in order, so each cursor scans a cell at most once.
+fn cell_columns(cells: &[Cell]) -> impl FnMut(usize) -> Option<usize> {
+    let (mut byte, mut column) = (0, 0);
+    move |target| {
+        while column < cells.len() && (byte < target || cells[column].continuation()) {
+            if !cells[column].continuation() {
+                byte += cell_bytes(&cells[column]);
+            }
+            column += 1;
         }
-        if byte == 0 {
-            return column;
-        }
-        byte -= cell.ch().len_utf8();
+        (byte == target).then_some(column)
     }
-    cells.len()
 }
 
 fn decoded_row_cells(
     buffer: &super::vt_screen::BufferCheckpoint,
     row: usize,
     cols: usize,
-) -> Vec<super::vt_screen::Cell> {
+) -> Vec<Cell> {
     let checkpoint_row = buffer
         .scrollback
         .get(row)
@@ -184,14 +224,8 @@ fn decoded_row_cells(
     super::vt_screen::decode_validated_row_unstyled(checkpoint_row, cols)
 }
 
-fn cells_text(cells: &[super::vt_screen::Cell]) -> String {
-    cells
-        .iter()
-        .filter(|cell| !cell.continuation())
-        .map(super::vt_screen::Cell::ch)
-        .collect::<String>()
-        .trim_end_matches(' ')
-        .to_owned()
+fn cells_text(cells: &[Cell]) -> String {
+    row_text(cells).trim_end_matches(' ').to_owned()
 }
 
 fn match_context(text: &str, byte: usize, len: usize) -> String {

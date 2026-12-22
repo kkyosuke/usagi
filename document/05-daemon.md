@@ -87,9 +87,12 @@ registry や resume metadata を投影しない。
 観測を lock の外で行う。観測中の session 作成・削除は次の snapshot に反映される。daemon の Git subprocess は
 status / revision / merge-base 等の観測を 2 秒、worktree 作成等の effect を 30 秒、stdout / stderr を各 8 MiB に
 制限する。worktree 撤去の `git worktree remove` は時間制限を持たず、daemon 所有の
-[session teardown worker](#session-teardown-worker) が完了まで待つ。長い撤去は一覧の `deleting` 行から確認でき、
+[session teardown worker](#session-teardown-worker) が完了または daemon の終了要求まで待つ。長い撤去は一覧の `deleting` 行から確認でき、
 経過時間だけを理由に失敗へ遷移しない。deadline または capture 上限超過は storage failure として返す。
 完了した nonzero exit の stderr は従来の Git 診断用に保持し、process 終了後の pipe 回収には時間上限を設ける。
+
+`session_status`、孤立した session の削除前の診断、[orphan Git resource の棚卸し](#orphan-git-resource-の棚卸し)は、
+Git の `status.showUntrackedFiles` 設定にかかわらず、無視対象を除く未追跡ファイルも worktree の `dirty` 判定に含める。
 
 `session create <name>` は lifecycle の reservation と Git effect の前に `.usagi/sessions/<name>` の
 存在を検査する。snapshot に未登録の stale directory や dangling symlink も占有済みとして拒否する。
@@ -292,8 +295,8 @@ daemon verb を含む process argv は、合成ルートが side effect より�
 
 | コマンド | 動作 |
 |---|---|
-| `usagi daemon` / `usagi daemon start` | detached `serve` を起動し、`daemon.json` に稼働中の pid が登録されるまで最大 30 秒待つ（[起動窓](#起動窓)）。すでに稼働中なら成功としてその pid を表示し、新しい process を起動しない。稼働中の場合は endpoint へ hello を 1 回だけ送り、[daemon の build](#行頭の-version-は-client-の-build-である)を行末に添える |
-| `usagi daemon status` | lifecycle record と exact process-start identity の観測から running / stale / unverified / absent を表示し、running の場合はさらに [endpoint 観測](#endpoint-が応答するかは-process-の生存とは別の観測である)で応答するかを区別し、応答した hello が名乗る [daemon の build](#行頭の-version-は-client-の-build-である)を行末に添える。running daemon へ unbound な tenant inventory を問い合わせ、保持中 root と session / live-or-ownership-unknown runtime 数を続けて表示する。daemon 不在・stale なら従来の record 状態だけを表示する |
+| `usagi daemon` / `usagi daemon start` | detached `serve` を起動し、active generation への接続を最大 30 秒待つ（[起動窓](#起動窓)）。すでに process が稼働中なら新しい process を起動しない。接続確認後に pid を表示し、観測した[daemon の build](#行頭の-version-は-client-の-build-である)を行末に添える |
+| `usagi daemon status` | lifecycle record と exact process-start identity の観測から running / stale / unverified / absent を表示し、running の場合はさらに [endpoint 観測](#endpoint-が応答するかは-process-の生存とは別の観測である)で応答するかを区別し、応答した hello が名乗る [daemon の build](#行頭の-version-は-client-の-build-である)を行末に添える。endpoint が応答した場合だけ tenant inventory を 1 回問い合わせ、同じ owner の record を確認できたときに保持中 root と session / live-or-ownership-unknown runtime 数を表示する。停止中は次の起動を待たない |
 | `usagi daemon retire <path>` | 稼働中 daemon の tenant 1 件を明示的に返す。起動 workspace と未完了 lifecycle work は拒否し、live Agent / generic terminal があれば `--force` を要求する |
 | `usagi daemon stop` | exact owner の稼働中 daemon に終了を要求し、endpoint cleanup の完了後に lifecycle record を消去する。live runtime を持つ daemon は `--force` なしでは拒否する（[planned replacement](#planned-replacement)）。stale / unverified recordはprocessにsignalを送らず、singleton lock取得とexact record再照合が成立した場合だけstale endpointを回収してから消去する |
 | `usagi daemon restart` | 稼働中 daemon を入れ替える。live runtime が無ければ cold transition、live runtime があれば standby を起動し、old active へ `rollover` IPC verb を送って gated handoff を行う。発行済み MCP credential を持つ live Agent がいれば handoff 前に拒否する。successor の active runtime が inventory request に応答してから成功を返す。Agent の中断と同じ会話での作業続行は [Agent integration 更新](#daemon-restart-による-agent-integration-更新) の `--restart-agents` を使う |
@@ -302,6 +305,36 @@ daemon verb を含む process argv は、合成ルートが side effect より�
 | `usagi daemon serve --standby` | 前景で daemon を standby role で常駐させる（内部用）。fence を取らず、`daemon.json` も `current.json` も書かず、private endpoint だけを bind して registry に standby として登録する（[standby process の lifecycle](#standby-process-の-lifecycle)） |
 | `usagi daemon install-service` | platform の supervisor（macOS は LaunchAgent、Linux は systemd user unit）を明示的に install し、前景 `serve` を login と異常終了後に supervise する（[service supervision](#service-supervision)） |
 | `usagi daemon uninstall-service` | install 済みの supervisor 定義を停止・無効化して remove する |
+
+### 停止・再起動時の確認手順
+
+`status` と `stop` は呼び出し元の作業ディレクトリを削除した後でも実行できる。
+`status` は endpoint の観測中に owner の交代を検出した場合、異なる世代の PID と build が混在しないよう結果を破棄し、再実行を案内する。
+`stop` 成功後の bootstrap broker の終了要求は、呼び出し元のワークスペースを解決できた場合に行う。
+
+`restart` の cold transition は `--force` の有無を問わず、停止前に起動先を決める。
+接続先の process と generation を検証し、tenant inventory に含まれる起動時のワークスペースを引き継ぐ。
+起動時の root を返さない旧版では、一覧の先頭の root を使う。応答から起動先を得られない場合は
+`initial-workspace.json` の登録情報と `daemon.json` が一致し、起動時と同じ canonical root と fence の
+device・inode を確認できた場合に限って、その root を使う。この記録を signal の根拠にはしない。
+稼働を確認した daemon の起動先を特定できない場合は、応答が戻ってから再試行する。明示的に停止してよい場合は
+`usagi daemon stop` の後、意図した場所から `usagi daemon start` を実行する。稼働中の owner がいない場合は呼び出し元の作業ディレクトリを使う。
+選んだ起動先を解決できない場合は停止前にエラーを返す。`USAGI_HOME` の相対指定は呼び出し元を基準に解決し、起動先が変わっても保存先と runtime mode を維持する。
+
+`lifecycle.lock` の取得は `--force` 指定時に[待ち時間](04-ipc.md#bootstrap-section-の-bounded-wait)を短縮する。先行する更新・停止・再起動の完了を確認してから再実行する。
+競合時はエラーに表示されたパスを `lsof` で調べる。同じシェルで中断した操作は `jobs` で確認し、該当するジョブを
+`fg` で再開してから再試行する。ロックファイルを削除すると別のプロセスが同時に操作できるため、削除しない。
+
+再起動用の JSON が途中で切れた場合は、まず `usagi doctor --fix` を試す。この操作は daemon を起動しない。
+停止中は修復後も `Daemon: Unavailable` と表示して終了コード 1 を返すことがある。`usagi daemon start` で起動を確認する。
+稼働中の Agent や端末、未完了の Agent 再開を放棄してよい場合は `usagi daemon stop --force` または
+`usagi daemon restart --force` でも復旧を試みる。いずれも修復前の内容を同じディレクトリの
+`<元のファイル名>.corrupt-<操作ID>` に残す。所有者・権限を確認できないファイルや、未知の形式でも JSON として読めるものは自動で退避しない。
+
+| 対象 | 復旧の条件 |
+|---|---|
+| `agent-restart.json` | 256 KiB 以内の壊れた計画を更新用ロックの下で退避する。`doctor --fix` は単一インスタンスロックを取得し、稼働中の owner がいないことを確認してから退避する |
+| `generations.json` | 更新時に同じロックの下で保存した控えの device・inode と元ファイルが一致し、チェックサムと世代情報の検証に通れば復元する。控えがない場合、単一インスタンスロックを取得し、既存世代を示す記録もないときだけ空の台帳を作る。控えの保存失敗は確定済みの更新を取り消さない |
 
 ### endpoint が応答するかは process の生存とは別の観測である
 
@@ -322,8 +355,8 @@ record を回収していない — は pid も `daemon.lock` も保ったまま
 
 probe を払うのは、稼働中 daemon について主張する verb だけである。`status`（報告する）と
 **planned な** `replace`（その transition が当の daemon への request である）の 2 つで、いずれも record が
-Alive のときだけ払う。cold な `replace`（`--force`）は recorded owner へ何も尋ねずに signal し、refusal を
-読まないため probe しない — 到達できない daemon に残された唯一の経路を遅らせないためでもある。
+Alive のときだけ払う。cold な `replace`（`--force`）は応答の有無で停止の可否を判断しないため、この probe を省く。
+[再起動先を選ぶ](#停止再起動時の確認手順)ための tenant inventory は 1 回だけ問い合わせる。
 `serve` は決して probe しない（自分がこれから publish する endpoint へ接続しにいくことになる）。
 
 **上限は attempt 数で置き、wall clock では置かない。** 1 attempt は connect と hello 全体に
@@ -348,7 +381,7 @@ build identity である。`daemon.json` には version を複製しない。
 | verb | 観測 | 添える句 |
 |---|---|---|
 | `status` | [endpoint 観測](#endpoint-が応答するかは-process-の生存とは別の観測である)で応答した hello | `; daemon build v<version> (<commit>)` |
-| `start`（稼働中） | hello 1 回。endpoint については何も主張しない | 同上 |
+| `start`（稼働中） | build 観測の hello 1 回。別途、成功を返す前に active generation への接続を確認する | 同上 |
 
 - client と build が異なれば `differs from this client v<version> (<commit>)` を続ける。両者が artifact を識別できる
   場合は artifact で、どちらかが識別できない場合は version と commit で比べる。
@@ -362,11 +395,14 @@ daemon の build は [daemon metrics](04-ipc.md#daemon-metrics) の `build` で�
 ### 起動窓
 
 `usagi daemon start` と `usagi daemon restart` は、起動した `serve` が authority を公開して request を
-serve できるまで **最大 30 秒**待つ。cold start は `daemon.json` の登録まで、seamless rollover は standby の
+serve できるまで **最大 30 秒**待つ。cold start では `daemon.json` の process と active generation の process が一致し、
+その generation の endpoint が認証付き hello に応答して登録情報が変わらないことを確認する。
+世代台帳の schema や current と active の対応が不正な場合は、起動成功を返さず、再起動も停止前に中止する。
+同時に別の `start` が先に登録された PID を見つけた場合も、同じ確認ができるまで成功を返さない。seamless rollover は standby の
 verified readiness に最大30秒を与え、W2 commit 後の promotion にはそこから独立した最大30秒を与えて successor が
 harmless inventory request に応答するまで待つ。
 cold start は socket を bind するだけでなく、generation registry の
-recovery、runtime state の hydrate、serve する workspace の adopt を経てから登録するため、
+recovery、runtime state の hydrate、serve する workspace の adopt を経てから要求を処理するため、
 負荷のかかった host ではここが数秒から十数秒に伸びる。
 
 窓を短く取ると、**健全な daemon が起動している最中に「起動しなかった」と報告する**という最悪の
@@ -469,7 +505,9 @@ start が deadlock することはない。どちらも [IPC endpoint 公開](#d
 2 つの node が同じ path / inode を指す場合（既定 data home で home directory を workspace として起動した場合）は、
 workspace fence を取った descriptor を単一インスタンス lock の custody にも使う。同じ inode をもう一度 `flock` して
 自分自身に拒否されることはない。論理上の 2 条件と取得順序は変えず、node が異なる通常の workspace では従来どおり
-別々の descriptor を保持する。
+別々の descriptor を保持する。起動後に home directory を追加する場合も、単一インスタンス lock と同じ
+private file を指し、保持中の descriptor と device・inode が一致することを確認して共有する。
+この tenant を返しても process の lock は解放しない。
 
 #### 2 段 fence が答える問いと、答えない問い
 
@@ -515,9 +553,15 @@ client 起点の auto-start はこの process-side 解決より前に
 [workspace fence の cold-start preflight](04-ipc.md#workspace-fence)を通る。`bound` cwd は、既存の adopted root の
 最長一致か、その cwd 自身が repository root の場合だけ lifecycle child を起動できる。明示的な `selected` open は
 repository でない directory も許可する。この preflight は lifecycle child より前なので、拒否した cwd に fence や
-project-local `.usagi` を残さない。
+project-local `.usagi` を残さない。記録済みのプロジェクトが同じパスで置き換わっている場合は、
+daemon の停止中も `usagi session list` で[登録解除の手順](#workspace-state-subtree)を案内する。
 
-workspace fence の node には、取得した owner が自分の pid を 1 行書く。別の data directory の daemon は互いの
+`usagi open <path>` で対象のディレクトリから daemon を起動するときも、相対パスの `USAGI_HOME` は
+コマンドを実行したディレクトリを基準に解決する。daemon はその保存先に呼び出し元と同じ runtime mode を適用する。
+
+workspace fence の node には、取得した owner が自分の pid を 1 行書く。ホームの workspace fence は
+単一インスタンス lock と同じ node になり得るため、別の workspace で起動した daemon や昇格した standby も
+単一インスタンス lock の取得時に pid を更新する。別の data directory の daemon は互いの
 `daemon.json` を読めないため、この hint が cross-mode の唯一の発見経路である（`daemon status` は自分の mode の
 record しか見ない）。hint は診断専用であり、refusal を決めるのは `flock` である。したがって hint が未公開・破損・
 過大な場合は pid を伏せて refuse し、owner の交代中に読んだ場合は直前の owner の pid を示すことがある。node は `<workspace>/.usagi` 配下なので
@@ -891,6 +935,7 @@ daemon の process lifecycle と Unix transport は `<data-dir>/daemon/` を使�
 | `pending-update.json` | JSON | managed update が保留した最新の build・request ID・再試行状態。worker の寿命から独立して保持する |
 | `pending-update.lock` | lock file | 更新予約の保存・完了と worker の最終 empty check を直列化する |
 | `pending-update-worker.lock` | lock file | 同じ data home の自動再試行 worker を単一にする |
+| `initial-workspace.json` | private JSON | 起動時の owner、canonical root と workspace fence の device・inode。応答がないときの[再起動先](#停止再起動時の確認手順)の確認に使う |
 | `agent-restart.json` | durable JSON | 停止前に記録する exact Agent 集合、item ごとの resume operation と完了状態 |
 | `agent-restart.lock` | private lock file | 復旧 transaction の作成、同じ operation の進捗更新、operation を照合した削除を直列化する |
 | `agent-restart-intent.json` | durable JSON | 新 CLI が保存する続行 intent。operation・source generation・exact runtime 集合が transaction と一致する場合だけ successor が反映する |
@@ -902,6 +947,7 @@ daemon の process lifecycle と Unix transport は `<data-dir>/daemon/` を使�
 | `current.lock` | lock file | current locator の publish と generation-fenced retire を cross-process で直列化する |
 | `current.json` | private atomic JSON locator | active daemon generation の Unix socket endpoint を公開する。安全な publication の正本は [4. IPC の Unix transport](04-ipc.md#unix-transport) |
 | `generations.json` | durable atomic JSON | cross-process generation registry。schema、document revision、各 generation の role / endpoint / process identity / expected・verified artifact、進行中 handoff を持つ。active role の `serve` は起動時に自分を単一 active として登録し、終了時に返却する（[first activation](#first-activation)）。standby role の `serve` は自分を standby として登録し、readiness 後に `verified_build` を記録する（[standby process の lifecycle](#standby-process-の-lifecycle)） |
+| `generations.recovery` | private JSON | 直前に確定した世代記録の内容とチェックサム、対象ファイルの device・inode |
 | `generations.lock` | lock file | `generations.json` の read・compare-and-swap を cross-process で直列化する |
 | `allocations.json` | durable atomic JSON | global resource allocator。resource claim（owner generation・kind・capacity pool・producer operation・semantic digest・state・revision）、producer launch operation の full outcome、compact tombstone、consume ledger、expiry watermark を持つ（[owner-generation runtime shard と global resource allocator](#owner-generation-runtime-shard-と-global-resource-allocator)） |
 | `allocations.lock` | lock file | `allocations.json` の read・compare-and-swap を cross-process で直列化する |
@@ -1070,11 +1116,44 @@ PR inventory）は `daemon/` 直下に残す。前者は workspace ごとに 1 �
 | 項目 | 規則 |
 |---|---|
 | digest | canonical workspace root を domain separation tag と length prefix 付きの SHA-256 に通し、先頭 6 byte を hex 12 文字にする（bootstrap broker key と同じ作り） |
-| 所属の証明 | `root.json` に canonical root を記録し、読み書きの前に必ず突き合わせる。名前が一致しても root が違えば **miss** として扱う |
+| 所属の証明 | `root.json` の canonical root と[ディレクトリの識別情報](02-architecture.md#クリーンアーキテクチャとの対応)を照合する。識別情報の記録後に同じパスが別のプロジェクトに置き換わると、古い状態の利用を拒否する |
 | 衝突 | miss のときは `<digest>-1`, `-2` … と候補を進める。16 件で打ち切り、共有せずに refuse する |
 | socket | subtree を経由しない。generation socket は `daemon/generations/<generation>/sock` のままなので、`sun_path` の長さ予算は変わらない |
 | 起動時の解決 | 起動 cwd を canonical 化し、**その path を含む adopted root のうち最長のもの**を採用する。subdirectory や session worktree（`<root>/.usagi/sessions/<name>`）から起動しても、workspace root が bind される |
 | legacy layout | `daemon/sessions.json` があれば、初回の解決が document をその `repository_root` の subtree へ rename し、`lifecycle-migration.json` に記録する。subtree が既に document を持つ場合は上書きせず、legacy を `sessions.json.migrated` へ退役させる |
+
+登録解除と、確認済みの欠落プロジェクトの整理は、対象の runtime mode で daemon を停止した状態で行う。
+`usagi clean --apply` でも、消えたプロジェクトの登録とその daemon データを一緒に処理する。
+登録だけが先に削除されていた場合も、Unite と前回のタブ履歴から対象パスを取り除く。
+履歴の更新に失敗した場合は、再試行に必要な daemon の記録を残す。
+対象の daemon が稼働中なら登録を残す。別の `USAGI_HOME` や runtime mode の daemon が
+同じプロジェクトを開いている場合も、使用中のプロジェクトは整理しない。
+ほかのプロジェクトの作業を確認し、使用中の daemon と同じ保存先・mode で
+`usagi daemon stop` が成功してから再試行する。
+
+CLI だけで使用したプロジェクトなど、TUI の登録一覧に表示されず、`Ctrl-X` で登録を解除できない場合も、
+`usagi clean --forget <PATH>` で対象を確認できる。古い状態を保存した `USAGI_HOME` と runtime mode で
+プロジェクトのルートを指定し、内容を確認して `usagi clean --forget <PATH> --apply` を実行する。
+
+| 確認対象 | 登録解除時の動作 |
+|---|---|
+| 書き込み中の処理 | registry の lock と bootstrap・lifecycle・daemon の各 lock を保持する。世代交代や Agent の再起動が未完了の場合、または書き込み可能な世代の停止を確認できない場合は処理を中止する |
+| プロジェクトの排他制御 | 元のプロジェクトに `.usagi/` が残っている場合、管理データを消す前に、すべての保存先と mode が共有する `<root>/.usagi/daemon/daemon.lock` を取得し、登録一覧の更新まで保持する。識別情報の一致しないディレクトリには lock を作成しない |
+| 所有権 | 対象パスそのものの `root.json` と `sessions.json` の root を照合する。別の workspace と workspace ID や session ID が重複する場合は削除しない |
+| 実行状態 | 対象のプロセスが稼働中または所有権不明なら削除しない。停止後の作成・削除途中の session は、Git 操作を再実行せずに記録を消す |
+| 再起動時の記録 | `daemon/initial-workspace.json` を読み取り、記録された絶対パスが対象のルートと完全に一致する場合だけこのファイルを消す。記録の有無はプロジェクト内の削除権限に影響しない |
+| 共有データ | 対象 ID に属する Agent、端末、dispatch、質問と回答、PR、通知、Memory、タブなどの記録だけを消す。操作 ID の再利用を防ぐ情報は残す |
+| プロジェクト内 | 記録した識別情報が一致する場合だけ、現在の mode の usagi 管理ファイルを整理する。識別情報がない旧登録や照合に失敗した場合は、プロジェクト内のファイルに触れない。Git worktree、ブランチ、利用者のファイルは保持する |
+
+所有権の確認に使う lifecycle は、関連データの削除が成功するまで残す。初回の起動に失敗して
+`root.json` しかない場合は、その記録から workspace ID を推測せずに未初期化の登録を取り除く。
+この場合はプロジェクト内の既存の lock だけを確認し、lock や保存先のディレクトリを作成しない。
+最後にプロジェクトの登録一覧を更新する。途中で失敗しても、同じ登録から再試行できる。
+
+同じリポジトリを再び開くと、ディスクに残した `.usagi/sessions/` の worktree を孤立した session として
+再検出することがある。リポジトリに旧形式の `.usagi/memory/*.md` が残っている場合も、
+新しい共有ストアへ[再度取り込まれることがある](02-architecture.md#markdown-永続化の-commit-contract)。
+登録解除ではこれらの作業ファイルや Markdown は削除しない。
 
 runtime mode は `USAGI_RUNTIME_MODE=production`（本番モード）、`USAGI_RUNTIME_MODE=development`（開発モード）、または `USAGI_RUNTIME_MODE=local`（ローカルモード）で明示する。production は `$USAGI_HOME` または `~/.usagi` 自体を使い、development はその `dev/` 子 directory、local はその `local/` 子 directory を使う。3 つの綴りはいずれも明示指定として尊重され、artifact の既定に上書きされない。環境変数を未指定または不正な値にした場合は、**その artifact に焼き込まれた既定 mode**（[artifact の既定 mode](#artifact-の既定-mode)）を使う。プロジェクト内の runtime state も同じ定義を使い、production は `<project_root>/.usagi/`、development は `<project_root>/.usagi/dev/`、local は `<project_root>/.usagi/local/` に保存する。旧 `device/` / `develop/` / `development/` との互換処理は行わない。
 したがって development 中・local mode 中に本番用の record / locator / lock / daemon-owned state へ触れず、必要なら `USAGI_RUNTIME_MODE=development cargo run` で local mode のまま開発用状態を選べる。`USAGI_HOME` を明示しても同じ分離を適用する。daemon が起動する Agent の MCP server には選択した mode も転送するため、Agent の完了報告も同じ daemon に届く。
@@ -1284,7 +1363,7 @@ inventory へ投影する。明示的な artifact field なので自動表示候
 使わず、inbox に最初に保存された `Completed` report を読み直して同じ URL の投影だけを冪等に再試行する。late report、
 `agent_fail`、session を持たない root worker、canonical URL へ変換できない短縮参照や不正値は inventory を変更しない。
 inbox delivery は成果報告の authority、PR inventory は補助 projection であるため、projection の保存失敗は完了報告を
-巻き戻さない。ただし tool response は retryable error とし、同じ report の再送で保存済み artifact を再投影できる。
+巻き戻さない。ただし tool response は retryable error とし、報告が inbox に残っている間は再送で保存済み artifact を再投影できる。
 
 **検出は output の受理と同じ critical section では行わない**。PTY observer が runtime lock 内で行うのは journal への
 commit だけで、lock を解放した後に同じ bytes を bounded queue へ submit する。scan と durable write は専用の
@@ -1299,13 +1378,16 @@ projection worker が所有する。したがって runtime lock の保持時間
 
 ### 増分検出と carry
 
-scan は「最後の candidate terminator（空白・制御文字・`'"<>`）まで」を対象とし、未終端の残りを次の chunk へ
-carry する。**未終端の token を canonicalize しない**ため、chunk が `pull/423` を `pull/42` で切っても誤った PR を
-記録しない。carry は canonical PR URL の prefix 長から導いた上限を持ち、超える run は捨てる（その長さの token は
-carry で救えない）。carry を保持する terminal 数にも上限がある。
+端末ごとに空白・制御文字・`'"<>` で token を区切り、未終端の部分を次の chunk へ持ち越す。
+`pull/423` が `pull/42` で分割されても、番号が確定するまで記録しない。
+保持する token の長さと terminal 数には上限があり、上限を超えた分は持ち越さない。
 
-terminal が exit すると carry を flush して回収する。これにより、出力の最後の行が terminator を伴わない場合でも
-検出される。
+文章中の URL は token が確定し次第、一覧に追加する。行頭から空白と URL だけが続く間は判定を保留し、
+改行（LF・CR・CRLF）で[自動表示候補](03-tui.md#pr-modal-と-browser-effect)とする。
+続けて文章が届いた場合はその時点で参考リンクとして記録する。terminal の終了時は改行のない末尾の URL も
+参考リンクとして記録する。出力に欠落が生じた行の保留分は破棄する。
+全体の reset や terminal 数の上限でどの行が欠けたか分からなくなると、以後、状態を保持していない terminal では
+最初の改行を確認してから自動表示候補の判定を再開する。
 
 ### bounded queue
 
@@ -1588,37 +1670,53 @@ client ── session_list ─────▶ deleting 行 → 完了で消滅�
 |---|---|
 | queue | 新設しない。`lifecycle == deleting` かつ `delete_plan` を持つ record が未完了 teardown の集合である（durable state から導出） |
 | 並列度 | worker は 1 本・直列。N 件の削除が同時に filesystem を飽和させない。queue 深さは session 数で有界 |
-| 起床 | 起動時に pending を一度導出して中断分を resume し、以後は受理通知で即時起床する。確定に失敗している間だけ 1 秒 tick で pending を再導出して retry し、待機中の tick では durable state を読まない |
+| 起床 | 起動時、削除の受理時、新しい workspace の登録後に未完了の削除を確認する。一部の workspace の状態を読めなくても、読み取れた分の削除を進める。状態の読み取りか削除結果（成功・失敗）の保存に失敗した場合だけ 1 秒ごとに再試行する。待機中は durable state を読まない |
 | 冪等性 | 同一 `operation_id` の再送は journal replay。`deleting` な session への新しい `operation_id` は進行中 operation を返し、teardown を二重投入しない |
-| resume | 中断された delete は `failed` に落とさず `deleting` のまま残し、次の daemon 起動で worker が再開する。teardown は「対象が無ければ成功」で冪等なので、途中まで削除された tree に安全に再実行できる |
+| daemon 終了時 | 終了要求を受けると、セッションツリーの走査・削除と、Git 登録・ブランチ回収のためのリポジトリ探索をエントリ単位で中断し、実行中の Git 子プロセスを停止・回収する。worker の終了を待ってロックを解放する |
+| resume | 削除が完了した場合は終了要求と重なっても結果を確定する。中断した削除は `deleting` と元の `DeletePlan` を保持し、次の daemon がその workspace を開いたときに再開する。既に消えた対象は削除済みとして扱う |
 | 残存登録 | physical tree の除去後、trusted workspace root を Git の実行元にして exact session path の `git worktree remove` を再実行する。中断時に session の `.git` file や directory が先に消えても、owner repository の登録を回収してから branch 削除へ進む。登録の撤去に失敗した場合は branch を残して `failed` にする。対象外の stale worktree は prune しない |
 | 既に終端状態 | git が owner repository を解決できない対象と、owner の write を拒否する directory は teardown を止めない。前者は解決可能な repository が無いため no-op として進み、後者は owner の read/write/traverse を回復してから除去を再試行する（[終端状態と復旧](#teardown-が終端状態とみなす形)） |
 | completion fence | 確定時の state から再計算する（受理時 revision は teardown 完了時点では陳腐化している）。identity は session incarnation・attempt・受理 operation で fence され、journal の owner generation を使うため restart 後の worker も同じ operation を確定できる |
 | 失敗 | `failed` + 原因を含む safe summary（`could not remove the session worktree "<name>": <理由>`）を durable に残す。名前は保持されるため同名 create を local validation で拒否する。未コミット変更の commit/stash や未マージ branch の merge など原因を解消してから失敗 record を remove すると、同名 create が再び通る |
 | path confinement | request と `sessions.json` read の両方で canonical session name を検証する。worker は physical tree と owner repository の登録を除去する直前にも target が canonical repository の `.usagi/sessions/` 直下であり、session container/target に symlink escape がなく、repository root・data home・filesystem root 自体ではないことを再検証する。不正・解決不能なら以後の effect を実行しない |
-| branch | client の通常の `session_remove` は worktree 撤去後に `git branch -d -- usagi/<name>` で branch も削除する。daemon-owned PR inventory に merged PR の exact `headRefOid` があり、撤去後に完全修飾した `refs/heads/usagi/<name>` の HEAD と一致する場合だけ squash merge 済みと証明して `git branch -D` を使う（同名 tag は証明に使わない）。PR inventory を読めない場合は証明なしとして安全な `-d` に退避する。PR 後の commit や OID 不明・不一致は Git が拒否し、session は safe summary を持つ `failed` 行として残るため成果は失われず、同名作成フォームの live validation にも反映される。client が worktree force と `DeletePlan.force_delete_branch` を対で送った remove だけは `git branch -D` で削除する。TUI では Switch の `Ctrl-X`、Closeup の `close -f`、Overview の `session remove <name> --force` と `session remove -s --force`、削除失敗行を Enter で選んで破棄確認へ Yes と答えた recovery がこれを送る。plain `x` / `X` は remove 自体を送らない。`session cleanup`、`--force` を付けない Overview の `session remove`、`--purge-orphan` を伴わない CLI・MCP の force remove は対を送らないため安全な `-d` のままである。daemon 所有の compensating teardown も、dispatch 前で成果がないことが確定しているため同じ `DeletePlan.force_delete_branch` を使う（checkout 中の branch は削除できない） |
+| branch | client の通常の `session_remove` は worktree 撤去後に下記のマージ確認を経て `git branch -d -- usagi/<name>` で branch も削除する。daemon-owned PR inventory に merged PR の exact `headRefOid` があり、撤去後に完全修飾した `refs/heads/usagi/<name>` の HEAD と一致する場合だけ squash merge 済みと証明して `git branch -D` を使う（同名 tag は証明に使わない）。PR inventory を読めない場合は証明なしとして安全な `-d` に退避する。PR 後の commit などが未統合で削除を拒否した場合は branch を残し、session は safe summary を持つ `failed` 行として残るため成果は失われず、同名作成フォームの live validation にも反映される。client が worktree force と `DeletePlan.force_delete_branch` を対で送った remove だけは `git branch -D` で削除する。TUI では Switch の `Ctrl-X`、Closeup の `close -f`、Overview の `session remove <name> --force` と `session remove -s --force`、削除失敗行を Enter で選んで破棄確認へ Yes と答えた recovery がこれを送る。plain `x` / `X` は remove 自体を送らない。`session cleanup`、`--force` を付けない Overview の `session remove`、`--purge-orphan` を伴わない CLI・MCP の force remove は対を送らないため安全な `-d` のままである。daemon 所有の compensating teardown も、dispatch 前で成果がないことが確定しているため同じ `DeletePlan.force_delete_branch` を使う（checkout 中の branch は削除できない） |
 | 手動で作る一時 branch | session の削除に合わせて回収したい local branch は `usagi-tmp/<session-name>/<topic>` で作る。通常の remove は各対象 repository でこの接頭辞の枝を `git branch -d` で削除する。worktree force と branch 破棄を対で指定すると `-D` を使う。別 worktree で使用中の枝は Git が保護し、拒否された場合は原因を解消して再試行できる。任意名の枝・tag・remote ref は回収対象外。旧版で受理した削除、orphan recovery、作成の補償削除は元の削除範囲を保つ |
 | Agent | worker は対象 `SessionId` の live Agent を fenced terminal identity で terminate/reap する（[reap の上限](#terminate-後の-reap-の上限)）。終了済み・interrupted を含む全対象について、まず terminal state を durable inventory へ保存して global allocator の capacity claim を解放し、その後に Agent runtime record を除去してから worktree を撤去する。Agent の終了またはどちらかの保存に失敗した場合は worktree を残して retry する |
 | generic terminal | Agent と同じ順序で、対象 `SessionId` の generic terminal も worktree 撤去より前に terminate/reap し、終了状態を保存して capacity claim を解放してから record を除去する。session の shell terminal も worktree 内に cwd を持つ child と capacity claim を握るため、残すと `git worktree remove` が使用中で失敗し、claim は daemon の生存中ずっと pool を占有する。reap に失敗した場合は record を残して retry する。`SessionId` を持たない workspace-root terminal は対象外である |
+
+通常の branch 削除では、session branch と一時 branch のそれぞれについて、削除直前に
+`git show-ref --verify` で `refs/heads/<branch>` と対象 repository の `HEAD` の OID を取得する。
+この 2 つの OID を `git merge-base --is-ancestor` に渡し、現在の `HEAD` に統合済みか確認する。
+対象 branch が既に消えていれば削除済みとして扱う。branch があっても `HEAD` が未作成なら削除を拒否する。
+どちらの参照が欠けていても、同名の tag を代わりに使わない。
+`git branch -d` は upstream があればそちらへの統合を確認するため、`git push -u` だけで削除を許す場合がある。
+usagi は `HEAD` への統合を確認できた場合だけ `git branch -d` を実行し、Git が拒否した場合も branch を残す。
 
 daemon 起動時は canonical な `.usagi/sessions/` 直下も走査し、lifecycle state に所有者がいない物理 entry を
 `Failed` / `Integrity` の recovery row として採用する。採用は attach authority を与えず、actual local branch、dirty、
 workspace root の現在の `HEAD` に未統合な commit 件数だけを safe failure summary に投影する（status の filename と Git stderr は
 投影しない）。actual branch が `usagi/` namespace の local branchで、worktree が clean、未統合 commit が 0 件の場合だけ
 通常の remove を受理し、actual branch と規約上の `usagi/<session-name>` branch を Git の安全な `-d` で回収する。
-dirty、未統合、detached、`usagi/` 外 branch、診断不能、linked worktree でない entry は remove のたびに再診断して拒否する。
-worktree `force` 単独では保護を解除せず、`DeletePlan.force_delete_branch` を対で送った remove だけがこの再診断を省く。利用者は変更を commit/stash し、branch を PR で基点へ統合してから再実行する。
+削除要求ごとに worktree を診断し、dirty、未統合、detached、`usagi/` 外 branch、診断不能、linked worktree でない entry は
+worktree `force` 単独でも保護する。利用者は変更を commit/stash し、branch を PR で基点へ統合してから再実行する。
 内容を破棄すると確認できた integrity orphan だけは、CLI の
 `usagi session remove <name> --force --purge-orphan`、MCP `session_remove` の
 `force: true, purge_orphan: true`、または TUI で exact integrity row を選択して `Ctrl-X` を押すことで
 exact session target を回収できる。
 
+`purge_orphan` は `force` との対が必須で、新たに削除を受理する対象は `failed/integrity` の orphan と、
+その削除に失敗して `failed/delete` になった同じ orphan に限る。削除中の orphan に新しい `operation_id` で
+再度要求すると、進行中の operation を返し、破棄許可は変更しない。
+削除失敗後の再試行では、残っている worktree を再診断し、前回の破棄許可は引き継がない。
+記録した branch と現在の branch が異なる場合や、worktree の一部だけが残って記録した branch を確認できない場合は、
+破棄を指定しても削除を拒否する。残ったファイルと Git の登録を手動で確認してから再試行する。
+worktree が撤去済みの場合は、記録した branch を再び回収対象にする。
+
 mirror 構成の orphan は nested repository ごとに診断する。全 repository の linked worktree が session tree に揃い、
 その actual branch が同じ `usagi/` namespace の local branch で、すべて clean、各 repository の `HEAD` に対する
 未統合 commit の合計が 0 件の場合だけ通常の remove を受理する。worktree が欠けた repository が 1 つでもあれば
 linked worktree でない entry として扱う。
-`purge_orphan` は integrity failure 以外へ指定できず、`force` との対が必須である。effect 直前の canonical
-path confinement は通常 remove と同じく再検証し、session container 外や保護 root を削除対象にしない。
+effect 直前の canonical path confinement は通常 remove と同じく再検証し、session container 外や保護 root を削除対象にしない。
 
 daemon 起動時にも session lifecycle の全 `SessionId` と Agent inventory を照合する。session record が既に無い
 Agent は旧 teardown が残した orphan として、terminal state の保存による capacity claim 解放を先行させてから durable
@@ -1657,7 +1755,7 @@ teardown の冪等性は physical tree と Git の登録の両方を対象にす
 |---|---|---|
 | session の `.git` file または checkout directory が消え、owner repository の登録が残っている | branch 削除が `used by worktree` で拒否される | tree 除去後に owner repository から exact session path の `git worktree remove` を再実行して登録を回収し、その成功後だけ branch 削除へ進む |
 | worktree の administrative directory（`.git/worktrees/<name>`）が消え、tree だけ残っている | `git worktree remove` が `fatal: not a git repository: <admin dir>` | worktree の登録は既に無いため no-op として進み、tree の除去へ移る |
-| workspace root が repository でなくなっている | `git branch -d` / `-D` が `fatal: not a git repository (or any of the parent directories): .git` | 削除すべき branch を持つ repository が無いため no-op として進む |
+| workspace root が repository でなくなっている | マージ確認または branch 削除で Git が `fatal: not a git repository (or any of the parent directories): .git` を返す | 削除すべき branch を持つ repository が無いため no-op として進む |
 | session tree の中に、linked worktree として読めない `.git`（空の file、`gitdir:` を持たない file、登録と対応しない pointer）がある | その directory 以下で実行した Git が `fatal: invalid gitfile format: <path>` | linked worktree として数えず、そこでは Git を実行しない。tree の除去でそのまま削除する |
 | session tree の中の linked worktree の撤去を Git が拒否する | `git worktree remove` が失敗する（未保存の変更、lock など） | force でない remove は tree を消す前に失敗として止まる。force remove は拒否を error log に記録して tree の除去へ進む |
 | 管理対象の worktree が lock されている（`git worktree lock`） | `git worktree remove` / `git worktree remove --force` が `fatal: cannot remove a locked working tree` | force でない remove は lock を解除せず、tree を消す前に失敗として止まる。force remove は tree の除去後に owner repository から `git worktree remove --force --force` で登録を回収し、拒否された理由を error log に記録する。checkout が既に消えている登録も同じ手順で回収する |
@@ -1732,15 +1830,27 @@ cursor、sequence gap、epoch mismatch は resync を要求する。
 registry は terminal grid / scrollback の唯一の権威でもある。terminal ごとに VT screen を 1 つ持ち、
 受理した全 byte を feed し、resize で screen を reshape するため、attach / resync / resize の snapshot は
 bounded journal の先頭位置に依存しない完全な screen state を返せる（wire 表現と revision の正本は
-[4. IPC](04-ipc.md#snapshot-payload-と-revision)）。screen の retention は per-terminal 524,288 cell（概算 16 MiB）と
-process-local 2,097,152 cell（概算 64 MiB）の実使用量 budget で bound する。この値は事前確保量ではない。例えば
+[4. IPC](04-ipc.md#snapshot-payload-と-revision)）。可視 grid と scrollback の cell の確保数は
+terminal ごとに 524,288 cell、process 全体で 2,097,152 cell を上限とする。例えば
 80×24 の新規 terminal が最初に保持するのは可視 grid の 1,920 cell で、出力により scrollback が生じた分だけ増える。
 process-local budget のうち 524,288 cell は可視 grid のための reserve であり、scrollback は全 terminal の合計で
 残りの 1,572,864 cell までしか保持しない。Agent と generic terminal は別の registry を持ち同じ process-local budget を
 共有するため、reserve が無いと一方の registry の scrollback が上限を埋め、他方の起動と resize を止める。
-新規登録と resize は可視 grid がいずれかの予算を
-超える geometry を cell 確保と PTY effect の前に拒否し、出力で増えた超過分は古い scrollback から trim して
-trim 行数を counter に計上する。新規登録、resize、viewport を伴う attach の可視 grid が process-local の残りに
+新規登録と resize は可視 grid がいずれかの予算を超える geometry を cell 確保と PTY effect の前に拒否する。
+resize を PTY が受理したら、新しい行数・列数で収まる分まで古い scrollback を先に捨て、残る各行の
+cell 確保数を新しい列数に合わせる。代替画面の表示中は保存した主画面も同時に変更する。
+出力によるスクロールでも、次の行を確保する前に必要な分だけ古い履歴を捨てる。予算により捨てた行は
+`screen_trimmed_rows` に計上する。
+
+代替画面への切り替え（`DECSET 47 / 1047 / 1049`）では、その terminal の履歴を必要な分だけ減らして両画面の領域を確保する。
+履歴の残り枠は両画面で等分し、片方の余りを他方に回す。代替画面に履歴がないときは、主画面が全枠を使える。
+他の terminal の保持分を除いた残りと端末ごとの上限のどちらかに両画面の可視 grid が収まらない場合は、
+切り替えを見送り、`alternate_screen_refusals` に計上して主画面に出力を続ける。
+このとき、切り替え要求を処理した出力までの journal を破棄する。切り替え前の offset で再開する client は
+`resync_required` を受け取り、snapshot を再取得する。revision 2 以上では最新の checkpoint を返し、
+revision 1 では破棄後の raw tail（直後は空）を返す。
+
+新規登録、resize、viewport を伴う attach の可視 grid が process-local の残りに
 収まらないときは、拒否する前に同じ registry の他の screen から古い scrollback を回収する。回収は次の順で行い、
 各段階の中では保持量の大きい screen を先にする。可視 grid は回収しない。
 
@@ -1816,6 +1926,10 @@ poll pump の複数 lane を開くが、いずれも同じ `ClientId` を宣言�
 
 PTY が新しい size を拒否した場合は確定 geometry を変えない。client が PTY の取っていない size で
 decode し始めないためで、次の契機で再試行する。exit 済み terminal は最終 screen をそのまま保つ。
+
+通常の terminal と Agent の PTY は、入力先として完全な `TerminalRef` を保持する。書き込みのたびに
+`TerminalId` で transport を引き、daemon generation・workspace・session・worktree も一致する場合だけ入力を渡す。
+resize と解放も同じ条件で所有者を照合する。
 
 terminal resize は registry の revision と geometry を更新する。terminal exit は final output を append
 してから exited state を記録するため、ownership を early release しない。reader が child を reap し、owner が
@@ -2386,6 +2500,9 @@ caller credential を受け取る。claim は kernel 由来の peer PID / 親 PI
 この事前許可も spawn 時 argv に限り、durable snapshot や IPC response には残らない。
 
 [`dispatch` request](04-ipc.md#dispatch-request) はこの launch 経路を再実装せずに合成する。daemon は session を lifecycle 経由で upsert し、worker Agent と `DispatchRun` / caller↔worker binding を durable registry に保存してから同じ runtime で prompt を起動する。PTY exit の durable commit 後、Completed / Failed inbox delivery が無ければ caller inbox に NoReport を一度だけ配送する。対話 CLI はターン終了後もプロセスが生き続けるため、委譲済み worker が未報告のまま `Stop`（`AgentPhase::Ended`）を報告した場合も保護する: 自身がアクティブな子 run や未読の子報告を持たない限り、1 回目の未報告 `Ended` で当該 worker PTY へ `agent_complete` / `agent_fail` を促すリマインダーを 1 度だけ送り（書き込み失敗時は既送信にしない）、2 回目の未報告 `Ended` で `InboxKind::NoReport` を確定し run を `NoReport`・agent を `Idle` へ遷移させて caller を起こす。完了・失敗・`NoReport` の caller 通知は phase-gated で行い、live caller が `Running` / `Waiting` の間や、exact resume 直後の Claude / Codex が `SessionStart`（`Ready`）を報告する前は PTY へ衝突送信せず inbox に保持し、`Ready` / `Ended` 到達時に即時配送する（`SessionStart` フックを持たない Antigravity は `None` phase でも未読通知をブロックしない）。PTY wake に添える `Summary:` preview は ANSI escape・制御文字（`Ctrl-C` 等）・Unicode 双方向制御文字・改行を除去・空白正規化し最大 200 文字（超過時は末尾に `…` を付与、空になる場合は `(see inbox)`）の安全な 1 行へサニタイズした上で末尾の Enter だけを送信し、原文の `summary` は durable な `agent_inbox` に無改変で保持する。また pre-spawn の role 解決で `roles.toml` の読み込みまたは解決に失敗した場合は、ファイル本文や `instructions` を含まない安全な診断理由を `ErrorLog` へ記録した上で fail-closed に拒否する。completion と exit は同じ `CompletionFence` を照合するため、late と wrong-generation は state や inbox を変更しない。duplicate completion は inbox を増やさず、最初に確定した message の kind を権威として run / agent status の冪等な遷移だけを再実行する。run と agent の遷移は同じ dispatch registry lock 内で行い、agent は `current_run` が報告対象 run と一致する場合だけ解放するため、同じ Agent identity を再利用した後続 run を旧 report が上書きしない。これにより inbox 保存後の registry 保存失敗を同じ report の再送で収束させ、再送 payload による outcome の差し替えは許さない。
+
+ACK 済みの報告が inbox から削除された後は、dispatch registry の `Completed` / `Failed` / `NoReport` を
+確定済みの結果として扱う。報告を再送しても結果を変更せず、worker の PTY が終了しても `NoReport` を追加しない。
 
 Agent の workspace ownership と新しい prompt queue は `dispatch-workspaces.json` に保存する。`dispatch.json` の schema を
 変えないため、planned rollover 中に旧 draining generation が Agent exit を whole-snapshot 保存しても ownership を消さない。
@@ -3317,6 +3434,8 @@ close は、exit を観測したがその保存に失敗した record（`persist
 
 orphan Git resource の棚卸しは、この周期処理と `usagi clean` が共有する。対象 repository は
 [session teardown](#teardown-が終端状態とみなす形) と同じ列挙で決める。
+branch の列挙と[マージ確認](#session-teardown-worker)には完全修飾した `refs/heads/usagi/<name>` を使い、
+同名の tag があっても local branch の名前と統合状態を判定する。通常の削除では実行直前にもマージを確認する。
 
 | workspace root | 棚卸しする repository | session `<name>` の checkout とみなす path |
 |---|---|---|

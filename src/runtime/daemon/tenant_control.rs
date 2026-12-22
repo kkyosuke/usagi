@@ -104,7 +104,10 @@ fn inventory(
             live_runtimes: terminal_count.saturating_add(agent_count),
         });
     }
-    match serde_json::to_value(TenantInventory { tenants: summaries }) {
+    match serde_json::to_value(TenantInventory {
+        initial_root: tenants.initial_root().map(paths::wire_workspace_root),
+        tenants: summaries,
+    }) {
         Ok(inventory) => Ok(inventory),
         Err(_) => Err(ProtocolError::new(
             ErrorCode::Internal,

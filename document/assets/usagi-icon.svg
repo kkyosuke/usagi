@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 336 336" role="img">
+  <title>usagi</title>
+  <rect x="3" y="3" width="330" height="330" rx="52" fill="#0b0e13" stroke="#51545b" stroke-width="6"/>
+  <g transform="translate(54 32)">
+    <path fill="#fff" d="M35 121C27 97 22 73 22 52C22 19 36 0 57 0C93 0 97 49 97 99
+      Q114 96 131 99C131 49 135 0 171 0C192 0 206 19 206 52C206 73 201 97 193 121
+      C216 139 228 160 228 188C228 241 185 272 114 272C43 272 0 241 0 188C0 160 12 139 35 121Z"/>
+    <path fill="#0b0e13" d="M58 150L107 177V188L58 216V197L87 183L58 168Z M119 200H173V218H119Z"/>
+  </g>
+</svg>

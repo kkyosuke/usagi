@@ -1,0 +1,91 @@
+name: Deploy website
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "website/**"
+      - "document/assets/usagi-*.svg"
+      - "document/assets/session-garden*"
+      - ".github/workflows/deploy-website.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NODE_VERSION: "24"
+  WRANGLER_VERSION: "4.176.0"
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  website:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Install Wrangler
+        run: |
+          npm install --prefix "$RUNNER_TEMP/cloudflare" --ignore-scripts --no-audit --no-fund "wrangler@$WRANGLER_VERSION"
+          echo "$RUNNER_TEMP/cloudflare/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Build website
+        run: ./website/build.sh
+      - name: Check JavaScript and local assets
+        working-directory: website/dist
+        run: |
+          node --check app.js
+          node <<'NODE'
+          const { readFileSync, statSync } = require('node:fs');
+          const read = file => readFileSync(file, 'utf8');
+          const assets = JSON.parse(read('site.webmanifest')).icons.map(icon => icon.src);
+          for (const file of ['index.html', 'style.css', 'app.js']) {
+            for (const [, path] of read(file).matchAll(/["'(](\.\/[^"'\s?#)]+)/g)) assets.push(path);
+          }
+          for (const path of new Set(assets)) {
+            const stat = statSync(path);
+            if (!stat.isFile() || !stat.size) throw new Error('Invalid asset ' + path);
+          }
+          NODE
+      - name: Check Workers deployment
+        run: ruby website/wrangler.rb deploy --dry-run
+
+  deploy:
+    needs: website
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    environment:
+      name: web
+      url: https://usagi.kyosuke.dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Install Wrangler
+        run: |
+          npm install --prefix "$RUNNER_TEMP/cloudflare" --ignore-scripts --no-audit --no-fund "wrangler@$WRANGLER_VERSION"
+          echo "$RUNNER_TEMP/cloudflare/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Build website
+        run: ./website/build.sh
+      - name: Deploy to Cloudflare Workers
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          : "${CLOUDFLARE_ACCOUNT_ID:?Set the CLOUDFLARE_ACCOUNT_ID secret}"
+          : "${CLOUDFLARE_API_TOKEN:?Set the CLOUDFLARE_API_TOKEN secret}"
+          ruby website/wrangler.rb deploy

@@ -768,6 +768,39 @@ fn delete_memory_only_removes_the_exact_file_stem() {
 }
 
 #[test]
+fn knowledge_search_detects_mcp_updates_to_the_same_mixed_case_source() {
+    use usagi_cli::mcp::tool::Tool;
+    use usagi_cli::mcp::tools::memory::{MemoryGet, MemorySave};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    memory(root, "My_Note.md", "My_Note", "original");
+    memory(root, "my-note.md", "my-note", "unrelated");
+    let sibling = root.join(".usagi/memory/my-note.md");
+    let before = fs::read(&sibling).unwrap();
+    let mut port = KnowledgeSearch::new(root);
+    let path = ".usagi/memory/My_Note.md";
+    let document = port.read(path).unwrap().document;
+    let mut draft = port.load_memory(path, Arc::default()).unwrap();
+    draft.body = "local edit".into();
+
+    let saved = MemorySave
+        .call(r#"{"name":"My_Note","body":"agent edit"}"#, root)
+        .unwrap();
+    assert_eq!(
+        saved,
+        MemoryGet.call(r#"{"name":"My_Note"}"#, root).unwrap()
+    );
+    assert!(port.save_memory(&draft, true, Arc::default()).is_err());
+    assert!(port.delete_memory(&document, Arc::default()).is_err());
+    assert_eq!(
+        port.load_memory(path, Arc::default()).unwrap().body,
+        "agent edit"
+    );
+    assert_eq!(fs::read(sibling).unwrap(), before);
+}
+
+#[test]
 fn knowledge_search_cas_detects_concurrent_edit_and_delete() {
     let tmp = tempfile::tempdir().unwrap();
     memory(tmp.path(), "shared.md", "shared", "version 1");
@@ -788,10 +821,7 @@ fn knowledge_search_cas_detects_concurrent_edit_and_delete() {
             Arc::default(),
         )
         .unwrap_err();
-    assert!(
-        edit_err.contains("Memory changed on disk since you started editing"),
-        "{edit_err}"
-    );
+    assert_eq!(edit_err, "Memory changed on disk. Ctrl-N to save as new.");
     assert_eq!(
         MemoryStore::new(tmp.path())
             .read("shared")
@@ -813,11 +843,36 @@ fn knowledge_search_cas_detects_concurrent_edit_and_delete() {
             Arc::default(),
         )
         .unwrap_err();
-    assert!(
-        delete_err.contains("Memory was deleted while you were editing"),
-        "{delete_err}"
-    );
+    assert_eq!(delete_err, "Memory was deleted. Ctrl-N to save as new.");
     assert!(!tmp.path().join(".usagi/memory/shared.md").exists());
+
+    // A new target can be claimed by another writer while the user picks a name.
+    let mut copy = EditableMemory {
+        name: "Draft Copy".into(),
+        title: "My draft".into(),
+        kind: usagi_core::domain::memory::MemoryType::Feedback,
+        body: "tui edit after delete".into(),
+        expected_fingerprint: None,
+    };
+    memory(tmp.path(), "draft-copy.md", "draft-copy", "another writer");
+    assert!(
+        port.save_memory(&copy, false, Arc::default())
+            .unwrap_err()
+            .contains("already exists")
+    );
+    let store = MemoryStore::new(tmp.path());
+    assert_eq!(
+        store.read("draft-copy").unwrap().unwrap().body,
+        "another writer"
+    );
+    copy.name.push('2');
+    let saved = port.save_memory(&copy, false, Arc::default()).unwrap();
+    assert_eq!(saved.name, "draft-copy2");
+    let created = store.read(&saved.name).unwrap().unwrap();
+    assert_eq!(created.title, copy.title);
+    assert_eq!(created.kind, copy.kind);
+    assert_eq!(created.body, copy.body);
+    assert!(store.read("shared").unwrap().is_none());
 }
 
 #[test]

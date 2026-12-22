@@ -727,7 +727,7 @@ fn exact_process_alive(record: &DaemonRecord) -> bool {
         .is_some_and(|observed| Some(observed) == record.process_start_identity)
 }
 
-fn signal_exact(record: &DaemonRecord, signal: libc::c_int) {
+pub(crate) fn signal_exact(record: &DaemonRecord, signal: libc::c_int) {
     if !exact_process_alive(record) {
         return;
     }

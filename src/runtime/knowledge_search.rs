@@ -266,15 +266,11 @@ impl KnowledgeSearchPort for KnowledgeSearch {
             }
             if overwrite && let Some(expected) = memory.expected_fingerprint.as_deref() {
                 let Some(previous) = existing.as_ref() else {
-                    return Ok(Err(
-                        "Memory was deleted while you were editing; refresh or save as a new memory"
-                            .to_owned(),
-                    ));
+                    return Ok(Err("Memory was deleted. Ctrl-N to save as new.".to_owned()));
                 };
                 if memory_fingerprint(previous) != expected {
                     return Ok(Err(
-                        "Memory changed on disk since you started editing; reload before saving"
-                            .to_owned(),
+                        "Memory changed on disk. Ctrl-N to save as new.".to_owned()
                     ));
                 }
             }

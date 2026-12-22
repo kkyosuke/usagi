@@ -726,11 +726,13 @@ pub fn render_confirmation_over(
     state: ConfirmationModal,
     view: ConfirmationView<'_>,
 ) -> Vec<String> {
-    let mut body = vec![
-        view.heading,
-        Style::new().fg(Color::White).paint(view.message),
-        String::new(),
-    ];
+    let mut body = vec![view.heading];
+    body.extend(
+        view.message
+            .split('\n')
+            .map(|line| Style::new().fg(Color::White).paint(line)),
+    );
+    body.push(String::new());
     if view.buttons {
         body.push(confirmation_buttons(
             state.is_confirm_selected(),

@@ -72,13 +72,27 @@ Open / add projects は `Tab` で Projects / Recent / Directory を切り替え�
 Recent は単体 workspace と保存済み Unite deck の履歴を検索して開く。Directory は既存ディレクトリを入力し、
 共通の open 経路で canonicalize・登録して開く。入力エラーは画面上に表示し、入力を保持する。
 project を離れて Welcome に戻ると保存済み履歴を読み直すため、同じ起動中に追加した project やグループも Recent に現れる。
+Projects の `Ctrl-X` は選択中の登録を 1 件だけ解除する確認を開く。ほかの行のマークは削除対象に含めない。
 ディレクトリの消失を確認できた登録は Projects に残し、タブ列に警告アイコンと件数、行には `⚠ Folder missing` を表示する。
-該当行を選んで `Enter` を押すと、その場所を再確認し、まだ見つからない場合にその登録と Unite・前回のタブ履歴から該当パスを取り除く。
-ほかの行のマークは削除対象に含めない。フィルタが空のときに `C` で一括整理を確定した場合は、フォルダが消失した全登録を同様に整理する。
-残ったメンバーと順序が同じ Unite 履歴は、最終利用時刻が新しい方にまとめる。Recent・Home の `+ Open`・再開候補には既存のメンバーを順序通り表示する。整理する前にフォルダを元に戻せば次の読み込みで通常の行に戻る。
+該当行での `Enter` はその 1 件、フィルタが空のときの `C` は一覧内でフォルダが消失した全登録の削除確認を開く。
+どの確認も初期選択はキャンセルで、`Esc` または `n` で中止できる。欠損を理由に削除する場合は確定時に消失を再確認する。
+フォルダを元に戻せば次の読み込みで通常の行に戻る。Recent・Home の `+ Open`・再開候補には既存のメンバーを順序通り表示する。
+
+登録解除を確定すると、対象の usagi セッション、復帰情報、Memory、通知などの管理データを削除し、
+Unite と前回のタブ履歴から該当パスを取り除く。残ったメンバーと順序が同じ Unite 履歴は、最終利用時刻が新しい方にまとめる。
+元のディレクトリと確認できた場合は、現在の実行モードの workspace 設定、メモ、セッションの表示順・お気に入りも削除する。
+リポジトリのファイル、ブランチ、worktree、共有設定は残す。フォルダの消失や置き換え、古い登録などで元のディレクトリを確認できない場合は、
+その場所のファイルに触れない。パスが同じでも別のプロジェクトへの置き換えを検知した場合は、以前のセッションを開かず、
+Open の `Ctrl-X` で古い登録を解除するよう案内する。解除後に開くと新規登録になる。
+
+daemon が使用中の場合は登録を残して画面に通知する。ほかの project への影響を確認して `usagi daemon stop` を実行し、
+再度登録解除を確定する。削除途中の失敗でも登録を残し、同じ操作で再試行できる。
+ほかの画面で同じパスを登録し直した場合は、古い確認から新しい登録を削除できない。古いタブ構成から履歴の書き戻しも行わない。
+
 New と Config はそれぞれの backend port を通じて作成・保存し、失敗時は入力中の draft を保持する。
 
 前回の作業は user-data scope の `last-projects.json` に project の順序と active path を versioned/atomic に保存する。
+タブに相対パスや重複したパスがある場合や、active path がタブに含まれない場合は、保存済みの履歴を上書きしない。
 Recent の timestamp とは独立し、再開で同じタブ順と active project を復元する。登録解除された member は復元対象から除き、
 active が除かれた場合は残った先頭へ戻す。保存のない既存環境は最新の Recent を最初の再開候補にする。
 再開は project を開く操作であり、停止中の Agent の自動起動は行わない。
@@ -198,7 +212,7 @@ subscription をすべて drop してから次の factory を呼ぶ。drop は d
 再選択時は daemon inventory と durable tab intent から同じ runtime へ attach する。
 
 2 件以上の ordered canonical path は user-data scope の versioned/atomic `unites.json` に保存する。同じ順序は touch し、Recent では registry の
-workspace overview と read-time join して `Recent::Unite` を組み立てる。unregister / missing member は読み取り時に除外し、0 件は表示しない。
+workspace overview と read-time join して `Recent::Unite` を組み立てる。登録解除時に保存済みのメンバーも整理する。未登録・欠損メンバーは読み取り時にも除外し、0 件は表示しない。
 破損または future version の Unite store は single-workspace Recent を壊さず、保存済み Unite card の選択は同じ tab 順を再構築する。
 
 Home を開く入口は direct workspace、Welcome の再開、Open の選択、New の作成成功で共通である。
@@ -327,6 +341,7 @@ Current session は対象 project / session を絞ってから上限を適用す
 | `Enter` | 選択した正確な source file の現在の本文を開く |
 | 一覧の `Ctrl-N`、本文の `n` / `Ctrl-N` | 新規 Memory 作成フォームを開く |
 | 本文の `e` | 選択中 Memory の編集フォームを開く（ファイル名と `name` が一致する正規ファイルのみ対象、derived 修復ロックを待たずに読込） |
+| 既存の Memory を編集中に `Ctrl-N` | タイトル・種別・本文を引き継いで新規作成フォームを開き、空の Name 欄に移る |
 | 一覧・本文の `Ctrl-X` | 選択中 Memory の削除確認を開く（既定は `[ no ]`。`←→` / `Tab` で選択、`Enter` で確定、`y` で即削除、`n` / `Esc` で取消） |
 | 作成・編集フォームの `Tab` / `Shift-Tab` / `←→` / `Ctrl-S` / `Esc` | 項目移動（Name / Title / Type / Body / Save）、種別切替、保存、取消（未保存時は `Save / Discard / Keep editing` 確認） |
 | 本文の `←` / `→`、`Home` / `End` | 横に移動、先頭 / 末尾行に移動 |
@@ -337,8 +352,12 @@ Current session は対象 project / session を絞ってから上限を適用す
 パス・バイナリは拒否する（単一の symlink・ディレクトリ・読取不能ファイルがあっても健全な兄弟ファイルは検索・一覧を継続する）。本文を開いた時点で検索語が残っていれば最初の一致行から表示する。
 検索時点からファイルが変更・削除された場合、現在の内容または取得失敗を表示する。
 
+本文の入力と貼り付けには[スニペットと共通の編集規則](#memory-とスニペットの本文入力)を適用する。
 作成時は `name`（最大 128 文字）を slug 化して重複作成と予約名 `memory`（`MEMORY.md` 衝突）を拒否し、編集時は既存の `name` を維持したまま
-`created_at` と `related` を保持して保存する（`title` は最大 256 文字、編集本文の上限は 256 KiB）。メタデータを含む Markdown 全体が 320 KiB を超える保存は拒否し、既存の内容を維持する。編集フォーム読込時の内容指紋（SHA-256）を保存時に検証し、編集中に外部（MCP 等）から更新・削除されていた場合は上書き・無言復活せずエラーを表示して下書きを保持する。削除時は一覧または本文の表示に使ったファイル全体の SHA-256 を、ストアの書込ロックを保持したまま再照合する。
+`created_at` と `related` を保持して保存する（`title` は最大 256 文字、編集本文の上限は 256 KiB）。メタデータを含む Markdown 全体が 320 KiB を超える保存は拒否し、既存の内容を維持する。編集フォーム読込時の内容指紋（SHA-256）を保存時に検証し、編集中に外部（MCP 等）から更新・削除されていた場合は上書き・無言復活せずエラーを表示して下書きを保持する。
+下書きを別名で残すには `Ctrl-N` を押し、未使用の名前を入力して `Ctrl-S` で保存する。元の Memory が削除されていても、slug 化すると元の名前と一致する入力は拒否する。
+
+削除時は一覧または本文の表示に使ったファイル全体の SHA-256 を、ストアの書込ロックを保持したまま再照合する。
 確認中に他の Agent が更新した場合は削除を中止する。確認画面を閉じ、一覧を更新してから再確認する。
 削除に成功すると `MEMORY.md` と索引を更新する。
 検索・本文読み取り・作成・編集・削除は単一の背景 worker で処理し、入力変更や画面を閉じた後の古い応答は破棄する。
@@ -354,6 +373,11 @@ Current session は対象 project / session を絞ってから上限を適用す
 カタログ形式は `version = 1` の TOML（未知フィールド拒否、最大 1 MiB、symlink・非通常ファイル拒否）で、`[snippets.<id>]` に
 `title`（最大 128 文字、制御文字・双方向制御文字禁止）と `body`（最大 64 KiB、改行・タブ以外の制御文字および双方向制御文字禁止）を持つ。`<id>` は小文字 ASCII kebab-case（1–64 バイト）。
 保存と削除はディレクトリ単位の advisory lock（`StoreLock`）と 1 MiB 上限検査付きの atomic write で保護する。
+保存・削除時にはロック中に、一覧から選んだ scope と ID のタイトル・本文を読み込み時の値と照合する。
+編集中に更新・削除されていた場合は保存を中止し、下書きを残す。`Ctrl-N` または `Save as new` を選ぶと、
+同じ scope でタイトルと本文を引き継ぎ、別の未使用 ID を入力して保存できる。
+削除の確認中に内容が変わった場合は削除を中止する。`Esc` で一覧に戻り、`Ctrl-O e` で再読み込みしてから確認し直す。
+対象がすでにない場合は削除済みと表示し、同じ ID の別の scope には触れない。
 
 一覧では ID・タイトル・本文の大文字小文字を区別しない部分一致フィルタと下部プレビュー（3 行を超える場合は省略行数を表示）を提供し、確定したスニペット本文は
 フォーカス中の live Agent / terminal へ bracketed paste モードに追従して送信する。改行を含む複数行スニペットは bracketed paste を有効化した端末へのみ挿入し、非対応端末での意図しないコマンド実行を防ぐ。新規作成・元の scope での編集・削除確認
@@ -362,6 +386,14 @@ Current session は対象 project / session を絞ってから上限を適用す
 
 フォーカス中の live terminal が無い状態、または複数行スニペットを bracketed paste 非対応の端末へ挿入しようとした場合は、モーダル内に案内メッセージを表示して安全に留まる。
 読み書きは単一の背景 worker で実行し、stale な応答はトークンで破棄する。
+
+### Memory とスニペットの本文入力
+
+ここが両フォームの `Body` 欄の編集規則の正本である。左右の移動と削除は結合文字や絵文字を含む書記素単位で行う。
+貼り付けたテキストは CRLF と CR を LF に統一し、改行とタブを除く制御文字および双方向制御文字を取り除いてから UTF-8 のバイト数を数える。
+
+本文が上限を超えると、その打鍵または貼り付け全体を拒否し、下書きとカーソル位置を保ったまま上限を表示する。
+本文を削るか、収まる長さにして入力し直すとエラーが消え、保存できる。カーソルや項目の移動だけでは保存を再開しない。
 
 ## 横断コマンドパレット
 
@@ -396,6 +428,7 @@ session 一覧は deck の最新観測、タブはその project を表示した
 `Ctrl-O /` で、開いている project の Agent / Terminal が daemon のメモリに保持する出力を検索する。
 表示済みのタブに加え、開いている別 project のタブも対象になる。ANSI 制御列を除いた表示セルに対する、
 大文字小文字を区別する文字列検索で、物理行ごとに照合する。自動折り返しをまたぐ文字列は一致しない。
+検索語の濁点やアクセントも[画面と同じ規則](#live-terminal-の出力表示と入力)で合成し、セル内の結合文字を途中で分割する一致は除く。
 検索入力は最大 256 文字。結果には project / session / terminal の所属、一致行と前後の文脈を表示する。
 
 検索は画面描画と独立した worker で行う。文字列の変更・閉じ直し後に古い検索結果を適用しない。
@@ -464,13 +497,15 @@ TUI settings の保存先と解決順序は次のとおりである。この節�
 | Workspace | 対象 repository の `.usagi/settings.json`（development mode は `.usagi/dev/settings.json`、local mode は `.usagi/local/settings.json`） | Agent・Base branch・Memory を保持する。workspace 登録時に Global の初期値を一度コピーし、以後の Global 変更は反映しない。欠損 field は Global を継承する |
 | Workspace session setup | 対象 repository の `.usagi/config.toml` | session worktree 作成直後に順番に実行する command 列と `[session.cache_cleanup]` ポリシーを保持する。Global scope はなく、新規 session の admission 時や cache 掃除時に読み取る |
 
-Config の保存は対象 scope の cross-process lock 内で最新 settings を読み直し、画面が所有する field だけを draft から
-merge して atomic write する。Global Config は Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・Terminal idle close・PR auto-open・Agent・Memory を所有し、Environment 行の
+通常の Config 保存は対象 scope の cross-process lock 内で最新 settings を読み直し、開いた時点の値と異なる項目（`●`）だけを更新して atomic write する。
+別の画面で変更した他の項目は保持し、Workspace で Global を継承している項目は変更しない限り継承を続ける。
+同じ項目を複数の Config で変更した場合は最後に保存した値を採用する。保存に失敗した場合は下書きを保持し、再試行時も最新の設定に変更を反映する。
+
+Global Config は Theme・Icons・Modal mode・Terminal PTYs・Agent idle sleep・Terminal idle close・PR auto-open・Agent・Memory を所有し、Environment 行の
 editor は global `env` だけを同じ scope lock 下で保存する。通常の Config 保存は `env` を保持する。
 Workspace Config は Agent・Base branch・Memory、workspace `env`、session setup command、cache cleanup policy を所有する。workspace の Environment editor は
 workspace scope だけを読み書きし、global `env` を表示・変更しない。
 Session setup editor は `.usagi/config.toml` の `[session].setup_commands` だけを、Cache cleanup editor は `[session.cache_cleanup]` だけを atomic に置換し、コメントと `[agents]` を含む他の TOML 設定を保持する。
-同じ owned field を複数の Config が並行して変更した場合は、lock を取得して最後に保存を完了した draft を採用する。
 
 Icons は global-only の `icon_mode`、Terminal PTYs は global-only の `terminal_max_concurrent`、Agent idle sleep は global-only の `agent_idle_sleep_hours`、Agent は `default_model`、Base branch は fully-qualified Git ref の `default_branch`、Memory は `memory_enabled` として保存する。Terminal PTYs は次の daemon generation の起動時に反映され、値域と resource policy は [daemon の capacity pool](05-daemon.md#capacity-pool) を正本とする。Agent idle sleep は daemon を再起動せずに反映され、条件と値域は [idle Agent の自動 sleep](05-daemon.md#idle-agent-の自動-sleep) を正本とする。Terminal idle close は global-only の `terminal_idle_close_hours` として保存し、同じく daemon を再起動せずに反映される。条件と値域は [idle Terminal の自動 close](05-daemon.md#idle-terminal-の自動-close) を正本とする。
 `icon_mode` は `nerd_font`（既定）または `text` である。端末から利用者が設定した font の glyph coverage を
@@ -483,7 +518,7 @@ Home の対応は次のとおりで、Nerd Font glyph は Private Use Area の c
 | Artifacts 件数 | package variant `U+F03D6` | `Artifacts` |
 | session cursor | rabbit `U+F0907` | `>` |
 | Agents / Agent concurrency | `U+F085` | `Agents`（狭幅は `A`） |
-| CPU / resident memory | `U+F2DB` / `U+F233` | `CPU` / `MEM` |
+| CPU / peak RSS | `U+F2DB` / `U+F233` と `peak RSS` | `CPU` / `peak RSS` |
 | pending decision | bell `U+F0F3` | `!` |
 | Switch / Closeup mode | `U+F0EC` / `U+F00E` と mode 名 | mode 名 |
 
@@ -498,9 +533,10 @@ MCP server は起動時に解決した Memory の実効値を tool 公開・実�
 
 Workspace 設定の保存は project store の cross-process lock を取得し、version envelope を付けた local
 settings 形式へ temp file、fsync、rename の順で atomic write する。形式 migration は発生しない。壊れた JSON や
-読み取り不能なファイルは Config では load error とし、既定 draft と error notice を表示して保存前の値を暗黙に
-上書きしない。Home entry は workspace local の読み取り失敗時に Global、Global も読めない場合は core の既定値へ
-縮退し、設定ファイルの破損だけで workspace を開けなくしない。
+読み取り不能な `settings.json` は Config を開いた時にエラーと既定値を表示し、通常の保存を受け付けない。修復後は Config を開き直す。
+Home entry は workspace local の読み取り失敗時に Global、Global も読めない場合は core の既定値へ縮退する。
+Global の JSON を解析できない場合も workspace は開ける。既存の Workspace 設定は保持し、未作成なら初期値のコピーは
+Global を正常に読み込めるようになってから次に workspace を開くまで保留する。
 
 direct workspace、Welcome の Open / 再開、New の作成成功は、snapshot の workspace path を identity として
 settings port を毎回束縛し直す。次に Global とその workspace の Local を解決し、effective な Icons と Modal mode を
@@ -830,8 +866,8 @@ modal と、`Ctrl-C` を acknowledge として閉じる session 作成エラー�
 
 daemon 未登録の `.usagi/sessions/<name>` が見つかった場合は、attach 不能・remove 可能な `failed` recovery row として
 sidebar に現れ、failure detail に actual branch、dirty、未統合 commit 件数を表示する。この exact orphan は `Ctrl-X` で
-`--force --purge-orphan` 相当の回収を要求できる。daemon は診断済みの integrity orphan にだけこの acknowledgement を
-受理し、それ以外の row の `purge_orphan` は拒否する。
+`--force --purge-orphan` 相当の回収を要求できる。削除に失敗した場合の再試行条件は
+[5. daemon の session teardown worker](05-daemon.md#session-teardown-worker) を参照する。
 
 左 sidebar は、実 session・`+ new session` の左クリックで cursor だけを移し、active session や mode を
 変更しない。実 session は、同じ stable `SessionId` を 400ms 以内（境界を含む）にもう一度左クリックした場合だけ、
@@ -1245,7 +1281,9 @@ request を非同期に開始し、完了まで行の直前に 3 行の skeleton
 完了 hook を返したときだけ、skeleton をその response 内の snapshot row に置き換えて loading を終了する。IME に依存しない `Ctrl-A` も
 同じ inline 入力を開く。`Ctrl-A` は選択カーソルも `+ new session` 行へ移動する。Esc は入力を取り消す。作成は名前、read-only base branch picker、read-only role picker を受け取り、profile / model は指定せず daemon の workspace default policy に委ねる。base picker は local branch と remote-tracking branch を `local:<name>` / `remote:<remote>/<name>` と表示し、remote の symbolic `HEAD` は `remote:<remote>/(default)` と表示する。Config の Base branch が現在の inventory にあればそれを、なければ現在 checkout 中の local branch を初期選択する。remote の `HEAD` 以外の symbolic alias は候補に含めない。
 `↑↓` で base、`Tab` / `Shift-Tab` で role を切り替える。候補があるときは未指定でも `role: (none)  (Tab)` を表示する。
-daemon へは選択した fully-qualified ref と role ID だけを送る。branch inventory または role catalog を読めない場合は対応する picker を空に縮退させ、base が空なら従来どおり `HEAD` を使う。入力中は英数字・`-`・`_` 以外、64 文字超過、または daemon snapshot で表示中の session と、read-only に検出した `.usagi/sessions/` の既存 worktree と同じ名前を caret 行の下に error として表示し、空の名前は Enter 時に error を表示する。未マージ branch の安全な削除に失敗した session も `failed` 行として snapshot に残るため、その branch が所有する名前には入力中から `session name already exists` を表示する。error は caret 行と同じ 1 行に詰めて末尾を切り捨てるのではなく、sidebar 幅（`unicode-width` 準拠の表示桁数）に合わせて caret 行の**下へ折り返して**表示するため、CJK を含む長い安全文でも切れずに読める。折り返した行数は `+ new session` 行の高さ計上（viewport の scroll 起点と footer）と一致させ、error が伸びてもレイアウトがずれない。これらは local validation で daemon へ送る前に弾き、入力（draft）は失わないので、error を直して再送できる。local validation の error（入力に付随）と、daemon が受付後に作成を拒否したときの表示は別物として扱う。前者は入力欄の直下に出し、後者は下記の作成失敗 dialog で安全な message だけを提示する。
+daemon へは選択した fully-qualified ref と role ID だけを送る。branch inventory または role catalog を読めない場合は対応する picker を空に縮退させ、base が空なら従来どおり `HEAD` を使う。
+[セッション名の規則](01-overview.md#session-command)に反する文字や長さ、daemon snapshot に表示中の session や read-only に検出した `.usagi/sessions/` の既存 worktree との重複は、入力中に caret 行の下に error として表示する。空の名前は Enter 時に error を表示する。
+未マージ branch の安全な削除に失敗した session も `failed` 行として snapshot に残るため、その branch が所有する名前には入力中から `session name already exists` を表示する。error は caret 行と同じ 1 行に詰めて末尾を切り捨てるのではなく、sidebar 幅（`unicode-width` 準拠の表示桁数）に合わせて caret 行の**下へ折り返して**表示するため、CJK を含む長い安全文でも切れずに読める。折り返した行数は `+ new session` 行の高さ計上（viewport の scroll 起点と footer）と一致させ、error が伸びてもレイアウトがずれない。これらは local validation で daemon へ送る前に弾き、入力（draft）は失わないので、error を直して再送できる。local validation の error（入力に付随）と、daemon が受付後に作成を拒否したときの表示は別物として扱う。前者は入力欄の直下に出し、後者は下記の作成失敗 dialog で安全な message だけを提示する。
 作成 request の受付後、完了まで入力がなければ、作成された session を選択して Closeup へ移る。完了前に入力があればこの自動遷移を取り消し、
 作成完了後もその時点の操作 surface を保つ。`+ new session` の入力欄に `pr#<番号>`、`issue#<番号>`、または `https://github.com/<owner>/<repo>/(pull|issues)/<番号>` を直接入力・貼り付けすると、通常の名前の代わりに GitHub PR / Issue 起点のセッション作成として daemon へ送られる（Overview の `session create [<name>] [--pr <ref> | --issue <ref>] [--role <id>] [--base <ref>]` からも同じ経路で実行できる）。PR 起点時は daemon が PR head を取得して base とするため base picker の選択は使わず、Issue 起点時は選択中の base をそのまま使う。取得・検証・初期メモ投入の正本は [5. daemon#session tree と ignore rules](05-daemon.md#session-tree-と-ignore-rules) を参照。
 完了 snapshot は sidebar row と daemon-issued session ID を同時に置換するため、`a` のような短い名前も
@@ -1302,6 +1340,10 @@ Switch の利用可能な session 行で `n` を押すと、右ペイン上部�
 既存本文を直接編集し、`Enter` は改行、矢印はカーソル移動、貼り付けは複数行に対応する。
 タブは画面上では 1 セルとして表示し、保存時は元の文字を保持する。
 `Ctrl-S` は保存成功後に元の Switch 行へ戻る。保存中は入力と再送を止め、失敗時は本文を保持してエラーを表示する。
+編集を始めた時点からメモ本文が変更またはクリアされている場合は、書き込まずに保存済みの本文の抜粋またはクリアされたことを表示する。
+下書きを保持して `Keep editing` を初期選択し、`Discard` は下書きを破棄して閉じる。`Overwrite` を選んで確定した場合も、
+確認中に本文が再び変わっていれば、最新の内容で再確認する。保存時に対象の session が利用できなくなっていた場合は、
+確認を閉じて下書きとエラーを表示する。todo や decision だけの更新は競合とせず、そのまま保持する。
 読み込み失敗時は `Enter` で再試行でき、読み込み完了前の保存は受け付けない。
 `Esc` は未変更なら閉じ、未保存変更があれば Save / Discard / Keep editing を選ぶ。
 `+ new session`、作成失敗、削除中の行は編集対象にならない。
@@ -1319,6 +1361,8 @@ note icon はノート形で、Icons の Text 設定では `▤` を使う。
 
 TUI と MCP の `session_note_get` / `session_note_update` は同じ scratchpad を使用する。
 枠には agent との共有メモであることを明記する。agent が MCP から保存した内容もここに表示される。
+メモと session 表示名の更新では、`state.json` の `updated_at` を保存順に進める。複数の処理が同じ時刻を取得した場合や、
+時刻の取得順と保存順が異なる場合も、Switch は保存直後のプレビューを後から保存されたメモに更新する。
 保存先と認証境界は [MCP の scratchpad](07-mcp.md#session-scratchpad) を正本とする。
 
 ## Overview と modal
@@ -1358,8 +1402,13 @@ daemon の snapshot revision を workspace 間で持ち越さない。remove の
 現在選択中の session record や root を暗黙に使わない。daemon が request を受理できない場合は、
 modal に安全な error を表示する。
 
+`session list` は Home の一覧を更新する。`session overview` は作業中の workspace の変更をバックグラウンドで一度集計し、
+session ごとの変更パス数・lifecycle・Agent の状態と、複数の session が変更したパス・該当する session 名を表示する。
+変更数を取得できなかった session は `unavailable` と表示し、[重複パスの集計](04-ipc.md#managed-session-request)から除く。
+読み込み中も `Esc` で閉じられる。閉じた後に届く結果は破棄し、Home の一覧と選択を維持する。
+
 Overview の `daemon` は workspace の daemon status modal を開く。modal は最新の metrics observation と
-daemon-authoritative な session projection を使い、health、CPU / memory、接続 client 数、managed session の
+daemon-authoritative な session projection を使い、health、CPU / peak RSS、接続 client 数、managed session の
 running / waiting / failed 件数、Agent concurrency の使用中 / 上限、workspace 全体の Agent runtime inventory を
 一画面に表示する。health の次の行は daemon process の build（`daemon v<version> (<commit>)`。commit を持たない build は
 `daemon v<version>`、version を持たない build は `daemon unknown build`）で、metrics の `build` を正本にする。この TUI の build と異なれば warning 色で `≠ client v<version> (<commit>)` を続け、更新後に旧 daemon が
@@ -1432,7 +1481,7 @@ Closeup は**引数を取らず workspace スコープだけ**を編集し、Wor
 操作だけを述べる。
 
 Global / Workspace Config は Theme や Modal mode と同じラベル列にある `Env  [ N variables ]` を選んで Enter を押すと、
-その Config scope の editor を開く。
+その Config scope の editor を開く。`N` はその scope に保存した変数の数で、Workspace Config では global から継承する変数を含めない。
 開く直前に対象 scope の最新 binding を読み、`NAME=value` を 1 行 1 binding とする複数行 textarea に表示する。
 textarea は背景色で入力領域を示し、空行には placeholder を表示しない。Enter は textarea 内で改行する。
 Global / Workspace いずれの editor でも `Ctrl-S`、または `Tab` / `Shift-Tab` で Save action へ移動して Enter を押すと、編集中 scope の
@@ -1455,26 +1504,28 @@ Config、Overview、Closeup textarea の入力は次のとおりである。
 Overview と Closeup は Config と同じ背景色付き textarea と中央の Save action を表示する。
 Overview の scope は開くコマンドで決まり editor 内では切り替えない。Overview workspace / global と Closeup はいずれも `Tab` / `Shift-Tab` で Save action へ移り、
 Enter または `Ctrl-S` で編集中スコープの binding 全体を保存する。
+Overview と Closeup の `env` が開いている間は、`Ctrl-O s` を押してもメモに切り替えず、下書きとカーソル位置を保つ。
 Overview と Closeup は保存完了の `EnvironmentSaved` を受けると editor を閉じる。入力の検証エラーまたは保存エラー時は editor を開いたまま入力とエラーを保持する。
 
 - Config、Overview、Closeup の workspace editor は workspace binding だけを表示する。global binding を編集可能と誤認させず、
   保存時も global settings を変更しない。
 - 保存は差分ではなく編集中スコープの全置換で、消した変数は取り除かれる。相手スコープの binding は
   変わらない。
-- 読み込み中と保存中はその状態を表示し、保存中の再保存・編集・スコープ切り替えは受け付けない
-  （二重送信の防止）。
-- 入力行が `NAME=value` の形でない、または名前が移植可能な識別子でない場合は、入力を保持したまま
-  安全な error を表示する。読み込みや保存の失敗も editor に留まり、入力を失わずに再試行できる。
+- 読み込みに失敗した場合や、[保存済みの変数をそのまま表示・保存できない場合](09-env.md#binding-の書式と検証)は編集・保存を受け付けない。
+  Config では `Env` 行に留まり、Overview と Closeup ではエラーを表示する。後者は `Esc` で閉じ、原因を解消してから開き直す。
+- Overview と Closeup は読み込み中と保存中にその状態を表示する。保存結果を受け取るまで `Esc` で閉じず、再保存・編集・スコープ切り替えを受け付けない。
+- 入力行が `NAME=value` の形でない場合や、名前が移植可能な識別子でない場合は、安全なエラーを表示する。
+  入力の検証や保存に失敗しても下書きを保持し、editor 内で再試行できる。
 
 ### session setup editor
 
 Workspace Config の `Session setup  [ N commands ]` を選んで Enter を押すと、session worktree 作成後に
 実行する command 列を複数行 textarea で編集できる。1 行を `/bin/sh -lc` に渡す 1 command として扱い、
-空行は保存時に取り除く。`Ctrl-S`、または `Tab` / `Shift-Tab` で Save action に移って Enter を押すと
+保存時に空行と各行の前後の空白を取り除く。`Ctrl-S`、または `Tab` / `Shift-Tab` で Save action に移って Enter を押すと
 `.usagi/config.toml` の `[session].setup_commands` だけを全置換する。Esc は未保存の変更がなければ閉じ、未保存の draft があれば保存 / 破棄 / 編集継続の確認モーダルを開く。
 保存は workspace config の cross-process lock と atomic write を使い、同じファイルのコメント、順序、
-`[agents]` など session setup 以外の設定を保持する。既存 command の 1 要素に改行が含まれ、1 行 1 command の
-UI で損失なく表現できない場合は editor を開かず、`.usagi/config.toml` での直接編集を案内する。
+`[agents]` など session setup 以外の設定を保持する。既存の command に改行、前後の空白、表示時に取り除かれる制御文字などがあり、
+元の command 列をそのまま保存できない場合は editor を開かず、`.usagi/config.toml` での直接編集を案内する。
 読み込み・検証・保存に失敗した場合は source を上書きせず、安全な error と入力 draft を保持して再試行できる。
 実行時の順序、lifecycle、失敗時の扱いは [daemon の setup command](05-daemon.md#session-作成後の-setup-command) を正本とする。
 
@@ -1483,6 +1534,8 @@ UI で損失なく表現できない場合は editor を開かず、`.usagi/conf
 Workspace Config の `Cache cleanup  [ off | N paths ]` を選んで Enter を押すと、`.usagi/config.toml` の
 `[session.cache_cleanup]`（`paths`、`max_age_hours`、`max_bytes`）を複数行 textarea で編集できる。
 `paths = target, node_modules` のように `key = value` 形式で記述し、空の状態で保存すると自動回収を無効化する。
+`paths` はカンマで区切り、各パスの前後の空白を取り除く。`cache,backup` のように 1 つのパスにカンマを含む場合や、
+前後の空白や制御文字が消えて回収対象が変わる場合は editor を開かず、`.usagi/config.toml` での直接編集を案内する。
 `Ctrl-S`、または `Tab` / `Shift-Tab` で Save action に移って Enter を押すと domain の安全規則（相対パス限定、
 `.git` / `.usagi` 禁止、重複パス禁止、`paths` 非空時は `max_age_hours` または `max_bytes` 必須）を検証してから
 workspace config の cross-process lock と atomic write で `[session.cache_cleanup]` だけを保存し、他の設定やコメントを保持する。
@@ -1763,7 +1816,9 @@ snapshot はその操作を奪わずに request を捨てる。modal の枠タ�
 開き直した modal は同じ cache を即時利用する。表示用 cache は target（workspace root と各 session）ごとに
 1 つで、sidebar badge・modal・status tab はすべてこの同じ行を読む。target ごとの初回 snapshot は baseline として
 cache にだけ保存し、後続 revision で新しい URL を初めて検知したときは、他の modal や Director drawer が前面に
-ない場合に、その target の PR modal を検知した行を選択して自動で開く。ただし行全体が PR URL の出力だけを自動表示候補とし、文章中の参考リンクは一覧に追加しても自動表示しない。title / state だけの更新、重複・古い revision、
+ない場合に、その target の PR modal を検知した行を選択して自動で開く。[端末出力からの検出](05-daemon.md#増分検出と-carry)では、
+改行までに PR URL とその前後の空白だけが出力された行を自動表示候補とする。文章中の参考リンクは一覧にだけ追加する。
+title / state だけの更新、重複・古い revision、
 dismissed PR は自動表示せず、前面の操作を奪わない。古い revision の snapshot は modal の行も error 表示も
 書き換えない。別 target の値は対象 target の cache にだけ反映する。
 
@@ -1860,9 +1915,8 @@ footer 行は body-composition kit の `footer` helper を通す。
 Open、Recent、Unite は選択 path を開く前に同じ read-only preflight を通す。`NotFound` または
 directory ではない path があれば
 対象 path（複数なら件数）を `Workspace not found` confirmation に表示し、通常の open はまだ開始しない。
-`Remove` は effect 直前に欠損を再検証して workspace registry entry だけを削除する。ディレクトリが
-復活していれば登録を保ち、permission error など `NotFound` 以外の観測失敗は削除 authority にしない。
-daemon lifecycle data の削除はこの確認に含めず、`clean --apply` の責務に保つ。
+`Remove` は確定直前に登録と欠損を再検証し、[Projects の登録解除](#画面と入力)と同じ範囲の管理データを削除する。
+ディレクトリが復活した場合や同じ場所にファイルやリンクがある場合は欠損として削除しない。権限エラーなどで消失を確認できないときも登録を保つ。
 
 Home の [exit prompt](#workspace-の離脱と終了) は 2 択ではないため `render_choice_over` を使うが、
 ボタンの幅と focus 表示は `confirmation_buttons` と同じ `choice_buttons` を通るので、2 択と 3 択の
@@ -2046,15 +2100,18 @@ message の既定の供給元は**正常系以外の daemon 状態**である。
 
 mascot の右には最大 3 行の観測 status（sidecar）を並べる。sidecar は rabbit 自身の行に重ねて描くため、
 mascot block の予約行数を増やさず session viewport の容量を奪わない。各行は rabbit の幅に揃えた同じ列から
-始まり、sidebar 幅に合わせて clip する。現在の供給元は上から
+始まり、幅が足りないときは rabbit との間隔を詰めてから sidebar 幅に合わせて clip する。現在の供給元は上から
 [daemon health indicator](#daemon-health-indicator)（異常時だけ）、[session 状態別件数](#session-状態別件数)、
-[Agent concurrency](#agent-concurrency)、daemon metrics（CPU / resident memory）の 4 つで、表示 prefix は Icons 設定に従い、mascot block ごと
+[Agent concurrency](#agent-concurrency)、daemon metrics（CPU / peak RSS）の 4 つで、表示 prefix は Icons 設定に従い、mascot block ごと
 省略される狭幅ではいずれも表示しない。後ろ 2 つは同じ metrics snapshot から来るため、snapshot が無ければ
 どちらも出ない。
 
+`peak RSS` は [daemon 起動後の最大常駐メモリ量](04-ipc.md#daemon-metrics) を示す。
+daemon status modal では MiB、sidebar では 1 GiB 未満を MiB、1 GiB 以上を GiB で表示する。
+
 **供給元は 4 つだが枠は 3 行しかない**。4 つとも語ることがあるときは **Agent concurrency 行が譲る**
-（異常な daemon の方が急を要する報せであり、常設の件数・CPU/memory 行の位置も動かさないため）。この取捨は
-合成側で明示的に行う。widget の上限に任せると、代わりに最下段の CPU / memory 行が無言で消えるからである。
+（異常な daemon の方が急を要する報せであり、常設の件数・CPU / peak RSS 行の位置も動かさないため）。この取捨は
+合成側で明示的に行う。widget の上限に任せると、代わりに最下段の CPU / peak RSS 行が無言で消えるからである。
 
 ### daemon health indicator
 
@@ -2290,6 +2347,17 @@ scrollback 全体を文字列化・全走査せず、表示行数と必要な折
 live の input cursor は現在セルを反転して表示する。output offset に gap があるとき、または daemon が
 resync を要求したときは local に継ぎ足さず、daemon の atomic snapshot（再 attach）で置き換えて、その後の出力取得を継続する。
 
+行末まで文字が埋まると、次の文字を印字するまで自動折り返しを保留し、右端にカーソルを表示する。
+全角文字では左右どちらのセルにカーソルがあっても 1 文字全体を反転する。
+保留中に改行（`LF`）やカーソルの上下・左移動を受け取ると、保留を解除し、右端のセルを起点に移動する。
+例えば幅 4 桁の端末で `abcd` の直後に `LF` と `X` が届くと、`X` は次の行の 4 桁目に表示される。
+結合文字や色の変更、カーソル位置の問い合わせでは折り返しの保留を維持する。
+
+幅 0 の結合文字は同じ行でカーソル直前の文字に付ける。例えば「カ」と結合濁点を別々に受信しても、
+表示とコピー結果は「ガ」になる。行末や全角文字の後でも、元の文字の幅・色とカーソル位置を保つ。
+表示幅が変わらない組を順に 1 文字に合成し、合成できない記号は到着順に 1 セルあたり 2 個まで保持する。
+行頭や空白の直後の結合文字、表示幅を変える記号、上限を超える記号は無視する。
+
 checkpoint は `output_offset` 時点の完全な screen state（可視 grid・scrollback とその oldest-row origin・cursor・saved cursor・
 scroll region・SGR・alternate と背景 primary buffer・decoder の途中状態・DEC synchronized output（mode 2026）の bounded な未 commit bytes・application cursor / bracketed paste / mouse protocol）を含むため、retention の先頭が
 UTF-8 / CSI / OSC / SGR / alternate の途中でも reconnect 前後で可視セル・cursor・style が一致し、
@@ -2364,6 +2432,9 @@ Home の inventory（decision / session / PR / metrics）を観測する 4 lane 
   read-only に読む。
 - inventory が `live: false` として列挙した tracked terminal だけを exit として扱う。reply から単に欠落している entry は exit とみなさず、
   次の観測へ持ち越す（partial / 誤 routing な inventory で tab を閉じないため）。要求した scope 外の entry を含む reply は失敗として backoff する。
+  exit の適用待ちの間は同じ `TerminalRef` を再登録しない。同じ scope に新しい terminal が加わればすぐに観測する。
+- background lane は各 scope への送信前にも watch の世代を確認し、対象が変わった古い要求を省く。
+  workspace を閉じるときは処理中の scope の観測を終えた時点で停止し、残りの scope への要求を送らない。
 - 各 lane は完了を **exact `TerminalRef` / scope + connection epoch + 要求時の cursor / watch generation** で fence する。focus 切替、resync、
   [epoch 変化](#connection-epoch-と-subscription-無効化)、tab の開閉で in-flight だった応答は新しい cursor へ適用せず捨てる。
 - 1 つの ref / scope につき in-flight request は高々 1 件で、遅い owner に対しては request を積まず round を coalesce する。read-ahead バッファ、
@@ -2485,8 +2556,13 @@ daemon の cell / checkpoint frame budget で oldest row の eviction と追記�
 一方の origin を他方の追記量へ混ぜない。保持している間は live bottom までの距離が会話とともに伸びるため、
 `Ctrl-O End`（ScrollBottom）が 1 手で live bottom へ戻して追従を再開する。
 
-出力は mouse drag により選択でき、drag 開始時の press cell から終点までを含めて、drag を離すと選択した ANSI を含まない表示テキストを OS clipboard にコピーする。複数の物理行にまたがる選択では、PTY の明示改行だけを改行としてコピーし、その直前にある端末 grid の空白 padding は除く。端末幅による自動折り返し境界は改行を挿入せず、語間の空白を保って連結する。drag 中も
-drag を離した後も、選択範囲は右ペインに reverse-video で示し続ける。Agent の返信描画が primary / alternate screen の
+出力は mouse drag により選択でき、drag 開始時の press cell から終点までを含めて、drag を離すと選択した ANSI を含まない表示テキストを OS clipboard にコピーする。
+複数の物理行を選択すると、PTY の明示改行の直前にある行末の空白を除いて改行する。自動折り返しは改行を挿入せず、
+全角文字が収まらずに空いた右端のセルや、端末幅の拡大や文字の削除でできた行末の余白を除いて連結する。
+幅 4 桁で折り返した `abc界` と `abc 界` は再接続後もそれぞれ元の文字列になる。右端に空白を出力した後で
+カーソルがその桁に戻っても、折り返しの手前の空白は残る。選択の終点までに明示的に選んだ空白も残す。
+
+drag 中も drag を離した後も、選択範囲は右ペインに reverse-video で示し続ける。Agent の返信描画が primary / alternate screen の
 DECSTBM scroll region を動かした場合は、VT parser が報告する retained-row motion を同じ buffer の選択表示へ適用する。
 したがってコピー対象は drag 開始時の snapshot のまま変えず、ハイライトだけが選択した行と一緒に自動スクロールする。
 scroll region から完全に押し出された行はハイライトから外す。選択は右ペイン content 内の通常左クリック、次の drag が
@@ -2518,7 +2594,11 @@ pointer の release は PTY へ入力として転送しない。
 live terminal に focus がある間、leader が無い `Ctrl-C` / `Ctrl-Q` / `Ctrl-D` / `Ctrl-X` / `Ctrl-?`（`Ctrl-/`）以外の
 非 prefix キー入力（修飾キー・raw bytes・Tab・矢印など）は management ではなく PTY へ送られる。Director Console も同じ
 経路を使い、通常文字・paste・編集キー・`Enter` を横取りする command composer や入力 bar は置かない。
-矢印は対応する CSI 列、Enter は `CR` に符号化する。端末では bracketed paste（DECSET 2004）を有効にし、複数行の貼り付けを 1 つの paste イベントとして受け取る。PTY 側の program が DECSET 2004 を要求している間だけ bracketed paste マーカー（`ESC[200~` … `ESC[201~`）で包んで転送し、agent が埋め込まれた改行ごとに 1 行ずつ実行せず 1 ブロックとして挿入できるようにする（貼り付け内に含まれる終了マーカーは注入対策として除去する）。要求していない間は元の text をそのまま転送し、マーカーを文字として混入させない。tab 巡回、PR modal、Closeup/Switch の遷移は
+修飾キーなしの矢印は通常 CSI 列、`Home` / `End` はシェルの行頭・行末移動に使う `Ctrl-A` / `Ctrl-E` として送る。
+プログラムがアプリケーションカーソルモード（DECSET 1）を有効にすると、再接続直後も含めてこの 6 キーを SS3 列で送る。
+`Ctrl-A` / `Ctrl-E` 自体はどちらのモードでも同じ制御文字として送り、`Enter` は `CR` に符号化する。
+
+端末では bracketed paste（DECSET 2004）を有効にし、複数行の貼り付けを 1 つの paste イベントとして受け取る。PTY 側の program が DECSET 2004 を要求している間だけ bracketed paste マーカー（`ESC[200~` … `ESC[201~`）で包んで転送し、agent が埋め込まれた改行ごとに 1 行ずつ実行せず 1 ブロックとして挿入できるようにする（貼り付け内に含まれる終了マーカーは注入対策として除去する）。要求していない間は元の text をそのまま転送し、マーカーを文字として混入させない。tab 巡回、PR modal、Closeup/Switch の遷移は
 `Ctrl-O` prefix（tab の `Ctrl-O [` / `Ctrl-O ]`、PR の `Ctrl-O p`、Preview の `Ctrl-O v`、Switch の `Ctrl-O o`）だけが所有する。前面 modal や forced action modal がある間は
 その modal が入力を所有する。入力は subscription と単調増加する input sequence で fence し、同じ打鍵を二重送信しない。
 daemon の input ACK は `Written` だけを通常成功とする。`Failed` は 0 byte 適用を表示し、`Ambiguous` は
@@ -2699,9 +2779,11 @@ resume を自動送信しない。利用者による interrupted tab の明示�
   自体は inventory RPC を発行しない。restore request が slow / hung でも off-thread worker 内に隔離されるが、request deadline
   そのものは [IPC の attempt deadline と reconnect budget](04-ipc.md#attempt-deadline-と-reconnect-budget)の責務である。
 - **投影**: saved Agent は完全な `TerminalRef` が両 inventory で trusted live と確認できたときだけ保存順で復元する。
-  inventory にだけある live Agent は continuation / terminal fence の決定的順序で末尾へ追加し、duplicate snapshot は
-  exact ref で 1 枚へ収束する。managed session の generic Terminal はその後ろへ決定的に追加し、root scope の generic
-  Terminal は workspace terminal drawer の inventory として追加する。saved ref が non-live でも同じ continuation が resumable なら slot intent を保持し、
+  inventory にだけある live Agent は各 target の末尾へ continuation 順に追加する。
+  generic Terminal は `TerminalRef` の昇順で、managed session では Agent の後ろ、root では
+  workspace terminal drawer に追加する。
+  `TerminalRef` は daemon 世代、terminal ID、workspace ID、session ID（root が先）、worktree ID の順に、
+  各 ID を正規形 UUID の辞書順で比較する。saved ref が non-live でも同じ continuation が resumable なら slot intent を保持し、
   interrupted tab として root drawer または managed-session Closeup へ投影する。表示中 surface の selected foreground
   tab に加え、workspace drawer の背景にある selected managed tab だけを通常の Home geometry で attach / resync し、
   drawer に覆われても維持する。その他の background target と選択外 tab は detached のまま保持する。
@@ -2827,7 +2909,7 @@ label・detail・feedback・log のいずれにも出さない。
 | runtime state = `interrupted`、scope が current workspace root または refresh 済み session 集合の内側 | 復帰候補 | continuation ごとに interrupted tab を 1 枚作り、root は drawer、managed session は Closeup へ投影する |
 | 同じ continuation を `live` / `reserved` runtime が保持している | live が authority | interrupted tab を作らず live tab へ収束する |
 | runtime state = `exited` / `reclaimed` | 完了 history | interrupted tab にしない（[completed entry](#exited-terminal-の-completed-entry) の責務） |
-| 同じ continuation の interrupted record が複数 | resume 可能な 1 件が上位、次に exact ref 順 | 決定的に 1 枚へ畳む |
+| 同じ continuation の interrupted record が複数 | resume 可能なものを優先し、次に daemon 世代、terminal ID の順で大きいものを選ぶ | 同順位なら先頭の 1 件を残す |
 | exact-equal な inventory row の重複 | 同じ lineage | 1 枚に collapse する |
 | `AgentRuntimeRef` の session と terminal の session が不一致 | scope を信頼できない | 投影しない |
 | workspace / allowed session の外側、または別 workspace の inventory | scope mismatch | 投影しない |
@@ -2836,8 +2918,9 @@ label・detail・feedback・log のいずれにも出さない。
 | target の lineage / runtime / workspace / session / worktree が当該 runtime と一致しない | 信頼できない target | target を捨て、resume 不可として表示する |
 
 saved 表示順（[workspace open 時の two-source reconciliation](#workspace-open-時の-pane-復元)の slot 順）を
-持つ lineage はその位置を保ち、local state に無い lineage だけが決定的な順序でその後に続く。したがって local state を
-失っても inventory から安全に再構成でき、provider ID を推測しない。
+持つ lineage はその位置を保つ。local state に無い lineage はその後に、session ID（root が先）、daemon 世代、
+terminal ID、continuation の順で昇順に並ぶ。したがって local state を失っても inventory から安全に再構成でき、
+provider ID を推測しない。
 
 sidebar の Agent 件数と Garden のうさぎは、この reducer が pane registry に残した exact
 `(AgentContinuationRef, TerminalRef)` 集合を membership の正本にする。raw inventory に interrupted record があっても、

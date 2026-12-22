@@ -396,21 +396,100 @@ fn run_worktree_remove(
     bail!("git worktree remove failed: {}", output.stderr.trim());
 }
 
+/// Resolve both refs literally. Revision lookup can fall back to a tag even
+/// for a missing fully qualified ref, or for an unborn HEAD.
+fn branch_merged_into_head(
+    runner: &dyn GitRunner,
+    repo: &Path,
+    reference: &str,
+) -> Result<Option<bool>> {
+    let refs = runner.run(
+        repo,
+        &["show-ref", "--verify", "--hash", "--", reference, "HEAD"],
+    )?;
+    if !refs.success || !refs.stderr.trim().is_empty() {
+        return missing_branch_or_error(runner, repo, reference, refs.stderr.trim());
+    }
+    let (tip, head) = refs
+        .stdout
+        .trim_end()
+        .split_once('\n')
+        .context("git show-ref did not return both object IDs")?;
+    merged_into_head(runner, repo, reference, tip, head)
+}
+
+/// Whether the exact local tip is reachable from the owning checkout's HEAD.
+/// `None` means the branch or its repository has already gone.
+///
+/// `git branch -d` checks the branch's upstream *instead of* HEAD when it can.
+/// A push with `-u` can therefore make a branch deletable without a merge.
+/// Inventory and unforced deletion must both ask about HEAD explicitly.
+pub(super) fn merged_into_head(
+    runner: &dyn GitRunner,
+    repo: &Path,
+    reference: &str,
+    tip: &str,
+    head: &str,
+) -> Result<Option<bool>> {
+    for oid in [tip, head] {
+        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("could not verify whether {reference} is merged into HEAD: invalid object ID");
+        }
+    }
+    let ancestry = runner.run(repo, &["merge-base", "--is-ancestor", tip, head])?;
+    let diagnostic = ancestry.stderr.trim();
+    if diagnostic.is_empty() {
+        return Ok(Some(ancestry.success));
+    }
+    missing_branch_or_error(runner, repo, reference, diagnostic)
+}
+
+fn missing_branch_or_error(
+    runner: &dyn GitRunner,
+    repo: &Path,
+    reference: &str,
+    diagnostic: &str,
+) -> Result<Option<bool>> {
+    if repository_unresolved(diagnostic) {
+        return Ok(None);
+    }
+
+    // Verify literal absence before treating a failed lookup as a no-op.
+    // for-each-ref also returns descendants, so match the complete ref.
+    let refs = runner.run(repo, &["for-each-ref", "--format=%(refname)", reference])?;
+    if refs.success
+        && refs.stderr.trim().is_empty()
+        && !refs.stdout.lines().any(|name| name == reference)
+    {
+        return Ok(None);
+    }
+    bail!("could not verify whether {reference} is merged into HEAD: {diagnostic}");
+}
+
 /// Delete the local branch `branch`.
 ///
 /// A branch git does not know is already in the desired end state — a create
 /// whose worktree add failed before branching, or a repeated deletion — so it is
 /// treated as a no-op, as is a repository git cannot resolve, for the reason
-/// [`repository_unresolved`] gives. When `force` is false Git refuses to delete a
-/// branch with unmerged commits; compensating teardown passes true only for a
-/// branch that never became user-owned work.
+/// [`repository_unresolved`] gives. Unless forced, require a merge into the
+/// owning checkout's HEAD and retain Git's own safe deletion checks.
 ///
 /// # Errors
 ///
-/// Returns an error when the `git` process cannot be spawned, or `git branch -d`
+/// Returns an error when the merge cannot be verified, Git cannot start, or `git branch -d`
 /// / `git branch -D` fails for any reason other than the branch not existing in a
 /// repository git can resolve.
 pub fn delete_branch(runner: &dyn GitRunner, repo: &Path, branch: &str, force: bool) -> Result<()> {
+    if !force {
+        match branch_merged_into_head(runner, repo, &format!("refs/heads/{branch}"))? {
+            None => return Ok(()),
+            Some(false) => bail!(
+                "git branch delete failed: the branch '{branch}' is not fully merged into HEAD. \
+                 Merge it into the workspace branch and retry."
+            ),
+            Some(true) => {}
+        }
+    }
     let delete_flag = if force { "-D" } else { "-d" };
     let output = runner.run(repo, &["branch", delete_flag, "--", branch])?;
     if output.success
@@ -955,15 +1034,74 @@ mod tests {
 
     #[test]
     fn delete_branch_uses_safe_delete_and_surfaces_unmerged_work() {
-        let git = FakeGitRunner::new(vec![fail(
-            "error: the branch 'usagi/x' is not fully merged",
-        )]);
+        let tip = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let refs = || ok(&format!("{tip}\n{head}\n"));
+        let git = FakeGitRunner::new(vec![refs(), fail("")]);
         let err = delete_branch(&git, Path::new("/repo"), "usagi/x", false)
             .unwrap_err()
             .to_string();
-        assert_eq!(git.calls.borrow()[0], vec!["branch", "-d", "--", "usagi/x"]);
-        assert!(err.contains("git branch delete failed"));
-        assert!(err.contains("not fully merged"));
+        let calls = git.calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            [
+                "show-ref",
+                "--verify",
+                "--hash",
+                "--",
+                "refs/heads/usagi/x",
+                "HEAD"
+            ]
+        );
+        assert_eq!(calls[1], ["merge-base", "--is-ancestor", tip, head]);
+        assert!(err.contains("not fully merged into HEAD"), "{err}");
+
+        // Ancestry alone does not override Git's upstream or checkout checks.
+        let busy = FakeGitRunner::new(vec![refs(), ok(""), fail("branch is checked out")]);
+        let err = delete_branch(&busy, Path::new("/repo"), "usagi/x", false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(busy.calls.borrow()[2], ["branch", "-d", "--", "usagi/x"]);
+        assert!(err.contains("branch is checked out"), "{err}");
+    }
+
+    #[test]
+    fn unforced_branch_deletion_tolerates_absence_but_not_failed_verification() {
+        let delete = |git: &FakeGitRunner| delete_branch(git, Path::new("/repo"), "usagi/x", false);
+        let gone = FakeGitRunner::new(vec![fail("fatal: not a git repository")]);
+        delete(&gone).unwrap();
+        let missing = FakeGitRunner::new(vec![
+            fail("fatal: 'refs/heads/usagi/x' - not a valid ref"),
+            ok("refs/heads/usagi/x/other\n"),
+        ]);
+        delete(&missing).unwrap();
+        assert_eq!(
+            missing.calls.borrow()[1],
+            ["for-each-ref", "--format=%(refname)", "refs/heads/usagi/x"]
+        );
+
+        let mut ambiguous = ok("");
+        ambiguous.stderr = "warning: refname 'refs/heads/usagi/x' is ambiguous".into();
+        for git in [
+            FakeGitRunner::new(vec![ambiguous, ok("refs/heads/usagi/x\n")]),
+            FakeGitRunner::new(vec![fail("fatal: bad HEAD"), ok("refs/heads/usagi/x\n")]),
+            FakeGitRunner::new(vec![fail("fatal: bad ref"), fail("cannot read refs")]),
+        ] {
+            let error = delete(&git).unwrap_err().to_string();
+            assert!(error.contains("could not verify"), "{error}");
+            assert_eq!(git.calls.borrow().len(), 2);
+        }
+
+        for output in [
+            "",
+            "short\nHEAD",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbad",
+        ] {
+            let git = FakeGitRunner::new(vec![ok(output)]);
+            delete(&git).unwrap_err();
+            assert_eq!(git.calls.borrow().len(), 1);
+        }
     }
 
     #[test]

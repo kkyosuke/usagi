@@ -219,18 +219,7 @@ impl AgentRuntime {
             ));
         }
         if let Some((terminal, live_run_id)) = live_target {
-            if delegation.is_some()
-                && self
-                    .dispatch
-                    .run(live_run_id)
-                    .map_err(map_dispatch_storage_error)?
-                    .is_some_and(|run| {
-                        matches!(
-                            run.status,
-                            RunStatus::Completed | RunStatus::Failed | RunStatus::NoReport
-                        )
-                    })
-            {
+            if delegation.is_some() && self.run_is_terminal(live_run_id)? {
                 return Err(ProtocolError::new(
                     ErrorCode::RevisionConflict,
                     "target worker already finished its delegated run; live session_prompt cannot emit a second agent_complete report. Call session_sleep and then session_dispatch to start a new tracked run",
@@ -387,6 +376,20 @@ impl AgentRuntime {
         })
     }
 
+    // ACKed reports can leave the inbox while their run and binding are still retained.
+    fn run_is_terminal(&self, run_id: OperationId) -> Result<bool, ProtocolError> {
+        Ok(self
+            .dispatch
+            .run(run_id)
+            .map_err(map_dispatch_storage_error)?
+            .is_some_and(|run| {
+                matches!(
+                    run.status,
+                    RunStatus::Completed | RunStatus::Failed | RunStatus::NoReport
+                )
+            }))
+    }
+
     pub(super) fn synthesize_no_report(
         &mut self,
         runtime: &AgentRuntimeRef,
@@ -431,10 +434,8 @@ impl AgentRuntime {
             .dispatch
             .inbox(&binding.caller)
             .map_err(map_dispatch_storage_error)?;
-        for message in &inbox {
-            if message.run_id == run_id {
-                return Ok(());
-            }
+        if inbox.iter().any(|message| message.run_id == run_id) || self.run_is_terminal(run_id)? {
+            return Ok(());
         }
         let summary = "worker exited without a completion report";
         self.dispatch
@@ -506,6 +507,9 @@ impl AgentRuntime {
             .find(|message| message.run_id == candidate.operation_id)
         {
             self.reconcile_report_status(&binding, committed.kind, committed.result.as_ref())?;
+            return Ok(false);
+        }
+        if self.run_is_terminal(candidate.operation_id)? {
             return Ok(false);
         }
         self.dispatch

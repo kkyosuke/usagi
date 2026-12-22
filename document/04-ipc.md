@@ -44,10 +44,12 @@ client の復旧契約を扱う。特定の request を実装するときも、�
 
 ## identity と fence
 
-v2 の resource identity は lowercase canonical UUID の newtype である。表示名、path、PID、
+v2 の resource identity は UUID の newtype である。wire 上では小文字の 16 進数を
+8-4-4-4-12 桁にハイフンで区切った文字列を使う。表示名、path、PID、
 daemon 内 counter は属性であり、effect を行う resource key ではない。`WorkspaceId`、`SessionId`、
 `WorktreeId`、`TerminalId`、`AgentRuntimeId`、`AgentResumeSourceId`、`DaemonGeneration` は resource
 incarnation ごとに新規発行される。`OperationId` は UUIDv7 の durable intent identity である。
+受信時は UUID の構文、表記の順に検証し、`OperationId` ではさらにバージョンを検証する。
 `AgentContinuationRef` は provider conversation lineage ごとの daemon-issued public identity であり、
 live runtime、中断した resume source、resume 後の replacement runtime に共通する。provider-native ID
 とは別の opaque UUID であり、新しい conversation lineage へ再利用しない。
@@ -416,7 +418,8 @@ endpoint へ attach するだけでこの section に入らない。これらは
 |---|---|---|---|
 | `bootstrap.lock` | readiness ceiling（40 × 50ms = 2s）＋ spawn margin 3s | section は 1 回の `connect_or_start` を跨いで保持され、最悪ケースは cold start（lifecycle child の spawn ＋ readiness 探索） | typed `bootstrap_contended` |
 | `current.lock` / `generations.lock` | setup section と inode lock を合わせて 2s | locator publication / registry CAS は短い永続化 section。停止・停止状態の holder に期限なく待たない | `would_block`。lock inode と既存の locator / registry は保持する |
-| `lifecycle.lock` | 65s | planned rollover の standby verification 30s と commit 後 serving hydration 30s に launch/output margin 5s を加える | `would_block` の IO error。stop/restart は update と交差せず失敗する |
+| `record.lock` | 2s | `daemon.json` の読み書きと条件付き削除を直列化する | `would_block` と競合したファイルのパスを返す |
+| `lifecycle.lock` | 通常 65s、明示的な `stop` / `restart` の `--force` は 2s | planned rollover の standby verification 30s と commit 後 serving hydration 30s に launch/output margin 5s を加える | `would_block` の IO error。stop/restart は update と交差せず失敗する |
 | private directory setup | 2s | 1 ディレクトリの作成 / 修復だけなので、健全な保持者は microsecond 単位で去る | `would_block` の IO error |
 
 `bootstrap_contended` は `unavailable` と別の typed error である。daemon は健全に動いていて、単に別 client が接続を
@@ -526,7 +529,7 @@ snapshot を読み直す。slow subscriber は bounded queue で coalesce/drop �
 
 `session` kind の `create`、`remove`、`sleep`、`keep_alive`、`cache`、`list`、`overview` は daemon が所有する durable lifecycle / Agent runtime に届く。create / remove は producer-issued `OperationId` を accepted response に返し、list / 既定の overview は同じ revision 付き workspace snapshot を返す。`sleep` は単一指定時は canonical session name を stable `SessionId` へ解決してその session の eligible Agent を停止し、`all: true` 指定時は keep-alive 保護中を除く全 available session の eligible idle Agent を停止した後の snapshot と `slept` 件数を返す。`keep_alive` は canonical session name と `keep_alive: bool` を受け取り、対象 available session の durable keep-alive flag を更新して最新 snapshot を返す（Agent の MCP credential からは受理しない）。provider conversation の再開は name-based session action ではなく、[exact target の `ResumeAgent`](#provider-conversation-resume-request) request だけが受け付ける。create / remove の accepted response は snapshot とともに safe final hook を返す。hook は `kind`（`session.created` または `session.removed`）、`operation_id`、`revision` を持ち、TUI は create skeleton を同じ operation の `session.created` hook でだけ終了する。remove の hook は受理を意味し、worktree 撤去の完了ではない（下表）。`OperationId` の再送は action と canonical intent が一致するときだけ同じ operation を返し、異なれば `idempotency_conflict` で拒否する。create intent は canonical session target と role、remove intent は canonical session target、request origin（client request / compensating teardown）、effective `force` を含む。
 
-`usagi session overview` は `overview` に `change_summary: true` を指定する。呼び出し元に見える session だけを対象に、
+CLI の `usagi session overview` と [TUI の `session overview`](03-tui.md#overview-と-modal) は `overview` に `change_summary: true` を指定する。呼び出し元に見える session だけを対象に、
 `workspace_id`、`revision`、`sessions`（`name`、`lifecycle`、`agent_phase`、`changed_files`）、
 `overlaps`（複数の session が変更した workspace 相対パスから session 名一覧への対応）を返す。
 既定の `overview` と `list` はこの Git 検査を実行しない。
@@ -702,6 +705,8 @@ durable な写像は [Agent phase の投影](05-daemon.md#agent-phase-の投影)
 予約中・稼働中の任意フィールド `integration` は `hook_observed`、`mcp_observed` と
 `resume`（`unobserved` / `captured` / `ready`）を返す。
 tenant inventory の `agent_integrations` は同じ証跡を workspace 単位で集計する。
+inventory の任意フィールド `initial_root` は、起動時の workspace を現在も保持している場合にその canonical root を返す。
+[再起動時の起動先](05-daemon.md#停止再起動時の確認手順)を inventory から選ぶ場合は、同じ応答の `tenants` に含まれる root だけを使う。
 古い daemon の省略は未確認扱いにし、ID 本体や hook payload は返さない。
 resumable item は runtime ごとに
 `available` と provider ID を含まない closed enum の safe reason を持ち、現 schema の record には
@@ -709,7 +714,7 @@ resumable item は runtime ごとに
 closed vocabulary だけを additive に載せる（`provider` = `claude` / `codex` / `agy`、`last_known_phase` = safe phase enum）。
 metadata を保存していない record では両 field を省略し、client は欠落を推測で埋めない。旧 record は
 `target: null` / unavailable のまま読み、identity を推測しない。
-item は durable operation timestamp と stable runtime ID で決定的に並ぶため、同じ scope の複数 history
+item は `OperationId`（UUIDv7）順、同じ場合は `AgentRuntimeId` 順に並ぶため、同じ scope の複数 history
 や Claude / Codex の混在を別 item として保持する。現 schema に `complete` / retention watermark はなく、inventory の
 欠落は `AgentContinuationRef`、TUI dismissal、slot の削除を認可しない。TUI open は terminal inventory の前後 snapshot と
 この `AgentInventory` が coherent な場合だけ全量を適用し、partial / cross-RPC 不整合では pane restore 全体を retry する。
@@ -909,6 +914,16 @@ cursor / saved cursor / scroll region、interned style table、decoder の途中
 checkpoint から screen を復元し、`output_offset` からの raw suffix を同じ parser へ feed する。
 raw tail を blank parser へ流すことに起因する UTF-8 / CSI / OSC の切断は revision 2 では起こらない。
 
+schema v1 の `CellRun` は合成済みの文字を `ch` に格納する。[合成できない結合文字](03-tui.md#live-terminal-の出力表示と入力)が
+ある場合だけ、先頭セルに任意の `marks`（2 要素の配列、未使用要素は `null`）を付ける。旧 client はこのフィールドを
+読み飛ばして基底文字を表示し、旧 checkpoint の読み込みでは記号なしとして扱う。復元時も入力と同じ条件で記号を検査する。
+
+自動折り返しで次の行へ続く場合だけ、右端の `CellRun` に `wrapped` を `true` として付ける。
+省略時は旧 checkpoint の明示的な `false` と同じ扱いになる。端末が補った[余白](03-tui.md#live-terminal-の出力表示と入力)には
+折り返し前から `wrap_padding` を `true` として付け、再接続後も出力された空白と区別する。旧 checkpoint で
+このフィールドがない場合は通常の空白として扱う。復元時は空白以外の文字に付いた指定を無視し、
+自動折り返しの行を連結するときだけ末尾に連続する余白を除く。
+
 checkpoint 経路の判定は capability を真実源とし、client 側の収束先は次のとおりである。
 
 | client | daemon | capability | 共通 revision | 収束先 |
@@ -942,7 +957,7 @@ daemon 側の bound は次のとおりで、いずれも既定 1 MiB frame と p
 | bound | 効果 |
 |---|---|
 | geometry の上限（`ROWS_MAX` / `COLS_MAX`） | 範囲外の geometry は `invalid_argument` で PTY effect も grid 確保も行わない |
-| per-terminal cell budget | screen が超えたら古い scrollback から trim する（trim 行数を counter に計上） |
+| per-terminal cell budget | cell の確保前に古い scrollback から trim する。[代替画面への切り替えを見送ったとき](05-daemon.md#terminal-ownership)は、それ以前の offset からの再開に `resync_required` を返す |
 | process-local aggregate cell budget | 直前に増えた terminal を、他 terminal の現在の retention が残す範囲まで trim する。新規登録の可視 grid が収まらないときは既存 screen の scrollback を回収してから判定し、それでも収まらなければ `resource_exhausted` とする |
 | serialized checkpoint budget | checkpoint payload の古い scrollback を落として frame 内に収める。可視 grid だけでも収まらない場合は `resource_exhausted` で fail closed とし、部分的な screen を返さない |
 
@@ -1278,6 +1293,12 @@ socket の inode identity を再検証するため、bind 後に endpoint が置
 `publish_recovered_locator` は crash recovery 専用で、listener を所有しない process が committed handoff を roll forward
 するときにだけ使い、endpoint が当該 generation の private directory 内の安全な socket であることを再検証する
 （[5. daemon の cross-process generation authority](05-daemon.md#cross-process-generation-authority)）。
+
+generation と bootstrap broker の socket path が `sockaddr_un` に収まらない場合は、所有者・mode・inode を照合した
+親ディレクトリの descriptor を基準に bind / connect する。Linux では `/proc/self/fd`、macOS では専用スレッドの
+`pthread_fchdir_np` を使う。プロセス全体の作業ディレクトリ、socket の配置、locator の形式は変わらない。
+Linux では接続待ちキューが満杯でも停止・再起動の確認処理が固まらないように、connect の間だけ non-blocking にする。
+キューが満杯なら `WouldBlock` を返し、接続後は通常のストリームとして扱う。
 
 active / standby の accept loop は peer UID の一致を確認した後、[pre-handshake admission と deadline](#frame-と-handshake)を適用する。
 credential check は admission permit と worker spawn より前であり、不一致 peer は従来どおり protocol byte を読まずに close する。

@@ -28,9 +28,8 @@ env は 2 層で持つ。global は全 workspace が継承し、workspace はそ
   サブディレクトリを含む。
 - どちらも `name → value` の map で、名前順に並ぶ。値は**平文**か**secret reference**のいずれか
   （[binding の書式と検証](#binding-の書式と検証)）。**解決済みの secret は保存しない**。
-- settings file は Config の設定と共有する。Config 画面の保存は scope lock 内で最新 file を読み直し、global / workspace
-  どちらの `env` も保持する。Workspace Config は Agent / Memory の値だけを書き換え、実効値の merge 結果を
-  workspace ファイルへ写し取らない（詳しい field ownership は [TUI](03-tui.md#settings-scope-と-workspace-entry)を正本とする）。
+- settings file は Config の設定と共有する。[通常の Config 保存](03-tui.md#settings-scope-と-workspace-entry)では global / workspace の
+  どちらの `env` も保持し、継承した変数を workspace ファイルへコピーしない。
 
 ## binding の書式と検証
 
@@ -39,16 +38,26 @@ editor は 1 行 1 binding の `NAME=value` を受け取り、保存時に次の
 
 | 項目 | 規則 |
 |---|---|
-| 名前 | 先頭は英字または `_`、以降は英数字または `_`（移植可能な識別子）。それ以外は破棄 |
-| 値 | 前後の空白を除去する。空値・NUL を含む値は破棄（editor では空値は**削除**を意味する） |
+| 名前 | 先頭は英字または `_`、以降は英数字または `_`（移植可能な識別子）。それ以外は保存できない |
+| 値 | 前後の空白を除去する。空値や NUL を含む値は保存できない。変数を削除するときは行ごと取り除く |
 | secret 参照 | `op://` で始まり、続くパスが空でない値。それ以外は平文として扱う |
 | 重複 | 同名は後の行が勝ち、map は名前順に正規化される |
+
+保存済みの binding に改行や端末の制御文字を含む値、前後に空白がある値などがあると、
+`NAME=value` 形式で保存し直すだけで内容が変わる。この場合は対象スコープの変数名や値を表示せず、
+対応する [`settings.json`](#スコープと保存場所) を直接編集するよう案内する。
 
 ### workspace が bind できない変数
 
 次の名前は workspace binding から拒否する。前後の空白を除いた名前で判定し、launch admission で secret 解決より前に拒否する。
 global binding は利用者が管理する trusted baseline として扱い、この拒否対象には含めない。
-起動時に `Workspace Config > Env: remove reserved variables: CARGO_TARGET_DIR, GH_TOKEN` のように表示されたら、Workspace Config の Env から表示された名前の行を削除して保存し、再度起動する。長い一覧が画面に収まらない場合は、エラーログ（`<データディレクトリ>/logs/error-YYYY-MM-DD.log`）で一覧を確認できる。手編集したキーが不正な形式または 128 バイトを超える場合の `<env entry N>` は、workspace の `settings.json` にある `env` のキーを名前順に並べたときの N 番目を示す。
+起動時に `Workspace Config > Env: remove reserved variables: CARGO_TARGET_DIR, GH_TOKEN` のように表示されたら、
+Workspace Config の `Env` から該当する変数の行を削除して保存し、再度起動する。
+一覧が画面に収まらない場合は、エラーログ（`<データディレクトリ>/logs/error-YYYY-MM-DD.log`）で全件を確認できる。
+
+前後の空白を除いた変数名が不正な形式の場合や 128 バイトを超える場合は、名前の代わりに `<env entry N>` と表示する。
+N は workspace の `settings.json` にある `env` の全キーを名前順に並べたときの位置を 1 から数えたものである。
+
 たとえば `GH_TOKEN` は global と同じ値でも workspace にあると拒否される。global に設定済みなら、その設定を継承できる。
 
 | 変数 | 拒否する理由 |
@@ -91,6 +100,8 @@ Overview の `env global` も同じ global settings を編集する。workspace 
 Closeup の `env` から編集する。
 Config、Overview、Closeup は editor を開く直前に対象 scope の最新値を複数行 textarea へ読み、対象 scope の `env` だけを全置換保存する。
 Workspace Config、Overview の workspace editor、Closeup は global binding を表示・変更しない。
+Overview と Closeup で workspace の変数を保存するときは、書き込み前に継承元の global 設定を読み取る。
+読み取りに失敗すると workspace の設定を変更せずに下書きを保持する。保存成功時は書き込んだ値をそのまま返す。
 
 ## secret の解決
 

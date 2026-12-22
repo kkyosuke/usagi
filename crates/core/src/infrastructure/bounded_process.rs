@@ -230,8 +230,14 @@ pub fn execute_command_output_without_timeout(
     execute_command_output_until(command, None, terminate_grace, output_limit, &NEVER_ABORTED)
 }
 
+/// Runs a trusted command with an optional deadline and owner cancellation.
+///
+/// # Errors
+///
+/// As for [`execute_command_output`]. Cancellation terminates the process
+/// group and reaps the child before returning [`ChildOutputError::TimedOut`].
 #[coverage(off)] // coverage: reason=real_io owner=core expires=2027-01-31 tests=preserves_machine_output_bytes,normalizes_success_and_safe_failure_states,escaped_descendant_cannot_hold_capture_or_input_workers,abort_ends_the_probe_before_its_deadline
-fn execute_command_output_until(
+pub fn execute_command_output_until(
     mut command: Command,
     timeout: Option<Duration>,
     terminate_grace: Duration,

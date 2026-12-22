@@ -246,10 +246,11 @@ pub trait TargetStorePort {
         request_id: usagi_core::domain::id::RequestId,
         completions: Completions,
     );
-    /// Persist an edited scratchpad.
+    /// Persist only the memo, reporting a conflict if its stored text no longer matches.
     fn save_notes(
         &mut self,
         target: Target,
+        expected_note: Option<String>,
         scratchpad: Scratchpad,
         request_id: usagi_core::domain::id::RequestId,
         completions: Completions,
@@ -288,6 +289,20 @@ pub trait WorkspaceCommandPort {
         command: overview::Command,
         completions: Completions,
     );
+
+    /// Fetch change counts and shared paths without refreshing the session inventory.
+    fn load_session_overview(
+        &mut self,
+        workspace: WorkspaceId,
+        request_id: RequestId,
+        completions: Completions,
+    ) {
+        completions.emit(AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+            workspace,
+            request_id,
+            report: None,
+        }));
+    }
 
     /// Fetch the read-only post-restart restore plan for `workspace`.
     fn load_restore_plan(&mut self, workspace: WorkspaceId, completions: Completions) {
@@ -763,11 +778,17 @@ impl DaemonBackend {
             }
             Effect::SaveNotes {
                 target,
+                expected_note,
                 scratchpad,
                 request_id,
             } => {
-                self.store
-                    .save_notes(target, scratchpad, request_id, self.completions());
+                self.store.save_notes(
+                    target,
+                    expected_note,
+                    scratchpad,
+                    request_id,
+                    self.completions(),
+                );
             }
             Effect::LoadEnvironment { scope } => {
                 self.store.load_environment(scope, self.completions());
@@ -783,6 +804,16 @@ impl DaemonBackend {
             Effect::WorkspaceCommand { workspace, command } => {
                 self.workspace_commands
                     .execute(workspace, command, self.completions());
+            }
+            Effect::LoadSessionOverview {
+                workspace,
+                request_id,
+            } => {
+                self.workspace_commands.load_session_overview(
+                    workspace,
+                    request_id,
+                    self.completions(),
+                );
             }
             Effect::LoadRestorePlan { workspace } => {
                 self.workspace_commands
@@ -1086,6 +1117,7 @@ mod tests {
         fn save_notes(
             &mut self,
             target: Target,
+            _: Option<String>,
             scratchpad: Scratchpad,
             request_id: usagi_core::domain::id::RequestId,
             completions: Completions,
@@ -1471,6 +1503,7 @@ mod tests {
         backend.dispatch(Effect::SaveNotes {
             request_id: usagi_core::domain::id::RequestId::new(),
             target,
+            expected_note: None,
             scratchpad: Scratchpad::default(),
         });
         assert!(matches!(
@@ -1853,6 +1886,28 @@ mod tests {
                 ..
             })]
         ));
+    }
+
+    #[test]
+    fn unavailable_session_overview_port_finishes_the_request() {
+        let mut backend = backend();
+        let workspace = WorkspaceId::new();
+        let request_id = RequestId::new();
+        assert_eq!(
+            backend.dispatch(Effect::LoadSessionOverview {
+                workspace,
+                request_id
+            }),
+            Flow::Continue
+        );
+        assert_eq!(
+            backend.drain_events(),
+            [AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                workspace,
+                request_id,
+                report: None,
+            })]
+        );
     }
 
     #[test]

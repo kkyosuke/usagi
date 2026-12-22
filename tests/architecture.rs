@@ -129,15 +129,23 @@ fn cfg_test(attributes: &[Attribute]) -> bool {
     })
 }
 
+type ForbiddenPaths = &'static [&'static [&'static str]];
+
 struct DependencyVisitor<'a> {
     forbidden: &'a BTreeSet<&'a str>,
     required_root: Option<&'a str>,
+    forbidden_paths: ForbiddenPaths,
     violations: BTreeSet<String>,
 }
 
 impl DependencyVisitor<'_> {
     fn inspect<'a>(&mut self, segments: impl IntoIterator<Item = &'a str>) {
         let segments = segments.into_iter().collect::<Vec<_>>();
+        for path in self.forbidden_paths {
+            if segments.starts_with(path) {
+                self.violations.insert(path.join("::"));
+            }
+        }
         let in_scope = self.required_root.map_or_else(
             || {
                 segments
@@ -225,6 +233,29 @@ impl<'ast> Visit<'ast> for DependencyVisitor<'_> {
 }
 
 fn layer_violations(root: &Path, forbidden: &[&str]) -> BTreeMap<PathBuf, BTreeSet<String>> {
+    source_violations(root, forbidden, |_| &[])
+}
+
+fn face_usecase_violations(root: &Path) -> BTreeMap<PathBuf, BTreeSet<String>> {
+    source_violations(root, &["infrastructure", "presentation"], |relative| {
+        // Session lifecycle storage belongs to adapters. Other usecases still
+        // share core's IPC vocabulary and unrelated technical boundaries.
+        if relative == Path::new("session_runtime.rs") || relative.starts_with("session_runtime") {
+            &[
+                &["usagi_core", "infrastructure", "store"],
+                &["usagi_core", "infrastructure", "persistence"],
+            ]
+        } else {
+            &[&["usagi_core", "infrastructure", "store", "lifecycle"]]
+        }
+    })
+}
+
+fn source_violations(
+    root: &Path,
+    forbidden: &[&str],
+    forbidden_paths: fn(&Path) -> ForbiddenPaths,
+) -> BTreeMap<PathBuf, BTreeSet<String>> {
     let forbidden = forbidden.iter().copied().collect::<BTreeSet<_>>();
     let mut sources = Vec::new();
     rust_sources(root, &mut sources);
@@ -236,6 +267,7 @@ fn layer_violations(root: &Path, forbidden: &[&str]) -> BTreeMap<PathBuf, BTreeS
             let mut visitor = DependencyVisitor {
                 forbidden: &forbidden,
                 required_root: None,
+                forbidden_paths: forbidden_paths(path.strip_prefix(root).unwrap()),
                 violations: BTreeSet::new(),
             };
             visitor.visit_file(&syntax);
@@ -277,6 +309,7 @@ fn tui_infrastructure_translates_without_owning_real_io() {
             let mut visitor = DependencyVisitor {
                 forbidden: &forbidden,
                 required_root: Some("std"),
+                forbidden_paths: &[],
                 violations: BTreeSet::new(),
             };
             visitor.visit_file(&syntax);
@@ -286,6 +319,7 @@ fn tui_infrastructure_translates_without_owning_real_io() {
                 let mut visitor = DependencyVisitor {
                     forbidden: &forbidden,
                     required_root: Some(name),
+                    forbidden_paths: &[],
                     violations: BTreeSet::new(),
                 };
                 visitor.visit_file(&syntax);
@@ -315,6 +349,7 @@ fn tui_views_are_pure_projections_without_filesystem_or_process_io() {
             let mut visitor = DependencyVisitor {
                 forbidden: &forbidden,
                 required_root: Some("std"),
+                forbidden_paths: &[],
                 violations: BTreeSet::new(),
             };
             visitor.visit_file(&syntax);
@@ -368,6 +403,62 @@ fn call_adapter() {
 }
 
 #[test]
+fn face_usecases_reject_concrete_lifecycle_storage_in_imports_and_expressions() {
+    let fixture = tempfile::tempdir().unwrap();
+    let runtime = fixture.path().join("session_runtime.rs");
+    let recovery = fixture.path().join("session_runtime/recovery.rs");
+    let other = fixture.path().join("another_usecase.rs");
+    fs::create_dir(recovery.parent().unwrap()).unwrap();
+    fs::write(
+        &runtime,
+        "use usagi_core::{infrastructure::{store::lifecycle::DaemonLifecycleStore as Store,
+                                             persistence::{json_file as json, store_lock::*}}};",
+    )
+    .unwrap();
+    fs::write(
+        &recovery,
+        "fn read() { usagi_core::infrastructure::persistence::json_file::read(path); }",
+    )
+    .unwrap();
+    fs::write(
+        &other,
+        "use usagi_core::infrastructure::store::{lifecycle::*, dispatch::DispatchStore};",
+    )
+    .unwrap();
+    let store = "usagi_core::infrastructure::store".to_owned();
+    let persistence = "usagi_core::infrastructure::persistence".to_owned();
+    assert_eq!(
+        face_usecase_violations(fixture.path()),
+        BTreeMap::from([
+            (runtime, BTreeSet::from([store, persistence.clone()])),
+            (recovery, BTreeSet::from([persistence])),
+            (
+                other,
+                BTreeSet::from(["usagi_core::infrastructure::store::lifecycle".to_owned()])
+            ),
+        ])
+    );
+}
+
+#[test]
+fn session_runtime_accepts_shared_protocol_types_and_test_fixtures() {
+    let fixture = tempfile::tempdir().unwrap();
+    fs::write(
+        fixture.path().join("session_runtime.rs"),
+        r"
+use usagi_core::{domain::session_lifecycle::LifecycleEvent,
+                 infrastructure::{ipc::SessionAction, session_snapshot::SessionListItem}};
+#[cfg(test)]
+mod tests {
+    use usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore;
+}
+",
+    )
+    .unwrap();
+    assert!(face_usecase_violations(fixture.path()).is_empty());
+}
+
+#[test]
 fn source_layers_follow_the_documented_dependency_matrix() {
     let root = workspace_root();
     let mut violations = BTreeMap::new();
@@ -385,9 +476,8 @@ fn source_layers_follow_the_documented_dependency_matrix() {
         &["infrastructure", "presentation"],
     ));
     for face in ["daemon", "tui"] {
-        violations.extend(layer_violations(
+        violations.extend(face_usecase_violations(
             &root.join("crates").join(face).join("src/usecase"),
-            &["infrastructure", "presentation"],
         ));
         violations.extend(layer_violations(
             &root.join("crates").join(face).join("src/infrastructure"),
@@ -600,6 +690,46 @@ fn tui_frame_loop_reports_a_carried_session_outcome_after_its_entry_restores() {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct CoverageBudget {
+    paths: BTreeMap<PathBuf, usize>,
+}
+
+// The parent test module excludes fixture wiring. Each child must explicitly
+// opt in unless its own file has one budgeted module-wide exclusion.
+fn presentation_test_coverage_matches(attributes: &[Attribute], budget: Option<usize>) -> bool {
+    let expected = match budget {
+        None => "on",
+        Some(1) => "off",
+        Some(_) => return false,
+    };
+    let mut markers = attributes
+        .iter()
+        .filter(|attr| attr.path().is_ident("coverage"));
+    markers.next().is_some_and(|attr| {
+        attr.parse_args::<syn::Ident>()
+            .is_ok_and(|mode| mode == expected)
+    }) && markers.next().is_none()
+}
+
+#[test]
+fn presentation_test_coverage_requires_a_single_explicit_budgeted_mode() {
+    let matches = |source, budget| {
+        let syntax = syn::parse_file(source).expect("test module parses");
+        presentation_test_coverage_matches(&syntax.attrs, budget)
+    };
+    let on = "#![coverage(on)]";
+    let off = "#![coverage(off)]";
+    assert!(matches(on, None));
+    assert!(matches(off, Some(1)));
+    assert!(!matches(off, None));
+    assert!(!matches(on, Some(1)));
+    assert!(!matches(off, Some(2)));
+    assert!(!matches("// #![coverage(on)]", None));
+    assert!(!matches("// #![coverage(off)]", Some(1)));
+    assert!(!matches("#![coverage(on)] #![coverage(off)]", None));
+}
+
 #[test]
 fn tui_presentation_keeps_tests_and_observation_policy_out_of_its_composition_module() {
     let root = workspace_root();
@@ -609,8 +739,7 @@ fn tui_presentation_keeps_tests_and_observation_policy_out_of_its_composition_mo
         .expect("TUI banner presentation is readable");
     let startup = fs::read_to_string(root.join("crates/tui/src/presentation/startup.rs"))
         .expect("TUI startup presentation is readable");
-    // The presentation tests are split per bounded context; every file keeps the
-    // module-level coverage exclusion so test fixtures never enter the gate.
+    // Each bounded context owns a separate test module and its coverage mode.
     let mut test_sources = Vec::new();
     rust_sources(
         &root.join("crates/tui/src/presentation/tests"),
@@ -620,10 +749,6 @@ fn tui_presentation_keeps_tests_and_observation_policy_out_of_its_composition_mo
         !test_sources.is_empty(),
         "the presentation tests must live in their own module"
     );
-    let tests = test_sources
-        .iter()
-        .map(|path| fs::read_to_string(path).expect("TUI presentation tests are readable"))
-        .collect::<Vec<_>>();
     let observation =
         fs::read_to_string(root.join("crates/tui/src/usecase/application/observation_lane.rs"))
             .expect("TUI observation policy is readable");
@@ -669,11 +794,18 @@ fn tui_presentation_keeps_tests_and_observation_policy_out_of_its_composition_mo
     assert!(!composition.contains("pub struct StartupSplash"));
     assert!(banner.contains("pub struct BannerScreenRunner"));
     assert!(startup.contains("pub struct StartupSplash"));
-    for (path, source) in test_sources.iter().zip(&tests) {
+    let budget: CoverageBudget = serde_json::from_str(include_str!("../coverage-off-budget.json"))
+        .expect("coverage budget has a path inventory");
+    for path in &test_sources {
+        let source = fs::read_to_string(path).expect("TUI presentation tests are readable");
+        let syntax = syn::parse_file(&source).expect("TUI presentation tests parse");
+        let relative = path
+            .strip_prefix(&root)
+            .expect("presentation tests are in the workspace");
         assert!(
-            source.contains("#![coverage(off)]"),
-            "{} must keep the module-level coverage exclusion",
-            path.display()
+            presentation_test_coverage_matches(&syntax.attrs, budget.paths.get(relative).copied()),
+            "{} must explicitly match the coverage budget",
+            relative.display()
         );
     }
     assert!(observation.contains("struct ObservationLane"));
@@ -682,6 +814,49 @@ fn tui_presentation_keeps_tests_and_observation_policy_out_of_its_composition_mo
         composition.lines().count() <= 10_000,
         "TUI presentation composition grew beyond its reviewable boundary"
     );
+}
+
+fn coverage_off(attributes: &[Attribute]) -> bool {
+    attributes.iter().any(|attr| {
+        attr.path().is_ident("coverage")
+            && attr
+                .parse_args::<syn::Ident>()
+                .is_ok_and(|mode| mode == "off")
+    })
+}
+
+fn has_external_test_module(source: &str) -> bool {
+    let syntax = syn::parse_file(source).expect("controller source parses");
+    let modules = syntax
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Mod(module) if module.ident == "tests" => Some(module),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    matches!(
+        modules.as_slice(),
+        [module] if module.content.is_none()
+            && cfg_test(&module.attrs)
+            && !coverage_off(&module.attrs)
+            && !module.attrs.iter().any(|attr| attr.path().is_ident("path"))
+    )
+}
+
+#[test]
+fn controller_test_module_guard_requires_one_external_test_only_declaration() {
+    assert!(has_external_test_module("#[cfg(test)] mod tests;"));
+    for invalid in [
+        "// #[cfg(test)] mod tests;",
+        "mod tests;",
+        "#[cfg(test)] mod tests {}",
+        "#[cfg(test)] #[coverage(off)] mod tests;",
+        "#[cfg(test)] mod tests; #[cfg(not(test))] mod tests;",
+        r#"#[cfg(test)] #[path = "other.rs"] mod tests;"#,
+    ] {
+        assert!(!has_external_test_module(invalid), "{invalid}");
+    }
 }
 
 #[test]
@@ -706,25 +881,31 @@ fn tui_controller_keeps_its_bounded_contexts_and_tests_out_of_the_home_reducer()
     )
     .expect("TUI pull request controller is readable");
 
-    for module in [
-        "mod new;",
-        "mod preview;",
-        "mod pull_requests;",
-        "mod tests;",
-    ] {
+    for module in ["mod new;", "mod preview;", "mod pull_requests;"] {
         assert!(controller.contains(module));
     }
-    assert!(!controller.contains("mod tests {"));
+    assert!(
+        has_external_test_module(&controller),
+        "the Home reducer must declare its tests with #[cfg(test)] mod tests;"
+    );
     assert!(!controller.contains("pub struct PrOverlay"));
     assert!(!controller.contains("pub struct PreviewOverlay"));
     assert!(pull_requests.contains("pub struct PrOverlay"));
     assert!(new.contains("pub fn validate_new_form("));
+    // The lint checks exact counts, including item-level exclusions. A budget
+    // entry never requires us to exclude a whole module.
+    let budget: CoverageBudget = serde_json::from_str(include_str!("../coverage-off-budget.json"))
+        .expect("coverage budget has a path inventory");
     for path in &controller_test_sources {
         let source = fs::read_to_string(path).expect("TUI controller tests are readable");
+        let syntax = syn::parse_file(&source).expect("TUI controller tests parse");
+        let relative = path
+            .strip_prefix(&root)
+            .expect("controller tests are in the workspace");
         assert!(
-            source.contains("#![coverage(off)]"),
-            "{} must keep the module-level coverage exclusion",
-            path.display()
+            !coverage_off(&syntax.attrs) || budget.paths.contains_key(relative),
+            "{} has an unregistered module-wide coverage exclusion",
+            relative.display()
         );
     }
     assert!(

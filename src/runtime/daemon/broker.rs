@@ -91,7 +91,8 @@ pub(super) fn request_bootstrap_broker(
     request: u8,
 ) -> std::io::Result<()> {
     verify_broker_socket_endpoint(&address.socket)?;
-    let mut stream = std::os::unix::net::UnixStream::connect(&address.socket)?;
+    let mut stream =
+        usagi_daemon::infrastructure::unix_transport::connect_local_socket(&address.socket)?;
     usagi_daemon::infrastructure::unix_transport::verify_same_user_peer(&stream)?;
     let timeout = if request == BROKER_START {
         Duration::from_secs(31)
@@ -143,7 +144,8 @@ pub(super) fn spawn_bootstrap_broker(
     // both processes wait on each other. The identity-scoped socket path and a
     // successful connect are sufficient to prove that this broker is present.
     if verify_broker_socket_endpoint(&address.socket).is_ok()
-        && let Ok(stream) = std::os::unix::net::UnixStream::connect(&address.socket)
+        && let Ok(stream) =
+            usagi_daemon::infrastructure::unix_transport::connect_local_socket(&address.socket)
         && usagi_daemon::infrastructure::unix_transport::verify_same_user_peer(&stream).is_ok()
     {
         return Ok(());

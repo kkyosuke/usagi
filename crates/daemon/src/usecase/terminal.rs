@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use usagi_core::domain::id::{ClientId, ConnectionId, OperationId, RequestId, TerminalRef};
 use usagi_core::infrastructure::ipc::{TERMINAL_CHECKPOINT_REVISION, terminal_input_digest};
 use usagi_core::usecase::vt_screen::{
-    ActiveBuffer, CHECKPOINT_BYTES_MAX, COLS_MAX, ROWS_MAX, ScreenCheckpoint, VtScreen,
+    ActiveBuffer, CHECKPOINT_BYTES_MAX, COLS_MAX, ROWS_MAX, ScreenCellBudget, ScreenCheckpoint,
+    VtScreen,
 };
 
 /// Maximum terminal bytes retained for attach/resync and incremental replay.
@@ -33,17 +34,16 @@ use usagi_core::usecase::vt_screen::{
 pub const MAX_RETAINED_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Cells one terminal's screen may retain (both buffers' visible grid plus
-/// their scrollback). A decoded cell costs roughly 32 bytes plus its style, so
-/// this bounds a single terminal at about 16 MiB of screen state.
+/// their scrollback). This counts cell slots. Styles, row metadata and
+/// serialized checkpoints are separate from the cell storage.
 pub const SCREEN_CELLS_PER_TERMINAL_MAX: usize = 512 * 1024;
 
-/// Process-local ceiling for the cells retained by every daemon-owned screen,
-/// about 64 MiB of screen state.
+/// Process-local ceiling for the cells retained by every daemon-owned screen.
 ///
 /// It is enforced on the terminal that just grew: that terminal is trimmed to
 /// whatever the ceiling leaves after the other terminals' current retention, so
 /// the process total stays at or below the ceiling. A newly registered terminal
-/// adds only its visible grid before its first output is accounted for.
+/// adds only its visible grid. A second grid requires room at the mode switch.
 pub const SCREEN_CELLS_AGGREGATE_MAX: usize = 2 * 1024 * 1024;
 
 /// The part of [`SCREEN_CELLS_AGGREGATE_MAX`] scrollback may never occupy, so
@@ -61,6 +61,7 @@ pub const SCREEN_CELLS_GRID_RESERVE: usize = 512 * 1024;
 static RETENTION_DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 static RETENTION_COALESCED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SCREEN_TRIMMED_ROWS: AtomicU64 = AtomicU64::new(0);
+static ALTERNATE_SCREEN_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static CHECKPOINT_TRIMMED_ROWS: AtomicU64 = AtomicU64::new(0);
 static RETAINED_SCREEN_CELLS: AtomicU64 = AtomicU64::new(0);
 /// The scrollback share of [`RETAINED_SCREEN_CELLS`].
@@ -70,8 +71,8 @@ static RETAINED_HISTORY_CELLS: AtomicU64 = AtomicU64::new(0);
 /// allowance and commit grids whose combined retention exceeds the ceiling.
 static SCREEN_BUDGET_MUTATION: Mutex<()> = Mutex::new(());
 
-/// Process-local terminal retention counters. Values are byte, row and cell
-/// counts only and never contain terminal output or identity data.
+/// Process-local terminal retention counters. Values are counts only and
+/// never contain terminal output or identity data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputPipelineCounters {
     pub dropped_bytes: u64,
@@ -79,6 +80,8 @@ pub struct OutputPipelineCounters {
     /// Scrollback rows dropped from a screen to keep retention inside the
     /// per-terminal and process aggregate cell budgets.
     pub screen_trimmed_rows: u64,
+    /// Alternate-screen requests refused because both grids could not fit.
+    pub alternate_screen_refusals: u64,
     /// Scrollback rows dropped from a checkpoint payload to keep it inside the
     /// frame budget. The screen itself keeps those rows.
     pub checkpoint_trimmed_rows: u64,
@@ -92,6 +95,7 @@ pub fn output_pipeline_counters() -> OutputPipelineCounters {
         dropped_bytes: RETENTION_DROPPED_BYTES.load(Ordering::Relaxed),
         coalesced_bytes: RETENTION_COALESCED_BYTES.load(Ordering::Relaxed),
         screen_trimmed_rows: SCREEN_TRIMMED_ROWS.load(Ordering::Relaxed),
+        alternate_screen_refusals: ALTERNATE_SCREEN_REFUSALS.load(Ordering::Relaxed),
         checkpoint_trimmed_rows: CHECKPOINT_TRIMMED_ROWS.load(Ordering::Relaxed),
         retained_screen_cells: RETAINED_SCREEN_CELLS.load(Ordering::Relaxed),
     }
@@ -1141,8 +1145,21 @@ impl TerminalRegistry {
         let entry = self.entry_mut(reference)?;
         // The screen is the authority: it sees every accepted byte, including
         // the bytes the bounded journal is about to drop.
-        let replies = entry.screen.advance_with_replies(&data);
-        enforce_screen_budget(entry, budgets);
+        let (replies, events) = entry
+            .screen
+            .advance_with_budget(&data, budgets.for_entry(entry));
+        SCREEN_TRIMMED_ROWS.fetch_add(counted(events.trimmed_rows), Ordering::Relaxed);
+        account_screen(entry);
+        // A client replaying this DECSET would enter a buffer the authority
+        // could not allocate. Fence the chunk like a journal overflow so the
+        // next poll resumes from a matching screen and decoder checkpoint.
+        let limit = if events.alternate_refusals > 0 {
+            ALTERNATE_SCREEN_REFUSALS
+                .fetch_add(counted(events.alternate_refusals), Ordering::Relaxed);
+            0
+        } else {
+            limit
+        };
         let start_offset = entry.next_offset;
         entry.next_offset += data.len() as u64;
         let output = Output {
@@ -1802,8 +1819,11 @@ fn commit_geometry(entry: &mut Entry, geometry: Geometry, budgets: ScreenBudgets
     entry.geometry = geometry;
     entry.revision += 1;
     let (rows, cols) = screen_dimensions(geometry);
-    entry.screen.resize(rows, cols);
-    enforce_screen_budget(entry, budgets);
+    let dropped = entry
+        .screen
+        .resize_with_budget(rows, cols, budgets.for_entry(entry));
+    SCREEN_TRIMMED_ROWS.fetch_add(counted(dropped), Ordering::Relaxed);
+    account_screen(entry);
 }
 
 /// The screen dimensions a wire geometry maps to, clamped to the checkpoint's
@@ -1887,35 +1907,25 @@ fn ensure_screen_geometry_fits(
         .ok_or(RegistryError::ScreenBudgetExceeded)
 }
 
-/// Re-accounts this screen's retention and trims its oldest history until it
-/// fits the per-terminal budget, whatever the process aggregate ceiling leaves
-/// after the other terminals' current retention, and — for its history alone —
-/// whatever the history allowance leaves after the other terminals' history.
-fn enforce_screen_budget(entry: &mut Entry, budgets: ScreenBudgets) {
-    let previous_cells = entry.screen_cells;
-    let previous_history = entry.history_cells;
-    let cells = account_screen(entry);
-    let others = budgets
-        .retained_cells
-        .saturating_sub(counted(previous_cells));
-    let aggregate_share =
-        usize::try_from(counted(budgets.process_aggregate).saturating_sub(others)).unwrap_or(0);
-    let other_history = budgets
-        .retained_history
-        .saturating_sub(counted(previous_history));
-    let history_share =
-        usize::try_from(counted(budgets.history).saturating_sub(other_history)).unwrap_or(0);
-    let grids = cells - entry.history_cells;
-    let budget = budgets
-        .per_terminal
-        .min(aggregate_share)
-        .min(grids.saturating_add(history_share));
-    if cells <= budget {
-        return;
+impl ScreenBudgets {
+    /// Subtract only peers' existing cells. The owner can spend its own
+    /// allowance on either grid, while history stays outside the grid reserve.
+    fn for_entry(self, entry: &Entry) -> ScreenCellBudget {
+        let others = self
+            .retained_cells
+            .saturating_sub(counted(entry.screen_cells));
+        let other_history = self
+            .retained_history
+            .saturating_sub(counted(entry.history_cells));
+        let available = counted(self.process_aggregate).saturating_sub(others);
+        let history = counted(self.history).saturating_sub(other_history);
+        ScreenCellBudget {
+            cells: self
+                .per_terminal
+                .min(usize::try_from(available).unwrap_or(0)),
+            history: usize::try_from(history).unwrap_or(0),
+        }
     }
-    let dropped = entry.screen.trim_to_cells(budget);
-    SCREEN_TRIMMED_ROWS.fetch_add(counted(dropped), Ordering::Relaxed);
-    account_screen(entry);
 }
 
 /// Publishes this screen's current retention to the process-local aggregate and

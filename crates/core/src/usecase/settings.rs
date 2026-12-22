@@ -2,7 +2,7 @@
 
 use std::{io, path::Path};
 
-use crate::domain::settings::{EnvBindings, Settings};
+use crate::domain::settings::{EnvBindings, LocalSettings, Settings};
 
 /// The persistence target selected by the Config entry point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,9 @@ pub trait SettingsPort: Send {
 
     /// Load the saved settings for `scope`.
     ///
+    /// The environment editor replaces the entire map, so return only the
+    /// bindings stored in this scope even when other fields inherit defaults.
+    ///
     /// # Errors
     ///
     /// Returns an error when the backend cannot read the selected scope.
@@ -48,6 +51,37 @@ pub trait SettingsPort: Send {
     ///
     /// Returns an error when the backend cannot save the selected scope.
     fn save(&mut self, scope: SettingsScope, settings: &Settings) -> io::Result<()>;
+
+    /// Merge the main Config form's edits and return the resulting view.
+    /// Persistent adapters must hold the scope lock across this operation
+    /// and apply workspace edits to the raw local overrides.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the latest settings cannot be read or saved.
+    fn save_config(
+        &mut self,
+        scope: SettingsScope,
+        saved: &Settings,
+        draft: &Settings,
+    ) -> io::Result<Settings> {
+        let latest = self.read(scope)?;
+        let merged = match scope {
+            SettingsScope::Global => latest.with_config_changes(Some(saved), draft),
+            SettingsScope::Workspace => {
+                // In-memory ports expose one flat snapshot per scope. Clear
+                // its old ref before applying a switch to current checkout.
+                let local = LocalSettings::from(&latest).with_config_changes(Some(saved), draft);
+                Settings {
+                    default_branch: None,
+                    ..latest
+                }
+                .with_local(&local)
+            }
+        };
+        self.save(scope, &merged)?;
+        Ok(merged)
+    }
 
     /// Persist only the environment bindings owned by `scope`.
     ///

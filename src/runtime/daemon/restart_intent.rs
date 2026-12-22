@@ -55,14 +55,14 @@ impl RestartIntent {
         if self.operation_id != pending.operation_id {
             return Ok(false);
         }
-        let mut expected = self.runtimes.clone();
+        let mut expected = self.runtimes.iter().collect::<Vec<_>>();
         let mut actual = pending
             .agents
             .iter()
-            .map(|item| item.agent.runtime.clone())
+            .map(|item| &item.agent.runtime)
             .collect::<Vec<_>>();
-        expected.sort_by_key(|runtime| runtime.agent_runtime_id.as_str());
-        actual.sort_by_key(|runtime| runtime.agent_runtime_id.as_str());
+        expected.sort_by_key(|runtime| runtime.agent_runtime_id);
+        actual.sort_by_key(|runtime| runtime.agent_runtime_id);
         if self.schema_version != 1
             || expected.is_empty()
             || expected.len() > AGENT_RUNTIME_LIMIT
@@ -249,6 +249,16 @@ mod tests {
         for item in &mut pending.agents {
             item.continue_work = false;
         }
+        // Runtime IDs establish order but never replace the full ownership check.
+        let original = pending.agents[0].agent.runtime.terminal.terminal_id;
+        pending.agents[0].agent.runtime.terminal.terminal_id =
+            usagi_core::domain::id::TerminalId::new();
+        assert_eq!(
+            intent.apply(&mut pending).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(pending.agents.iter().all(|item| !item.continue_work));
+        pending.agents[0].agent.runtime.terminal.terminal_id = original;
         assert!(intent.apply(&mut pending).unwrap());
         assert!(pending.agents.iter().all(|item| item.continue_work));
         pending.agents[0].agent.phase = AgentPhase::Ended;

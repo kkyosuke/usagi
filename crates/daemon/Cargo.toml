@@ -17,6 +17,8 @@ serde.workspace = true
 # Unix peer credentials and socket ownership checks are transport concerns of
 # the daemon boundary, never part of the protocol core.
 libc.workspace = true
+# Directory-relative removal and non-blocking Linux Unix-socket connect.
+rustix = { workspace = true, features = ["net"] }
 portable-pty.workspace = true
 chrono.workspace = true
 anyhow.workspace = true

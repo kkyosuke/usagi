@@ -179,6 +179,18 @@ fn drain_host_actions(
     );
 }
 
+/// The worker sends the reducer event before the lane completion. Wait for the
+/// single admitted command, then put its completion back for the UI's drain.
+fn drain_next_session_completion(ui: &mut WorkspaceIoRuntime, lane: &mut SessionCommandLane) {
+    let completion = lane
+        .completions
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("session command worker did not return its completion");
+    ui.session_completion_sender.send(completion).unwrap();
+    drain_session_completions(ui, lane);
+    assert!(ui.active_session_command.is_none());
+}
+
 /// A scripted resident session-inventory lane. It records every wake and
 /// hands over queued snapshots the way the daemon-backed lane hands over
 /// what its worker already fetched — so a test can assert the frame loop
@@ -1502,14 +1514,7 @@ fn assert_busy_pair(first: ConcurrentSessionRequest, second: ConcurrentSessionRe
         .recv_timeout(std::time::Duration::from_secs(1))
         .unwrap();
     assert!(first_completion.try_recv().is_err());
-    for _ in 0..100 {
-        drain_session_completions(&mut ui, &mut command_lane);
-        if ui.active_session_command.is_none() {
-            break;
-        }
-        std::thread::yield_now();
-    }
-    assert!(ui.active_session_command.is_none());
+    drain_next_session_completion(&mut ui, &mut command_lane);
     assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
@@ -2621,6 +2626,7 @@ struct FakeLoader {
     missing_calls: Vec<Vec<PathBuf>>,
     unregistered: Vec<PathBuf>,
     unregister_calls: usize,
+    unregister_result: Option<Result<Vec<PathBuf>, &'static str>>,
     created: Vec<NewRequest>,
     fail: bool,
     /// Stands in for the daemon refusing to adopt or describe the workspace
@@ -2790,21 +2796,24 @@ impl WorkspaceLoader for FakeLoader {
             .collect())
     }
 
-    fn cleanup_missing(&mut self, paths: Option<&[PathBuf]>) -> io::Result<Vec<PathBuf>> {
+    fn cleanup_missing(&mut self, expected: &[Workspace]) -> io::Result<Vec<PathBuf>> {
         self.cleanup_calls += 1;
-        if let Some(paths) = paths {
-            self.cleanup_candidates.push(paths.to_vec());
-        }
+        self.cleanup_candidates
+            .push(expected.iter().map(|w| w.path.clone()).collect());
         self.cleanup_error.map_or_else(
             || Ok(self.cleanup_removed.clone()),
             |error| Err(io::Error::other(error)),
         )
     }
 
-    fn unregister(&mut self, paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    fn unregister(&mut self, expected: &[Workspace]) -> io::Result<Vec<PathBuf>> {
         self.unregister_calls += 1;
-        self.unregistered.extend_from_slice(paths);
-        Ok(paths.to_vec())
+        let paths = expected.iter().map(|w| w.path.clone()).collect::<Vec<_>>();
+        self.unregistered.extend_from_slice(&paths);
+        self.unregister_result
+            .take()
+            .unwrap_or(Ok(paths))
+            .map_err(io::Error::other)
     }
 
     fn dispatch_create(&mut self, effect: WorkspaceCreateEffect) -> io::Result<()> {

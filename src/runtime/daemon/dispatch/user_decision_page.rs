@@ -86,42 +86,15 @@ pub(super) fn page_error(error: UserDecisionPageError) -> ProtocolError {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::hello;
     use super::*;
-    use usagi_core::{
-        domain::{
-            agent::CallerRef,
-            id::{AgentId, OperationId, UserDecisionId},
-            user_decision::{
-                UserDecision, UserDecisionOwner, UserDecisionSelectionMode, UserDecisionStatus,
-            },
-        },
-        infrastructure::ipc::{
-            BuildIdentity, ConnectionId, DaemonGeneration, GenerationRole, ProtocolLimits,
-            ProtocolVersion,
+    use usagi_core::domain::{
+        agent::CallerRef,
+        id::{AgentId, OperationId, UserDecisionId},
+        user_decision::{
+            UserDecision, UserDecisionOwner, UserDecisionSelectionMode, UserDecisionStatus,
         },
     };
-
-    fn hello() -> ServerHello {
-        ServerHello {
-            connection_nonce: "test".into(),
-            connection_id: ConnectionId("connection".into()),
-            daemon_generation: DaemonGeneration("generation".into()),
-            generation_role: GenerationRole::Active,
-            protocol: ProtocolVersion {
-                generation: 1,
-                revision: 0,
-            },
-            capabilities: vec![],
-            build: BuildIdentity {
-                version: "test".into(),
-                commit: "test".into(),
-                target: "test".into(),
-                artifact: "test".into(),
-            },
-            limits: ProtocolLimits::default(),
-            daemon_process: None,
-        }
-    }
 
     fn decision() -> UserDecision {
         UserDecision {

@@ -151,10 +151,9 @@ struct Line {
     cells: Vec<TerminalPoint>,
 }
 
-/// The display width of `ch`, at least one column (a zero-width char still
-/// occupies the cell it was written to in the decoded grid).
+/// An uncomposed accent shares the preceding cell in the decoded grid.
 fn char_width(ch: char) -> usize {
-    UnicodeWidthChar::width(ch).unwrap_or(0).max(1)
+    UnicodeWidthChar::width(ch).unwrap_or(1)
 }
 
 /// Expand `viewport` rows into a per-display-column grid. The width is the widest
@@ -178,11 +177,20 @@ fn expand(viewport: &[String]) -> Columns {
 fn columns_of(row: &str, width: usize) -> Vec<char> {
     let mut cols = Vec::with_capacity(width);
     for ch in row.chars() {
+        let columns = char_width(ch);
+        if columns == 0 {
+            // A decorated ASCII letter is no longer an ASCII URL character.
+            // Keep this cell out of links without shifting later hit targets.
+            if let Some(previous) = cols.last_mut() {
+                *previous = ch;
+            }
+            continue;
+        }
         cols.push(ch);
         // A wide glyph's trailing column(s) carry no character of their own; a
         // blank keeps them out of any URL run by representing the wide-glyph
         // continuation cell explicitly.
-        cols.extend(std::iter::repeat_n(' ', char_width(ch) - 1));
+        cols.extend(std::iter::repeat_n(' ', columns - 1));
     }
     cols.truncate(width);
     cols.resize(width, ' ');
@@ -530,6 +538,22 @@ mod tests {
                 "col {col}",
             );
         }
+    }
+
+    #[test]
+    fn combining_marks_keep_click_columns_and_do_not_form_ascii_links() {
+        assert_eq!(columns_of("\u{301}ab", 2), ['a', 'b']);
+        let view = grid(32, &["q\u{301}界\u{301} https://example.org"]);
+        assert_eq!(url_at(&view, at(0, 3)), None);
+        assert_eq!(
+            url_at(&view, at(0, 4)).as_deref(),
+            Some("https://example.org")
+        );
+        assert!(link_cells(&view).contains(&at(0, 4)));
+        assert_eq!(
+            link_cells(&grid(32, &["h\u{301}ttps://example.org"])),
+            HashSet::new()
+        );
     }
 
     #[test]

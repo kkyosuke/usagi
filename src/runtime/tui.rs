@@ -27,7 +27,7 @@ use usagi_core::domain::note::Scratchpad;
 use usagi_core::domain::session::{SessionOrigin, SessionRecord};
 use usagi_core::domain::session_lifecycle::{ManagedSession, SessionLifecycleProjection};
 use usagi_core::domain::settings::{
-    EnvBindings, IconMode, LocalSettings, Settings, format_env_bindings, parse_env_bindings,
+    EnvBindings, IconMode, LocalSettings, Settings, valid_bindings,
 };
 use usagi_core::domain::terminal_launch::{
     TerminalLaunchRequest, TerminalLaunchScope, TerminalProfileId,
@@ -55,19 +55,19 @@ use usagi_core::infrastructure::store::settings::WorkspaceSettingsStore;
 use usagi_core::infrastructure::store::state::WorkspaceStateStore;
 use usagi_core::infrastructure::store::workspace::Storage;
 use usagi_core::usecase::env::EnvScope;
-use usagi_core::usecase::note::Target as StoreTarget;
+use usagi_core::usecase::note::{NoteEditOutcome, Target as StoreTarget, save_note_edit};
 use usagi_core::usecase::settings::{SettingsPort, SettingsScope};
 use usagi_core::usecase::workspace as workspace_usecase;
 use usagi_daemon::infrastructure::session_worktree::SystemGit;
 use usagi_tui::infrastructure::daemon_reply::{
     PrObservations, agent_inventory_request, agent_launch_request, correlate_agent_launch,
     daemon_error_reason, decode_attach_screen, decode_exact_agent_resume, decode_history_snapshot,
-    decode_restore_plan, decode_resume_terminal, decode_terminal_input_ack,
-    decode_terminal_input_ack_value, decode_terminal_inventory, decode_terminal_poll,
-    exact_agent_resume_request, history_snapshot_request, map_terminal_error,
+    decode_restore_plan, decode_resume_terminal, decode_session_overview,
+    decode_terminal_input_ack, decode_terminal_input_ack_value, decode_terminal_inventory,
+    decode_terminal_poll, exact_agent_resume_request, history_snapshot_request, map_terminal_error,
     owner_of_terminal_request, pr_snapshot_events, remove_session_payload, reply_geometry,
-    restore_plan_request, resume_terminal_request, terminal_inventory_matches_scope,
-    validate_unique_session_ids,
+    restore_plan_request, resume_terminal_request, session_overview_request,
+    terminal_inventory_matches_scope, validate_unique_session_ids,
 };
 use usagi_tui::infrastructure::live_input::classify_terminal_input;
 use usagi_tui::presentation::frame::{Frame, FrameRenderer};
@@ -301,6 +301,49 @@ impl RepoEnvironmentStore {
             error_id: "target-store-error".to_owned(),
         }
     }
+
+    fn save_memo(
+        &self,
+        target: Target,
+        expected_note: Option<&str>,
+        note: Option<String>,
+        request_id: RequestId,
+    ) -> BackendEvent {
+        let result = save_note_edit(
+            &self.store,
+            Self::resolve(target),
+            expected_note,
+            note,
+            Utc::now(),
+        );
+        let error = match result {
+            Ok(NoteEditOutcome::Saved {
+                scratchpad,
+                updated_at,
+            }) => {
+                return BackendEvent::NotesSaved {
+                    request_id,
+                    target,
+                    scratchpad,
+                    updated_at: Some(updated_at),
+                };
+            }
+            Ok(NoteEditOutcome::Conflict { current }) => {
+                return BackendEvent::NotesConflict {
+                    request_id,
+                    target,
+                    current,
+                };
+            }
+            Ok(NoteEditOutcome::MissingTarget) => Self::stale_target(),
+            Err(error) => Self::safe_error(error),
+        };
+        BackendEvent::NotesError {
+            request_id,
+            target,
+            error,
+        }
+    }
 }
 
 fn emit_session_favorites(
@@ -322,10 +365,14 @@ fn environment_entries(map: BTreeMap<String, String>) -> Vec<EnvironmentEntry> {
         .collect()
 }
 
-fn environment_map(entries: &[EnvironmentEntry]) -> BTreeMap<String, String> {
-    entries
-        .iter()
-        .map(|entry| (entry.name.clone(), entry.value.clone()))
+fn environment_map(entries: Vec<EnvironmentEntry>) -> EnvBindings {
+    let bindings = entries
+        .into_iter()
+        .map(|entry| (entry.name, entry.value))
+        .collect();
+    // Validate each binding directly so a newline in a value cannot create a key.
+    valid_bindings(&bindings)
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect()
 }
 
@@ -333,9 +380,8 @@ fn environment_map(entries: &[EnvironmentEntry]) -> BTreeMap<String, String> {
 /// `settings.json` in the data directory (every workspace inherits it) and the
 /// workspace's own `<workspace>/.usagi/settings.json`.
 ///
-/// A read reports the edited scope's own bindings plus what it inherits, so the
-/// workspace editor can show the global set without ever copying it into the
-/// workspace file. A write replaces exactly one scope's bindings under that
+/// A read keeps the edited scope's own bindings separate from what it inherits.
+/// A write replaces exactly one scope's bindings under that
 /// scope's cross-process lock, leaving the rest of the settings file untouched.
 struct SettingsEnvironmentStore {
     global: Storage,
@@ -360,22 +406,30 @@ impl SettingsEnvironmentStore {
         })
     }
 
-    fn write(&self, scope: EnvScope, bindings: EnvBindings) -> anyhow::Result<()> {
+    fn write(
+        &self,
+        scope: EnvScope,
+        bindings: EnvBindings,
+    ) -> anyhow::Result<(EnvBindings, EnvBindings)> {
         match scope {
             EnvScope::Global => {
                 let _lock = self.global.lock()?;
                 let mut settings = self.global.load_settings()?;
                 settings.env = bindings;
                 self.global.save_settings(&settings)?;
+                Ok((settings.env, EnvBindings::new()))
             }
             EnvScope::Workspace => {
+                // Read everything needed for the reply before committing.
+                // A failed global read must leave the workspace file untouched.
+                let inherited = self.global.load_settings()?.env;
                 let _lock = self.workspace.lock()?;
                 let mut local = self.workspace.load()?;
                 local.env = bindings;
                 self.workspace.save(&local)?;
+                Ok((local.env, inherited))
             }
         }
-        Ok(())
     }
 
     fn safe_error(_reason: impl std::fmt::Display) -> SafeError {
@@ -384,12 +438,12 @@ impl SettingsEnvironmentStore {
             error_id: "environment-settings-error".to_owned(),
         }
     }
-}
 
-#[coverage(off)] // coverage: reason=real_io owner=tui expires=2027-01-31 tests=settings_environment_store_persistence_contract
-impl EnvironmentStorePort for SettingsEnvironmentStore {
-    fn load(&mut self, scope: EnvScope) -> BackendEvent {
-        match self.read(scope) {
+    fn response(
+        scope: EnvScope,
+        result: anyhow::Result<(EnvBindings, EnvBindings)>,
+    ) -> BackendEvent {
+        match result {
             Ok((entries, inherited)) => BackendEvent::EnvironmentLoaded {
                 scope,
                 entries: environment_entries(entries),
@@ -401,18 +455,15 @@ impl EnvironmentStorePort for SettingsEnvironmentStore {
             },
         }
     }
+}
+
+impl EnvironmentStorePort for SettingsEnvironmentStore {
+    fn load(&mut self, scope: EnvScope) -> BackendEvent {
+        Self::response(scope, self.read(scope))
+    }
 
     fn save(&mut self, scope: EnvScope, entries: Vec<EnvironmentEntry>) -> BackendEvent {
-        // Save through the same validation a launch applies, then reflux what
-        // actually landed so the editor mirrors the stored file.
-        let bindings = parse_env_bindings(&format_env_bindings(&environment_map(&entries)));
-        match self.write(scope, bindings) {
-            Ok(()) => EnvironmentStorePort::load(self, scope),
-            Err(error) => BackendEvent::EnvironmentError {
-                scope,
-                error: Self::safe_error(error),
-            },
-        }
+        Self::response(scope, self.write(scope, environment_map(entries)))
     }
 }
 
@@ -503,47 +554,17 @@ impl BackendTargetStorePort for RepoEnvironmentStore {
     fn save_notes(
         &mut self,
         target: Target,
+        expected_note: Option<String>,
         scratchpad: Scratchpad,
         request_id: usagi_core::domain::id::RequestId,
         completions: Completions,
     ) {
-        let event = (|| -> Result<BackendEvent, SafeError> {
-            let scope = Self::resolve(target);
-            if !usagi_core::usecase::note::set_note(
-                &self.store,
-                scope,
-                scratchpad.note.as_deref().unwrap_or(""),
-                Utc::now(),
-            )
-            .map_err(Self::safe_error)?
-            {
-                return Err(Self::stale_target());
-            }
-            let stored = self
-                .store
-                .load()
-                .map_err(Self::safe_error)?
-                .ok_or_else(Self::stale_target)?;
-            let scratchpad = match target {
-                Target::Root(_) => stored.root_notes,
-                Target::Session(id) => stored
-                    .session_notes
-                    .get(&id)
-                    .cloned()
-                    .ok_or_else(Self::stale_target)?,
-            };
-            Ok(BackendEvent::NotesSaved {
-                request_id,
-                target,
-                scratchpad,
-                updated_at: Some(stored.updated_at),
-            })
-        })()
-        .unwrap_or_else(|error| BackendEvent::NotesError {
-            request_id,
+        let event = self.save_memo(
             target,
-            error,
-        });
+            expected_note.as_deref(),
+            scratchpad.note,
+            request_id,
+        );
         completions.emit(usagi_tui::usecase::application::controller::AppEvent::Backend(event));
     }
 
@@ -992,6 +1013,61 @@ impl BackendOverlayPort for ProductionOverlayPort {
 struct ProductionWorkspaceCommands {
     workspace: WorkspaceId,
     root: PathBuf,
+    /// Repeated open/close must not start concurrent scans of the same worktrees.
+    overview_worker: Option<thread::JoinHandle<()>>,
+}
+
+type OverviewFetch =
+    Box<dyn FnOnce(ClientPolicy, &Path, DaemonRequest) -> Result<DaemonReply, ClientError> + Send>;
+
+impl ProductionWorkspaceCommands {
+    fn start_overview(
+        &mut self,
+        workspace: WorkspaceId,
+        request_id: RequestId,
+        completions: Completions,
+        fetch: OverviewFetch,
+    ) {
+        let completions = Arc::new(completions);
+        let started = if workspace == self.workspace
+            && self
+                .overview_worker
+                .as_ref()
+                .is_none_or(thread::JoinHandle::is_finished)
+        {
+            let root = self.root.clone();
+            let worker = Arc::clone(&completions);
+            self.overview_worker = thread::Builder::new()
+                .spawn(move || {
+                    // The daemon's full scan may take six seconds. Use one bounded
+                    // attempt, independent of both the frame loop and list refresh.
+                    let policy = ClientPolicy {
+                        timeout_ms: ClientPolicy::cli().timeout_ms,
+                        reconnect_attempts: 0,
+                        ..ClientPolicy::tui()
+                    };
+                    let report = fetch(policy, &root, session_overview_request())
+                        .ok()
+                        .and_then(|reply| decode_session_overview(reply, workspace));
+                    worker.emit(AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                        workspace,
+                        request_id,
+                        report,
+                    }));
+                })
+                .ok();
+            self.overview_worker.is_some()
+        } else {
+            false
+        };
+        if !started {
+            completions.emit(AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                workspace,
+                request_id,
+                report: None,
+            }));
+        }
+    }
 }
 
 struct ProductionDaemonControl {
@@ -1193,6 +1269,23 @@ impl BackendWorkspaceCommandPort for ProductionWorkspaceCommands {
                 },
             ))));
         });
+    }
+
+    fn load_session_overview(
+        &mut self,
+        workspace: WorkspaceId,
+        request_id: RequestId,
+        completions: Completions,
+    ) {
+        self.start_overview(
+            workspace,
+            request_id,
+            completions,
+            Box::new(|policy, root, request| {
+                crate::runtime::daemon::policy_client_for_selected_workspace(policy, root)?
+                    .request(request)
+            }),
+        );
     }
 
     fn load_restore_plan(&mut self, workspace: WorkspaceId, completions: Completions) {
@@ -1596,6 +1689,7 @@ impl ControllerBackendFactory for ProductionBackendFactory {
             Box::new(ProductionWorkspaceCommands {
                 workspace: snapshot.workspace_id,
                 root: snapshot.workspace.path.clone(),
+                overview_worker: None,
             }),
         )
         .with_daemon_control(Box::new(ProductionDaemonControl {
@@ -3955,7 +4049,10 @@ fn build_session_command_wire(
             ),
         )),
         SessionCommand::List => Ok((SessionAction::List, serde_json::json!({}))),
-        SessionCommand::Overview => Ok((SessionAction::Overview, serde_json::json!({}))),
+        // A change summary cannot be decoded as a lifecycle snapshot.
+        SessionCommand::Overview => {
+            Err("session overview requires the TUI overview port".to_owned())
+        }
         SessionCommand::Resume { .. } => {
             // Resume spawns a runtime the caller must attach to. Only the
             // controller's `ResumeAgent` effect owns that pending pane, so
@@ -4386,6 +4483,42 @@ impl PersistentSettingsPort {
             workspace: None,
         })
     }
+
+    fn workspace_view(mut global: Settings, mut local: LocalSettings) -> Settings {
+        // Only launch merges environment bindings. Config counts and edits
+        // the raw workspace bindings before and after a preferences save.
+        global.env = std::mem::take(&mut local.env);
+        global.with_local(&local)
+    }
+
+    fn write_config(
+        &self,
+        scope: SettingsScope,
+        saved: Option<&Settings>,
+        draft: &Settings,
+    ) -> std::io::Result<Settings> {
+        match scope {
+            SettingsScope::Global => {
+                let _lock = self.storage.lock().map_err(io_error)?;
+                let latest = self.storage.load_settings().map_err(io_error)?;
+                let merged = latest.with_config_changes(saved, draft);
+                self.storage.save_settings(&merged).map_err(io_error)?;
+                Ok(merged)
+            }
+            SettingsScope::Workspace => {
+                let workspace = self
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| io_error("workspace settings require an opened workspace"))?;
+                let _lock = workspace.lock().map_err(io_error)?;
+                let global = self.storage.load_settings().map_err(io_error)?;
+                let latest = workspace.load().map_err(io_error)?;
+                let merged = latest.with_config_changes(saved, draft);
+                workspace.save(&merged).map_err(io_error)?;
+                Ok(Self::workspace_view(global, merged))
+            }
+        }
+    }
 }
 
 impl SettingsPort for PersistentSettingsPort {
@@ -4410,33 +4543,22 @@ impl SettingsPort for PersistentSettingsPort {
                     .transpose()
                     .map_err(io_error)?
                     .unwrap_or_default();
-                global.with_local(&local)
+                Self::workspace_view(global, local)
             }
         })
     }
 
     fn save(&mut self, scope: SettingsScope, settings: &Settings) -> std::io::Result<()> {
-        match scope {
-            SettingsScope::Global => {
-                let _lock = self.storage.lock().map_err(io_error)?;
-                let latest = self.storage.load_settings().map_err(io_error)?;
-                self.storage
-                    .save_settings(&latest.with_config(settings))
-                    .map_err(io_error)?;
-            }
-            SettingsScope::Workspace => {
-                let workspace = self
-                    .workspace
-                    .as_ref()
-                    .ok_or_else(|| io_error("workspace settings require an opened workspace"))?;
-                let _lock = workspace.lock().map_err(io_error)?;
-                let latest = workspace.load().map_err(io_error)?;
-                workspace
-                    .save(&latest.with_config(settings))
-                    .map_err(io_error)?;
-            }
-        }
-        Ok(())
+        self.write_config(scope, None, settings).map(drop)
+    }
+
+    fn save_config(
+        &mut self,
+        scope: SettingsScope,
+        saved: &Settings,
+        draft: &Settings,
+    ) -> std::io::Result<Settings> {
+        self.write_config(scope, Some(saved), draft)
     }
 
     fn save_environment(
@@ -4770,6 +4892,8 @@ fn load_workspace_notes(
 
 struct FsWorkspaceLoader {
     storage: Storage,
+    // The same path can be registered again while an old TUI still holds its deck.
+    registration_times: BTreeMap<PathBuf, chrono::DateTime<Utc>>,
     create_completion: Option<mpsc::Receiver<WorkspaceCreateCompletion>>,
     registry_refresh_completion: Option<mpsc::Receiver<std::io::Result<Vec<Workspace>>>>,
 }
@@ -4778,6 +4902,7 @@ impl FsWorkspaceLoader {
     fn new(storage: Storage) -> Self {
         Self {
             storage,
+            registration_times: BTreeMap::new(),
             create_completion: None,
             registry_refresh_completion: None,
         }
@@ -4788,8 +4913,54 @@ impl FsWorkspaceLoader {
         Ok(Self::new(Storage::open_default().map_err(io_error)?))
     }
 
+    fn verify_workspace(&self, path: &Path) -> std::io::Result<()> {
+        use usagi_core::infrastructure::workspace_state;
+        workspace_state::recorded(&self.storage.dir().join("daemon"), path)
+            .and_then(|record| record.map(|state| state.verify()).transpose())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))?;
+        if self.registration_times.contains_key(path)
+            && !self
+                .storage
+                .load_workspaces()
+                .map_err(io_error)?
+                .iter()
+                .any(|registered| {
+                    registered.path == path && self.is_current_registration(registered)
+                })
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Project registration changed. Close the old project tabs and reopen.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_current_registration(&self, workspace: &Workspace) -> bool {
+        self.registration_times.get(&workspace.path) == Some(&workspace.created_at)
+    }
+
+    fn remember_open(&mut self, workspace: &Workspace) {
+        self.registration_times
+            .insert(workspace.path.clone(), workspace.created_at);
+    }
+
+    fn forget_registrations(&mut self, removed: &[PathBuf]) {
+        // A completed Add refresh from an earlier deck may still be queued.
+        self.registry_refresh_completion = None;
+        for path in removed {
+            self.registration_times.remove(path);
+        }
+    }
+
     fn initialize_workspace_settings(&self, path: &Path) -> std::io::Result<()> {
-        let defaults = self.storage.load_settings().map_err(io_error)?;
+        let defaults = match self.storage.load_settings() {
+            Ok(settings) => settings,
+            // Let Home use its fallback without pinning it as the local
+            // defaults. A later open can initialize from repaired settings.
+            Err(error) if error.is::<serde_json::Error>() => return Ok(()),
+            Err(error) => return Err(io_error(error)),
+        };
         WorkspaceSettingsStore::new(path)
             .initialize(&LocalSettings::from(&defaults))
             .map_err(io_error)
@@ -4856,6 +5027,7 @@ impl WorkspaceLoader for FsWorkspaceLoader {
 
     fn open(&mut self, path: &Path) -> std::io::Result<WorkspaceSnapshot> {
         let path = resolve_workspace_path(path)?;
+        self.verify_workspace(&path)?;
         let previous = crate::runtime::daemon::opened_workspace();
         // Declare the workspace being opened before anything else touches the
         // daemon: a running multi-tenant daemon selects or adopts this exact
@@ -4876,9 +5048,9 @@ impl WorkspaceLoader for FsWorkspaceLoader {
             self.initialize_workspace_settings(&workspace.path)?;
             Self::runtime_snapshot(workspace, lifecycle)
         })();
-        if result.is_err()
-            && let Some(previous) = previous
-        {
+        if let Ok(snapshot) = &result {
+            self.remember_open(&snapshot.workspace);
+        } else if let Some(previous) = previous {
             let _ = crate::runtime::daemon::declare_opened_workspace(&previous);
         }
         result
@@ -4886,6 +5058,7 @@ impl WorkspaceLoader for FsWorkspaceLoader {
 
     fn refresh(&mut self, path: &Path) -> std::io::Result<WorkspaceSnapshot> {
         let opened = resolve_workspace_path(path)?;
+        self.verify_workspace(&opened)?;
         // Refresh is observational: selecting an inactive Garden cache queries
         // that workspace directly without mutating the process-wide
         // `OPENED_WORKSPACE` that background lanes and production ports observe.
@@ -4921,15 +5094,23 @@ impl WorkspaceLoader for FsWorkspaceLoader {
         &mut self,
         projects: &usagi_core::domain::recent::LastProjectSet,
     ) -> std::io::Result<()> {
-        self.storage.save_last_projects(projects).map_err(io_error)
+        workspace_usecase::record_last_projects(&self.storage, projects, |w| {
+            self.is_current_registration(w)
+        })
+        .map_err(io_error)
     }
 
     fn entry_projects(&mut self) -> std::io::Result<EntryProjects> {
+        self.registration_times.clear();
+        self.registry_refresh_completion = None;
         load_welcome_screen_data(&self.storage)
     }
 
     fn record_unite(&mut self, paths: &[PathBuf]) -> std::io::Result<()> {
-        workspace_usecase::touch_unite(&self.storage, paths, Utc::now()).map_err(io_error)
+        workspace_usecase::touch_unite(&self.storage, paths, Utc::now(), |w| {
+            self.is_current_registration(w)
+        })
+        .map_err(io_error)
     }
 
     fn dispatch_registry_refresh(&mut self) -> std::io::Result<bool> {
@@ -4967,6 +5148,7 @@ impl WorkspaceLoader for FsWorkspaceLoader {
     }
 
     fn activate_prepared(&mut self, path: &Path) -> std::io::Result<()> {
+        self.verify_workspace(path)?;
         crate::runtime::daemon::declare_opened_workspace(path).map(|_| ())
     }
 
@@ -4981,17 +5163,18 @@ impl WorkspaceLoader for FsWorkspaceLoader {
             .collect()
     }
 
-    fn cleanup_missing(&mut self, paths: Option<&[PathBuf]>) -> std::io::Result<Vec<PathBuf>> {
-        workspace_usecase::forget_missing(&self.storage, paths, workspace_directory_missing)
-            .map_err(io_error)
+    fn cleanup_missing(&mut self, expected: &[Workspace]) -> std::io::Result<Vec<PathBuf>> {
+        let removed =
+            crate::runtime::workspace_forget::forget_registered(&self.storage, expected, true)?;
+        self.forget_registrations(&removed);
+        Ok(removed)
     }
 
-    fn unregister(&mut self, paths: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
-        Ok(workspace_usecase::remove(&self.storage, paths)
-            .map_err(io_error)?
-            .into_iter()
-            .map(|workspace| workspace.path)
-            .collect())
+    fn unregister(&mut self, expected: &[Workspace]) -> std::io::Result<Vec<PathBuf>> {
+        let removed =
+            crate::runtime::workspace_forget::forget_registered(&self.storage, expected, false)?;
+        self.forget_registrations(&removed);
+        Ok(removed)
     }
 
     fn dispatch_create(&mut self, effect: WorkspaceCreateEffect) -> std::io::Result<()> {
@@ -5079,6 +5262,9 @@ impl WorkspaceLoader for FsWorkspaceLoader {
         match receiver.try_recv() {
             Ok(completion) => {
                 self.create_completion = None;
+                if let Ok(snapshot) = &completion.result {
+                    self.remember_open(&snapshot.workspace);
+                }
                 Some(completion)
             }
             Err(mpsc::TryRecvError::Empty) => None,
@@ -5562,7 +5748,7 @@ fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     if error.kind() == std::io::ErrorKind::Interrupted {
-                        let projects = load_screen_graph_data(&loader.storage, Start::Welcome)?;
+                        let projects = loader.entry_projects()?;
                         return presentation::run_screen_graph(
                             terminal,
                             presentation::ScreenGraphRun::new(
@@ -5580,7 +5766,7 @@ fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
                     let Some(notice) = application::open_failure_notice(&error) else {
                         return Err(error);
                     };
-                    let projects = load_screen_graph_data(&loader.storage, Start::Welcome)?;
+                    let projects = loader.entry_projects()?;
                     return presentation::run_screen_graph(
                         terminal,
                         presentation::ScreenGraphRun::new(
@@ -5620,7 +5806,7 @@ fn launch_workspace(out: &mut dyn Write, path: &Path) -> std::io::Result<()> {
                 Exit::Welcome => {
                     // Read Recent now, not at launch: the workspace that was
                     // just left is the most recent one and belongs at the top.
-                    let projects = load_screen_graph_data(&loader.storage, Start::Welcome)?;
+                    let projects = loader.entry_projects()?;
                     presentation::run_screen_graph(
                         terminal,
                         presentation::ScreenGraphRun::new(
@@ -9423,6 +9609,101 @@ mod tests {
     }
 
     #[test]
+    fn replaced_workspace_is_rejected_before_daemon_startup_with_recovery_advice() {
+        use usagi_core::infrastructure::workspace_state;
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().canonicalize().unwrap();
+        let mut loader = FsWorkspaceLoader::new(Storage::new(parent.join("data")));
+        let path = parent.join("push");
+        std::fs::create_dir(&path).unwrap();
+        let original = Workspace::new("push", path.clone());
+        loader
+            .storage
+            .save_workspaces(std::slice::from_ref(&original))
+            .unwrap();
+        loader.verify_workspace(&path).unwrap();
+        workspace_state::resolve(&loader.storage.dir().join("daemon"), &path).unwrap();
+        loader.verify_workspace(&path).unwrap();
+
+        std::fs::rename(&path, parent.join("previous")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let error = loader.open(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("Ctrl-X"));
+        assert!(loader.refresh(&path).is_err());
+        assert!(loader.activate_prepared(&path).is_err());
+        assert_eq!(loader.storage.load_workspaces().unwrap(), [original]);
+    }
+
+    #[test]
+    fn registration_change_invalidates_old_confirmations_refreshes_and_deck_writes() {
+        use usagi_core::domain::recent::LastProjectSet;
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().canonicalize().unwrap();
+        let mut loader = FsWorkspaceLoader::new(Storage::new(parent.join("data")));
+        let alpha = Workspace::new("alpha", parent.join("alpha"));
+        let beta = Workspace::new("beta", parent.join("beta"));
+        let deck = LastProjectSet {
+            paths: vec![alpha.path.clone(), beta.path.clone()],
+            active: alpha.path.clone(),
+        };
+        for workspace in [&alpha, &beta] {
+            std::fs::create_dir(&workspace.path).unwrap();
+            loader.remember_open(workspace);
+        }
+        loader
+            .storage
+            .save_workspaces(&[alpha.clone(), beta.clone()])
+            .unwrap();
+        loader.verify_workspace(&alpha.path).unwrap();
+        loader.record_last_projects(&deck).unwrap();
+        loader.record_unite(&deck.paths).unwrap();
+        let mut replacement = alpha.clone();
+        replacement.created_at += chrono::Duration::seconds(1);
+        loader
+            .storage
+            .save_workspaces(&[replacement.clone(), beta.clone()])
+            .unwrap();
+        assert!(loader.verify_workspace(&alpha.path).is_err());
+        assert!(loader.record_last_projects(&deck).is_err());
+        assert!(loader.record_unite(&deck.paths).is_err());
+        assert!(loader.unregister(std::slice::from_ref(&alpha)).is_err());
+        std::fs::remove_dir(&alpha.path).unwrap();
+        assert!(
+            loader
+                .cleanup_missing(std::slice::from_ref(&alpha))
+                .is_err()
+        );
+        std::fs::create_dir(&alpha.path).unwrap();
+        assert_eq!(
+            loader.storage.load_last_projects().unwrap(),
+            Some(deck.clone())
+        );
+        assert_eq!(
+            loader.storage.load_workspaces().unwrap(),
+            [replacement.clone(), beta.clone()]
+        );
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Ok(vec![replacement.clone()])).unwrap();
+        loader.registry_refresh_completion = Some(receiver);
+        assert_eq!(
+            loader
+                .unregister(std::slice::from_ref(&replacement))
+                .unwrap(),
+            std::slice::from_ref(&replacement.path)
+        );
+        assert!(loader.take_registry_refresh().is_none());
+        assert!(!loader.registration_times.contains_key(&replacement.path));
+        assert!(loader.is_current_registration(&beta));
+        assert!(loader.record_last_projects(&deck).is_err());
+        assert_eq!(
+            loader.storage.load_last_projects().unwrap().unwrap().paths,
+            [beta.path]
+        );
+        assert!(replacement.path.is_dir());
+    }
+
+    #[test]
     fn missing_projects_stay_hidden_until_restored_or_explicitly_cleaned() {
         use usagi_core::domain::recent::{Recent, Unite};
         let temporary = tempfile::tempdir().unwrap();
@@ -9455,13 +9736,14 @@ mod tests {
         std::fs::create_dir(&gone.path).unwrap();
         assert_eq!(loader.entry_projects().unwrap().available, registered);
         assert_eq!(
-            loader
-                .cleanup_missing(Some(std::slice::from_ref(&gone.path)))
-                .unwrap(),
+            loader.cleanup_missing(std::slice::from_ref(&gone)).unwrap(),
             Vec::<std::path::PathBuf>::new()
         );
         std::fs::remove_dir(&gone.path).unwrap();
-        assert_eq!(loader.cleanup_missing(None).unwrap(), vec![gone.path]);
+        assert_eq!(
+            loader.cleanup_missing(&registered).unwrap(),
+            vec![gone.path]
+        );
         // A later cleanup may have no matching group at all.
         let outside = Workspace::new("outside", temporary.path().join("outside"));
         loader
@@ -9470,7 +9752,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             loader
-                .cleanup_missing(Some(std::slice::from_ref(&outside.path)))
+                .cleanup_missing(std::slice::from_ref(&outside))
                 .unwrap(),
             vec![outside.path]
         );
@@ -9557,6 +9839,8 @@ mod tests {
     #[test]
     fn saved_project_loader_prunes_unregistered_members_without_rewriting_the_deck() {
         use usagi_core::domain::recent::LastProjectSet;
+        use usagi_core::usecase::ports::WorkspaceRepository;
+
         let temporary = tempfile::tempdir().unwrap();
         let mut loader = FsWorkspaceLoader::new(Storage::new(temporary.path()));
         assert!(loader.last_projects().unwrap().is_none());
@@ -9571,7 +9855,10 @@ mod tests {
             ],
             active: deleted.path.clone(),
         };
-        loader.record_last_projects(&saved).unwrap();
+        loader
+            .storage
+            .transact(|tx| tx.replace_last_projects(Some(&saved)))
+            .unwrap();
         loader
             .storage
             .save_workspaces(&[alpha.clone(), deleted])
@@ -10066,13 +10353,14 @@ mod tests {
         )
         .unwrap();
         let scope = StoreTarget::Managed(id);
-        usagi_core::usecase::note::add_todo(&store.store, scope, "MCP-added todo", Utc::now())
-            .unwrap();
+        let future = chrono::DateTime::<Utc>::MAX_UTC - chrono::Duration::seconds(1);
+        usagi_core::usecase::note::add_todo(&store.store, scope, "MCP-added todo", future).unwrap();
         let request_id = RequestId::new();
         let (save, receiver) = Completions::channel();
         BackendTargetStorePort::save_notes(
             &mut store,
             Target::Session(id),
+            None,
             Scratchpad {
                 note: Some("日本語\n次の行".into()),
                 ..Default::default()
@@ -10091,7 +10379,11 @@ mod tests {
         };
         assert_eq!(target, Target::Session(id));
         assert_eq!(response_id, request_id);
-        assert!(updated_at.is_some());
+        assert!(updated_at.unwrap() > future);
+        assert_eq!(
+            updated_at,
+            Some(store.store.load().unwrap().unwrap().updated_at)
+        );
         assert_eq!(scratchpad.note.as_deref(), Some("日本語\n次の行"));
         assert_eq!(scratchpad.todos[0].text, "MCP-added todo");
         let (load, receiver) = Completions::channel();
@@ -10108,6 +10400,7 @@ mod tests {
         BackendTargetStorePort::save_notes(
             &mut store,
             Target::Session(SessionId::new()),
+            None,
             Scratchpad::default(),
             request_id,
             save,
@@ -10115,6 +10408,54 @@ mod tests {
         assert!(
             matches!(receiver.recv().unwrap(), AppEvent::Backend(BackendEvent::NotesError { request_id: response_id, .. }) if response_id == request_id)
         );
+    }
+
+    #[test]
+    fn repo_notes_overwrite_conflicts_again_when_the_previewed_version_changes() {
+        use usagi_core::usecase::note;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let store = RepoEnvironmentStore::new(
+            workspace.path(),
+            SettingsEnvironmentStore::new(workspace.path().to_path_buf(), workspace.path()),
+            workspace.path().to_path_buf(),
+        );
+        let id = SessionId::new();
+        let scope = StoreTarget::Managed(id);
+        let target = Target::Session(id);
+        let request_id = RequestId::new();
+        note::initialize_session(&store.store, id, "memo", &Scratchpad::default()).unwrap();
+        let save = |expected: Option<&str>| {
+            store.save_memo(target, expected, Some("draft".into()), request_id)
+        };
+        let mut expected = None;
+        for text in ["Agent edit", "third writer", ""] {
+            assert!(note::set_note(&store.store, scope, text, Utc::now()).unwrap());
+            let current = note::note(&store.store, scope).unwrap();
+            assert_eq!(
+                save(expected.as_deref()),
+                BackendEvent::NotesConflict {
+                    request_id,
+                    target,
+                    current: current.clone()
+                }
+            );
+            assert_eq!(note::note(&store.store, scope).unwrap(), current);
+            expected = current;
+        }
+        assert!(matches!(
+            save(expected.as_deref()),
+            BackendEvent::NotesSaved { .. }
+        ));
+        assert_eq!(
+            note::note(&store.store, scope).unwrap().as_deref(),
+            Some("draft")
+        );
+        std::fs::write(store.store.state_path(), "unreadable").unwrap();
+        assert!(matches!(
+            save(Some("draft")),
+            BackendEvent::NotesError { .. }
+        ));
     }
 
     #[test]
@@ -10236,8 +10577,8 @@ mod tests {
                     && inherited.is_empty()
         ));
 
-        // The workspace scope owns only its own bindings but reports the global
-        // ones as inherited, so the editor can show what is already set.
+        // The workspace editor only owns its own bindings. Inherited entries
+        // stay separate from the source it edits.
         assert!(matches!(
             EnvironmentStorePort::save(
                 &mut store,
@@ -10252,6 +10593,15 @@ mod tests {
                     && entries[0].name == "RUST_LOG"
                     && inherited.len() == 1
                     && inherited[0].name == "GH_TOKEN"
+        ));
+
+        assert!(matches!(
+            EnvironmentStorePort::load(&mut store, EnvScope::Global),
+            BackendEvent::EnvironmentLoaded { scope: EnvScope::Global, entries, inherited }
+                if entries.len() == 1
+                    && entries[0].name == "GH_TOKEN"
+                    && entries[0].value == "op://Private/GitHub/token"
+                    && inherited.is_empty()
         ));
 
         // The writes landed in the two settings files, and the global save left
@@ -10572,6 +10922,300 @@ mod tests {
     }
 
     #[test]
+    fn global_config_merges_distinct_edits_and_the_last_edit_to_the_same_field_wins() {
+        let data = tempfile::tempdir().unwrap();
+        let mut port = PersistentSettingsPort {
+            storage: Storage::new(data.path()),
+            workspace: None,
+        };
+        let mut other = PersistentSettingsPort {
+            storage: Storage::new(data.path()),
+            workspace: None,
+        };
+        let mut first = super::Config::load(&mut port);
+        let mut second = super::Config::load(&mut other);
+        first.cycle_theme(true);
+        second.cycle_theme(false);
+        second.cycle_agent_idle_sleep(true);
+        assert!(second.commit_save(&mut other));
+        let env = BTreeMap::from([("GLOBAL".to_owned(), "updated".to_owned())]);
+        other.save_environment(SettingsScope::Global, &env).unwrap();
+
+        assert!(first.commit_save(&mut port));
+        let stored = other.read(SettingsScope::Global).unwrap();
+        assert_eq!(stored.theme, Theme::Dark);
+        assert_eq!(
+            stored.agent_idle_sleep_hours,
+            second.settings().agent_idle_sleep_hours
+        );
+        assert_eq!(stored.env, env);
+        assert_eq!(first.settings(), &stored);
+        assert!(!first.is_dirty());
+    }
+
+    #[test]
+    fn workspace_config_keeps_concurrent_edits_and_missing_overrides_across_saves() {
+        use usagi_core::domain::settings::DefaultModel;
+        use usagi_tui::usecase::application::controller::BranchChoice;
+
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = WorkspaceSettingsStore::new(workspace.path());
+        store.save(&LocalSettings::default()).unwrap();
+        let mut port = PersistentSettingsPort {
+            storage: Storage::new(data.path()),
+            workspace: Some(WorkspaceSettingsStore::new(workspace.path())),
+        };
+        let open = |port: &mut PersistentSettingsPort| {
+            super::Config::load_workspace_with_available_models_and_branches(
+                port,
+                super::AvailableAgentModels::all(),
+                &[BranchChoice {
+                    label: "topic".into(),
+                    refname: "refs/heads/topic".into(),
+                }],
+            )
+        };
+        let mut memory = open(&mut port);
+        let mut branch = open(&mut port);
+        memory.cycle_memory_enabled();
+        branch.cycle_default_branch(true);
+        assert!(branch.commit_save(&mut port));
+        let saved = store.load().unwrap();
+        assert_eq!(saved.default_branch.as_deref(), Some("refs/heads/topic"));
+        assert_eq!(saved.default_model, None);
+        assert_eq!(saved.memory_enabled, None);
+
+        let global = Settings {
+            default_model: DefaultModel::Agy,
+            env: BTreeMap::from([("GLOBAL".into(), "inherited".into())]),
+            ..Settings::default()
+        };
+        port.storage.save_settings(&global).unwrap();
+        let env = BTreeMap::from([("LOCAL".to_owned(), "fresh".to_owned())]);
+        port.save_environment(SettingsScope::Workspace, &env)
+            .unwrap();
+        port.save_workspace_setup_commands(&["cargo fetch".into()])
+            .unwrap();
+        assert!(memory.commit_save(&mut port));
+        assert_eq!(memory.settings(), open(&mut port).settings());
+        assert_eq!(memory.settings().default_model, DefaultModel::Agy);
+        assert_eq!(memory.settings().default_branch, saved.default_branch);
+        assert_eq!(memory.settings().env, env);
+        assert!(!memory.is_dirty());
+
+        // An explicit switch to current checkout removes the local ref.
+        branch.reset_save();
+        branch.cycle_default_branch(true);
+        assert!(branch.commit_save(&mut port));
+        assert_eq!(branch.settings(), open(&mut port).settings());
+        assert_eq!(
+            store.load().unwrap(),
+            LocalSettings {
+                memory_enabled: Some(false),
+                env,
+                ..LocalSettings::default()
+            }
+        );
+        assert_eq!(port.storage.load_settings().unwrap(), global);
+        assert_eq!(
+            port.read_workspace_setup_commands().unwrap(),
+            ["cargo fetch"]
+        );
+    }
+
+    #[test]
+    fn workspace_config_does_not_save_fallback_values_after_global_read_failure() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = WorkspaceSettingsStore::new(workspace.path());
+        let local = LocalSettings {
+            default_branch: Some("refs/heads/main".to_owned()),
+            memory_enabled: Some(false),
+            ..LocalSettings::default()
+        };
+        store.save(&local).unwrap();
+        let mut port = PersistentSettingsPort {
+            storage: Storage::new(data.path()),
+            workspace: Some(WorkspaceSettingsStore::new(workspace.path())),
+        };
+        let broken = data.path().join("settings.json");
+        std::fs::write(&broken, "{ broken").unwrap();
+        let mut form = super::Config::load_workspace_with_available_models_and_branches(
+            &mut port,
+            super::AvailableAgentModels::all(),
+            &[],
+        );
+        form.cycle_default_model();
+        assert!(!form.commit_save(&mut port));
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{ broken");
+        assert_eq!(store.load().unwrap(), local);
+        port.storage.save_settings(&Settings::default()).unwrap();
+        assert!(!form.commit_save(&mut port));
+        assert_eq!(store.load().unwrap(), local);
+    }
+
+    #[test]
+    fn workspace_config_environment_keeps_global_bindings_out_of_the_editor_and_file() {
+        use usagi_tui::presentation::views::config::{AvailableAgentModels, Config, render};
+
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut port = PersistentSettingsPort {
+            storage: Storage::new(data.path()),
+            workspace: None,
+        };
+        port.select_workspace(workspace.path()).unwrap();
+        let global = Settings {
+            theme: Theme::Dark,
+            env: BTreeMap::from([
+                ("GLOBAL".to_owned(), "inherited".to_owned()),
+                ("SHARED".to_owned(), "default".to_owned()),
+            ]),
+            ..Settings::default()
+        };
+        port.storage.save_settings(&global).unwrap();
+        let store = WorkspaceSettingsStore::new(workspace.path());
+        let local = LocalSettings {
+            memory_enabled: Some(false),
+            env: BTreeMap::from([
+                ("PROJECT".to_owned(), "example".to_owned()),
+                ("SHARED".to_owned(), "local".to_owned()),
+            ]),
+            ..LocalSettings::default()
+        };
+        store.save(&local).unwrap();
+
+        let mut config = Config::load_workspace_with_available_models_and_branches(
+            &mut port,
+            AvailableAgentModels::all(),
+            &[],
+        );
+        assert_eq!(config.settings().theme, Theme::Dark);
+        assert!(!config.settings().memory_enabled);
+        assert_eq!(config.settings().env, local.env);
+        assert!(
+            render(30, 100, &config)
+                .join("\n")
+                .contains("[ 2 variables ]")
+        );
+        config.next_field();
+        assert!(config.open_environment(&mut port));
+        let frame = render(30, 100, &config).join("\n");
+        assert!(config.save_environment(&mut port));
+        assert_eq!(store.load().unwrap(), local);
+        assert_eq!(port.storage.load_settings().unwrap(), global);
+        assert!(frame.contains("SHARED=local"));
+        assert!(!frame.contains("GLOBAL"));
+    }
+
+    #[test]
+    fn settings_environment_store_keeps_multiline_values_as_one_binding() {
+        use usagi_tui::presentation::views::config::{AvailableAgentModels, Config};
+
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut store = SettingsEnvironmentStore::new(data.path().to_owned(), workspace.path());
+        let entries = vec![EnvironmentEntry {
+            name: "ONE".to_owned(),
+            value: "first\nOTHER=second".to_owned(),
+        }];
+        assert!(matches!(
+            EnvironmentStorePort::save(&mut store, EnvScope::Workspace, entries.clone()),
+            BackendEvent::EnvironmentLoaded { entries: stored, .. } if stored == entries
+        ));
+
+        let mut port = PersistentSettingsPort {
+            storage: store.global,
+            workspace: Some(store.workspace),
+        };
+        let mut config = Config::load_workspace_with_available_models_and_branches(
+            &mut port,
+            AvailableAgentModels::default(),
+            &[],
+        );
+        assert!(config.open_environment(&mut port));
+        assert!(!config.is_editing_environment());
+        assert!(!config.save_environment(&mut port));
+        assert_eq!(
+            port.read(SettingsScope::Workspace).unwrap().env,
+            BTreeMap::from([("ONE".to_owned(), "first\nOTHER=second".to_owned())])
+        );
+    }
+
+    #[test]
+    fn settings_environment_store_failed_inheritance_read_prevents_a_workspace_write() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut store = SettingsEnvironmentStore::new(data.path().to_owned(), workspace.path());
+        let original = LocalSettings {
+            memory_enabled: Some(false),
+            env: BTreeMap::from([("PROJECT".to_owned(), "original".to_owned())]),
+            ..LocalSettings::default()
+        };
+        store.workspace.save(&original).unwrap();
+        let before = std::fs::read(store.workspace.path()).unwrap();
+        assert!(matches!(
+            store.load(EnvScope::Workspace),
+            BackendEvent::EnvironmentLoaded { .. }
+        ));
+        let draft = vec![EnvironmentEntry {
+            name: "PROJECT".to_owned(),
+            value: "changed".to_owned(),
+        }];
+        let path = data.path().join("settings.json");
+        std::fs::write(&path, "{ broken").unwrap();
+        assert!(matches!(
+            store.save(EnvScope::Workspace, draft.clone()),
+            BackendEvent::EnvironmentError { .. }
+        ));
+        assert_eq!(std::fs::read(store.workspace.path()).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+
+        store.global.save_settings(&Settings::default()).unwrap();
+        assert!(matches!(
+            store.save(EnvScope::Workspace, draft.clone()),
+            BackendEvent::EnvironmentLoaded { entries, inherited, .. }
+                if entries == draft && inherited.is_empty()
+        ));
+        let saved = store.workspace.load().unwrap();
+        assert_eq!(saved.memory_enabled, original.memory_enabled);
+        assert_eq!(saved.env["PROJECT"], "changed");
+    }
+
+    #[test]
+    fn settings_environment_store_failed_read_cannot_clear_workspace_bindings() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut store = SettingsEnvironmentStore::new(data.path().to_owned(), workspace.path());
+        let local = LocalSettings {
+            env: BTreeMap::from([("PROJECT".to_owned(), "local".to_owned())]),
+            ..LocalSettings::default()
+        };
+        store.workspace.save(&local).unwrap();
+        std::fs::write(data.path().join("settings.json"), "{ broken").unwrap();
+
+        let mut state = AppState::home(WorkspaceId::new(), Vec::new());
+        let _ = update(&mut state, AppEvent::Key(AppKey::OpenEnvironment));
+        let load = EnvironmentStorePort::load(&mut store, EnvScope::Workspace);
+        assert!(matches!(load, BackendEvent::EnvironmentError { .. }));
+        let _ = update(&mut state, AppEvent::Backend(load));
+        for key in [AppKey::Paste("NEW=data".to_owned()), AppKey::SaveRoles] {
+            assert_eq!(update(&mut state, AppEvent::Key(key)), [] as [Effect; 0]);
+        }
+        let editor = state.environment_editor().unwrap();
+        assert!(editor.error().is_some() && editor.draft().is_empty());
+        assert_eq!(store.workspace.load().unwrap(), local);
+
+        let _ = update(&mut state, AppEvent::Key(AppKey::Escape));
+        store.global.save_settings(&Settings::default()).unwrap();
+        let _ = update(&mut state, AppEvent::Key(AppKey::OpenEnvironment));
+        let load = EnvironmentStorePort::load(&mut store, EnvScope::Workspace);
+        let _ = update(&mut state, AppEvent::Backend(load));
+        assert_eq!(state.environment_editor().unwrap().draft(), "PROJECT=local");
+    }
+
+    #[test]
     fn settings_port_saves_each_environment_scope_without_replacing_other_fields() {
         let temporary = tempfile::tempdir().unwrap();
         let global_dir = temporary.path().join("global");
@@ -10650,6 +11294,47 @@ mod tests {
         let source = std::fs::read_to_string(config_path).unwrap();
         assert!(source.contains("# retained"));
         assert!(source.contains("models = [\"sonnet\"]"));
+    }
+
+    #[test]
+    fn workspace_settings_initialization_defers_only_invalid_global_json() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let loader = FsWorkspaceLoader::new(Storage::new(data.path()));
+        let store = WorkspaceSettingsStore::new(workspace.path());
+        let path = data.path().join("settings.json");
+        std::fs::write(&path, "{ broken").unwrap();
+        loader
+            .initialize_workspace_settings(workspace.path())
+            .unwrap();
+        assert!(!store.path().exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+
+        let repaired = Settings {
+            memory_enabled: false,
+            ..Settings::default()
+        };
+        loader.storage.save_settings(&repaired).unwrap();
+        loader
+            .initialize_workspace_settings(workspace.path())
+            .unwrap();
+        assert_eq!(store.load().unwrap(), LocalSettings::from(&repaired));
+        let before = std::fs::read(store.path()).unwrap();
+        std::fs::write(&path, "{ broken").unwrap();
+        loader
+            .initialize_workspace_settings(workspace.path())
+            .unwrap();
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unreadable.path().join("settings.json")).unwrap();
+        let loader = FsWorkspaceLoader::new(Storage::new(unreadable.path()));
+        assert!(
+            loader
+                .initialize_workspace_settings(workspace.path())
+                .is_err()
+        );
     }
 
     #[test]
@@ -11050,6 +11735,78 @@ mod tests {
     }
 
     #[test]
+    fn session_overview_limits_background_scans_and_reports_the_exact_request() {
+        use super::{
+            BackendEvent, BackendWorkspaceCommandPort, ProductionWorkspaceCommands, RequestId,
+            SessionAction, WorkspaceId,
+        };
+
+        let workspace = WorkspaceId::new();
+        let mut port = ProductionWorkspaceCommands {
+            root: "/selected".into(),
+            workspace,
+            overview_worker: None,
+        };
+        let request_id = RequestId::new();
+        let (release, waiting) = mpsc::channel();
+        let (worker, result) = Completions::channel();
+        let fetch: super::OverviewFetch = Box::new(move |policy, root, request| {
+            assert_eq!(root, std::path::Path::new("/selected"));
+            assert_eq!(policy.surface, ClientPolicy::tui().surface);
+            assert_eq!(policy.reconnect_attempts, 0);
+            assert_eq!(policy.timeout_ms, 10_000);
+            assert!(
+                matches!(request, DaemonRequest::Session {action: SessionAction::Overview, payload, ..} if payload == serde_json::json!({"change_summary": true}))
+            );
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(DaemonReply::Ok(serde_json::json!({
+                "workspace_id": workspace, "revision": 12, "sessions": [], "overlaps": {}
+            })))
+        });
+        port.start_overview(workspace, request_id, worker, fetch);
+        assert!(result.try_recv().is_err());
+        for target in [workspace, WorkspaceId::new()] {
+            let (sink, events) = Completions::channel();
+            let next = RequestId::new();
+            port.load_session_overview(target, next, sink);
+            assert_eq!(
+                events.try_recv().unwrap(),
+                AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                    workspace: target,
+                    request_id: next,
+                    report: None,
+                })
+            );
+        }
+        release.send(()).unwrap();
+        let response = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(response, AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+            workspace: ws, request_id: id, report: Some(_),
+        }) if ws == workspace && id == request_id)
+        );
+        port.overview_worker.take().unwrap().join().unwrap();
+
+        let retry = RequestId::new();
+        let (sink, events) = Completions::channel();
+        port.start_overview(
+            workspace,
+            retry,
+            sink,
+            Box::new(|_, _, _| Err(ClientError::Unavailable("offline".into()))),
+        );
+        port.overview_worker.take().unwrap().join().unwrap();
+        assert_eq!(
+            events.try_recv().unwrap(),
+            AppEvent::Backend(BackendEvent::SessionOverviewFinished {
+                workspace,
+                request_id: retry,
+                report: None,
+            })
+        );
+    }
+
+    #[test]
     fn session_command_wire_and_message_formatters_cover_keep_alive_sleep_and_cache() {
         use usagi_core::domain::github_source::{GitHubSourceKind, GitHubSourceRef};
         use usagi_core::infrastructure::ipc::SessionAction;
@@ -11086,17 +11843,10 @@ mod tests {
             serde_json::json!({"role": null})
         );
         assert_eq!(
-            super::build_session_command_wire(SessionCommand::List)
-                .unwrap()
-                .0,
-            SessionAction::List
+            super::build_session_command_wire(SessionCommand::List).unwrap(),
+            (SessionAction::List, serde_json::json!({}))
         );
-        assert_eq!(
-            super::build_session_command_wire(SessionCommand::Overview)
-                .unwrap()
-                .0,
-            SessionAction::Overview
-        );
+        assert!(super::build_session_command_wire(SessionCommand::Overview).is_err());
         assert!(
             super::build_session_command_wire(SessionCommand::Resume { name: "a".into() }).is_err()
         );

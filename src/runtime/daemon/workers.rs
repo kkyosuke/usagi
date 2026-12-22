@@ -4,7 +4,9 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::AtomicBool;
 
+use usagi_daemon::infrastructure::session_worktree::TeardownGit;
 use usagi_daemon::usecase::lock_watch::{LockTarget, LockWatchTiming};
+use usagi_daemon::usecase::session_teardown::PendingTeardowns;
 
 use super::agent::AgentOwnerLock;
 use super::{
@@ -17,8 +19,8 @@ use super::{
     RETENTION_GC_TICK, Receiver, RefCell, RefreshWorker, SESSION_TEARDOWN_TICK,
     ShardedRuntimeState, SharedAgentRuntime, SharedPrInventory, SharedSessionRuntime,
     SharedSessionTeardown, SharedTerminalRuntime, ShutdownRequest, ShutdownSignal, SyncSender,
-    SystemGit, SystemSessionWorktreeIo, SystemTenantOpener, TeardownEffect, TeardownJournal,
-    TeardownSignal, TenantRegistry, Terminator, Workspaces, WorktreeTeardown, active_cleanup_lease,
+    SystemSessionWorktreeIo, SystemTenantOpener, TeardownEffect, TeardownJournal, TeardownSignal,
+    TenantRegistry, Terminator, Workspaces, WorktreeTeardown, active_cleanup_lease,
     bounded_readiness_command, clean_orphan_session_resources, collect_if_drained,
     drain_pending_teardowns, known_sessions, shipping_retention_limits, signal_exact_process,
     start_connection_cleanup_worker_with,
@@ -497,43 +499,43 @@ where
         })
 }
 
-/// Starts the only production session teardown worker and returns the signal an
-/// admitted removal uses to wake it.
+/// Starts the only production session teardown worker. New tenants and
+/// admitted removals both wake it through the registry's signal.
 ///
 /// The worker is what makes `session remove` answer inside a client's attempt
 /// deadline: the IPC handler only marks the session `Deleting`, and this thread
-/// owns the unbounded `git worktree remove` plus `remove_dir_all` afterwards.
+/// owns Git and directory removal until completion or shutdown.
 /// Its work list is derived from durable state, so it also resumes a teardown
 /// that a previous daemon was interrupted in.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_session_remove_is_accepted_before_the_daemon_tears_the_worktree_down
 pub(super) fn start_session_teardown_worker(
+    signal: Arc<TeardownSignal>,
     workspaces: Workspaces,
     agent: SharedAgentRuntime,
     terminal: SharedTerminalRuntime,
     shutdown: Arc<ShutdownRequest>,
-) -> std::io::Result<(Arc<TeardownSignal>, std::thread::JoinHandle<()>)> {
-    let signal = Arc::new(TeardownSignal::new());
-    let worker = spawn_session_teardown_worker(
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    spawn_session_teardown_worker(
         WorkspacesTeardown { workspaces },
         AgentAndWorktreeTeardown {
             agent,
             terminal,
             worktree: WorktreeTeardown::new(
-                SystemGit,
-                SystemSessionWorktreeIo::new(Arc::new(ErrorLog::record)),
+                TeardownGit(shutdown.flag()),
+                SystemSessionWorktreeIo::new(Arc::new(ErrorLog::record))
+                    .with_shutdown(shutdown.flag()),
             ),
         },
-        Arc::clone(&signal),
+        signal,
         shutdown,
         SESSION_TEARDOWN_TICK,
-    )?;
-    Ok((signal, worker))
+    )
 }
 
 /// The unfinished teardowns of every workspace this daemon holds.
 ///
 /// One worker drains them all, because the work is process-level (`git worktree
-/// remove` plus `remove_dir_all`) rather than per workspace. Each teardown names
+/// remove` plus directory removal) rather than per workspace. Each teardown names
 /// the repository it belongs to, which is what routes its outcome back to the
 /// workspace that recorded it.
 pub(super) struct WorkspacesTeardown {
@@ -542,12 +544,14 @@ pub(super) struct WorkspacesTeardown {
 
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=production_session_remove_is_accepted_before_the_daemon_tears_the_worktree_down
 impl TeardownJournal for WorkspacesTeardown {
-    fn pending(&self) -> Vec<PendingTeardown> {
-        self.workspaces
-            .all()
-            .into_iter()
-            .flat_map(|tenant| SharedSessionTeardown::new(tenant.runtime().clone()).pending())
-            .collect()
+    fn pending(&self) -> PendingTeardowns {
+        let mut all = PendingTeardowns::default();
+        for tenant in self.workspaces.all() {
+            let pending = SharedSessionTeardown::new(tenant.runtime().clone()).pending();
+            all.items.extend(pending.items);
+            all.incomplete |= pending.incomplete;
+        }
+        all
     }
 
     fn finish(
@@ -618,13 +622,15 @@ where
             let cancelled = move || cancel.is_requested();
             // The first drain resumes a teardown left `Deleting` by a previous
             // daemon. Afterwards durable state can only gain pending work
-            // through an admission notification. A periodic re-read is needed
-            // only while durable finalization is failing.
+            // through an admission or adoption. A periodic re-read is needed
+            // only while a durable read or finalization is failing.
             let mut should_drain = true;
             while !shutdown.is_requested() {
-                let mut retry_finalization = false;
+                let mut retry_required = false;
                 if should_drain {
-                    for report in drain_pending_teardowns(&journal, &effect, &cancelled) {
+                    let drain = drain_pending_teardowns(&journal, &effect, &cancelled);
+                    retry_required = drain.retry_required;
+                    for report in drain.reports {
                         if let Some(error) = report.effect_error {
                             ErrorLog::record(&format!(
                                 "session teardown failed for \"{}\": {error}",
@@ -632,7 +638,6 @@ where
                             ));
                         }
                         if let Some(error) = report.finalize_error {
-                            retry_finalization = true;
                             ErrorLog::record(&format!(
                                 "session teardown outcome could not be recorded for \"{}\": {error}",
                                 report.name
@@ -643,10 +648,9 @@ where
                 if shutdown.is_requested() {
                     break;
                 }
-                // An admitted removal wakes this immediately; the tick only
-                // re-derives the pending set while a teardown whose
-                // finalization failed still needs retrying.
-                should_drain = signal.wait(tick) || retry_finalization;
+                // A successful drain goes idle. Journal failures get a
+                // bounded retry even when no new admission wakes the worker.
+                should_drain = signal.wait(tick) || retry_required;
             }
             worker_health.finish_planned();
         })

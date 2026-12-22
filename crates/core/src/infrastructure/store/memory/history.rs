@@ -13,7 +13,7 @@ use super::{MemoryStore, memory_file_name};
 use crate::domain::frontmatter::FrontmatterDoc as _;
 use crate::domain::id::{OperationId, WorkspaceId};
 use crate::domain::memory::{MAX_MEMORY_FILE_BYTES, MAX_MEMORY_NAME_CHARS, Memory, slugify};
-use crate::infrastructure::persistence::json_file;
+use crate::infrastructure::persistence::{json_file, markdown_store};
 
 const MAX_VERSIONS: usize = 20;
 // JSON escaping can expand a source byte to six bytes.
@@ -50,20 +50,12 @@ pub(super) fn managed_root(root: &Path, data_dir: Option<&Path>) -> bool {
 }
 
 // Do not follow a final symlink or block a writer on a special file.
-fn read_source(path: &Path, limit: u64) -> Result<Option<String>> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match options.open(path) {
+pub(super) fn read_source(path: &Path, limit: u64) -> Result<Option<String>> {
+    let file = match markdown_store::open_regular_file(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    ensure!(file.metadata()?.is_file(), "Expected a regular Memory file");
     let mut text = String::new();
     file.take(limit + 1).read_to_string(&mut text)?;
     ensure!(

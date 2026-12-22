@@ -97,6 +97,7 @@ dispatch を参照する。画面上の挙動、IPC wire、daemon lifecycle の�
 │   │           ├── child_identity.rs # spawn した child の OS process-start / process-group identity 観測
 │   │           ├── generation_registry.rs # generation registry document と current locator の実 IO adapter
 │   │           ├── resource_store.rs # owner shard と global allocator document の実 IO adapter
+│   │           ├── session_lifecycle.rs # セッションの永続化と旧形式の移行
 │   │           └── unix_transport.rs # generation locator と peer credential を検証する Unix transport
 │   └── tui/              # usagi-tui: TUI 面
 │       └── src/
@@ -205,9 +206,11 @@ root Diff は pane/runtime に admission しない。前面の Pull Request
 一覧・File Preview は controller の `Overlay::Prs` / `Overlay::Preview` が所有し、
 素材は `Effect::LoadPullRequests` / `LoadPreview { path }` で要求して
 `BackendEvent::PullRequestsLoaded` / `PreviewLoaded { path, files, lines }`（失敗は対応する `*Error`）として
-還流し、選択 PR の browser 起動は `Effect::OpenPullRequest` で表す。Previewのfilesystem/Git IOは合成ルートの
-`runtime::preview_pump`がpending/completion各1件のbackground laneとして所有し、reducerの`CancelPreview`で古い結果を
-fenceする。これらは他の overlay
+還流し、選択 PR の browser 起動は `Effect::OpenPullRequest` で表す。合成ルートの
+`runtime::preview_pump` と `runtime::diff_pump` は共通の `ViewerWorker` を個別に起動し、
+ファイルの読み込みと Git diff の取得を独立したスレッドで行う。各 worker が保持する待機中の要求と
+未取得の結果はそれぞれ最大 1 件で、新しい要求または `CancelPreview` / `CancelDiff` で古い結果を破棄する。
+これらは他の overlay
 と同じく `render_home` に統合し、shell が別途 modal を重ねる暫定接続は残さない（controller
 に相当がある残りの create form・quit confirmation だけを shell が `render_home` の出力へ
 合成する）。daemon IO（session worker・pane 起動・terminal stream・metrics）は runtime
@@ -264,6 +267,11 @@ durable source migration は行わない。
 `agent-memory/<workspace-id>` にする。この root は Git 追跡外かつ同じ workspace の root/session Agent 間で共有されるため、コーディネータの運用知見を
 session をまたいで再利用できる。
 
+リポジトリ内の旧 `.usagi/memory/` から未初期化の共有ストアへ移行するときは、対象の Markdown を
+1 ファイルずつ読み、非公開の一時ディレクトリに書き出すたびに本文を解放する。対象がなければ保存先を
+初期化しない。書き出し後に移行ロックを取得し、保存先がまだ存在しない場合だけディレクトリを
+一度の rename で公開する。公開前の失敗やキャンセル、他の処理による先行初期化では一時ディレクトリを破棄する。
+
 `index.json` の schema version は `2` で、sorted source file name（key identity）と source
 Markdown の全 byte を長さ区切りで SHA-256 に入力した `source_fingerprint` を保持する。list は
 current source set を同じ方法で fingerprint し、一致した index だけを採用する。このため rename、
@@ -275,16 +283,26 @@ freshness check の cost は source file 数を `N`、総 byte 数を `B` とす
 sort が `O(N log N)`、read/hash が `O(B)`、作業 memory が 16 KiB buffer と path list の `O(N)` である。
 fast path は全 source byte を各 1 回読む一方、frontmatter の parse と summary 再構築、derived file write
 を省略する。この read/hash が cache hit の契約であり、mtime や file size だけを freshness identity として
-利用しない。source mutation 後は一部 summary の patch ではなく全 source を走査して fingerprint と summary
-を再生成し、外部編集された sibling の stale summary に新しい fingerprint を付けない。
+利用しない。
 
-summary が報告する `file` は、その entry を実際に読み取った source file の名前である。entry の field から
-導出する canonical 名（`<name>.md`）は次の write 先を決める write
-target であって、読み手への報告名ではない。store を経由せず Markdown を直接置いた source、および title
-変更後まだ書き戻していない source では両者がずれるため、報告名を実 file に固定し、読み手が存在しない path を
-掴まないようにする。`index.json` の `file` も同じ実 file 名を保持し、rename は `source_fingerprint` の
-入力に含まれるので cache は自動で rebuild される。canonical 化自体は維持し、次の write が entry を canonical
-名へ書き直して同 identity の stale sibling を削除する。
+一覧の取得時や書き込み・削除後に index を再構築するときは、全ファイルを順に走査する。
+各ファイルで fingerprint の計算に使ったバイト列から要約を作り、その都度本文を解放する。
+これにより、外部で編集されたファイルの古い要約に新しい fingerprint が付くのを防ぐ。
+解析に失敗したファイルも、読み取れたバイト列は fingerprint の計算に含める。
+修復に失敗して一覧を直接読み取る場合も、各 worker が 1 ファイルずつ処理して要約だけを残す。
+どちらの経路でも要約を宣言名の昇順、同名なら実ファイル名の昇順で並べる。
+
+TUI と MCP の Memory 検索は、検索語がある場合、各 worker が Markdown を 1 ファイルずつ読み、
+名前・タイトル・本文を照合する。照合後は本文を解放し、一致した要約だけを更新日時の降順、同日時なら
+名前・実ファイル名の昇順で並べる。検索語が空の場合は一覧と同じ index 検証を使う。
+`memory_get` で指定名と正規化した名前のファイルが見つからない場合も、同じ走査で宣言名が一致する
+候補だけを保持し、宣言名・実ファイル名の昇順で先頭の 1 件を返す。
+
+summary と `index.json` の `file` は実際に読み取った source file の名前である。
+手作業でファイル名を変更すると、本文の `name` から導く `<name>.md` と異なる場合がある。
+rename は `source_fingerprint` の入力に含まれるため cache は自動で再構築される。
+[MCP の保存](07-mcp.md#memory-の保存先と名前) と [TUI の編集](03-tui.md#memory-の検索) は
+ファイル名と `name` が一致する Memory だけを更新する。
 
 mutation は store lock 下で次の順序に分ける。
 
@@ -335,6 +353,9 @@ capture worker の自然な EOF を先に確認するため、通常の完了と
 git 設定は従来どおり効く。この confine が閉じるのは invocation ごとの override であり、daemon 自身の
 設定 discovery ではない。
 
+`confined_git_command` は `GIT_CONFIG_COUNT` 経由で `status.showUntrackedFiles=normal` を指定する。
+`git status` と `git worktree remove` 内部の変更検査に同じ設定を適用し、利用者の設定ファイルは変更しない。
+
 ### repository が指定する helper の無効化
 
 環境変数を落としても command の scope は決まるが、**その repository 自身が「git に実行させる program」を
@@ -384,9 +405,9 @@ session の Git effect（create、mirror した tree の nested worktree、remov
   `usagi-core` に置く。Unix domain socket の bind/connect、owner・symlink・peer UID
   検証、generation locator は `usagi-daemon` の infrastructure adapter に置く。これにより
   TUI の attach 状態機械は socket 実装を参照せず、実 socket を束ねるのは合成ルートだけである。
-- managed session の lifecycle state は `usagi-core::domain::session_lifecycle` の pure reducer と
-  `infrastructure::store::lifecycle::DaemonLifecycleStore` に分ける。後者を保持して reducer 結果を永続化するのは daemon の command handler
-  だけであり、TUI / CLI / MCP は IPC command を通じて要求する。repository-local な `state.json` の session record は
+- managed session の更新は daemon が所有し、TUI / CLI / MCP は IPC command を通じて要求する。
+  `usagi-core::domain::session_lifecycle` の reducer が状態遷移を決める。永続化は
+  [daemon のセッション用ポート](#クリーンアーキテクチャとの対応)を介する。repository-local な `state.json` の session record は
   managed state として解釈・採用せず、daemon lifecycle store だけを権威にする。notes 等の UI metadata は lifecycle とは独立して扱う。
 - `usagi-core` の `domain/` は他層（`usecase` / `infrastructure`）にも依存しない。外部クレートは
   エンティティの基盤語彙に限る — 時刻を表す `chrono`、JSON インデックス表現を導出する
@@ -417,6 +438,21 @@ read-modify-write の原子性は transaction callback の契約として port �
 Git を使う cleanup inventory も infrastructure adapter、観測結果から候補を決める処理は usecase とする。
 これにより保存方式と application policy を明確に分離し、fake port で usecase を検証できる。
 
+daemon の `session_runtime` は `SessionLifecycleRepository` を定義する。合成ルートは
+workspace fence 取得前の読み取りと取得後の初期化に同じ保存先を指定し、daemon の
+`infrastructure::session_lifecycle::FileSessionLifecycle` を注入する。旧形式の読み込みと
+移行後の削除はこの adapter が担う。`DaemonLifecycleStore` は新規操作の所有世代を照合し、
+ロック下で状態を更新する。復旧時にはロック下で読み取り時の revision との一致を確認する。
+
+同じパスの別プロジェクトに session や Memory を引き継がせないため、
+`usagi-core/infrastructure/workspace_state` は canonical root とともに、
+ルートディレクトリと Git の共通管理ディレクトリ（存在する場合）の device・inode・取得可能な作成時刻を
+`daemon/w/<digest>/root.json` に記録する。プロジェクト内には識別情報を書かない。
+ブランチ、remote、通常のファイル編集は照合に使わない。daemon は新規接続と保持中の tenant の再利用時に、
+手動の Memory 操作は最も近い登録の選択後に照合する。不一致なら親の登録にもフォールバックしない。
+旧形式のパスだけの登録は、次に実際に開いた時点で識別情報を補う。それ以前の置き換えは判別できず、
+パスだけの一致をプロジェクト内のファイルを削除する根拠にはしない。
+
 IPC client の wire 語彙、接続 state machine、generation routing は
 `usagi-core/infrastructure` に置く。core usecase から concrete infrastructure への依存は
 architecture test で例外なく拒否する。
@@ -437,6 +473,11 @@ domain は常に内側に留まる。
 全クレートへ依存して実 IO を合成する。この行列は [`tests/architecture.rs`](../tests/architecture.rs) が、
 全 manifest の usagi dependency と `domain` / `usecase` / `infrastructure` の production Rust AST を走査して強制する。
 コメントや `#[cfg(test)]` の fake は production 依存として数えない。
+Home controller のテストは `#[cfg(test)] mod tests;` で外部モジュールに分離する。
+このテスト群では、[coverage の除外一覧](08-coverage.md#基準値) にないファイルを丸ごと計測対象から外す変更を拒否する。
+daemon と TUI の usecase から `usagi_core::infrastructure::store::lifecycle` への直接参照を禁止する。
+`session_runtime` とその子 module では同じ core の `store`・`persistence` 全体を禁止し、
+IPC の型やセッションのスナップショットは引き続き共有する。
 
 ルート合成 adapter が TUI の application port（`WorkspaceLoader`、workspace create effect など）を
 実装するときは `usagi_tui::usecase::application` の定義元を直接 import する。`presentation` はこれらを互換 re-export
@@ -664,6 +705,11 @@ daemon の `usecase::runtime::RuntimeCoordinator` は、一回の Agent runtime 
 `AgentRuntimeRef`、`CompletionFence` を `RuntimeStore` へ保存してから injected `PtySpawner` を
 呼ぶ。restart/reconcile は保存済み snapshot を対象にし、profile を再解決しない。
 
+Agent の再起動では、`plan_daemon_restart_agents` が停止対象を `AgentRuntimeId` 順に返す。
+`interrupt_agents_for_daemon_restart` は停止直前に計画を作り直し、要求側だけを同じ順序に並べて
+`AgentRuntimeRef` 全体を照合する。要求の順序は問わない。対象の過不足や重複、端末の所有世代などの
+不一致があれば、どの Agent も停止せずに `StaleTarget` を返す。
+
 raw output は `OutputJournal` へ保存してから既存の `TerminalRegistry` の replay に公開する。
 detach/disconnect は attachment だけを外し、PTY と runtime reservation を停止しない。spawn 応答の
 欠落、spawn 後の永続化失敗、process identity unknown、verified-alive orphan は typed
@@ -674,7 +720,13 @@ product 固有 adapter、secret、IPC schema はこの coordinator の境界外�
 
 daemon の production composition は store、PTY、journal、writer、session scope、record publisher を trait object の
 port として同じ constructor に注入する。テスト専用 constructor や別実装の wiring は持たず、production が使う
-composition を fake port / failpoint で直接通す。store failpoint は reservation 後の partial effect、restart hydrate、
+composition を fake port / failpoint で直接通す。再起動のテストでは `hydrate_with_retention` に端末履歴の保持量を管理する
+`SharedTerminalRetention` を渡す。readiness のテストでは、Agent の起動・再開・連携修復に起動元を明示し、
+本番と同じ経路で検証する。worker の dispatch は事前計画の有無にかかわらず `dispatch_from_after_readiness` に起動元を渡す。
+MCP child が caller slot を確保するテストでは、Agent の直接の子であっても
+`claim_mcp_child_with_ancestors` に親プロセスの情報を渡す。
+Agent の登録は `DispatchStore` で runtime/model を指定する経路と、起動予約時に workspace の所有権を確定する経路を検証する。
+store failpoint は reservation 後の partial effect、restart hydrate、
 stale ref、observer exit の ordering を検証し、実 socket accept・OS signal・PTY syscall だけを理由付き
 `coverage(off)` と integration test の対象にする。
 

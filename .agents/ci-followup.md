@@ -48,7 +48,7 @@ gh run view RUN_ID --repo owner/project --json jobs
 | `repo` / `pr` | `origin` と同じ GitHub リポジトリと開いている同一リポジトリ内の PR 番号。fork は対象外 |
 | `workflow_id` / `jobs` | 許可する 1 つの workflow の数値 ID と失敗時に依頼するジョブ名の一覧 |
 | `max_attempts` | PR ごとの上限（1〜3） |
-| `session` | `agents` の `session_name`。英数字で始まる 64 文字以内の英数字・ハイフン・アンダースコア |
+| `session` | `agents` の `session_name` に表示される[セッション名](../document/01-overview.md#session-command) |
 | `workspace_id` / `session_id` | `agents` の workspace と対象行の `runtime.session_id` |
 | `agent_id` / `continuation` | 同じ行の Agent と会話の ID。`resume-inventory` の `resumable` に同じ会話の利用可能な target が 1 件必要 |
 

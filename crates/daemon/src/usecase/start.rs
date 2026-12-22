@@ -93,9 +93,14 @@ pub fn start_observed(
 
     match classify(existing.as_ref(), observation) {
         DaemonState::Alive => {
-            let running = existing
-                .expect("classify reports Alive only for a present record")
-                .pid;
+            let owner = existing.expect("classify reports Alive only for a present record");
+            if !launcher.is_ready(&owner) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "daemon process exists but its endpoint is not ready. Retry or check usagi daemon status",
+                ));
+            }
+            let running = owner.pid;
             return Ok(format!(
                 "{describe}: daemon already running (pid {running}){}",
                 build_report::clause(build)
@@ -128,7 +133,7 @@ pub fn start_observed(
 }
 
 /// Spawn a detached daemon and poll `daemon.json` until it registers a live
-/// record, returning its pid. Shared by [`start`] and
+/// record and the launcher confirms readiness, returning its pid. Shared by [`start`] and
 /// [`restart`](crate::usecase::restart::restart), which differ only in the
 /// guard and reporting around it.
 ///
@@ -175,6 +180,7 @@ fn confirm_launch(
     for _ in 0..MAX_POLLS {
         if let Some(record) = store.load()?
             && probe.observe(&record) == usagi_core::domain::daemon::DaemonProcessObservation::Exact
+            && launcher.is_ready(&record)
         {
             return Ok(record.pid);
         }
@@ -195,6 +201,7 @@ fn confirm_launch(
     // operator has already been told startup failed.
     if let Some(record) = store.load()?
         && probe.observe(&record) == usagi_core::domain::daemon::DaemonProcessObservation::Exact
+        && launcher.is_ready(&record)
     {
         return Ok(record.pid);
     }
@@ -391,6 +398,10 @@ mod tests {
             Ok(())
         }
 
+        fn is_ready(&self, _owner: &DaemonRecord) -> bool {
+            false
+        }
+
         fn launched_exit(&self) -> std::io::Result<Option<String>> {
             Ok(Some("exit status: 78".into()))
         }
@@ -398,6 +409,27 @@ mod tests {
         fn abort_launch(&self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_registration_without_a_ready_endpoint_does_not_confirm_either_start() {
+        let store = DaemonRecordStore::new(InMemoryRecordFile::default());
+        let existing = DaemonRecord::new(1111);
+        store.save(&existing).unwrap();
+        let error = start(
+            &store,
+            &FixedProbe(true),
+            &ExitedLauncher,
+            &NoopSleeper,
+            &NoopReady,
+            &info(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let error = launch_and_confirm(&store, &FixedProbe(true), &ExitedLauncher, &NoopSleeper)
+            .unwrap_err();
+        assert!(error.to_string().contains("exit status: 78"));
+        assert_eq!(store.load().unwrap(), Some(existing));
     }
 
     #[test]

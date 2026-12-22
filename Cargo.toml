@@ -10,7 +10,7 @@
 # 手順の正本は document/06-conventions.md#リリース。
 [package]
 name = "usagi"
-version = "5.5.3"
+version = "5.5.4"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -41,6 +41,8 @@ libc.workspace = true
 signal-hook.workspace = true
 # daemon の単一インスタンスロック（flock）を合成ルートで束ねるため。
 fs2.workspace = true
+# プロジェクト削除時は検証したディレクトリの fd を基準に操作する。
+rustix.workspace = true
 # core の GitRunner seam（`fn run(..) -> anyhow::Result<..>`）を合成ルートで実装するため。
 anyhow.workspace = true
 serde_json.workspace = true
@@ -103,6 +105,8 @@ tempfile = "3"
 
 # 端末描画で表示桁数（CJK など全角を 2 桁と数える）を正しく測るため。
 unicode-width = "0.2"
+# VT の文字セルで濁点やアクセントを基底文字と合成する。
+unicode-normalization = "0.1"
 # 1 行入力の移動・選択・削除を Unicode extended grapheme cluster 単位にする。
 unicode-segmentation = "1.13"
 

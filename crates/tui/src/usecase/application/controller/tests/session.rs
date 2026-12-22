@@ -486,6 +486,20 @@ fn create_session_form_rejects_invalid_characters_while_typing() {
 }
 
 #[test]
+fn create_session_form_accepts_leading_hyphens_and_underscores() {
+    for name in [
+        "_review",
+        "--help",
+        &format!("-{}", "a".repeat(MAX_SESSION_NAME_LEN - 1)),
+    ] {
+        let mut form = CreateSessionForm::new(Vec::new());
+        form.paste(&format!(" {name} "));
+        assert!(form.error().is_none());
+        assert_eq!(form.request().unwrap().name, name);
+    }
+}
+
+#[test]
 fn create_session_form_rejects_names_longer_than_the_limit() {
     let mut form = CreateSessionForm::new(Vec::new());
     for _ in 0..=MAX_SESSION_NAME_LEN {

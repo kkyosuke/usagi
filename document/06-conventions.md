@@ -61,12 +61,13 @@ coverage 例外、daemon E2E、背景 worker、release は該当する変更を�
 | `toml_edit` | Workspace Config から `.usagi/config.toml` の session setup command だけをコメント・順序を保持して更新 | 本依存 |
 | `sha2` | memory Markdown source set の deterministic fingerprint、build artifact / rollover operation identity、self-update の embedded installer identity | 本依存・build 依存 |
 | `anyhow` | infrastructure（永続化ストア）と MCP store adapter のエラー伝播 | 本依存 |
-| `rustix` | Artifact 公開時に、固定したディレクトリ記述子を基準にファイルを作成し、index を原子的に置換する | 本依存 |
+| `rustix` | 固定したディレクトリ記述子を基準に、Artifact 公開時のファイル作成・index の原子的な置換と、daemon 終了時に中断できるセッションツリーの削除を行う。Linux では Unix ソケットへの非ブロッキング接続にも使う | 本依存 |
 | `fs2` | ストア、daemon current locator、合成ルートの daemon 単一インスタンスの cross-process ロック（`flock` 相当）と、結合テストの重い E2E 直列化ロック | 本依存 |
 | `dirs` | 既定データディレクトリ（`~/.usagi`）の解決 | 本依存 |
 | `rayon` | markdown ファイルの並列スキャン | 本依存 |
 | `shell-words` | `usagi-core` の usecase（`workspace_guard`）による root モードの Bash command の字句分割 | 本依存 |
 | `unicode-width` | 端末セルの表示桁数測定（CJK など全角の 2 桁計上）。`usagi-core` の VT parser（`usecase::vt_screen`）と `usagi-tui` の描画が使う | 本依存 |
+| `unicode-normalization` | `usagi-core` の usecase 層で VT セルの結合文字を判定し、出力と検索語で濁点やアクセントを合成する | 本依存 |
 | `unicode-segmentation` | `usagi-tui` の入力編集・表示の折り返しと省略・出力選択で結合文字と絵文字を見た目上の1文字単位に扱う。`usagi-cli` では依頼文と CI ジョブ名の結合文字を判定する | 本依存 |
 | `clap` | 入口面 CLI の引数解析（コマンドツリー定義） | 本依存 |
 | `clap_complete` | `usagi completion <shell>` のシェル補完スクリプト生成 | 本依存 |
@@ -429,6 +430,7 @@ pre-commit は、**リポジトリルートのチェックアウト（`.usagi/se
 | `.github/workflows/release-build-check.yml` | ルート `Cargo.toml` / `Cargo.lock`、またはリリース経路の workflow / `scripts/ci/*release*` / `scripts/install.sh` / `rust-toolchain.toml` を変更する PR | リリースと同じ 3 プラットフォーム・同じ `--features production` で `cargo build --locked --release` し、リリースビルドが成功することをマージ前に検証する。host target では installer の version 出力契約も検証する。workflow 自身も trigger に含めるのは、リリース経路を変更する PR では version が動かず、version だけを trigger にすると経路の変更が無検証でマージされるためである |
 | `.github/workflows/coverage.yml` | `main` への push / PR | Rust gate 対象差分では `coverage(off)` registry lint、カバレッジ計測・未達レポート（PR ではコメント + Job Summary、push では Job Summary）・100% 未満で失敗し、全差分で `coverage` aggregate を報告 |
 | `.github/workflows/markdown-link-check.yml` | `main` への push / PR | Markdown 対象差分ではリンク切れ（相対リンク・アンカー・外部 URL）を [lychee](https://github.com/lycheeverse/lychee) で検証し、全差分で `markdown-link-check` aggregate を報告 |
+| `.github/workflows/deploy-website.yml` | ホームページ関連の PR / `main` での手動実行 | [ホームページ](../README.md#ホームページの確認と公開)をシークレットなしでビルドし、Wrangler の dry run で検証する。手動実行で検証に成功した場合のみ、別のジョブが GitHub の `web` 環境を使って Cloudflare Workers へ公開する |
 | `.github/workflows/security-audit.yml` | 毎週 / 手動 | `Cargo.lock` を RustSec advisory database と照合する。PR / `main` push では `test.yml` の policy check として同じ audit を実行し、required `test` aggregate が結果を伝播する |
 
 - Rust 依存は Dependabot が毎週更新 PR を作り、GitHub Actions の参照も同じ周期で更新する。RustSec audit は

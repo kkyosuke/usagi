@@ -477,6 +477,58 @@ fn production_session_remove_is_accepted_before_the_daemon_tears_the_worktree_do
 }
 
 #[test]
+fn shutdown_releases_the_workspace_mid_removal_and_restart_resumes_the_delete() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = McpHarness::start();
+    let session = json!({"name":"restart-removal"});
+    assert!(mcp.tool("session_create", &session)["error"].is_null());
+    let root = mcp.workspace().join(".usagi/sessions/restart-removal");
+    let state = support::daemon::lifecycle_state_path(&mcp.data_dir());
+    let store = usagi_core::infrastructure::store::lifecycle::DaemonLifecycleStore::new(
+        state.parent().unwrap(),
+    );
+    let sessions = || store.load().unwrap().unwrap().sessions;
+
+    // The fixture's PATH is private to this daemon. Hold only the first
+    // generation's removal until shutdown, independently of filesystem speed.
+    let git = mcp.fixture_bin().join("git");
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+if [ "$3 $4" = "worktree remove" ]; then
+    touch "$(dirname "$0")/removing"
+    exec sleep 30
+fi
+exec /usr/bin/git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let accepted = mcp.tool("session_remove", &session);
+    assert!(accepted.get("error").is_none(), "{accepted}");
+    wait_until(|| mcp.fixture_bin().join("removing").exists());
+    assert!(support::daemon::signal_exact_daemon(
+        &mcp.data_dir(),
+        libc::SIGTERM
+    ));
+    assert!(root.is_dir());
+    assert_eq!(
+        sessions()[0].lifecycle,
+        usagi_core::domain::session_lifecycle::SessionLifecycle::Deleting
+    );
+
+    fs::remove_file(git).unwrap();
+    let restart = decision_daemon_command(&mcp, &["daemon".as_ref(), "restart".as_ref()])
+        .output()
+        .unwrap();
+    assert!(restart.status.success(), "{restart:?}");
+    wait_until(|| sessions().is_empty());
+    assert!(!root.exists());
+}
+
+#[test]
 fn production_session_prompt_is_durable_and_status_observes_the_session() {
     let _guard = support::daemon::heavy_e2e_lock();
     let mut mcp = McpHarness::start();
@@ -3397,6 +3449,75 @@ fn production_same_session_handoff_and_messages_preserve_creator_authority() {
             .unwrap()
             .as_slice(),
         [] as [serde_json::Value; 0]
+    );
+}
+
+fn completion_fixture() -> McpHarness {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut mcp = McpHarness::start();
+    // Keep automatic PR refresh local to this fixture.
+    let gh = mcp.fixture_bin().join("gh");
+    fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(mcp.launch_caller());
+    mcp
+}
+
+#[test]
+fn production_completion_retry_repairs_only_the_committed_pr() {
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = completion_fixture();
+    let original = "https://github.com/fixture/report/pull/1";
+    let replacement = "https://github.com/fixture/report/pull/2";
+
+    // Refuse just the inventory write after the report has reached the inbox.
+    let inventory = mcp.data_dir().join("daemon/pr-inventory.json");
+    fs::create_dir(&inventory).unwrap();
+    let failed = mcp.tool(
+        "agent_complete",
+        &json!({"summary":"done", "result":{"pr":original}}),
+    );
+    assert!(failed.get("error").is_some(), "{failed}");
+    fs::remove_dir(&inventory).unwrap();
+
+    // A conflicting failure must neither replace the outcome nor publish a PR.
+    let conflict = tool_text(&mcp.tool("agent_fail", &json!({"summary":"conflict"})));
+    assert_eq!(conflict["already_reported"], true);
+    assert_eq!(
+        tool_text(&mcp.tool("session_pr", &json!({})))["pr"],
+        json!([])
+    );
+
+    for retry in [
+        json!({"summary":"retry without result"}),
+        json!({"summary":"retry with different PR", "result":{"pr":replacement}}),
+    ] {
+        let response = tool_text(&mcp.tool("agent_complete", &retry));
+        assert_eq!(response["already_reported"], true);
+        let session = tool_text(&mcp.tool("session_pr", &json!({})));
+        assert_eq!(session["pr"].as_array().unwrap().len(), 1, "{session}");
+        assert_eq!(session["pr"][0]["identity"], original);
+    }
+    let inbox = tool_text(&mcp.tool("agent_inbox", &json!({})));
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["messages"][0]["result"]["pr"], original);
+}
+
+#[test]
+fn production_completion_retry_cannot_add_a_pr_to_a_report_without_one() {
+    let _guard = support::daemon::heavy_e2e_lock();
+    let mut mcp = completion_fixture();
+    let first = tool_text(&mcp.tool("agent_complete", &json!({"summary":"done"})));
+    assert_eq!(first["already_reported"], false);
+    let retry = tool_text(&mcp.tool(
+        "agent_complete",
+        &json!({"summary":"retry", "result":{"pr":"https://github.com/fixture/report/pull/2"}}),
+    ));
+    assert_eq!(retry["already_reported"], true);
+    assert_eq!(
+        tool_text(&mcp.tool("session_pr", &json!({})))["pr"],
+        json!([])
     );
 }
 

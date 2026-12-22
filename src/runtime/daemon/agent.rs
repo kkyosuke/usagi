@@ -15,24 +15,23 @@ use super::agent_provisioning;
 
 use super::{
     AGENT_RUNTIME_LIMIT, AdapterRegistry, AdmissionGate, AgentConcurrencyGauge,
-    AgentIntegrationRevision, AgentProfileId, AgentPty, AgentPtyObservation, AgentReadinessProbe,
-    AgentRuntime, AgentTerminalActor, AgyAdapter, Arc, BTreeMap, BTreeSet, BackgroundWorker,
-    ClaudeAdapter, ClientPolicy, ClientWorkspace, CodexAdapter, CurrentLocatorFile,
-    DECISION_MAINTENANCE_TICK, DEFAULT_GENERATION_LIMIT, DaemonRequest, DaemonRestartAgent,
-    DaemonRestartAgentPlan, DefaultModel, Deserialize, DiscardJournal, DispatchStore, Duration,
-    ErrorLog, FailureTransitionLog, FileWorkspaceFences, GenerationRegistry,
-    GenerationRegistryFile, GenerationRole, Geometry, LeaseClass, LockResult, Mutex, MutexGuard,
-    OpenedTenant, OperationId, PENDING_DAEMON_AGENT_RESTART_MAX_BYTES,
-    PENDING_DAEMON_AGENT_RESTART_SCHEMA, PENDING_DAEMON_AGENT_RESTART_TICK, Path, PathBuf,
-    ReadinessPolicy, RootAgentRuntime, RootClaudeProvisioner, RootCodexProvisioner,
-    RuntimeHydration, Serialize, SessionScopeResolver, ShardedAgentStore, SharedAgentRuntime,
-    SharedSessionRuntime, SharedUserEnvironment, ShutdownRequest, SpawnProvision, SpawnedChildren,
-    SyncSender, SystemAgentReadiness, TenantRegistry, TenantRuntimeOpener, TerminalOutcome,
-    TerminalPipelineMetrics, TrySendError, UserDecisionStore, WorkspaceId, Workspaces, Write,
-    existing_policy_client, hydrate_runtime_state, implicit_bound_workspace, known_sessions,
-    observe_generation_process, open_runtime_state, open_session_runtime,
-    pending_daemon_agent_restart_path, recover_rollover, repair_agent_codex_arg0_permissions,
-    resolve_sandbox_cache_dir, run_agent_readiness, unopened_bound_workspace_refusal,
+    AgentIntegrationRevision, AgentProfileId, AgentPty, AgentReadinessProbe, AgentRuntime,
+    AgentTerminalActor, AgyAdapter, Arc, BTreeMap, BTreeSet, BackgroundWorker, ClaudeAdapter,
+    ClientPolicy, ClientWorkspace, CodexAdapter, CurrentLocatorFile, DECISION_MAINTENANCE_TICK,
+    DEFAULT_GENERATION_LIMIT, DaemonRequest, DaemonRestartAgent, DaemonRestartAgentPlan,
+    DefaultModel, Deserialize, DiscardJournal, DispatchStore, Duration, ErrorLog,
+    FailureTransitionLog, FileWorkspaceFences, GenerationRegistry, GenerationRegistryFile,
+    GenerationRole, Geometry, LeaseClass, LockResult, Mutex, MutexGuard, OpenedTenant, OperationId,
+    PENDING_DAEMON_AGENT_RESTART_MAX_BYTES, PENDING_DAEMON_AGENT_RESTART_SCHEMA,
+    PENDING_DAEMON_AGENT_RESTART_TICK, Path, PathBuf, ReadinessPolicy, RootAgentRuntime,
+    RootClaudeProvisioner, RootCodexProvisioner, RuntimeHydration, Serialize, SessionScopeResolver,
+    ShardedAgentStore, SharedAgentRuntime, SharedSessionRuntime, SharedUserEnvironment,
+    ShutdownRequest, SpawnProvision, SpawnedChildren, SystemAgentReadiness, TenantRegistry,
+    TenantRuntimeOpener, TerminalOutcome, UserDecisionStore, WorkspaceId, Workspaces,
+    hydrate_runtime_state, implicit_bound_workspace, known_sessions, observe_generation_process,
+    open_runtime_state, open_session_runtime, pending_daemon_agent_restart_path, recover_rollover,
+    repair_agent_codex_arg0_permissions, resolve_sandbox_cache_dir, run_agent_readiness,
+    unopened_bound_workspace_refusal,
 };
 
 /// Resolves the workspace a connecting client will act on, adopting it when the
@@ -117,8 +116,28 @@ impl TenantWorkspaces {
 
     /// The startup workspace this generation still answers for at `root`, if it
     /// is that workspace. See [`retained_startup_root`].
-    pub(super) fn retained_startup(&self, root: &Path) -> Option<PathBuf> {
-        retained_startup_root(&self.initial, root)
+    pub(super) fn retained_startup(
+        &self,
+        root: &Path,
+    ) -> Result<Option<PathBuf>, usagi_core::infrastructure::ipc::ProtocolError> {
+        let Some(retained) = retained_startup_root(&self.initial, root) else {
+            return Ok(None);
+        };
+        match workspace_state::verified_owner(&self.daemon_dir, root) {
+            Ok(Some(owner)) if owner.root() == retained => Ok(Some(retained)),
+            Ok(_) => Err(self.replaced_generation_refusal()),
+            Err(error) => Err(self.workspace_refusal(&error)),
+        }
+    }
+
+    fn workspace_refusal(
+        &self,
+        error: &dyn std::fmt::Display,
+    ) -> usagi_core::infrastructure::ipc::ProtocolError {
+        usagi_core::infrastructure::ipc::workspace_refusal_serving(
+            &error.to_string(),
+            &self.served(),
+        )
     }
 
     /// The refusal for a workspace this generation holds no authority to open.
@@ -151,6 +170,7 @@ impl TenantWorkspaces {
             .tenants
             .adopted()
             .iter()
+            .filter(|tenant| tenant.verify().is_ok())
             .map(|tenant| paths::wire_workspace_root(tenant.root()))
             .collect();
         served.sort_unstable();
@@ -192,8 +212,10 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
             // authority over it now, or refuses that workspace alone.
             Some(ClientWorkspace::Selected { root }) => {
                 let root = Self::canonical(root)?;
-                if self.tenants.tenant(&root).is_some() {
-                    return Ok(paths::wire_workspace_root(&root));
+                match self.tenants.checked_tenant(&root) {
+                    Ok(Some(_)) => return Ok(paths::wire_workspace_root(&root)),
+                    Ok(None) => {}
+                    Err(error) => return Err(self.workspace_refusal(&error)),
                 }
                 // One read, not a check followed by an `adopt`: between the two
                 // the sweep could give this very workspace back, and the `adopt`
@@ -201,7 +223,7 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
                 if !self.may_open() {
                     // `selected` names one workspace and only that one, so the
                     // retained startup root answers only for itself.
-                    return match self.retained_startup(&root) {
+                    return match self.retained_startup(&root)? {
                         Some(retained) if retained == root => Ok(paths::wire_workspace_root(&root)),
                         _ => Err(self.replaced_generation_refusal()),
                     };
@@ -213,10 +235,7 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
                     // The refused root is the one this daemon could *not* take,
                     // so naming it as the workspace served would contradict the
                     // sentence it is appended to.
-                    usagi_core::infrastructure::ipc::workspace_refusal_serving(
-                        &error.to_string(),
-                        &self.served(),
-                    )
+                    self.workspace_refusal(&error)
                 })?;
                 Ok(paths::wire_workspace_root(&root))
             }
@@ -238,13 +257,15 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
             Some(ClientWorkspace::Bound { root }) => {
                 let declared =
                     paths::canonical_workspace_root(root).unwrap_or_else(|_| PathBuf::from(root));
-                if let Some(owner) = self.tenants.owner_of(&declared) {
-                    return Ok(paths::wire_workspace_root(owner.root()));
+                match self.tenants.checked_owner_of(&declared) {
+                    Ok(Some(owner)) => return Ok(paths::wire_workspace_root(owner.root())),
+                    Ok(None) => {}
+                    Err(error) => return Err(self.workspace_refusal(&error)),
                 }
                 if !self.may_open() {
                     // The held tenants were already consulted just above; only
                     // the workspace this process was started in is left.
-                    return match self.retained_startup(&declared) {
+                    return match self.retained_startup(&declared)? {
                         Some(root) => Ok(paths::wire_workspace_root(&root)),
                         None => Err(self.replaced_generation_refusal()),
                     };
@@ -268,12 +289,9 @@ impl usagi_core::infrastructure::ipc::WorkspaceResolver for TenantWorkspaces {
                 //    considered, never an ancestor ([`adoptable_workspace_root`]).
                 let opening = implicit_bound_workspace(&self.daemon_dir, &declared)
                     .ok_or_else(|| unopened_bound_workspace_refusal(&declared, &self.served()))?;
-                self.tenants.adopt(&opening).map_err(|error| {
-                    usagi_core::infrastructure::ipc::workspace_refusal_serving(
-                        &error.to_string(),
-                        &self.served(),
-                    )
-                })?;
+                self.tenants
+                    .adopt(&opening)
+                    .map_err(|error| self.workspace_refusal(&error))?;
                 Ok(paths::wire_workspace_root(&opening))
             }
         }
@@ -443,23 +461,6 @@ pub(super) fn provisioned_agent_command(
     argv.extend(provision.arguments().iter().cloned());
     argv.extend(durable_argv.iter().cloned());
     (program, argv)
-}
-
-#[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=root_ipc_fixture_codex_survives_disconnect_and_replays_final
-pub(super) fn send_agent_observation(
-    sender: &SyncSender<AgentPtyObservation>,
-    observation: AgentPtyObservation,
-    bytes: usize,
-    metrics: &TerminalPipelineMetrics,
-) -> Result<(), ()> {
-    match sender.try_send(observation) {
-        Ok(()) => Ok(()),
-        Err(TrySendError::Full(observation)) => {
-            metrics.observe_backpressure(bytes);
-            sender.send(observation).map_err(|_| ())
-        }
-        Err(TrySendError::Disconnected(_)) => Err(()),
-    }
 }
 
 /// Removes Agent records whose managed session was already retired by an
@@ -844,7 +845,7 @@ pub(super) fn write_pending_daemon_agent_restart(
     persist_pending_restart(data_dir, pending)
 }
 
-fn pending_restart_mutation_lock(
+pub(super) fn pending_restart_mutation_lock(
     data_dir: &Path,
 ) -> std::io::Result<super::instance_lock::LockedPrivateFile> {
     use super::instance_lock::{PrivateLockModePolicy, PrivateLockWait, lock_private_exclusive};
@@ -986,6 +987,7 @@ pub(super) fn planned_agent_workspace_roots(
         if let Some(lifecycle) = lifecycle
             && workspaces.contains(&lifecycle.workspace_id)
         {
+            state.verify().map_err(std::io::Error::other)?;
             let root = paths::canonical_workspace_root(state.root())
                 .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
             if root != state.root() || roots.insert(lifecycle.workspace_id, root).is_some() {
@@ -1273,33 +1275,33 @@ impl TenantRuntimeOpener for SystemTenantOpener {
     }
 }
 
-/// Append live-only tenant state. An absent daemon or stale lifecycle record
-/// deliberately leaves the presentation layer's existing status text intact.
+/// One bounded, owner-verified attempt. Never bootstrap or reconnect to
+/// another generation while reporting status or choosing a cold restart root.
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-08-31 tests=one_daemon_adopts_every_selected_workspace_and_refuses_only_the_fenced_one
-pub(super) fn append_live_tenant_inventory(out: &mut dyn Write) {
-    use usagi_core::infrastructure::ipc::{DaemonReply, TenantAction, TenantInventory};
+pub(super) fn live_tenant_inventory(
+    data_dir: &Path,
+) -> Option<usagi_core::infrastructure::ipc::TenantInventory> {
+    use usagi_core::infrastructure::ipc::{DaemonReply, TenantAction};
 
-    let Ok(mut client) = existing_policy_client(ClientPolicy::cli(), ClientWorkspace::Unbound)
+    let mut client = super::connect_client(
+        data_dir,
+        ClientPolicy::cli(),
+        super::current_build(),
+        ClientWorkspace::Unbound,
+        |stream| super::deadline_transport(super::SystemClock::new(), stream, 1_000),
+    )
+    .ok()?;
+    let DaemonReply::Ok(value) = client
+        .request(DaemonRequest::Tenant {
+            action: TenantAction::Inventory,
+            root: None,
+            force: false,
+        })
+        .ok()?
     else {
-        return;
+        return None;
     };
-    let Ok(DaemonReply::Ok(value)) = client.request(DaemonRequest::Tenant {
-        action: TenantAction::Inventory,
-        root: None,
-        force: false,
-    }) else {
-        return;
-    };
-    let Ok(inventory) = serde_json::from_value::<TenantInventory>(value) else {
-        return;
-    };
-    for tenant in inventory.tenants {
-        let _ = writeln!(
-            out,
-            "  tenant: {} (sessions: {}, live/unknown runtimes: {})",
-            tenant.root, tenant.sessions, tenant.live_runtimes
-        );
-    }
+    serde_json::from_value(value).ok()
 }
 
 pub(super) fn current_agent_integrations() -> Vec<AgentIntegrationRevision> {

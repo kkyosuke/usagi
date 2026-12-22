@@ -6,10 +6,13 @@ use super::{DeckOverlay, Key, OverlayIntent, WorkspaceDeck, modal};
 use crate::presentation::snippets::{Request, Response};
 use crate::presentation::widgets::TextInput;
 use crate::usecase::application::controller::AppKey;
+use crate::usecase::application::snippets::SnippetSaveError;
 use crate::usecase::terminal_input::LiveTerminalAction;
 use editor::Editor;
 use usagi_core::domain::presentation_text::sanitize_presentation_line;
-use usagi_core::domain::prompt_snippet::{EffectiveSnippet, EffectiveSnippetCatalog};
+use usagi_core::domain::prompt_snippet::{
+    EffectiveSnippet, EffectiveSnippetCatalog, SnippetDefinition,
+};
 
 const QUERY_LIMIT: usize = 128;
 
@@ -38,6 +41,17 @@ pub(super) struct Snippets {
     mode: Mode,
     status: String,
     feedback: Option<String>,
+}
+
+fn display_title(snippet: &EffectiveSnippet) -> &str {
+    snippet.title.trim()
+}
+
+fn definition_of(snippet: &EffectiveSnippet) -> SnippetDefinition {
+    SnippetDefinition {
+        title: snippet.title.clone(),
+        body: snippet.body.clone(),
+    }
 }
 
 fn is_ctrl_n(key: &Key) -> bool {
@@ -91,7 +105,7 @@ impl Snippets {
             .filter(|snippet| {
                 query.is_empty()
                     || snippet.id.as_str().contains(&query)
-                    || snippet.title.to_ascii_lowercase().contains(&query)
+                    || display_title(snippet).to_ascii_lowercase().contains(&query)
                     || snippet.body.to_ascii_lowercase().contains(&query)
             })
             .collect()
@@ -121,11 +135,11 @@ impl Snippets {
     }
 
     fn open_edit_selected(&mut self) {
-        let Some(snippet) = self.selected().cloned() else {
+        let Some(snippet) = self.selected() else {
             return;
         };
+        self.mode = Mode::Edit(Box::new(Editor::existing(snippet)));
         self.feedback = None;
-        self.mode = Mode::Edit(Box::new(Editor::existing(&snippet)));
     }
 
     fn open_delete_selected(&mut self) {
@@ -260,7 +274,10 @@ impl WorkspaceDeck {
                     return false;
                 };
                 editor.saving = false;
-                editor.error = Some(error);
+                match error {
+                    SnippetSaveError::Conflict => editor.target = editor::Target::Conflict,
+                    SnippetSaveError::Failed(message) => editor.error = Some(message),
+                }
             }
             Response::Deleted(Ok(removed)) => {
                 let Mode::ConfirmDelete { snippet, .. } = &snippets.mode else {
@@ -294,16 +311,23 @@ impl WorkspaceDeck {
 
 fn prepare_snippet_save(editor: &mut Editor) -> Option<Request> {
     editor.close_confirm = None;
+    let expected = match &editor.target {
+        editor::Target::Conflict => {
+            editor.start_copy();
+            return None;
+        }
+        editor::Target::Edit(original) => Some(original.clone()),
+        editor::Target::New | editor::Target::Copy => None,
+    };
     match editor.validate() {
         Ok((scope, id, definition)) => {
             editor.error = None;
             editor.saving = true;
-            let overwrite = editor.overwrite;
             Some(Request::Save {
                 scope,
                 id,
                 definition,
-                overwrite,
+                expected,
             })
         }
         Err(message) => {
@@ -355,6 +379,10 @@ fn handle_edit_key(editor: &mut Editor, key: &Key) -> EditOutcome {
         };
     }
     match key {
+        key if is_ctrl_n(key) && editor.target == editor::Target::Conflict => {
+            editor.start_copy();
+            EditOutcome::Stay(None)
+        }
         Key::Escape => {
             if editor.is_dirty() {
                 editor.close_confirm = Some((NoteCloseChoice::KeepEditing, false));
@@ -419,26 +447,19 @@ pub(super) fn handle(snippets: &mut Snippets, key: &Key) -> OverlayIntent {
                 OverlayIntent::Stay
             }
             Key::Quit => OverlayIntent::Cancel,
-            Key::Char('y' | 'Y') => {
-                *deleting = true;
-                *error = None;
-                let scope = snippet.scope;
-                let id = snippet.id.clone();
-                snippets.revision = snippets.revision.wrapping_add(1);
-                snippets.pending = Some(Request::Delete { scope, id });
+            Key::Enter if !*confirm => {
+                snippets.mode = Mode::List;
                 OverlayIntent::Stay
             }
-            Key::Enter => {
-                if *confirm {
-                    *deleting = true;
-                    *error = None;
-                    let scope = snippet.scope;
-                    let id = snippet.id.clone();
-                    snippets.revision = snippets.revision.wrapping_add(1);
-                    snippets.pending = Some(Request::Delete { scope, id });
-                } else {
-                    snippets.mode = Mode::List;
-                }
+            Key::Char('y' | 'Y') | Key::Enter => {
+                *deleting = true;
+                *error = None;
+                snippets.revision = snippets.revision.wrapping_add(1);
+                snippets.pending = Some(Request::Delete {
+                    scope: snippet.scope,
+                    id: snippet.id.clone(),
+                    expected: definition_of(snippet),
+                });
                 OverlayIntent::Stay
             }
             _ => OverlayIntent::Stay,
@@ -475,7 +496,7 @@ pub(super) fn render(
             let overhead = lines.len() + 9;
             let body_rows = reserved.saturating_sub(overhead).clamp(1, 12);
             editor.render_lines(&mut lines, inner, body_rows);
-            if editor.overwrite {
+            if editor.first_field() == editor::EditorField::Title {
                 "Edit Snippet"
             } else {
                 "New Snippet"
@@ -497,7 +518,7 @@ pub(super) fn render(
                 "Delete {} snippet '{}' ({})?",
                 snippet.scope.as_str(),
                 sanitize_presentation_line(snippet.id.as_str()),
-                sanitize_presentation_line(&snippet.title)
+                sanitize_presentation_line(display_title(snippet))
             ));
             if snippet.shadows_global {
                 lines.push("The global snippet with the same ID will become active again.".into());
@@ -554,7 +575,7 @@ fn render_list(snippets: &Snippets, lines: &mut Vec<String>, reserved: usize) {
                 "{} {} · {} [{}]",
                 modal::selection_marker(index == snippets.cursor),
                 sanitize_presentation_line(snippet.id.as_str()),
-                sanitize_presentation_line(&snippet.title),
+                sanitize_presentation_line(display_title(snippet)),
                 badge
             ));
         }

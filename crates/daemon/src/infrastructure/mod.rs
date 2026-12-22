@@ -21,6 +21,8 @@ pub mod pty;
 pub mod resource_store;
 /// Owner-only filesystem store for immutable semantic screen checkpoint objects.
 pub mod screen_checkpoint_store;
+/// Durable session lifecycle and migration from repository-local state.
+pub mod session_lifecycle;
 /// Real Git subprocess and filesystem adapters for managed session worktrees.
 pub mod session_worktree;
 pub mod unix_transport;

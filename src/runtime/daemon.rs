@@ -12,6 +12,7 @@ mod managed_update;
 mod notifications;
 mod pending_update;
 mod pty;
+mod recovery;
 mod restart_intent;
 mod restore_plan;
 mod screen_checkpoint;
@@ -26,7 +27,9 @@ mod terminal_search;
 mod workers;
 
 pub(crate) use managed_update::{ManagedUpdateSync, sync_after_update};
+pub(super) use notifications::FileLedger;
 pub(crate) use pending_update::{complete_deferred_update, schedule_deferred_update};
+pub(super) use recovery::forget_initial_workspace;
 
 use client::{
     ATTEMPTED_REPLACEMENTS, build_observation, connect_client, connect_deadline_client,
@@ -62,12 +65,11 @@ use ipc_accept::{ResponseFrameProgress, start_terminal_observer};
 use agent::spawn_decision_maintenance;
 use agent::{
     PendingDaemonAgentRestart, SharedAgent, SharedAgentState, SystemTenantOpener, TenantWorkspaces,
-    append_live_tenant_inventory, clear_pending_daemon_agent_restart, current_agent_integrations,
+    clear_pending_daemon_agent_restart, current_agent_integrations, live_tenant_inventory,
     open_agent_runtime, planned_agent_workspace_root, provisioned_agent_command,
     read_pending_daemon_agent_restart, reconcile_removed_session_agents,
-    restore_pending_daemon_agents, retained_startup_root, send_agent_observation,
-    start_daemon_agent_restart_recovery, start_decision_maintenance,
-    write_pending_daemon_agent_restart,
+    restore_pending_daemon_agents, retained_startup_root, start_daemon_agent_restart_recovery,
+    start_decision_maintenance, write_pending_daemon_agent_restart,
 };
 
 use workers::{
@@ -236,6 +238,7 @@ use usagi_daemon::infrastructure::pty::PtyTerminal;
 use usagi_daemon::infrastructure::resource_store::{
     AllocatorFile, ShardArchiveFiles, read_allocator_document, read_shard_documents,
 };
+use usagi_daemon::infrastructure::session_lifecycle::FileSessionLifecycle;
 use usagi_daemon::infrastructure::session_worktree::{SystemGit, SystemSessionWorktreeIo};
 use usagi_daemon::infrastructure::unix_transport::{
     EndpointCleanup, EndpointLocator, SecureUnixListener, connect_generation, ensure_private_dir,
@@ -478,7 +481,7 @@ fn is_same_child(recorded: &ChildIdentity, start_identity: &str, process_group: 
 ///
 /// The ledger only ever compares it against its own recorded seals, so a coarse
 /// monotonic-enough reading is all its windows need.
-struct SystemLogicalClock;
+pub(super) struct SystemLogicalClock;
 
 impl LogicalClock for SystemLogicalClock {
     fn now(&self) -> u64 {
@@ -753,6 +756,7 @@ fn connection_workspace(
                 None if retained_startup_root(initial.root(), &root).as_deref()
                     == Some(root.as_path()) =>
                 {
+                    initial.verify().ok()?;
                     initial.clone()
                 }
                 None => return None,
@@ -765,7 +769,10 @@ fn connection_workspace(
             };
             match workspaces.owner_of_path(&root) {
                 Some(tenant) => tenant,
-                None if retained_startup_root(initial.root(), &root).is_some() => initial.clone(),
+                None if retained_startup_root(initial.root(), &root).is_some() => {
+                    initial.verify_path(&root).ok()?;
+                    initial.clone()
+                }
                 None => return None,
             }
         }
@@ -1445,7 +1452,7 @@ fn open_session_runtime(
 ) -> std::io::Result<SharedSessionRuntime> {
     SessionRuntime::open_at(
         repo_root,
-        state_dir,
+        FileSessionLifecycle::new(state_dir),
         data_home,
         generation,
         SystemGit,
@@ -1645,7 +1652,7 @@ impl FsRecordFile {
 
         let mut file = match std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&self.path)
         {
             Ok(file) => file,
@@ -2126,17 +2133,15 @@ fn cold_start_workspace(
     opened: Option<&Path>,
     ambient_cwd: Option<&Path>,
 ) -> Result<PathBuf, usagi_core::infrastructure::ipc::ProtocolError> {
-    if let Some(opened) = opened {
-        return paths::canonical_workspace_root(opened).map_err(|_| {
+    let root = match (opened, workspace) {
+        (Some(opened), _) => paths::canonical_workspace_root(opened).map_err(|_| {
             usagi_core::infrastructure::ipc::workspace_refusal(
                 "the selected workspace does not resolve on this machine",
                 &paths::wire_workspace_root(opened),
             )
-        });
-    }
-    match workspace {
-        ClientWorkspace::Selected { root } => TenantWorkspaces::canonical(root),
-        ClientWorkspace::Bound { root } => {
+        }),
+        (None, ClientWorkspace::Selected { root }) => TenantWorkspaces::canonical(root),
+        (None, ClientWorkspace::Bound { root }) => {
             // Match the running resolver: a teardown may already have removed
             // an Agent worktree, but its declared spelling can still belong to
             // a durably adopted workspace.
@@ -2145,7 +2150,7 @@ fn cold_start_workspace(
             implicit_bound_workspace(daemon_dir, &declared)
                 .ok_or_else(|| unopened_bound_workspace_refusal(&declared, &[]))
         }
-        ClientWorkspace::Unbound => ambient_cwd
+        (None, ClientWorkspace::Unbound) => ambient_cwd
             .ok_or_else(|| {
                 usagi_core::infrastructure::ipc::workspace_refusal_serving(
                     "a cold start requires a resolvable working directory",
@@ -2157,7 +2162,19 @@ fn cold_start_workspace(
                 implicit_bound_workspace(daemon_dir, &declared)
                     .ok_or_else(|| unopened_bound_workspace_refusal(&declared, &[]))
             }),
+    }?;
+    // A lifecycle subprocess only reports a generic start failure to its
+    // caller. Preserve the typed recovery advice here, before launching it.
+    // The daemon still verifies ownership itself when taking the fence.
+    if let Err(error) = workspace_state::verified_owner(daemon_dir, &root)
+        && error.is::<workspace_state::WorkspaceReplaced>()
+    {
+        return Err(usagi_core::infrastructure::ipc::workspace_refusal_serving(
+            &workspace_state::WorkspaceReplaced.to_string(),
+            &[],
+        ));
     }
+    Ok(root)
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=bootstrap_broker_accepts_only_ping_start_and_stop
@@ -2745,6 +2762,20 @@ fn unsupported_service() -> std::io::Error {
     )
 }
 
+/// An initial root must also appear in the verified owner's live inventory.
+/// Older daemons omit the field, so choose their first listed workspace.
+fn cold_restart_root(
+    inventory: &usagi_core::infrastructure::ipc::TenantInventory,
+) -> Option<&Path> {
+    let tenant = inventory
+        .tenants
+        .iter()
+        .find(|tenant| Some(&tenant.root) == inventory.initial_root.as_ref())
+        .or_else(|| inventory.tenants.first())?;
+    let root = Path::new(&tenant.root);
+    root.is_absolute().then_some(root)
+}
+
 #[allow(clippy::too_many_lines)] // Composition wires the closed lifecycle verbs and their IO ports.
 #[coverage(off)] // coverage: reason=composition owner=daemon expires=2027-01-31 tests=daemon_lifecycle_recovers_a_crash_record_whose_pid_was_reused
 fn run_inner(
@@ -2787,14 +2818,37 @@ fn run_inner(
             command,
             CliDaemonCommand::Stop { .. } | CliDaemonCommand::Restart { .. }
         ) {
-        Some(acquire_lifecycle_lock_io_within(
-            &data_dir,
-            PrivateLockWait::LIFECYCLE,
-        )?)
+        // Force gives up live runtimes, never another command's custody.
+        // Let an operator diagnose a suspended holder without waiting out
+        // a full standby handoff.
+        let wait = match command {
+            CliDaemonCommand::Stop { force: true }
+            | CliDaemonCommand::Restart { force: true, .. } => PrivateLockWait::RECORD,
+            _ => PrivateLockWait::LIFECYCLE,
+        };
+        Some(acquire_lifecycle_lock_io_within(&data_dir, wait)?)
     } else {
         None
     };
-    if let Some(pending) = read_pending_daemon_agent_restart(&data_dir)? {
+    if matches!(
+        command,
+        CliDaemonCommand::Stop { force: true } | CliDaemonCommand::Restart { force: true, .. }
+    ) {
+        recovery::repair_registry(&data_dir)?;
+        recovery::quarantine_broken_plan(&data_dir)?;
+    } else if matches!(
+        command,
+        CliDaemonCommand::Start | CliDaemonCommand::Serve { .. } | CliDaemonCommand::Restart { .. }
+    ) && recovery::validated_registry(&data_dir).is_err()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cannot read generations.json. Check daemon state with usagi doctor --fix before starting",
+        ));
+    }
+    if !matches!(command, CliDaemonCommand::Status)
+        && let Some(pending) = read_pending_daemon_agent_restart(&data_dir)?
+    {
         match &command {
             CliDaemonCommand::Stop { force: true }
             | CliDaemonCommand::Restart { force: true, .. } => {
@@ -2925,8 +2979,64 @@ fn run_inner(
     // deliberately not shared: each reader classifies the record itself, so an
     // owner that dies during the probe is reported as the stale record it has
     // become rather than as a live one that went quiet.
-    let (endpoint, daemon_build) = observed_daemon_endpoint(&command, &data_dir, &store);
+    let stopping = matches!(command, PresentationDaemonCommand::Stop(_));
+    let reporting = matches!(command, PresentationDaemonCommand::Status);
+    let replacing = matches!(command, PresentationDaemonCommand::Replace { .. });
+    let record = match command {
+        PresentationDaemonCommand::Serve(_) => None,
+        PresentationDaemonCommand::Start => store.load().ok().flatten(),
+        _ => store.load()?,
+    };
+    let (endpoint, daemon_build) = observed_daemon_endpoint(&command, &data_dir, record.as_ref());
+
+    // A cold replacement must not borrow the invoking shell's workspace
+    // when the verified incumbent can tell us which one it serves. Older
+    // daemons list their tenants without identifying the initial one.
+    let workspace_root = if reporting || stopping {
+        // These commands never acquire the serving fence. Their unused
+        // serving adapters need no caller cwd or workspace state.
+        data_dir.clone()
+    } else {
+        let candidate = if replacing
+            && let Some(owner) = record.as_ref()
+            && ExactProcessControl.observe(owner) == DaemonProcessObservation::Exact
+        {
+            let inventory = live_tenant_inventory(&data_dir);
+            let root = match inventory.as_ref().and_then(cold_restart_root) {
+                Some(root) => root.to_path_buf(),
+                None => recovery::recorded_workspace(&data_dir, owner)?,
+            };
+            if store.load()? != record {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "daemon owner changed during restart. Retry the command",
+                ));
+            }
+            root
+        } else {
+            std::env::current_dir().map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot resolve the current directory ({error}). Change to an existing workspace and retry"
+                    ),
+                )
+            })?
+        };
+        bound_workspace_root(&daemon_dir, &candidate)?
+    };
+    // Resolve the caller's relative data home before stopping the owner. The
+    // successor may start in a different directory and must find this record.
+    let cold_workspace = if replacing {
+        let home =
+            paths::DataHome::from_selected(std::path::absolute(&data_dir)?, paths::runtime_mode());
+        Some((workspace_root.clone(), home))
+    } else {
+        None
+    };
     let launcher = ServeLauncher {
+        data_dir: data_dir.clone(),
+        cold_workspace,
         exe: std::env::current_exe()?,
         launched: RefCell::new(None),
     };
@@ -2935,11 +3045,6 @@ fn run_inner(
         launcher: &launcher,
         restart_agents,
     };
-    // One resolution of the workspace identity for the whole process: the fence
-    // that guards the workspace and the runtime that owns it must key on the same
-    // path, or a daemon could fence one workspace and then take authority over
-    // another.
-    let workspace_root = bound_workspace_root(&daemon_dir, &std::env::current_dir()?)?;
     let pid = std::process::id();
     let workspace = Arc::new(FileWorkspaceFence {
         path: paths::workspace_fence_path(&workspace_root),
@@ -2996,18 +3101,45 @@ fn run_inner(
         build: build_observation(daemon_build),
         rollover: &rollover,
     };
+    if reporting {
+        // Presentation re-reads the record after the probe. Hold even the
+        // first line until we know its pid still belongs to the same owner
+        // as the endpoint observation, build and optional tenant inventory.
+        let mut line = Vec::new();
+        usagi_daemon::presentation::run(&mut line, command, info, &env)?;
+        let inventory = if endpoint == EndpointObservation::Answering {
+            live_tenant_inventory(&data_dir)
+        } else {
+            None
+        };
+        if endpoint != EndpointObservation::NotObserved && store.load()? != record {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "daemon owner changed during status; retry `usagi daemon status`",
+            ));
+        }
+        out.write_all(&line)?;
+        if let Some(inventory) = inventory {
+            for tenant in inventory.tenants {
+                writeln!(
+                    out,
+                    "  tenant: {} (sessions: {}, live/unknown runtimes: {})",
+                    tenant.root, tenant.sessions, tenant.live_runtimes
+                )?;
+            }
+        }
+        return pending_update::report_pending_update(out, &data_dir);
+    }
     // A stop that leaves the broker running leaves a usagi process the operator
     // has no command to end. Retirement follows the stop rather than preceding
     // it, so a refused stop keeps the broker that a later cold start needs.
-    let stopping = matches!(command, PresentationDaemonCommand::Stop(_));
-    let reporting = matches!(command, PresentationDaemonCommand::Status);
     let outcome = usagi_daemon::presentation::run(out, command, info, &env);
-    if stopping && outcome.is_ok() {
-        retire_bootstrap_broker(&data_dir, &workspace_root, &launcher.exe);
-    }
-    if reporting && outcome.is_ok() {
-        append_live_tenant_inventory(out);
-        pending_update::report_pending_update(out, &data_dir)?;
+    if stopping
+        && outcome.is_ok()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(root) = bound_workspace_root(&daemon_dir, &cwd)
+    {
+        retire_bootstrap_broker(&data_dir, &root, &launcher.exe);
     }
     outcome
 }
@@ -3034,20 +3166,23 @@ fn bound_workspace_root(daemon_dir: &Path, candidate: &Path) -> std::io::Result<
     // subdirectory or a session worktree fences the workspace that owns it
     // rather than adopting the directory itself as a second workspace.
     //
-    // Resolution here is read-only. Every daemon verb asks which workspace it is
-    // about to talk about, including the ones that only read a record, and
-    // creating a subtree for each of those would adopt whatever directory the
-    // caller happened to stand in. The subtree is created where the workspace is
-    // actually opened, in the process that serves it.
+    // Resolution here is read-only. Creating a subtree for each caller would
+    // adopt whatever directory it happened to stand in. Only the serving
+    // process creates a subtree when it opens the workspace.
     let Some(owner) = workspace_state::owner(daemon_dir, &candidate)
         .map_err(|error| std::io::Error::other(format!("{error:#}")))?
     else {
         return Ok(candidate);
     };
+    // Reject reuse before a cold start can create a fence in the replacement.
+    owner.verify().map_err(std::io::Error::other)?;
     // Within an adopted subtree the durable document still has the last word: it
     // is the root the runtime will adopt.
-    SessionRuntime::bound_workspace_root(owner.dir(), owner.root().to_path_buf())
-        .map_err(|error| std::io::Error::other(format!("{error:?}")))
+    SessionRuntime::bound_workspace_root(
+        &FileSessionLifecycle::new(owner.dir()),
+        owner.root().to_path_buf(),
+    )
+    .map_err(|error| std::io::Error::other(format!("{error:?}")))
 }
 
 /// Whether an adopted subtree has the lifecycle document a read-only standby

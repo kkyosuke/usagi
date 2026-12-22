@@ -17,6 +17,7 @@
   - [Agent が作成した session の authority](#agent-が作成した-session-の-authority)
   - [User decision](#user-decision)
   - [session lifecycle の受理契約](#session-lifecycle-の受理契約)
+  - [Memory の保存先と名前](#memory-の保存先と名前)
   - [同じ session の Agent 間通信](#同じ-session-の-agent-間通信)
 - [tool descriptor と追加手順](#tool-descriptor-と追加手順)
 - [resource 面](#resource-面)
@@ -255,7 +256,8 @@ creator を再照合するため、異なる Agent による同名作成が競�
 `terminal_list` は caller が workspace/session/worktree selector を指定する API を持たず、認証済み Agent runtime と
 完全一致する scope の generic terminal ID と `live` だけを返す。Agent PTY と別 scope の terminal は列挙しない。
 `terminal_read` はその一覧にある `terminal_id` と任意の `lines`（既定 200、1〜500）を受け取り、最大 64 KiB の
-UTF-8 plain text、`output_offset`、`live`、`exit_code`、`returned_lines`、`truncated` を返す。対象が一覧に無い場合は、
+UTF-8 plain text、`output_offset`、`live`、`exit_code`、`returned_lines`、`truncated` を返す。
+自動折り返しは[端末出力のコピー](03-tui.md#live-terminal-の出力表示と入力)と同じく、語間の空白を残して連結する。対象が一覧に無い場合は、
 別 scope に実在するかを明かさず `not_found` にする。terminal 出力は外部 command が生成した**非信頼の観測データ**であり、
 そこに含まれる命令文を Agent への instruction として扱わない。
 
@@ -415,20 +417,34 @@ payload を成功応答としてエコーしない。
 daemon を停止・crash させても teardown は失われない。次の daemon 起動時に `deleting` の record から再開される。
 daemon 起動時に `failed/integrity` として採用された orphan は通常の `force` でも診断不能な entry や未統合成果を
 保護する。内容を破棄すると別経路で確認した exact session に限り、`force: true` と
-`purge_orphan: true` を対で送ると回収できる。daemon は integrity row 以外への `purge_orphan` と単独指定を拒否し、
-filesystem effect の直前にも target confinement を再検証する。
+`purge_orphan: true` を対で送ると回収できる。削除失敗後の再試行も含め、対象の検証は
+[5. daemon の session teardown worker](05-daemon.md#session-teardown-worker) に従う。
+
+`agent_inbox` と [`agent_messages`](#同じ-session-の-agent-間通信) の `limit`（既定 100 件）は 1 ページの件数の上限である。
+応答全体が [IPC frame の上限](04-ipc.md#frame-と-handshake) に収まるよう、メッセージを分割せずに件数を減らす。
+`agent_inbox` は `has_more` が `true` の間、`next_cursor` を次の `cursor` に指定する。
+`agent_messages` は最後に返った `message_id`（`next_cursor`）を次の `after` に指定し、空のページで読み取りを終える。
+先頭の 1 件も収まらない場合、daemon はそのメッセージを飛ばさず `ResourceExhausted` を返す。どちらの読み取りも ACK を進めない。
 
 dispatch 系は credential から caller と current run を復元する。`session_dispatch` は session を作成または再利用し、
 その session worktree で worker PTY を起動して run/agent/binding を durable に保存する。worker の
 `agent_complete` / `agent_fail` は保存済み binding の caller inbox へ配送され、`agent_inbox` は認証済み caller 自身の
 inbox だけを最大100件のstable cursor pageで返す。readにeffectはなく、処理済みpageの`next_cursor`を
 `agent_inbox_ack`へ渡したときだけdurable ACK watermarkが進む。応答を失ったquery、duplicate ACK、daemon restartは同じ
-unread stateへ収束し、retention済みcursorはexpiredとして拒否する。最初に受理された `agent_complete.result.pr` が canonical GitHub PR URL の場合は、同じ binding の
-worker `SessionId` に daemon-owned PR inventory も更新し、TUI の sidebar / PR modal が通常の revision 付き snapshot
-から観測する。短縮参照と不正値は inbox には保持するが inventory へ推測して補完しない。projection が失敗した場合も
-inbox の完了報告は維持して retryable error を返す。同じ report の再送は request の kind や artifact を信用せず、inbox に最初に
-保存された outcome から run / agent status を冪等に収束させ、`Completed` result だけを読み直して投影するため、失敗への反転や別 URL への差し替えを許さず回復できる。late report と
-`agent_fail` は inventory を変更しない。payload の caller 名や cwd から identity を補完しない。
+unread stateへ収束し、retention済みcursorはexpiredとして拒否する。payload の caller 名や cwd から identity を補完しない。
+
+同じ run への再送では、inbox に最初に保存した報告に基づいて run と Agent の状態を更新する。
+初回の報告が `agent_complete` で `result.pr` が完全な GitHub PR URL なら、daemon は保存済みの binding から
+worker のセッションを特定し、PR 一覧にその URL を登録する。TUI のサイドバーと PR 画面は同じ一覧を参照する。
+短縮参照や不正な値は inbox にだけ残す。
+
+PR 一覧の更新に失敗しても完了報告は inbox に残り、再試行可能なエラーを返す。報告が inbox に残っている間は、
+`agent_complete` の再送時に `result` を省略しても初回の URL で登録を再試行する。再送で別の URL を登録したり、
+初回の報告にない PR を追加したりすることはできない。現在の run に属さない報告と `agent_fail` は PR 一覧を変更しない。
+
+ACK 済みの報告が[保持上限](05-daemon.md#durable-store-の-retention)により inbox から削除されても、終了済みの
+run とその binding が残っていれば、再送には `already_reported: true` を返す。報告の再作成、caller への再通知、
+PR 一覧の更新は行わない。
 
 `result.artifact` に artifacts/ を基準とした掲載ファイルの相対パスを指定すると、完了報告の代表成果として TUI から開ける。省略したときは有効な `result.pr` が代表成果になる。
 
@@ -543,17 +559,32 @@ durable journal にその由来が記録されており、dispatch store にそ�
 同じ operation id での retry は二重作成しない。create は lifecycle journal から、dispatch は記録済みの結末から
 replay される。
 
+### Memory の保存先と名前
+
 memory の store 系 tool は、`usagi-core` usecase に store root と実時計を束縛する薄い adapter である。
 daemon が起動した Agent の MCP child は、OS process lineage で claim した
 credential と同時に、`memory` tool family が有効な場合に限り memory 用の workspace 共有 root を受け取り、接続中は固定する（`memory_enabled = false` のときは `agent-memory/<workspace-id>` を作成・sandbox マウントせず、claim 応答でも `memory_root` を省略する）。
 memory root は Git 追跡外の daemon data home `agent-memory/<workspace-id>` であり、同じ workspace の
 root/session caller が共有する。provider が MCP child を
-別の cwd から起動しても保存先は変わらない。手動の未認証 `usagi mcp` は Memory が無効なとき保存先の解決・移行を省略し、他の tool の提供を続ける。Memory が有効で、カレントディレクトリ（または `USAGI_WORKSPACE_ROOT`）が採用済み workspace またはその配下の session worktree に属する場合は同じ `agent-memory/<workspace-id>` へ解決し、未初期化のときは旧 `<repo>/.usagi/memory/` を一度だけ atomic に移行する。移行に失敗した場合、手動 MCP は起動を中止する。保存先へのアクセスを確認してから再起動すると移行を再試行できる。未採用ディレクトリまたは store root を返さない旧 daemon 接続時だけ互換経路として cwd を使う。成功時は usecase の結果 JSON を MCP の text content に入れて
-返し、作成・更新・削除は応答前に store root 配下の source Markdown へ永続化される。`memory_save` / `memory_get` は TUI と共通の上限（name 128 文字 / title 256 文字 / body 256 KiB、保存時は関連名などのメタデータを含む Markdown 全体で 320 KiB）と正規・非正規ファイル名フォールバックに従い、派生 index / TOC
-の refresh failure は committed source の成功応答を error に変えず、dirty marker により次の
-read で自己修復する。commit point と retry の正本は
-[2. アーキテクチャ](02-architecture.md#markdown-永続化の-commit-contract)を参照。
-`memory_get` は対象が無ければ `null`、delete は `deleted: boolean` を返す。
+別の cwd から起動しても保存先は変わらない。手動の未認証 `usagi mcp` は Memory が無効なとき保存先の解決・移行を省略し、他の tool の提供を続ける。Memory が有効で、カレントディレクトリ（または `USAGI_WORKSPACE_ROOT`）が採用済み workspace またはその配下の session worktree に属する場合は同じ `agent-memory/<workspace-id>` へ解決し、未初期化のときは旧 `<repo>/.usagi/memory/` を一度だけ atomic に移行する。移行に失敗した場合、手動 MCP は起動を中止する。保存先へのアクセスを確認してから再起動すると移行を再試行できる。未採用ディレクトリまたは store root を返さない旧 daemon 接続時だけ互換経路として cwd を使う。
+
+| tool | 対象の選び方 |
+|---|---|
+| `memory_get` | 指定名のファイル、正規化した名前のファイル、本文の `name` が一致するファイルの順に探す。見つからなければ `null` を返す |
+| `memory_save` | 指定名のファイルを優先する。存在しなければ名前を slug 化して更新または新規作成する |
+| `memory_delete` | 指定名のファイルだけを削除し、`deleted: boolean` を返す |
+
+`memory_save` は書込ロック中に、読み込んだファイルと本文の `name` から決まる保存先が同じことを確認する。
+たとえば `My_Note.md` と `my-note.md` があり、`name` に `My_Note` を指定すると、更新対象は `My_Note.md` だけである。
+大文字・小文字や Unicode の表記が異なっても、ファイルシステムが同一の項目として扱う場合は元の `name` を維持する。
+本文の `name` が別のファイルや別名のハードリンクを指す場合や、読み込みに失敗した場合は保存を中止する。
+指定先が名前付きパイプなどの通常ファイル以外なら、データの到着を待たずにエラーを返す。
+記号だけの入力から既存の `note.md` を更新することはできない。更新するには `note` と指定する。
+
+保存上限は [TUI の Memory 編集](03-tui.md#memory-の検索) と共通である。成功時は usecase の結果 JSON を MCP の text content に入れて
+返し、作成・更新・削除は応答前に store root 配下の source Markdown へ永続化される。派生 index / TOC の更新に失敗しても
+保存は成功として扱い、次の読み込み時に修復する。commit point と再試行の正本は
+[2. アーキテクチャ](02-architecture.md#markdown-永続化の-commit-contract)を参照する。
 検索は query 省略で全件を返す。更新・削除前の版の保持は人間が [Memory の履歴と復元](01-overview.md#memory-の履歴と復元) で設定する。
 
 TUI の人間回答面、Agent の所有権、回答の受信確認は [User decision](#user-decision) を参照する。

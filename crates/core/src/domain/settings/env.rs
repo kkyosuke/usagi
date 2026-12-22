@@ -7,8 +7,8 @@
 //! and to copy between machines.
 //!
 //! This module owns the binding vocabulary: which names are portable, which
-//! values are secret references, and how an editor buffer maps to and from the
-//! stored map. [`Settings::env`](super::Settings::env) and
+//! values are secret references, and how to format bindings for an editor.
+//! [`Settings::env`](super::Settings::env) and
 //! [`LocalSettings::env`](super::LocalSettings::env) hold the two scopes; the
 //! merge of the two is [`Settings::with_local`](super::Settings::with_local).
 
@@ -113,29 +113,8 @@ pub fn valid_bindings(bindings: &EnvBindings) -> impl Iterator<Item = (&str, &st
     })
 }
 
-/// Parse a `NAME=value` editor buffer (one binding per line) into bindings.
-///
-/// Keyed by name, so a later line with the same name wins and the result keeps
-/// its sorted order. Lines without a `=`, with a name that is not a portable
-/// identifier, or with a blank value are dropped — the same filter
-/// [`valid_bindings`] applies when a launch reads them back.
-#[must_use]
-pub fn parse_env_bindings(text: &str) -> EnvBindings {
-    let mut bindings = EnvBindings::new();
-    for line in text.lines() {
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        let candidate = EnvBindings::from([(name.to_owned(), value.to_owned())]);
-        for (name, value) in valid_bindings(&candidate) {
-            bindings.insert(name.to_owned(), value.to_owned());
-        }
-    }
-    bindings
-}
-
-/// Render bindings back into the editor buffer form ([`parse_env_bindings`]'s
-/// inverse): one `NAME=value` line per binding, in name order.
+/// Format a map as one `NAME=value` line per binding, in name order. Callers
+/// must check that the editor can represent each stored binding losslessly.
 #[must_use]
 pub fn format_env_bindings(bindings: &EnvBindings) -> String {
     bindings
@@ -149,8 +128,7 @@ pub fn format_env_bindings(bindings: &EnvBindings) -> String {
 mod tests {
     use super::{
         EnvBindings, EnvLimitError, MAX_ENV_BINDINGS, MAX_SECRET_REFERENCES, format_env_bindings,
-        is_secret_reference, is_valid_env_name, parse_env_bindings, valid_bindings,
-        validate_env_limits,
+        is_secret_reference, is_valid_env_name, valid_bindings, validate_env_limits,
     };
 
     #[test]
@@ -193,27 +171,14 @@ mod tests {
     }
 
     #[test]
-    fn an_editor_buffer_round_trips_through_the_stored_map() {
-        let bindings = parse_env_bindings(
-            "GH_TOKEN = op://Private/GitHub/token\nRUST_LOG=debug\nRUST_LOG=trace\nnot a binding\n1BAD=x\nEMPTY=\n",
-        );
-        assert_eq!(
-            bindings,
-            EnvBindings::from([
-                (
-                    "GH_TOKEN".to_owned(),
-                    "op://Private/GitHub/token".to_owned()
-                ),
-                ("RUST_LOG".to_owned(), "trace".to_owned()),
-            ])
-        );
+    fn formatted_environment_lists_bindings_in_name_order() {
+        let bindings = EnvBindings::from([
+            ("TOKEN".to_owned(), "op://vault/item/token".to_owned()),
+            ("RUST_LOG".to_owned(), "trace".to_owned()),
+        ]);
         assert_eq!(
             format_env_bindings(&bindings),
-            "GH_TOKEN=op://Private/GitHub/token\nRUST_LOG=trace"
-        );
-        assert_eq!(
-            parse_env_bindings(&format_env_bindings(&bindings)),
-            bindings
+            "RUST_LOG=trace\nTOKEN=op://vault/item/token"
         );
         assert_eq!(format_env_bindings(&EnvBindings::new()), "");
     }

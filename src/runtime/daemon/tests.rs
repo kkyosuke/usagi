@@ -1470,6 +1470,34 @@ fn workspace_fence_refuses_a_second_owner_and_names_its_pid() {
 }
 
 #[test]
+fn singleton_owners_refresh_the_home_workspace_hint_only_after_locking() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    ensure_private_dir_all(&home.path().join(".usagi/daemon")).unwrap();
+    let other = tempfile::tempdir_in("/tmp").unwrap();
+    let observer = impatient_workspace_fence(home.path(), 1234);
+    let workspace = workspace_fence(other.path(), std::process::id());
+    let lock = process_instance_lock(observer.path.clone(), &workspace);
+    assert!(lock.acquire().unwrap());
+    assert!(standby::acquire_promoted_instance_lock(&observer.path, 4567).is_err());
+    let held_by = |pid| WorkspaceFenceOutcome::Held {
+        workspace: observer.workspace.display().to_string(),
+        owner: Some(pid),
+    };
+    assert_eq!(observer.acquire().unwrap(), held_by(std::process::id()));
+    drop(lock);
+
+    let promoted = standby::acquire_promoted_instance_lock(&observer.path, 4567).unwrap();
+    // A cold start that loses to the promoted generation must not
+    // publish its own PID on the shared lock.
+    let contender = process_instance_lock(observer.path.clone(), &workspace);
+    assert!(!contender.acquire().unwrap());
+    assert!(contender.locked_inode().is_none());
+    assert_eq!(observer.acquire().unwrap(), held_by(4567));
+    drop(promoted);
+    assert_eq!(observer.acquire().unwrap(), WorkspaceFenceOutcome::Acquired);
+}
+
+#[test]
 fn a_home_workspace_reuses_its_fence_as_the_instance_lock() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     ensure_private_dir_all(&home.path().join(".usagi/daemon")).unwrap();
@@ -1638,6 +1666,28 @@ fn workspace_fence_rejects_a_path_replacement_after_flock() {
 }
 
 #[test]
+fn cold_restart_root_requires_an_absolute_live_tenant_and_accepts_old_inventory() {
+    use usagi_core::infrastructure::ipc::TenantInventory;
+
+    let mut inventory: TenantInventory = serde_json::from_value(serde_json::json!({
+        "tenants": [
+            {"root": "/a", "sessions": 0, "live_runtimes": 0},
+            {"root": "/b", "sessions": 0, "live_runtimes": 0}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(cold_restart_root(&inventory), Some(Path::new("/a")));
+    inventory.initial_root = Some("/b".into());
+    assert_eq!(cold_restart_root(&inventory), Some(Path::new("/b")));
+    inventory.initial_root = Some("/unowned".into());
+    assert_eq!(cold_restart_root(&inventory), Some(Path::new("/a")));
+    inventory.tenants[0].root = "relative".into();
+    assert_eq!(cold_restart_root(&inventory), None);
+    inventory.tenants.clear();
+    assert_eq!(cold_restart_root(&inventory), None);
+}
+
+#[test]
 fn bound_workspace_root_canonicalizes_and_fails_on_an_unresolvable_root() {
     let workspace = tempfile::tempdir_in("/tmp").unwrap();
     let daemon = workspace.path().join("data/daemon");
@@ -1697,6 +1747,7 @@ fn a_bound_client_adopts_the_repository_it_is_running_inside() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir.clone(),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -1919,6 +1970,7 @@ fn a_closed_workspace_still_counts_as_owning_its_sessions() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir.clone(),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -1993,6 +2045,7 @@ fn an_idle_workspace_is_released_and_a_working_one_is_kept() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir,
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2081,6 +2134,7 @@ fn a_replaced_generation_gives_its_startup_workspace_back() {
     let tenants = Arc::new(TenantRegistry::new(
         data.join("daemon"),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2180,6 +2234,7 @@ fn a_replaced_generation_keeps_a_startup_workspace_that_is_still_working() {
     let tenants = Arc::new(TenantRegistry::new(
         data.join("daemon"),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2266,6 +2321,7 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir.clone(),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2339,10 +2395,20 @@ fn a_replaced_generation_answers_for_what_it_knows_and_opens_nothing_new() {
         wire(&held_root)
     );
     assert!(tenants.adopted().is_empty());
-    for declared in [Some(inside), Some(selected)] {
-        let bound = connection_workspace(&workspaces, &initial, declared.as_ref())
+    for declared in [&inside, &selected] {
+        let bound = connection_workspace(&workspaces, &initial, Some(declared))
             .expect("the retained startup workspace still answers");
         assert_eq!(bound.tenant.root(), held_root);
+    }
+
+    // Retaining the startup handle must never entitle a replacement project
+    // at the same path to use this generation's terminals.
+    std::fs::rename(&held_root, temporary.path().join("prior")).unwrap();
+    std::fs::create_dir(&held_root).unwrap();
+    for declared in [&selected, &inside] {
+        let refusal = resolver.resolve(Some(declared), None).unwrap_err();
+        assert!(refusal.message.contains("Open → Ctrl-X"));
+        assert!(connection_workspace(&workspaces, &initial, Some(declared)).is_none());
     }
 }
 
@@ -2363,6 +2429,7 @@ fn an_unreadable_runtime_keeps_its_workspace() {
     let tenants = Arc::new(TenantRegistry::new(
         data.join("daemon"),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2404,6 +2471,7 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir.clone(),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -2519,10 +2587,78 @@ fn the_handshake_resolves_a_selected_workspace_by_adopting_it() {
 }
 
 #[test]
+fn workspace_replacement_is_refused_before_a_new_fence_or_parent_fallback() {
+    use usagi_core::infrastructure::ipc::WorkspaceResolver;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let data = temporary.path().join("data");
+    let daemon = data.join("daemon");
+    let parent = temporary.path().canonicalize().unwrap().join("outer");
+    let root = parent.join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let generation = usagi_core::domain::id::DaemonGeneration::new();
+    let tenants = Arc::new(TenantRegistry::new(
+        daemon.clone(),
+        FileWorkspaceFences {
+            singleton: None,
+            pid: std::process::id(),
+        },
+        SystemTenantOpener {
+            data_home: data,
+            generation,
+        },
+        DEFAULT_TENANT_LIMIT,
+    ));
+    let initial = tenants.adopt_initial(&parent).unwrap();
+    let workspaces: Workspaces = tenants.clone();
+    let resolver = TenantWorkspaces {
+        tenants: Arc::clone(&tenants),
+        daemon_dir: daemon.clone(),
+        initial: parent,
+        gate: AdmissionGate::new(generation, GenerationRole::Active),
+        expected_client_auth: None,
+    };
+    let selected = ClientWorkspace::Selected {
+        root: paths::wire_workspace_root(&root),
+    };
+    let bound = ClientWorkspace::Bound {
+        root: paths::wire_workspace_root(root.join("src")),
+    };
+    resolver.resolve(Some(&selected), None).unwrap();
+    std::fs::rename(&root, temporary.path().join("old")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+
+    for retained in [true, false] {
+        if !retained {
+            assert!(tenants.retire(&root));
+        }
+        assert_eq!(workspaces.all().len(), 1);
+        for declared in [&selected, &bound] {
+            let refusal = resolver.resolve(Some(declared), None).unwrap_err();
+            assert!(usagi_core::infrastructure::ipc::is_workspace_mismatch(
+                &refusal
+            ));
+            assert!(refusal.message.contains("Open → Ctrl-X"));
+            assert!(connection_workspace(&workspaces, &initial, Some(declared)).is_none());
+        }
+    }
+    assert!(
+        bound_workspace_root(&daemon, &root)
+            .unwrap_err()
+            .to_string()
+            .contains("Ctrl-X")
+    );
+    assert!(!root.join(".usagi").exists());
+}
+
+#[test]
 fn the_fence_factory_owns_one_workspace_per_root() {
     let first = tempfile::tempdir_in("/tmp").unwrap();
     let second = tempfile::tempdir_in("/tmp").unwrap();
-    let fences = FileWorkspaceFences { pid: 4242 };
+    let fences = FileWorkspaceFences {
+        singleton: None,
+        pid: 4242,
+    };
 
     // Each root gets its own fence node, so owning one workspace never
     // implies owning another.
@@ -2537,7 +2673,14 @@ fn the_fence_factory_owns_one_workspace_per_root() {
     // is what lets one workspace be refused without disturbing the rest.
     let contender = std::thread::spawn({
         let root = first.path().to_path_buf();
-        move || FileWorkspaceFences { pid: 5252 }.fence_for(&root).acquire()
+        move || {
+            FileWorkspaceFences {
+                singleton: None,
+                pid: 5252,
+            }
+            .fence_for(&root)
+            .acquire()
+        }
     })
     .join()
     .unwrap()
@@ -3908,11 +4051,15 @@ fn declaring_the_opened_workspace_selects_it_for_every_later_connection() {
 
 #[test]
 fn a_lifecycle_start_runs_in_the_workspace_being_opened() {
+    use std::ffi::OsStr;
+
     let exe = PathBuf::from("/usr/bin/usagi");
-    let start = lifecycle_command(&exe, &["daemon", "start"], None);
+    let home = OsStr::new("usagi tools/local");
+    let start = lifecycle_command(&exe, &["daemon", "start"], None, Some(home)).unwrap();
     // Without a selection the child inherits this process's directory, which
     // is what a plain `usagi daemon start` means.
     assert_eq!(start.get_current_dir(), None);
+    assert!(start.get_envs().next().is_none());
     assert_eq!(
         start.get_args().collect::<Vec<_>>(),
         vec!["daemon", "start"]
@@ -3923,8 +4070,14 @@ fn a_lifecycle_start_runs_in_the_workspace_being_opened() {
     // fresh daemon would bind this process's directory and then refuse the
     // very connection that started it.
     let opened = PathBuf::from("/workspace/root");
-    let restart = lifecycle_command(&exe, &["daemon", "restart"], Some(opened.clone()));
+    let restart =
+        lifecycle_command(&exe, &["daemon", "restart"], Some(&opened), Some(home)).unwrap();
     assert_eq!(restart.get_current_dir(), Some(opened.as_path()));
+    let base = std::env::current_dir().unwrap().join(home);
+    assert_eq!(
+        restart.get_envs().collect::<Vec<_>>(),
+        [(OsStr::new(paths::DATA_DIR_ENV), Some(base.as_os_str()))]
+    );
     // Development consumes a build-mismatch trigger with a *planned*
     // replacement: the live-runtime guard decides between a cold transition
     // and a seamless rollover, so no `--force` override is passed and a
@@ -5017,10 +5170,13 @@ struct FakeTeardownJournal {
     finalize_error: Option<String>,
 }
 impl TeardownJournal for FakeTeardownJournal {
-    fn pending(&self) -> Vec<usagi_daemon::usecase::session_teardown::PendingTeardown> {
-        let pending = self.pending.lock().unwrap().clone();
+    fn pending(&self) -> usagi_daemon::usecase::session_teardown::PendingTeardowns {
+        let items = self.pending.lock().unwrap().clone();
         self.pending_calls.fetch_add(1, Ordering::AcqRel);
-        pending
+        usagi_daemon::usecase::session_teardown::PendingTeardowns {
+            items,
+            incomplete: false,
+        }
     }
     fn finish(
         &self,
@@ -5167,6 +5323,98 @@ fn production_teardown_worker_does_not_reread_an_idle_journal_on_each_tick() {
 }
 
 #[test]
+fn production_teardown_worker_retries_unreadable_workspaces_without_blocking_healthy_ones() {
+    use usagi_core::domain::id::OperationId;
+    use usagi_core::infrastructure::ipc::SessionAction;
+
+    // Both admissions precede startup. The healthy workspace restores the
+    // other's unreadable journal, without notifying the worker a second time.
+    struct RepairOnRemoval {
+        state: PathBuf,
+        saved: Vec<u8>,
+        observed: std::sync::mpsc::Sender<String>,
+    }
+    impl TeardownEffect for RepairOnRemoval {
+        fn tear_down(&self, teardown: &PendingTeardown) -> Result<(), String> {
+            if teardown.name == "healthy" {
+                std::fs::write(&self.state, &self.saved).unwrap();
+            }
+            self.observed.send(teardown.name.clone()).unwrap();
+            Ok(())
+        }
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().canonicalize().unwrap();
+    let data = base.join("data");
+    let daemon_dir = data.join("daemon");
+    ensure_private_dir_all(&daemon_dir).unwrap();
+    let tenants = Arc::new(TenantRegistry::new(
+        daemon_dir,
+        FileWorkspaceFences {
+            singleton: None,
+            pid: std::process::id(),
+        },
+        SystemTenantOpener {
+            data_home: data,
+            generation: DaemonGeneration::new(),
+        },
+        DEFAULT_TENANT_LIMIT,
+    ));
+    let admit = |name: &str| {
+        let root = base.join(name);
+        std::fs::create_dir(&root).unwrap();
+        let tenant = tenants.adopt(&root).unwrap();
+        let payload = serde_json::json!({"name":name});
+        tenant
+            .runtime()
+            .lock()
+            .unwrap()
+            .handle(
+                SessionAction::Create,
+                &OperationId::new().to_string(),
+                &payload,
+            )
+            .unwrap();
+        perform_remove_with_merged_head(
+            tenant.runtime(),
+            &TeardownSignal::new(),
+            &OperationId::new().to_string(),
+            &payload,
+            None,
+        )
+        .unwrap();
+        tenant.state_dir().join("sessions.json")
+    };
+    let state = admit("recover");
+    admit("healthy");
+    let saved = std::fs::read(&state).unwrap();
+    std::fs::write(&state, "unreadable").unwrap();
+    let (observed, removed) = std::sync::mpsc::channel();
+    let shutdown = Arc::new(ShutdownRequest::new());
+    let handle = spawn_session_teardown_worker(
+        workers::WorkspacesTeardown {
+            workspaces: tenants,
+        },
+        RepairOnRemoval {
+            state,
+            saved,
+            observed,
+        },
+        Arc::new(TeardownSignal::new()),
+        Arc::clone(&shutdown),
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    let first = removed.recv_timeout(Duration::from_secs(3));
+    let second = removed.recv_timeout(Duration::from_secs(3));
+    shutdown.request();
+    handle.join().unwrap();
+    assert_eq!(first.as_deref(), Ok("healthy"));
+    assert_eq!(second.as_deref(), Ok("recover"));
+}
+
+#[test]
 fn production_teardown_worker_retries_a_failed_finalization_on_the_tick() {
     let pending = Arc::new(Mutex::new(vec![
         usagi_daemon::usecase::session_teardown::PendingTeardown {
@@ -5298,6 +5546,7 @@ fn the_idle_close_pass_follows_its_own_global_threshold_and_logs_each_close() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir,
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -5423,6 +5672,7 @@ fn kept_alive_sessions_and_sleep_dispatch_helpers_honor_keep_alive_flags() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir,
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -5517,6 +5767,7 @@ fn workspace_idle_reapers_honor_keep_alive_and_fail_closed_safely() {
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir,
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -7293,9 +7544,10 @@ fn launch_environment_preparation_uses_no_agent_owner_and_requires_an_available_
     let root = temporary.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             root.clone(),
-            &temporary.path().join("sessions"),
+            FileSessionLifecycle::new(&temporary.path().join("sessions")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -7415,9 +7667,10 @@ fn terminal_launch_replay_survives_invalid_current_environment_settings() {
     let root = temporary.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             root.clone(),
-            &temporary.path().join("sessions"),
+            FileSessionLifecycle::new(&temporary.path().join("sessions")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -7704,6 +7957,7 @@ fn one_workspace(
     let registry = Arc::new(TenantRegistry::new(
         daemon_dir.to_path_buf(),
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         FixedOpener {
@@ -7739,9 +7993,10 @@ fn non_git_tenant_has_no_orphan_git_candidates() {
     let root = temporary.path().join("plain-workspace");
     std::fs::create_dir(&root).unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             root.clone(),
-            &temporary.path().join("session-daemon"),
+            FileSessionLifecycle::new(&temporary.path().join("session-daemon")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -7832,9 +8087,10 @@ fn orphan_cleanup_keeps_a_branch_another_workspace_of_the_repository_registers()
     store.apply(generation, reserve, now).unwrap();
 
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             alpha.clone(),
-            &base.join("session-daemon"),
+            FileSessionLifecycle::new(&base.join("session-daemon")),
+            &base,
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -8939,6 +9195,18 @@ fn cold_start_uses_the_running_handshakes_implicit_workspace_rule() {
         cold_start_workspace(&daemon, &bound(&removed_child), None, None).unwrap(),
         plain
     );
+
+    std::fs::rename(&plain, directory.path().join("original")).unwrap();
+    std::fs::create_dir_all(plain.join(".git")).unwrap();
+    for workspace in [bound(&plain), bound(&child), selected] {
+        let refusal = cold_start_workspace(&daemon, &workspace, None, None).unwrap_err();
+        assert!(is_workspace_mismatch(&refusal));
+        assert_eq!(refusal.side_effect, SideEffect::None);
+        assert!(refusal.message.contains("Open → Ctrl-X"));
+        assert!(refusal.message.contains("usagi clean --forget <PATH>"));
+        assert!(!refusal.message.contains(".;"));
+    }
+    assert!(!plain.join(".usagi").exists());
 }
 
 #[test]
@@ -10171,8 +10439,16 @@ fn generic_pty_reports_child_exit_after_the_shell_exits() {
         Arc::clone(&shutdown),
     );
 
+    // A selection made before registration must not reach another generation
+    // that later appears under the same terminal ID.
+    let previous = TerminalRef {
+        daemon_generation: DaemonGeneration::new(),
+        ..terminal.clone()
+    };
+    pty.select_terminal(&previous);
     pty.spawn(&launch, &terminal, Geometry { cols: 80, rows: 24 })
         .unwrap();
+    let stale_write = pty.write_all(b":\n");
     pty.resize(&terminal, Geometry { cols: 91, rows: 37 })
         .unwrap();
     pty.select_terminal(&terminal);
@@ -10192,6 +10468,13 @@ fn generic_pty_reports_child_exit_after_the_shell_exits() {
         }
     }
     assert!(!shutdown.is_requested());
+    assert_eq!(stale_write, Err(PtyWriteError { applied_prefix: 0 }));
+    assert!(pty.release(&terminal));
+    assert!(!pty.release(&terminal));
+    assert_eq!(
+        pty.write_all(b"after exit"),
+        Err(PtyWriteError { applied_prefix: 0 })
+    );
 }
 
 /// A wall clock the idle-close test moves by hand.
@@ -10422,9 +10705,13 @@ fn full_pty_observation_queue_backpressures_without_reordering() {
         worktree_id: WorktreeId::new(),
     };
     let (sender, receiver) = mpsc::sync_channel(1);
-    sender
-        .send(PtyObservation::Output(terminal.clone(), vec![1]))
-        .unwrap();
+    send_pty_observation(
+        &sender,
+        PtyObservation::Output(terminal.clone(), vec![1]),
+        1,
+        &metrics,
+    )
+    .unwrap();
     let blocked_sender = sender;
     let blocked_metrics = Arc::clone(&metrics);
     let blocked_terminal = terminal.clone();
@@ -10439,6 +10726,7 @@ fn full_pty_observation_queue_backpressures_without_reordering() {
         blocked_sender
             .send(PtyObservation::Exited(blocked_terminal, 0, None))
             .unwrap();
+        blocked_sender
     });
 
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -10458,7 +10746,10 @@ fn full_pty_observation_queue_backpressures_without_reordering() {
         receiver.recv().unwrap(),
         PtyObservation::Exited(actual, 0, None) if actual == terminal
     ));
-    producer.join().unwrap();
+    let sender = producer.join().unwrap();
+    drop(receiver);
+    assert!(send_pty_observation(&sender, PtyObservation::Shutdown, 0, &metrics).is_err());
+    assert_eq!(metrics.backpressured_bytes.load(Ordering::Relaxed), 7);
 }
 
 /// A [`ChildProcessProbe`] the test writes the OS's answers into.
@@ -11180,7 +11471,6 @@ fn root_composition_resolves_an_available_session_by_stable_id() {
 
     struct NoopSessionWorktreeIo;
     impl usagi_daemon::usecase::session_runtime::SessionWorktreeIo for NoopSessionWorktreeIo {
-        fn remove_file_best_effort(&self, _: &Path) {}
         fn path_occupied(&self, _: &Path) -> bool {
             false
         }
@@ -11218,9 +11508,10 @@ fn root_composition_resolves_an_available_session_by_stable_id() {
 
     let temporary = tempfile::tempdir().unwrap();
     let runtime = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             temporary.path().join("repository"),
-            &temporary.path().join("daemon"),
+            FileSessionLifecycle::new(&temporary.path().join("daemon")),
+            temporary.path(),
             DaemonGeneration::new(),
             SuccessfulGit,
             NoopSessionWorktreeIo,
@@ -11243,7 +11534,7 @@ fn root_composition_resolves_an_available_session_by_stable_id() {
 #[test]
 fn root_dispatch_admission_does_not_reparent_existing_session() {
     use usagi_core::domain::agent::{
-        Agent, AgentStatus, CallerRef, DispatchBinding, DispatchRun, RunStatus, WorkerRef,
+        AgentStatus, CallerRef, DispatchBinding, DispatchRun, ModelSelector, RunStatus, WorkerRef,
     };
     use usagi_core::domain::id::{AgentId, OperationId as DispatchOperationId};
     use usagi_core::infrastructure::store::dispatch::{
@@ -11254,16 +11545,16 @@ fn root_dispatch_admission_does_not_reparent_existing_session() {
     let dispatch = DispatchStore::new(temporary.path());
     let workspace = WorkspaceId::new();
     let session = SessionId::new();
-    let agent_id = AgentId::new();
-    let worker = Agent {
-        agent_id,
-        session_id: Some(session),
-        runtime: AgentProfileId::new("claude").unwrap(),
-        model: usagi_core::domain::agent::ModelSelector::new("test").unwrap(),
-        status: AgentStatus::Starting,
-        current_run: None,
-    };
-    dispatch.upsert_agent(workspace, worker.clone()).unwrap();
+    let mut worker = dispatch
+        .upsert_agent_by_runtime_model(
+            workspace,
+            Some(session),
+            AgentProfileId::new("claude").unwrap(),
+            ModelSelector::new("test").unwrap(),
+        )
+        .unwrap();
+    let agent_id = worker.agent_id;
+    worker.status = AgentStatus::Starting;
     let initial_parent = SessionId::new();
     dispatch
         .record_session_parent(workspace, session, Some(initial_parent))
@@ -11329,9 +11620,10 @@ fn root_dispatch_admission_does_not_reparent_existing_session() {
 fn startup_compensates_only_delegated_creates_with_nothing_dispatched() {
     let temporary = tempfile::tempdir().unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             temporary.path().join("repository"),
-            &temporary.path().join("daemon"),
+            FileSessionLifecycle::new(&temporary.path().join("daemon")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -11436,9 +11728,10 @@ fn a_failed_delegated_setup_is_compensated_before_dispatch() {
     )
     .unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             repository,
-            &temporary.path().join("daemon"),
+            FileSessionLifecycle::new(&temporary.path().join("daemon")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             FailingSetupSessionWorktreeIo,
@@ -11528,9 +11821,10 @@ fn an_unknown_spawn_outcome_keeps_the_delegated_session_and_a_definite_one_rolls
 
     let temporary = tempfile::tempdir().unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             temporary.path().join("repository"),
-            &temporary.path().join("daemon"),
+            FileSessionLifecycle::new(&temporary.path().join("daemon")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -11714,7 +12008,6 @@ impl usagi_core::infrastructure::git::GitRunner for AlwaysSuccessfulGit {
 /// delegated-create compensation path before worker dispatch.
 struct FailingSetupSessionWorktreeIo;
 impl usagi_daemon::usecase::session_runtime::SessionWorktreeIo for FailingSetupSessionWorktreeIo {
-    fn remove_file_best_effort(&self, _: &Path) {}
     fn path_occupied(&self, _: &Path) -> bool {
         false
     }
@@ -11753,7 +12046,6 @@ impl usagi_daemon::usecase::session_runtime::SessionWorktreeIo for FailingSetupS
 /// Worktree IO that accepts every managed path and performs no effect.
 struct PermissiveSessionWorktreeIo;
 impl usagi_daemon::usecase::session_runtime::SessionWorktreeIo for PermissiveSessionWorktreeIo {
-    fn remove_file_best_effort(&self, _: &Path) {}
     fn path_occupied(&self, _: &Path) -> bool {
         false
     }
@@ -13537,9 +13829,10 @@ fn workspace_attention_is_read_only_and_rejects_agent_credentials_and_unknown_te
     let root = temporary.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             root.clone(),
-            &temporary.path().join("sessions"),
+            FileSessionLifecycle::new(&temporary.path().join("sessions")),
+            temporary.path(),
             DaemonGeneration::new(),
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -13638,9 +13931,10 @@ fn terminal_output_search_enforces_human_scope_and_bounded_partial_snapshots() {
     std::fs::create_dir(&root).unwrap();
     let generation = DaemonGeneration::new();
     let sessions = Arc::new(Mutex::new(
-        SessionRuntime::open(
+        SessionRuntime::open_at(
             root.clone(),
-            &temporary.path().join("sessions"),
+            FileSessionLifecycle::new(&temporary.path().join("sessions")),
+            temporary.path(),
             generation,
             AlwaysSuccessfulGit,
             PermissiveSessionWorktreeIo,
@@ -14326,6 +14620,7 @@ fn restore_plan_dispatch_and_screen_checkpoint_runtime_cover_live_and_error_path
     let tenants = Arc::new(TenantRegistry::new(
         daemon_dir,
         FileWorkspaceFences {
+            singleton: None,
             pid: std::process::id(),
         },
         SystemTenantOpener {
@@ -15182,4 +15477,37 @@ fn validate_claude_sandbox_policy_for_platform_rejects_missing_non_canonical_and
         ),
         Err(ClaudeSandboxPolicyError::ProtectedWorkspaceAncestor)
     );
+}
+
+#[test]
+fn a_later_home_tenant_reuses_only_the_exact_held_singleton() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let path = paths::workspace_fence_path(home.path());
+    std::fs::create_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+    let held = Arc::new(OnceLock::new());
+    let fences = FileWorkspaceFences {
+        pid: std::process::id(),
+        singleton: Some((path.clone(), Arc::clone(&held))),
+    };
+    let lock = FileInstanceLock {
+        path: path.clone(),
+        held: RefCell::new(None),
+    };
+    assert!(lock.acquire().unwrap());
+    let tenant = fences.fence_for(home.path());
+    assert_eq!(
+        tenant.acquire().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    held.set(lock.locked_inode().unwrap()).unwrap();
+    assert_eq!(tenant.acquire().unwrap(), WorkspaceFenceOutcome::Acquired);
+    drop(tenant);
+    let other = FileInstanceLock {
+        path: path.clone(),
+        held: RefCell::new(None),
+    };
+    assert!(!other.acquire().unwrap());
+    std::fs::rename(&path, path.with_extension("old")).unwrap();
+    assert!(other.acquire().unwrap());
+    assert!(fences.fence_for(home.path()).acquire().is_err());
 }

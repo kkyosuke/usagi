@@ -295,11 +295,9 @@ pub(super) const ENDPOINT_PROBE_DELAY: Duration = Duration::from_millis(100);
 /// to know whether the recorded owner still answers.
 ///
 /// Only `status` (which reports it) and a **planned** `replace` (whose
-/// transition is a request *to* that daemon) do. A cold `replace` is excluded
-/// on the same reasoning: it terminates the recorded owner without asking it
-/// anything, [`plan_replacement`](usagi_daemon::usecase::replacement::plan_replacement)
-/// never consults the refusal, and connecting to a process this command is
-/// about to signal would only delay the one remedy an unreachable daemon has.
+/// transition is a request *to* that daemon) do. A forced replacement makes
+/// one separate inventory request to choose a startup workspace, but skips
+/// the repeated probe because its refusal cannot prevent the forced stop.
 /// `serve` above all must not probe: it would reach the endpoint this very
 /// process is about to publish.
 ///
@@ -368,14 +366,13 @@ pub(super) fn build_probe_is_needed(
 pub(super) fn observed_daemon_endpoint(
     command: &PresentationDaemonCommand,
     data_dir: &Path,
-    store: &DaemonRecordStore<FsRecordFile>,
+    record: Option<&super::DaemonRecord>,
 ) -> (EndpointObservation, Option<BuildIdentity>) {
-    let record = store.load().ok().flatten();
-    let observation = record.as_ref().map_or(
+    let observation = record.map_or(
         usagi_core::domain::daemon::DaemonProcessObservation::Unknown,
         |record| ExactProcessControl.observe(record),
     );
-    let state = usagi_core::domain::daemon::classify(record.as_ref(), observation);
+    let state = usagi_core::domain::daemon::classify(record, observation);
     if endpoint_probe_is_needed(command, state) {
         return endpoint_observation_within(
             ENDPOINT_PROBE_ATTEMPTS,
@@ -637,7 +634,11 @@ pub(crate) fn repair_non_lifecycle_doctor_state(data_dir: &Path) {
             PrivateLockModePolicy::OwnerLegacy0644,
             PrivateLockWait::BOOTSTRAP,
         )
+        && let Ok(_lifecycle) = acquire_lifecycle_lock_io_within(data_dir, PrivateLockWait::RECORD)
     {
+        if super::recovery::repair_registry(data_dir).is_err() {
+            return;
+        }
         let _ = recover_stale_client_endpoint(data_dir);
         let absence = FileInstanceLock {
             path: daemon_dir.join("daemon.lock"),
@@ -663,6 +664,7 @@ pub(crate) fn repair_non_lifecycle_doctor_state(data_dir: &Path) {
                 )
             });
             if !retained {
+                let _ = super::recovery::quarantine_broken_plan(data_dir);
                 if read_locator(&daemon_dir).is_err() {
                     let _ = usagi_daemon::infrastructure::unix_transport::remove_current_locator(
                         data_dir,
@@ -1366,8 +1368,9 @@ pub(super) fn connect_client<S: Read + Write>(
 pub(super) fn lifecycle_command(
     exe: &Path,
     args: &[&str],
-    opened: Option<PathBuf>,
-) -> std::process::Command {
+    opened: Option<&Path>,
+    home: Option<&std::ffi::OsStr>,
+) -> std::io::Result<std::process::Command> {
     let mut child = std::process::Command::new(exe);
     child
         .args(args)
@@ -1375,9 +1378,10 @@ pub(super) fn lifecycle_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     if let Some(opened) = opened {
+        crate::runtime::anchor_relative_data_home(&mut child, home)?;
         child.current_dir(opened);
     }
-    child
+    Ok(child)
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=daemon_lifecycle_recovers_a_crash_record_whose_pid_was_reused
@@ -1392,7 +1396,13 @@ pub(super) fn run_lifecycle_with(
     command: &str,
     workspace: &Path,
 ) -> std::io::Result<()> {
-    let output = lifecycle_command(exe, args, Some(workspace.to_path_buf())).output()?;
+    let output = lifecycle_command(
+        exe,
+        args,
+        Some(workspace),
+        std::env::var_os(paths::DATA_DIR_ENV).as_deref(),
+    )?
+    .output()?;
     output.status.success().then_some(()).ok_or_else(|| {
         std::io::Error::other(lifecycle_failure_message(
             command,
