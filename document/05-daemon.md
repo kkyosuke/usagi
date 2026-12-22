@@ -553,7 +553,11 @@ client 起点の auto-start はこの process-side 解決より前に
 [workspace fence の cold-start preflight](04-ipc.md#workspace-fence)を通る。`bound` cwd は、既存の adopted root の
 最長一致か、その cwd 自身が repository root の場合だけ lifecycle child を起動できる。明示的な `selected` open は
 repository でない directory も許可する。この preflight は lifecycle child より前なので、拒否した cwd に fence や
-project-local `.usagi` を残さない。
+project-local `.usagi` を残さない。記録済みのプロジェクトが同じパスで置き換わっている場合は、
+daemon の停止中も `usagi session list` で[登録解除の手順](#workspace-state-subtree)を案内する。
+
+`usagi open <path>` で対象のディレクトリから daemon を起動するときも、相対パスの `USAGI_HOME` は
+コマンドを実行したディレクトリを基準に解決する。daemon はその保存先に呼び出し元と同じ runtime mode を適用する。
 
 workspace fence の node には、取得した owner が自分の pid を 1 行書く。ホームの workspace fence は
 単一インスタンス lock と同じ node になり得るため、別の workspace で起動した daemon や昇格した standby も

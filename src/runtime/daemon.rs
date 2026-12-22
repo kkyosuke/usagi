@@ -2133,17 +2133,15 @@ fn cold_start_workspace(
     opened: Option<&Path>,
     ambient_cwd: Option<&Path>,
 ) -> Result<PathBuf, usagi_core::infrastructure::ipc::ProtocolError> {
-    if let Some(opened) = opened {
-        return paths::canonical_workspace_root(opened).map_err(|_| {
+    let root = match (opened, workspace) {
+        (Some(opened), _) => paths::canonical_workspace_root(opened).map_err(|_| {
             usagi_core::infrastructure::ipc::workspace_refusal(
                 "the selected workspace does not resolve on this machine",
                 &paths::wire_workspace_root(opened),
             )
-        });
-    }
-    match workspace {
-        ClientWorkspace::Selected { root } => TenantWorkspaces::canonical(root),
-        ClientWorkspace::Bound { root } => {
+        }),
+        (None, ClientWorkspace::Selected { root }) => TenantWorkspaces::canonical(root),
+        (None, ClientWorkspace::Bound { root }) => {
             // Match the running resolver: a teardown may already have removed
             // an Agent worktree, but its declared spelling can still belong to
             // a durably adopted workspace.
@@ -2152,7 +2150,7 @@ fn cold_start_workspace(
             implicit_bound_workspace(daemon_dir, &declared)
                 .ok_or_else(|| unopened_bound_workspace_refusal(&declared, &[]))
         }
-        ClientWorkspace::Unbound => ambient_cwd
+        (None, ClientWorkspace::Unbound) => ambient_cwd
             .ok_or_else(|| {
                 usagi_core::infrastructure::ipc::workspace_refusal_serving(
                     "a cold start requires a resolvable working directory",
@@ -2164,7 +2162,19 @@ fn cold_start_workspace(
                 implicit_bound_workspace(daemon_dir, &declared)
                     .ok_or_else(|| unopened_bound_workspace_refusal(&declared, &[]))
             }),
+    }?;
+    // A lifecycle subprocess only reports a generic start failure to its
+    // caller. Preserve the typed recovery advice here, before launching it.
+    // The daemon still verifies ownership itself when taking the fence.
+    if let Err(error) = workspace_state::verified_owner(daemon_dir, &root)
+        && error.is::<workspace_state::WorkspaceReplaced>()
+    {
+        return Err(usagi_core::infrastructure::ipc::workspace_refusal_serving(
+            &workspace_state::WorkspaceReplaced.to_string(),
+            &[],
+        ));
     }
+    Ok(root)
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=bootstrap_broker_accepts_only_ping_start_and_stop

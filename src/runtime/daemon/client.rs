@@ -1368,8 +1368,9 @@ pub(super) fn connect_client<S: Read + Write>(
 pub(super) fn lifecycle_command(
     exe: &Path,
     args: &[&str],
-    opened: Option<PathBuf>,
-) -> std::process::Command {
+    opened: Option<&Path>,
+    home: Option<&std::ffi::OsStr>,
+) -> std::io::Result<std::process::Command> {
     let mut child = std::process::Command::new(exe);
     child
         .args(args)
@@ -1377,9 +1378,10 @@ pub(super) fn lifecycle_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     if let Some(opened) = opened {
+        crate::runtime::anchor_relative_data_home(&mut child, home)?;
         child.current_dir(opened);
     }
-    child
+    Ok(child)
 }
 
 #[coverage(off)] // coverage: reason=real_io owner=daemon expires=2027-01-31 tests=daemon_lifecycle_recovers_a_crash_record_whose_pid_was_reused
@@ -1394,7 +1396,13 @@ pub(super) fn run_lifecycle_with(
     command: &str,
     workspace: &Path,
 ) -> std::io::Result<()> {
-    let output = lifecycle_command(exe, args, Some(workspace.to_path_buf())).output()?;
+    let output = lifecycle_command(
+        exe,
+        args,
+        Some(workspace),
+        std::env::var_os(paths::DATA_DIR_ENV).as_deref(),
+    )?
+    .output()?;
     output.status.success().then_some(()).ok_or_else(|| {
         std::io::Error::other(lifecycle_failure_message(
             command,

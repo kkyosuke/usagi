@@ -485,15 +485,7 @@ fn update_installer_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    // The installer runs from /, but its lock, binary and daemon sync all
-    // belong to the base the caller selected. The installed CLI applies the
-    // inherited runtime mode to that base when locating the daemon.
-    if let Some(home) = home
-        && !home.is_empty()
-        && Path::new(home).is_relative()
-    {
-        command.env(DATA_DIR_ENV, std::path::absolute(home)?);
-    }
+    super::anchor_relative_data_home(&mut command, home)?;
     if select_version {
         command.arg("--select-version");
     }

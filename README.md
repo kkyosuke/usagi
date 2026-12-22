@@ -171,6 +171,8 @@ Agent の停止・本体更新・daemon 切替・同じ会話での再開をま�
 usagi open /path/to/project
 ```
 
+`USAGI_HOME` が相対パスなら、[保存先](document/05-daemon.md#単一-daemon-の-2-段-fence)の基準は `usagi open` を実行したディレクトリです。
+
 TUI が開いたら、次の順に進めます。
 
 1. `+ new session` から作業名と base branch を選ぶ。
