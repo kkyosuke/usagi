@@ -1900,6 +1900,10 @@ fn exact_inventory_separates_root_sessions_and_same_scope_histories() {
     let inventory = runtime.inventory(workspace);
     assert_eq!(inventory, runtime.inventory(workspace));
     assert_eq!(inventory.runtimes.len(), 5);
+    assert!(inventory.runtimes.iter().is_sorted_by_key(|item| (
+        item.operation_id.unwrap().as_str(),
+        item.runtime.agent_runtime_id.as_str(),
+    )));
     assert_eq!(
         runtime.search_targets(workspace),
         inventory

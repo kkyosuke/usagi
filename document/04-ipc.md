@@ -712,7 +712,7 @@ resumable item は runtime ごとに
 closed vocabulary だけを additive に載せる（`provider` = `claude` / `codex` / `agy`、`last_known_phase` = safe phase enum）。
 metadata を保存していない record では両 field を省略し、client は欠落を推測で埋めない。旧 record は
 `target: null` / unavailable のまま読み、identity を推測しない。
-item は durable operation timestamp と stable runtime ID で決定的に並ぶため、同じ scope の複数 history
+item は `OperationId`（UUIDv7）順、同じ場合は `AgentRuntimeId` 順に並ぶため、同じ scope の複数 history
 や Claude / Codex の混在を別 item として保持する。現 schema に `complete` / retention watermark はなく、inventory の
 欠落は `AgentContinuationRef`、TUI dismissal、slot の削除を認可しない。TUI open は terminal inventory の前後 snapshot と
 この `AgentInventory` が coherent な場合だけ全量を適用し、partial / cross-RPC 不整合では pane restore 全体を retry する。

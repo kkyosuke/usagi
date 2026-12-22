@@ -1814,8 +1814,8 @@ impl AgentRuntime {
             .collect::<Vec<_>>();
         records.sort_by_key(|record| {
             (
-                record.operation.operation_id.to_string(),
-                record.runtime.agent_runtime_id.as_str(),
+                record.operation.operation_id,
+                record.runtime.agent_runtime_id,
             )
         });
         records

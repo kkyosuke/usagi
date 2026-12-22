@@ -2759,9 +2759,11 @@ resume を自動送信しない。利用者による interrupted tab の明示�
   自体は inventory RPC を発行しない。restore request が slow / hung でも off-thread worker 内に隔離されるが、request deadline
   そのものは [IPC の attempt deadline と reconnect budget](04-ipc.md#attempt-deadline-と-reconnect-budget)の責務である。
 - **投影**: saved Agent は完全な `TerminalRef` が両 inventory で trusted live と確認できたときだけ保存順で復元する。
-  inventory にだけある live Agent は continuation / terminal fence の決定的順序で末尾へ追加し、duplicate snapshot は
-  exact ref で 1 枚へ収束する。managed session の generic Terminal はその後ろへ決定的に追加し、root scope の generic
-  Terminal は workspace terminal drawer の inventory として追加する。saved ref が non-live でも同じ continuation が resumable なら slot intent を保持し、
+  inventory にだけある live Agent は各 target の末尾へ continuation 順に追加する。
+  generic Terminal は `TerminalRef` の昇順で、managed session では Agent の後ろ、root では
+  workspace terminal drawer に追加する。
+  `TerminalRef` は daemon 世代、terminal ID、workspace ID、session ID（root が先）、worktree ID の順に、
+  各 ID を正規形 UUID の辞書順で比較する。saved ref が non-live でも同じ continuation が resumable なら slot intent を保持し、
   interrupted tab として root drawer または managed-session Closeup へ投影する。表示中 surface の selected foreground
   tab に加え、workspace drawer の背景にある selected managed tab だけを通常の Home geometry で attach / resync し、
   drawer に覆われても維持する。その他の background target と選択外 tab は detached のまま保持する。
@@ -2887,7 +2889,7 @@ label・detail・feedback・log のいずれにも出さない。
 | runtime state = `interrupted`、scope が current workspace root または refresh 済み session 集合の内側 | 復帰候補 | continuation ごとに interrupted tab を 1 枚作り、root は drawer、managed session は Closeup へ投影する |
 | 同じ continuation を `live` / `reserved` runtime が保持している | live が authority | interrupted tab を作らず live tab へ収束する |
 | runtime state = `exited` / `reclaimed` | 完了 history | interrupted tab にしない（[completed entry](#exited-terminal-の-completed-entry) の責務） |
-| 同じ continuation の interrupted record が複数 | resume 可能な 1 件が上位、次に exact ref 順 | 決定的に 1 枚へ畳む |
+| 同じ continuation の interrupted record が複数 | resume 可能なものを優先し、次に daemon 世代、terminal ID の順で大きいものを選ぶ | 同順位なら先頭の 1 件を残す |
 | exact-equal な inventory row の重複 | 同じ lineage | 1 枚に collapse する |
 | `AgentRuntimeRef` の session と terminal の session が不一致 | scope を信頼できない | 投影しない |
 | workspace / allowed session の外側、または別 workspace の inventory | scope mismatch | 投影しない |
@@ -2896,8 +2898,9 @@ label・detail・feedback・log のいずれにも出さない。
 | target の lineage / runtime / workspace / session / worktree が当該 runtime と一致しない | 信頼できない target | target を捨て、resume 不可として表示する |
 
 saved 表示順（[workspace open 時の two-source reconciliation](#workspace-open-時の-pane-復元)の slot 順）を
-持つ lineage はその位置を保ち、local state に無い lineage だけが決定的な順序でその後に続く。したがって local state を
-失っても inventory から安全に再構成でき、provider ID を推測しない。
+持つ lineage はその位置を保つ。local state に無い lineage はその後に、session ID（root が先）、daemon 世代、
+terminal ID、continuation の順で昇順に並ぶ。したがって local state を失っても inventory から安全に再構成でき、
+provider ID を推測しない。
 
 sidebar の Agent 件数と Garden のうさぎは、この reducer が pane registry に残した exact
 `(AgentContinuationRef, TerminalRef)` 集合を membership の正本にする。raw inventory に interrupted record があっても、
