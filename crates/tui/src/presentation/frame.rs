@@ -540,45 +540,65 @@ fn ansi_sequence(text: &str) -> (&str, usize) {
     (text, text.len())
 }
 
-/// Returns whether an escape sequence is safe for the frame renderer to emit.
-///
-/// Screen control belongs to usagi's terminal adapter. View text may only
-/// carry SGR styling through this single rendering boundary.
-fn is_renderable_escape(sequence: &str) -> bool {
-    let Some(params) = sequence
-        .strip_prefix("\u{1b}[")
-        .and_then(|rest| rest.strip_suffix('m'))
-    else {
-        return false;
-    };
-    params
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || byte == b';')
-        && !sgr_params_contain_conceal(params)
+struct SgrScan<'a> {
+    contains_conceal: bool,
+    tail_after_reset: Option<&'a str>,
 }
 
-fn sgr_params_contain_conceal(params: &str) -> bool {
-    let mut parts = params.split(';');
-    while let Some(part) = parts.next() {
-        match part.parse::<u16>().ok() {
-            Some(8) => return true,
+fn take_sgr_param<'a>(remaining: &mut Option<&'a str>) -> Option<&'a str> {
+    let slice = (*remaining)?;
+    if let Some((head, tail)) = slice.split_once(';') {
+        *remaining = Some(tail);
+        Some(head)
+    } else {
+        *remaining = None;
+        Some(slice)
+    }
+}
+
+/// Scans an SGR parameter string once, skipping extended colour payloads
+/// (`38`/`48`/`58` with `5;n` or `2;r;g;b`) so numeric channels such as `0`
+/// or `8` are never mistaken for standalone reset or conceal parameters.
+fn scan_sgr_params(params: &str) -> SgrScan<'_> {
+    if params.is_empty() {
+        return SgrScan {
+            contains_conceal: false,
+            tail_after_reset: Some(""),
+        };
+    }
+    let mut tail_after_reset = None;
+    let mut remaining = Some(params);
+    while let Some(part) = take_sgr_param(&mut remaining) {
+        let code = if part.is_empty() {
+            Some(0)
+        } else {
+            part.parse::<u16>().ok()
+        };
+        match code {
+            Some(0) => tail_after_reset = Some(remaining.unwrap_or("")),
+            Some(8) => {
+                return SgrScan {
+                    contains_conceal: true,
+                    tail_after_reset,
+                };
+            }
             Some(38 | 48 | 58) => {
-                let mut lookahead = parts.clone();
+                let mut lookahead = remaining;
                 match (
-                    lookahead.next(),
-                    lookahead.next(),
-                    lookahead.next(),
-                    lookahead.next(),
+                    take_sgr_param(&mut lookahead),
+                    take_sgr_param(&mut lookahead),
                 ) {
-                    (Some("5"), Some(palette), _, _) if palette.parse::<u8>().is_ok() => {
-                        let _ = parts.nth(1);
+                    (Some("5"), Some(palette)) if palette.parse::<u8>().is_ok() => {
+                        remaining = lookahead;
                     }
-                    (Some("2"), Some(r), Some(g), Some(b))
+                    (Some("2"), Some(r))
                         if r.parse::<u8>().is_ok()
-                            && g.parse::<u8>().is_ok()
-                            && b.parse::<u8>().is_ok() =>
+                            && take_sgr_param(&mut lookahead)
+                                .is_some_and(|g| g.parse::<u8>().is_ok())
+                            && take_sgr_param(&mut lookahead)
+                                .is_some_and(|b| b.parse::<u8>().is_ok()) =>
                     {
-                        let _ = parts.nth(3);
+                        remaining = lookahead;
                     }
                     _ => {}
                 }
@@ -586,27 +606,53 @@ fn sgr_params_contain_conceal(params: &str) -> bool {
             _ => {}
         }
     }
-    false
+    SgrScan {
+        contains_conceal: false,
+        tail_after_reset,
+    }
 }
 
 /// Reflect an ANSI SGR sequence in the state used for frame diffing and report
-/// whether the sequence may be emitted. The renderer only needs this state for
-/// equality; output still preserves the original SGR placement in each glyph's
-/// `text`.
+/// whether the sequence may be emitted. Screen control belongs to usagi's
+/// terminal adapter, so view text may only carry safe SGR styling through this
+/// single rendering boundary. The renderer only needs this state for equality
+/// and reopening styles at incremental span starts; output still preserves the
+/// original SGR placement in each glyph's `text`.
 fn update_active_style(active_style: &mut String, sequence: &str) -> bool {
     const ACTIVE_STYLE_MAX_BYTES: usize = usagi_core::usecase::vt_screen::STYLE_BYTES_MAX;
-    if !is_renderable_escape(sequence) {
+    let Some(params) = sequence
+        .strip_prefix("\u{1b}[")
+        .and_then(|rest| rest.strip_suffix('m'))
+    else {
+        return false;
+    };
+    if !params
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b';')
+    {
         return false;
     }
-    let params = &sequence[2..sequence.len() - 1];
-    if params.is_empty() || params.split(';').any(|param| param == "0") {
-        active_style.clear();
-    } else {
-        if active_style.len().saturating_add(sequence.len()) > ACTIVE_STYLE_MAX_BYTES {
+    let scan = scan_sgr_params(params);
+    if scan.contains_conceal {
+        return false;
+    }
+    match scan.tail_after_reset {
+        Some("") => active_style.clear(),
+        Some(tail) => {
             active_style.clear();
+            if tail.len() + 3 <= ACTIVE_STYLE_MAX_BYTES {
+                active_style.push_str("\u{1b}[");
+                active_style.push_str(tail);
+                active_style.push('m');
+            }
         }
-        if sequence.len() <= ACTIVE_STYLE_MAX_BYTES {
-            active_style.push_str(sequence);
+        None => {
+            if active_style.len().saturating_add(sequence.len()) > ACTIVE_STYLE_MAX_BYTES {
+                active_style.clear();
+            }
+            if sequence.len() <= ACTIVE_STYLE_MAX_BYTES {
+                active_style.push_str(sequence);
+            }
         }
     }
     true
@@ -1112,5 +1158,39 @@ mod tests {
         );
         assert!(update_active_style(&mut active, &oversized));
         assert_eq!(active, "");
+
+        let oversized_after_reset = format!(
+            "\u{1b}[0;{}1m",
+            "31;".repeat(usagi_core::usecase::vt_screen::STYLE_BYTES_MAX)
+        );
+        assert!(update_active_style(&mut active, &oversized_after_reset));
+        assert_eq!(active, "");
+    }
+
+    #[test]
+    fn extended_colors_with_zero_channels_stay_active_across_incremental_diffs() {
+        let mut style = String::new();
+        assert!(update_active_style(&mut style, "\u{1b}[38;2;0;180;216m"));
+        assert_eq!(style, "\u{1b}[38;2;0;180;216m");
+        assert!(update_active_style(&mut style, "\u{1b}[48;5;0m"));
+        assert_eq!(style, "\u{1b}[38;2;0;180;216m\u{1b}[48;5;0m");
+        // Reset followed by a colour replaces the prior style instead of leaving it blank.
+        assert!(update_active_style(&mut style, "\u{1b}[0;38;2;255;140;0m"));
+        assert_eq!(style, "\u{1b}[38;2;255;140;0m");
+        // Empty parameter before a colour is also a reset.
+        assert!(update_active_style(&mut style, "\u{1b}[;48;2;0;60;0m"));
+        assert_eq!(style, "\u{1b}[48;2;0;60;0m");
+
+        let mut renderer = FrameRenderer::new();
+        let _ = renderer.render(frame(6, 1, &["\u{1b}[38;2;0;180;216mab\u{1b}[0m"]));
+        let diff = renderer.render(frame(6, 1, &["\u{1b}[38;2;0;180;216mabc\u{1b}[0m"]));
+        assert_eq!(
+            diff.spans,
+            vec![Span {
+                row: 0,
+                column: 1,
+                text: "\u{1b}[0m\u{1b}[38;2;0;180;216mbc\u{1b}[0m".into(),
+            }]
+        );
     }
 }

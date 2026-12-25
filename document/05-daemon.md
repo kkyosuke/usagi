@@ -2105,15 +2105,21 @@ path・argv・environment・root worktree identity を指定することはで�
 | 項目 | 扱い |
 |---|---|
 | `SHELL` | 起動 program の選択に使い、child environment にも引き継ぐ |
-| `TERM` | 親 terminal の値を引き継ぎ、PTY の terminal capability を上書きしない |
+| `TERM` | 親 terminal の値を引き継ぎ、未設定・空・`dumb` の場合は `xterm-256color` へ fallback する |
 | `PATH` / `HOME` | 親 terminal の command search path と home directory を引き継ぎ、login startup が追加する設定を妨げない |
 | `LANG` / `LC_ALL` / `LC_CTYPE` | UTF-8 と wide character の locale を引き継ぐ |
-| `COLORTERM` / `COLORFGBG` / `NO_COLOR` | 色深度・背景色・色無効化の terminal 設定を引き継ぐ |
+| `COLORTERM` / `COLORFGBG` / `NO_COLOR` | 色深度・背景色・色無効化の terminal 設定を引き継ぐ（空値は引き継がない） |
 | `TERM_PROGRAM` / `TERM_PROGRAM_VERSION` | macOS Terminal などの terminal 固有設定を引き継ぐ |
 | `TERM_SESSION_ID` | child では空にして、Terminal.app 固有の session 保存・復元を無効化する |
 | `ZDOTDIR` / `XDG_CONFIG_HOME` | shell の user configuration の位置を引き継ぐ |
 | `USER` | 親の値を引き継がず、daemon 自身の effective UID（`geteuid`）から解決した OS ユーザー名を渡す |
 | その他・secret | profile resolution は収集・保存・転送せず、PTY child は daemon の ambient environment から継承しない |
+
+引き継ぐ変数のうち空文字列または NUL を含む値は generic terminal と Agent の共通基底から除外する（例: 空の
+`NO_COLOR=""` は [no-color.org](https://no-color.org/) と同様に色無効化として扱わず child へ渡さない）。また
+`launchd` / `systemd` などの非対話起動や `TERM=dumb` で daemon が起動した場合でも、PTY child（特に login shell を
+経由せず直接起動する Agent CLI）が色付き出力を維持できるよう、有効な `TERM` が無いときは `xterm-256color` を
+補う。利用者が設定 env で `TERM` などを指定した場合は、下表の優先順どおり設定 env が上書きする。
 
 実 PTY の spawn 境界は親 environment を必ず clear し、次の許可済み live source だけから child environment を
 再構築する。この表が供給元と同名 key の優先順の正本であり、下の source ほど優先する。

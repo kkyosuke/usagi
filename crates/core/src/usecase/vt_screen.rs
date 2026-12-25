@@ -155,6 +155,14 @@ impl Cell {
         self.style.as_deref().map_or("", String::as_str)
     }
 
+    /// Whether this cell carries visible styling even when its character is a
+    /// space (background colour, reverse video, underline, or strikethrough).
+    #[must_use]
+    pub fn has_visible_blank_style(&self) -> bool {
+        let style = self.style();
+        !style.is_empty() && SgrState::from_style(style).paints_blank()
+    }
+
     /// Whether this cell is the trailing half of a wide (double-width) glyph.
     #[must_use]
     pub const fn continuation(&self) -> bool {
@@ -321,8 +329,15 @@ enum SgrColor {
 impl SgrState {
     const BOLD: u8 = 1 << 0;
     const DIM: u8 = 1 << 1;
-    const UNDERLINE: u8 = 1 << 2;
-    const REVERSE: u8 = 1 << 3;
+    const ITALIC: u8 = 1 << 2;
+    const UNDERLINE: u8 = 1 << 3;
+    const REVERSE: u8 = 1 << 4;
+    const STRIKETHROUGH: u8 = 1 << 5;
+
+    const fn paints_blank(&self) -> bool {
+        self.background.is_some()
+            || self.attributes & (Self::UNDERLINE | Self::REVERSE | Self::STRIKETHROUGH) != 0
+    }
 
     fn from_style(mut style: &str) -> Self {
         let mut state = Self::default();
@@ -345,25 +360,32 @@ impl SgrState {
             *self = Self::default();
             return;
         }
-        let values: Vec<&str> = params.split(';').collect();
-        let mut index = 0;
-        while index < values.len() {
-            let code = if values[index].is_empty() {
+        let mut parts = params.split(';');
+        while let Some(part) = parts.next() {
+            if part.contains(':') {
+                self.apply_colon_param(part);
+                continue;
+            }
+            let code = if part.is_empty() {
                 Some(0)
             } else {
-                values[index].parse::<u16>().ok()
+                part.parse::<u16>().ok()
             };
             match code {
                 Some(0) => *self = Self::default(),
                 Some(1) => self.attributes |= Self::BOLD,
                 Some(2) => self.attributes |= Self::DIM,
+                Some(3) => self.attributes |= Self::ITALIC,
                 Some(4) => self.attributes |= Self::UNDERLINE,
                 Some(7) => self.attributes |= Self::REVERSE,
+                Some(9) => self.attributes |= Self::STRIKETHROUGH,
                 Some(22) => {
                     self.attributes &= !(Self::BOLD | Self::DIM);
                 }
+                Some(23) => self.attributes &= !Self::ITALIC,
                 Some(24) => self.attributes &= !Self::UNDERLINE,
                 Some(27) => self.attributes &= !Self::REVERSE,
+                Some(29) => self.attributes &= !Self::STRIKETHROUGH,
                 Some(code @ (30..=37 | 90..=97)) => {
                     self.foreground = Some(SgrColor::Standard(code));
                 }
@@ -372,19 +394,46 @@ impl SgrState {
                     self.background = Some(SgrColor::Standard(code));
                 }
                 Some(49) => self.background = None,
-                Some(code @ (38 | 48)) => {
-                    if let Some((color, consumed)) = parse_extended_color(&values[index + 1..]) {
-                        if code == 38 {
-                            self.foreground = Some(color);
-                        } else {
-                            self.background = Some(color);
-                        }
-                        index += consumed;
+                Some(code @ (38 | 48 | 58)) => {
+                    let Some(color) = parse_extended_color(&mut parts) else {
+                        // A malformed semicolon-form extended colour has
+                        // unknown arity; stop parsing this sequence so its
+                        // payload cannot bleed into standalone SGR codes.
+                        break;
+                    };
+                    match code {
+                        38 => self.foreground = Some(color),
+                        48 => self.background = Some(color),
+                        // Underline colour (SGR 58) is consumed so its numeric
+                        // payload (such as `0` or `2`) does not reset or dim
+                        // the active style.
+                        _ => {}
                     }
                 }
                 _ => {}
             }
-            index += 1;
+        }
+    }
+
+    fn apply_colon_param(&mut self, part: &str) {
+        let mut subparams = part.split(':');
+        match subparams.next() {
+            Some("4") => match (subparams.next(), subparams.next()) {
+                (Some("0"), None) => self.attributes &= !Self::UNDERLINE,
+                (Some("1" | "2" | "3" | "4" | "5"), None) => self.attributes |= Self::UNDERLINE,
+                _ => {}
+            },
+            Some("38") => {
+                if let Some(color) = parse_colon_extended_color(subparams) {
+                    self.foreground = Some(color);
+                }
+            }
+            Some("48") => {
+                if let Some(color) = parse_colon_extended_color(subparams) {
+                    self.background = Some(color);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -393,8 +442,10 @@ impl SgrState {
         for (attribute, code) in [
             (Self::BOLD, 1),
             (Self::DIM, 2),
+            (Self::ITALIC, 3),
             (Self::UNDERLINE, 4),
             (Self::REVERSE, 7),
+            (Self::STRIKETHROUGH, 9),
         ] {
             if self.attributes & attribute != 0 {
                 push_sgr_param(&mut params, code);
@@ -414,13 +465,56 @@ impl SgrState {
     }
 }
 
-fn parse_extended_color(values: &[&str]) -> Option<(SgrColor, usize)> {
-    match values {
-        ["5", index, ..] => Some((SgrColor::Indexed(index.parse().ok()?), 2)),
-        ["2", red, green, blue, ..] => Some((
-            SgrColor::Rgb(red.parse().ok()?, green.parse().ok()?, blue.parse().ok()?),
-            4,
-        )),
+fn parse_extended_color(parts: &mut std::str::Split<'_, char>) -> Option<SgrColor> {
+    let mut lookahead = parts.clone();
+    match lookahead.next()? {
+        "5" => {
+            let index = lookahead.next()?.parse::<u8>().ok()?;
+            *parts = lookahead;
+            Some(SgrColor::Indexed(index))
+        }
+        "2" => {
+            let first = lookahead.next()?;
+            let (red, green, blue) = if first.is_empty() {
+                (lookahead.next()?, lookahead.next()?, lookahead.next()?)
+            } else {
+                (first, lookahead.next()?, lookahead.next()?)
+            };
+            let color = SgrColor::Rgb(red.parse().ok()?, green.parse().ok()?, blue.parse().ok()?);
+            *parts = lookahead;
+            Some(color)
+        }
+        _ => None,
+    }
+}
+
+fn parse_colon_extended_color(mut subparams: std::str::Split<'_, char>) -> Option<SgrColor> {
+    match subparams.next()? {
+        "5" => {
+            let index = subparams.next()?.parse::<u8>().ok()?;
+            subparams
+                .next()
+                .is_none()
+                .then_some(SgrColor::Indexed(index))
+        }
+        "2" => {
+            let first = subparams.next()?;
+            let second = subparams.next()?;
+            let third = subparams.next()?;
+            let (red, green, blue) = if let Some(fourth) = subparams.next() {
+                if !first.is_empty() && first.parse::<u16>().is_err() {
+                    return None;
+                }
+                (second, third, fourth)
+            } else {
+                (first, second, third)
+            };
+            Some(SgrColor::Rgb(
+                red.parse().ok()?,
+                green.parse().ok()?,
+                blue.parse().ok()?,
+            ))
+        }
         _ => None,
     }
 }
@@ -1099,6 +1193,20 @@ impl VtScreen {
         }
     }
 
+    fn erase_cell(&self) -> Cell {
+        let mut cell = Cell::blank();
+        if let Some(style) = self.style.as_deref()
+            && let Some(background) = SgrState::from_style(style).background
+        {
+            let bg_only = SgrState {
+                background: Some(background),
+                ..SgrState::default()
+            };
+            cell.style = intern_style(bg_only.canonical());
+        }
+        cell
+    }
+
     fn erase_line(&mut self) {
         let row = self.cursor_row;
         let col = self.cursor_col.min(self.cols - 1);
@@ -1108,27 +1216,31 @@ impl VtScreen {
             2 => (0, self.cols),
             _ => return,
         };
-        clear_glyph_range(&mut self.grid[row], start, end.min(self.cols));
+        let fill = self.erase_cell();
+        clear_glyph_range(&mut self.grid[row], start, end.min(self.cols), &fill);
     }
 
     fn erase_display(&mut self) {
         let col = self.cursor_col.min(self.cols - 1);
         match self.param(0, 0) {
             0 => {
-                clear_glyph_range(&mut self.grid[self.cursor_row], col, self.cols);
+                let fill = self.erase_cell();
+                clear_glyph_range(&mut self.grid[self.cursor_row], col, self.cols, &fill);
                 for row in (self.cursor_row + 1)..self.rows {
-                    self.blank_row(row);
+                    self.grid[row].fill(fill.clone());
                 }
             }
             1 => {
+                let fill = self.erase_cell();
                 for row in 0..self.cursor_row {
-                    self.blank_row(row);
+                    self.grid[row].fill(fill.clone());
                 }
-                clear_glyph_range(&mut self.grid[self.cursor_row], 0, col + 1);
+                clear_glyph_range(&mut self.grid[self.cursor_row], 0, col + 1, &fill);
             }
             2 => {
+                let fill = self.erase_cell();
                 for row in 0..self.rows {
-                    self.blank_row(row);
+                    self.grid[row].fill(fill.clone());
                 }
             }
             3 if self.primary_screen.is_none() && !self.scrollback.is_empty() => {
@@ -1154,22 +1266,24 @@ impl VtScreen {
         let start = self.cursor_col.min(self.cols - 1);
         let count = self.nonzero_param(0, 1).min(self.cols - start);
         let end = start + count;
+        let fill = self.erase_cell();
+        let blank = Cell::blank();
         let row = &mut self.grid[self.cursor_row];
 
         // A column-addressed edit may intersect either half of a wide glyph.
         // Clear both boundary glyphs before shifting so the result cannot
         // retain an orphan leader or continuation cell.
         if row[start].continuation {
-            clear_glyph_at(row, start);
+            clear_glyph_at(row, start, &blank);
         }
         if end < row.len() && row[end].continuation {
-            clear_glyph_at(row, end);
+            clear_glyph_at(row, end, &blank);
         }
         // A surviving wrap belongs to the margin, not to the cell DCH
         // shifts left. Checkpoint restore discards interior wrap markers.
         let wrapped = end < self.cols && std::mem::take(&mut row[self.cols - 1].wrapped);
         row.drain(start..end);
-        row.extend(std::iter::repeat_with(Cell::blank).take(count));
+        row.extend(std::iter::repeat_n(fill, count));
         row[self.cols - 1].wrapped = wrapped;
     }
 
@@ -1178,11 +1292,8 @@ impl VtScreen {
     fn erase_characters(&mut self) {
         let start = self.cursor_col.min(self.cols - 1);
         let count = self.nonzero_param(0, 1).min(self.cols - start);
-        clear_glyph_range(&mut self.grid[self.cursor_row], start, start + count);
-    }
-
-    fn blank_row(&mut self, row: usize) {
-        self.grid[row].fill(Cell::blank());
+        let fill = self.erase_cell();
+        clear_glyph_range(&mut self.grid[self.cursor_row], start, start + count, &fill);
     }
 
     fn print(&mut self, ch: char) {
@@ -1227,10 +1338,12 @@ impl VtScreen {
             self.cursor_col = 0;
             self.line_feed();
         }
+        let blank = Cell::blank();
         clear_glyph_range(
             &mut self.grid[self.cursor_row],
             self.cursor_col,
             self.cursor_col + width,
+            &blank,
         );
         self.grid[self.cursor_row][self.cursor_col] = Cell {
             ch,
@@ -2126,13 +2239,13 @@ fn resize_row(row: &mut Vec<Cell>, cols: usize) {
 /// Clears every complete glyph intersecting `[start, end)`. A cursor can land
 /// on either half of a wide glyph, and VT erase/overwrite operations must not
 /// leave an orphan leader or continuation behind.
-fn clear_glyph_range(row: &mut [Cell], start: usize, end: usize) {
+fn clear_glyph_range(row: &mut [Cell], start: usize, end: usize, fill: &Cell) {
     for column in start.min(row.len())..end.min(row.len()) {
-        clear_glyph_at(row, column);
+        clear_glyph_at(row, column, fill);
     }
 }
 
-fn clear_glyph_at(row: &mut [Cell], column: usize) {
+fn clear_glyph_at(row: &mut [Cell], column: usize, fill: &Cell) {
     debug_assert!(
         column < row.len(),
         "glyph clear range is clamped to the row"
@@ -2141,10 +2254,10 @@ fn clear_glyph_at(row: &mut [Cell], column: usize) {
     while leader > 0 && row[leader].continuation {
         leader -= 1;
     }
-    row[leader] = Cell::blank();
+    row[leader] = fill.clone();
     let mut continuation = leader + 1;
     while continuation < row.len() && row[continuation].continuation {
-        row[continuation] = Cell::blank();
+        row[continuation] = fill.clone();
         continuation += 1;
     }
 }
@@ -3408,6 +3521,83 @@ mod tests {
         assert_eq!(state.canonical(), "\u{1b}[38;5;7;48;2;1;2;3m");
         state.apply("38;9;999");
         assert_eq!(state.canonical(), "\u{1b}[38;5;7;48;2;1;2;3m");
+        // Malformed extended colours stop parsing so trailing payload cannot
+        // reset or set attributes such as bold/dim/strikethrough.
+        state.apply("38;2;999;0;1;9");
+        assert_eq!(state.canonical(), "\u{1b}[38;5;7;48;2;1;2;3m");
+        // Malformed colon parameters fail closed without affecting other state.
+        state.apply("4:9;4:1:extra;38:5:7:extra;38:2:bad:1:2:3;38:9:1;48:9:1;99:1");
+        assert_eq!(state.canonical(), "\u{1b}[38;5;7;48;2;1;2;3m");
+    }
+
+    #[test]
+    fn sgr_supports_italic_strikethrough_colon_forms_and_consumes_underline_color() {
+        let mut screen = VtScreen::new(1, 10);
+        // Italic (3), strikethrough (9), ITU T.416 colon RGB with empty colorspace,
+        // and colon indexed background.
+        screen.advance(b"\x1b[3;9;38:2::0:180:216;48:5:236mA");
+        assert_eq!(
+            screen.grid()[0][0].style(),
+            "\u{1b}[3;9;38;2;0;180;216;48;5;236m"
+        );
+        // Reset italic (23) and strikethrough (29); apply colon shorthand RGB,
+        // curly underline (4:3), and colon RGB with numeric colorspace (48:2:0:...).
+        screen.advance(b"\x1b[23;29;4:3;38:2:10:20:30;48:2:0:40:50:60mB");
+        assert_eq!(
+            screen.grid()[0][1].style(),
+            "\u{1b}[4;38;2;10;20;30;48;2;40;50;60m"
+        );
+        // Colon underline off (4:0), colon indexed fg (38:5:42), semicolon RGB
+        // with empty colorspace (48;2;;1;2;3), and SGR 58 underline colour whose
+        // `0` and `2` payload must not reset or dim the style.
+        screen.advance(b"\x1b[4:0;38:5:42;48;2;;1;2;3;58;2;0;128;255;58;5;0;58:2::255:0:0mC");
+        assert_eq!(screen.grid()[0][2].style(), "\u{1b}[38;5;42;48;2;1;2;3m");
+        // Verify max canonical SGR fits within STYLE_BYTES_MAX and round-trips.
+        screen.advance(b"\x1b[1;2;3;4;7;9;38;2;255;255;255;48;2;255;255;255mD");
+        assert!(screen.grid()[0][3].style().len() <= STYLE_BYTES_MAX);
+        assert_roundtrip(&screen);
+    }
+
+    #[test]
+    fn visible_blank_style_and_bce_erases_keep_only_background_paint() {
+        let mut screen = VtScreen::new(2, 6);
+        screen.advance(b"\x1b[1;3;31m \x1b[0m\x1b[48;2;10;20;30m \x1b[0m\x1b[4m \x1b[0m\x1b[7m \x1b[0m\x1b[9m \x1b[0m ");
+        assert!(!screen.grid()[0][0].has_visible_blank_style());
+        assert!(screen.grid()[0][1].has_visible_blank_style());
+        assert!(screen.grid()[0][2].has_visible_blank_style());
+        assert!(screen.grid()[0][3].has_visible_blank_style());
+        assert!(screen.grid()[0][4].has_visible_blank_style());
+        assert!(!screen.grid()[0][5].has_visible_blank_style());
+
+        // Foreground-only style does not paint erased cells.
+        let mut fg_erase = VtScreen::new(1, 4);
+        fg_erase.advance(b"abcd\r\x1b[31m\x1b[K");
+        assert_eq!(fg_erase.grid()[0][0].style(), "");
+
+        // Background colour applies to EL, ED, ECH, and DCH without bleeding
+        // foreground or text attributes into erased cells.
+        let mut bce = VtScreen::new(2, 5);
+        bce.advance(b"hello\r\nworld\x1b[1;3H\x1b[1;31;48;5;236m\x1b[K");
+        assert_eq!(bce.grid()[0][1].style(), "");
+        assert_eq!(bce.grid()[0][2].style(), "\u{1b}[48;5;236m");
+        assert_eq!(bce.grid()[0][4].style(), "\u{1b}[48;5;236m");
+
+        bce.advance(b"\x1b[2;2H\x1b[2X");
+        assert_eq!(bce.grid()[1][0].style(), "");
+        assert_eq!(bce.grid()[1][1].style(), "\u{1b}[48;5;236m");
+        assert_eq!(bce.grid()[1][2].style(), "\u{1b}[48;5;236m");
+        assert_eq!(bce.grid()[1][3].style(), "");
+
+        bce.advance(b"\x1b[1;1H\x1b[1P");
+        assert_eq!(bce.grid()[0][4].style(), "\u{1b}[48;5;236m");
+
+        bce.advance(b"\x1b[2J");
+        assert!(
+            bce.grid()
+                .iter()
+                .flatten()
+                .all(|cell| cell.ch() == ' ' && cell.style() == "\u{1b}[48;5;236m")
+        );
     }
 
     // ----- ScreenCheckpoint round-trip and bounded/hostile decode -----

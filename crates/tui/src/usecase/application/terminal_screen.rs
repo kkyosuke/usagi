@@ -436,9 +436,12 @@ impl TerminalScreen {
     }
 }
 
+fn cell_has_visible_content(cell: &Cell) -> bool {
+    !cell.continuation() && (cell.ch() != ' ' || cell.has_visible_blank_style())
+}
+
 fn row_has_content(row: &[Cell]) -> bool {
-    row.iter()
-        .any(|cell| !cell.continuation() && cell.ch() != ' ')
+    row.iter().any(cell_has_visible_content)
 }
 
 // The parser records auto-wrap separately from cell contents, and agent TUIs
@@ -501,7 +504,7 @@ fn render_row_selected(
         selection.and_then(|(_, end)| row.len().checked_sub(1).map(|last| end.min(last)));
     let last = row
         .iter()
-        .rposition(|cell| cell.ch() != ' ' && !cell.continuation())
+        .rposition(cell_has_visible_content)
         .into_iter()
         .chain(cursor)
         .chain(selection_last)
@@ -566,6 +569,35 @@ mod tests {
         let mut screen = TerminalScreen::new(2, 10);
         screen.advance(b"hello");
         assert_eq!(screen.rows(), vec!["hello", ""]);
+    }
+
+    #[test]
+    fn visibly_styled_blank_cells_and_rows_are_preserved_while_fg_only_spaces_trim() {
+        let mut screen = TerminalScreen::new(4, 6);
+        // Background-shaded prompt padding and a full background-shaded blank row
+        // (such as Claude Code's prompt box and diff bars) must not be trimmed.
+        screen.advance(
+            b"\x1b[48;2;40;40;40mhi   \x1b[0m\r\n\x1b[48;5;236m      \x1b[0m\r\n\x1b[32mok   \x1b[0m\r\n\x1b[7m  \x1b[0m",
+        );
+        assert_eq!(
+            screen.rows(),
+            vec![
+                "\x1b[48;2;40;40;40mhi   \x1b[0m",
+                "\x1b[48;5;236m      \x1b[0m",
+                "\x1b[32mok\x1b[0m",
+                "\x1b[7m  \x1b[0m",
+            ]
+        );
+        assert_eq!(screen.rows_with_scrollback_count(false), 4);
+        assert_eq!(
+            screen.rows_with_scrollback(),
+            vec![
+                "\x1b[48;2;40;40;40mhi   \x1b[0m",
+                "\x1b[48;5;236m      \x1b[0m",
+                "\x1b[32mok\x1b[0m",
+                "\x1b[7m  \x1b[0m",
+            ]
+        );
     }
 
     #[test]
