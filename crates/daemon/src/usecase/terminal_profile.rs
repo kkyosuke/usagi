@@ -47,12 +47,25 @@ pub const TERMINAL_ENVIRONMENT_VARIABLES: [&str; 17] = [
 /// The name whose value the daemon resolves instead of inheriting.
 pub const USER_ENVIRONMENT_VARIABLE: &str = "USER";
 
+/// Fallback `TERM` advertised when the daemon started without a usable
+/// terminal type (for example under `launchd` / `systemd`, a non-TTY
+/// supervisor, or `TERM=dumb`). Matches `VtScreen`'s color and control
+/// capabilities without assuming 24-bit color on terminals that lack it.
+pub const DEFAULT_TERM: &str = "xterm-256color";
+
 /// Composes the public terminal environment that every daemon-owned PTY child
 /// shares: the generic `login-shell` profile and the Agent PTY's public base.
 ///
 /// `inherited` reads one name from the daemon's own environment.
 /// `resolved_user` is the OS user name for the daemon's effective UID, resolved
 /// once per process rather than per launch.
+///
+/// Empty and NUL-containing inherited values are omitted so a daemon with
+/// e.g. `NO_COLOR=""` or `TERM=""` does not pass values that disable color or
+/// cannot cross the spawn boundary. When `TERM` is absent, unusable, or
+/// `"dumb"`, [`DEFAULT_TERM`] is supplied so PTY children (especially Agent
+/// CLIs spawned without a login shell) still advertise a color-capable
+/// terminal.
 ///
 /// The resolved name wins over an inherited `USER`, which is only a string the
 /// launching environment chose and can name a different account than the one the
@@ -64,11 +77,24 @@ pub fn public_terminal_environment(
     inherited: impl Fn(&str) -> Option<String>,
     resolved_user: Option<&str>,
 ) -> BTreeMap<String, String> {
+    compose_public_terminal_environment(&inherited, resolved_user)
+}
+
+fn compose_public_terminal_environment(
+    inherited: &dyn Fn(&str) -> Option<String>,
+    resolved_user: Option<&str>,
+) -> BTreeMap<String, String> {
     let mut environment = TERMINAL_ENVIRONMENT_VARIABLES
         .into_iter()
         .filter(|name| *name != USER_ENVIRONMENT_VARIABLE)
-        .filter_map(|name| inherited(name).map(|value| (name.to_owned(), value)))
+        .filter_map(|name| usable(inherited(name)).map(|value| (name.to_owned(), value)))
         .collect::<BTreeMap<_, _>>();
+    if environment
+        .get("TERM")
+        .is_none_or(|term| term.eq_ignore_ascii_case("dumb"))
+    {
+        environment.insert("TERM".to_owned(), DEFAULT_TERM.to_owned());
+    }
     if let Some(user) = usable(resolved_user.map(str::to_owned))
         .or_else(|| usable(inherited(USER_ENVIRONMENT_VARIABLE)))
     {
@@ -77,9 +103,10 @@ pub fn public_terminal_environment(
     environment
 }
 
-/// Whether a candidate user name can be handed to a PTY child at all. An empty
-/// value is indistinguishable from an unset one to the shell, and a NUL cannot
-/// cross the spawn boundary.
+/// Whether a candidate environment value can be handed to a PTY child. Empty
+/// values are omitted (matching `LoginShellProfile` and no-color.org, where
+/// empty `NO_COLOR=""` must not disable colour), and a NUL cannot cross the
+/// spawn boundary.
 fn usable(candidate: Option<String>) -> Option<String> {
     candidate.filter(|value| !value.is_empty() && !value.contains('\0'))
 }
@@ -362,5 +389,57 @@ mod tests {
     fn rejects_a_profile_without_a_working_directory() {
         let profile = LoginShellProfile::new(BTreeMap::new(), PathBuf::new());
         assert!(profile.resolve(&request("login-shell")).is_err());
+    }
+
+    #[test]
+    fn missing_unusable_or_dumb_term_falls_back_to_default_and_preserves_usable_term() {
+        for (inherited_term, expected) in [
+            (None, super::DEFAULT_TERM),
+            (Some(""), super::DEFAULT_TERM),
+            (Some("bad\0term"), super::DEFAULT_TERM),
+            (Some("dumb"), super::DEFAULT_TERM),
+            (Some("DUMB"), super::DEFAULT_TERM),
+            (Some("screen-256color"), "screen-256color"),
+            (Some("xterm-ghostty"), "xterm-ghostty"),
+        ] {
+            let mut inherited = BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+            if let Some(term) = inherited_term {
+                inherited.insert("TERM".to_owned(), term.to_owned());
+            }
+            let environment =
+                public_terminal_environment(|name| inherited.get(name).cloned(), None);
+            assert_eq!(
+                environment.get("TERM").map(String::as_str),
+                Some(expected),
+                "inherited TERM={inherited_term:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_and_nul_inherited_values_such_as_empty_no_color_are_omitted() {
+        let inherited = BTreeMap::from([
+            ("NO_COLOR".to_owned(), String::new()),
+            ("COLORTERM".to_owned(), String::new()),
+            ("LANG".to_owned(), "en_US.UTF-8\0bad".to_owned()),
+            ("COLORFGBG".to_owned(), "15;0".to_owned()),
+        ]);
+        let environment = public_terminal_environment(|name| inherited.get(name).cloned(), None);
+        assert!(!environment.contains_key("NO_COLOR"));
+        assert!(!environment.contains_key("COLORTERM"));
+        assert!(!environment.contains_key("LANG"));
+        assert_eq!(
+            environment.get("COLORFGBG").map(String::as_str),
+            Some("15;0")
+        );
+        assert_eq!(
+            environment.get("TERM").map(String::as_str),
+            Some(super::DEFAULT_TERM)
+        );
+
+        let with_no_color = BTreeMap::from([("NO_COLOR".to_owned(), "1".to_owned())]);
+        let environment =
+            public_terminal_environment(|name| with_no_color.get(name).cloned(), None);
+        assert_eq!(environment.get("NO_COLOR").map(String::as_str), Some("1"));
     }
 }

@@ -152,6 +152,57 @@ fn an_agent_child_runs_with_the_resolved_user_unless_the_configured_env_replaces
     assert_no_secret_reached(&child);
 }
 
+#[test]
+fn a_headless_daemon_still_gives_pty_children_a_color_capable_term_and_drops_empty_no_color() {
+    let inherited = BTreeMap::from([
+        ("SHELL".to_owned(), "/bin/sh".to_owned()),
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("NO_COLOR".to_owned(), String::new()),
+    ]);
+    let public = public_terminal_environment(
+        |name| inherited.get(name).cloned(),
+        Some("uid-resolved-user"),
+    );
+
+    let agent = SpawnProvision::new(Vec::new(), Vec::new()).compose_environment(&public);
+    let agent_child = child_environment(&agent.into_iter().collect::<Vec<_>>());
+    assert_eq!(
+        agent_child.get("TERM").map(String::as_str),
+        Some("xterm-256color")
+    );
+    assert!(!agent_child.contains_key("NO_COLOR"));
+
+    let overridden = SpawnProvision::new(
+        [(
+            EnvironmentVariableName::new("TERM").expect("the literal name is valid"),
+            "screen-256color".to_owned(),
+        )],
+        Vec::new(),
+    )
+    .compose_environment(&public);
+    let overridden_child = child_environment(&overridden.into_iter().collect::<Vec<_>>());
+    assert_eq!(
+        overridden_child.get("TERM").map(String::as_str),
+        Some("screen-256color")
+    );
+
+    let profile = LoginShellProfile::new(public, Path::new("/").to_path_buf());
+    let resolved = profile
+        .resolve(&request(Some(SessionId::new())))
+        .expect("the login-shell profile resolves");
+    let shell_env = resolved
+        .environment
+        .iter()
+        .map(|(name, value)| (name.as_str().to_owned(), value.clone()))
+        .collect::<Vec<_>>();
+    let shell_child = child_environment(&shell_env);
+    assert_eq!(
+        shell_child.get("TERM").map(String::as_str),
+        Some("xterm-256color")
+    );
+    assert!(!shell_child.contains_key("NO_COLOR"));
+}
+
 /// The OS's own answer about the current account, when it can give one.
 ///
 /// The comparison has to be conditional, because the two environments where
