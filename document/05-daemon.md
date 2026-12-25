@@ -2119,7 +2119,7 @@ path・argv・environment・root worktree identity を指定することはで�
 `NO_COLOR=""` は [no-color.org](https://no-color.org/) と同様に色無効化として扱わず child へ渡さない）。また
 `launchd` / `systemd` などの非対話起動や `TERM=dumb` で daemon が起動した場合でも、PTY child（特に login shell を
 経由せず直接起動する Agent CLI）が色付き出力を維持できるよう、有効な `TERM` が無いときは `xterm-256color` を
-補う。利用者が設定 env で `TERM` などを指定した場合は、下表の優先順どおり設定 env が上書きする。
+補う。利用者が設定 env で `TERM` などを指定した場合は、[9. 環境変数設定#注入のタイミングと優先順位](09-env.md#注入のタイミングと優先順位)のとおり設定 env が上書きする。
 
 実 PTY の spawn 境界は親 environment を必ず clear し、次の許可済み live source だけから child environment を
 再構築する。この表が供給元と同名 key の優先順の正本であり、下の source ほど優先する。

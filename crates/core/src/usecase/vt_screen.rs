@@ -3525,6 +3525,10 @@ mod tests {
         // reset or set attributes such as bold/dim/strikethrough.
         state.apply("38;2;999;0;1;9");
         assert_eq!(state.canonical(), "\u{1b}[38;5;7;48;2;1;2;3m");
+        // Unknown standalone SGR codes (such as SGR 59 default underline colour
+        // or out-of-range codes) are ignored without altering active state.
+        state.apply("59;999");
+        assert_eq!(state.canonical(), "\u{1b}[38;5;7;48;2;1;2;3m");
         // Malformed colon parameters fail closed without affecting other state.
         state.apply("4:9;4:1:extra;38:5:7:extra;38:2:bad:1:2:3;38:9:1;48:9:1;99:1");
         assert_eq!(state.canonical(), "\u{1b}[38;5;7;48;2;1;2;3m");
@@ -3591,7 +3595,25 @@ mod tests {
         bce.advance(b"\x1b[1;1H\x1b[1P");
         assert_eq!(bce.grid()[0][4].style(), "\u{1b}[48;5;236m");
 
-        bce.advance(b"\x1b[2J");
+        bce.advance(b"\x1b[1;4H\x1b[0J");
+        assert_eq!(bce.grid()[0][3].style(), "\u{1b}[48;5;236m");
+        assert!(
+            bce.grid()[1]
+                .iter()
+                .all(|cell| cell.ch() == ' ' && cell.style() == "\u{1b}[48;5;236m")
+        );
+
+        bce.advance(b"\x1b[48;5;240m\x1b[2;2H\x1b[1J");
+        assert!(
+            bce.grid()[0]
+                .iter()
+                .all(|cell| cell.ch() == ' ' && cell.style() == "\u{1b}[48;5;240m")
+        );
+        assert_eq!(bce.grid()[1][0].style(), "\u{1b}[48;5;240m");
+        assert_eq!(bce.grid()[1][1].style(), "\u{1b}[48;5;240m");
+        assert_eq!(bce.grid()[1][2].style(), "\u{1b}[48;5;236m");
+
+        bce.advance(b"\x1b[48;5;236m\x1b[2J");
         assert!(
             bce.grid()
                 .iter()

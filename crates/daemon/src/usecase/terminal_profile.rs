@@ -77,6 +77,13 @@ pub fn public_terminal_environment(
     inherited: impl Fn(&str) -> Option<String>,
     resolved_user: Option<&str>,
 ) -> BTreeMap<String, String> {
+    compose_public_terminal_environment(&inherited, resolved_user)
+}
+
+fn compose_public_terminal_environment(
+    inherited: &dyn Fn(&str) -> Option<String>,
+    resolved_user: Option<&str>,
+) -> BTreeMap<String, String> {
     let mut environment = TERMINAL_ENVIRONMENT_VARIABLES
         .into_iter()
         .filter(|name| *name != USER_ENVIRONMENT_VARIABLE)

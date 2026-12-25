@@ -540,9 +540,10 @@ fn ansi_sequence(text: &str) -> (&str, usize) {
     (text, text.len())
 }
 
-struct SgrScan<'a> {
-    contains_conceal: bool,
-    tail_after_reset: Option<&'a str>,
+enum SgrScan<'a> {
+    Reject,
+    Append,
+    Reset(&'a str),
 }
 
 fn take_sgr_param<'a>(remaining: &mut Option<&'a str>) -> Option<&'a str> {
@@ -556,33 +557,29 @@ fn take_sgr_param<'a>(remaining: &mut Option<&'a str>) -> Option<&'a str> {
     }
 }
 
-/// Scans an SGR parameter string once, skipping extended colour payloads
-/// (`38`/`48`/`58` with `5;n` or `2;r;g;b`) so numeric channels such as `0`
-/// or `8` are never mistaken for standalone reset or conceal parameters.
+/// Scans an SGR parameter string once, rejecting conceal (`8`), overflowing
+/// parameters, and malformed/ambiguous extended colours (`38`/`48`/`58`).
+/// Valid extended colour payloads (`5;n` or `2;r;g;b`) are skipped so numeric
+/// channels such as `0` or `8` are never mistaken for standalone reset or
+/// conceal parameters.
 fn scan_sgr_params(params: &str) -> SgrScan<'_> {
     if params.is_empty() {
-        return SgrScan {
-            contains_conceal: false,
-            tail_after_reset: Some(""),
-        };
+        return SgrScan::Reset("");
     }
-    let mut tail_after_reset = None;
+    let mut result = SgrScan::Append;
     let mut remaining = Some(params);
     while let Some(part) = take_sgr_param(&mut remaining) {
         let code = if part.is_empty() {
-            Some(0)
+            0
+        } else if let Ok(code) = part.parse::<u16>() {
+            code
         } else {
-            part.parse::<u16>().ok()
+            return SgrScan::Reject;
         };
         match code {
-            Some(0) => tail_after_reset = Some(remaining.unwrap_or("")),
-            Some(8) => {
-                return SgrScan {
-                    contains_conceal: true,
-                    tail_after_reset,
-                };
-            }
-            Some(38 | 48 | 58) => {
+            0 => result = SgrScan::Reset(remaining.unwrap_or("")),
+            8 => return SgrScan::Reject,
+            38 | 48 | 58 => {
                 let mut lookahead = remaining;
                 match (
                     take_sgr_param(&mut lookahead),
@@ -600,16 +597,17 @@ fn scan_sgr_params(params: &str) -> SgrScan<'_> {
                     {
                         remaining = lookahead;
                     }
-                    _ => {}
+                    // A malformed or ambiguous extended colour has terminal-
+                    // dependent arity (e.g. `38;2;256;38;5;8` or `38;2;;1;38;5;8`
+                    // can make downstream terminals interpret the trailing `8`
+                    // as conceal). Fail closed instead of re-parsing its tail.
+                    _ => return SgrScan::Reject,
                 }
             }
             _ => {}
         }
     }
-    SgrScan {
-        contains_conceal: false,
-        tail_after_reset,
-    }
+    result
 }
 
 /// Reflect an ANSI SGR sequence in the state used for frame diffing and report
@@ -632,13 +630,10 @@ fn update_active_style(active_style: &mut String, sequence: &str) -> bool {
     {
         return false;
     }
-    let scan = scan_sgr_params(params);
-    if scan.contains_conceal {
-        return false;
-    }
-    match scan.tail_after_reset {
-        Some("") => active_style.clear(),
-        Some(tail) => {
+    match scan_sgr_params(params) {
+        SgrScan::Reject => return false,
+        SgrScan::Reset("") => active_style.clear(),
+        SgrScan::Reset(tail) => {
             active_style.clear();
             if tail.len() + 3 <= ACTIVE_STYLE_MAX_BYTES {
                 active_style.push_str("\u{1b}[");
@@ -646,7 +641,7 @@ fn update_active_style(active_style: &mut String, sequence: &str) -> bool {
                 active_style.push('m');
             }
         }
-        None => {
+        SgrScan::Append => {
             if active_style.len().saturating_add(sequence.len()) > ACTIVE_STYLE_MAX_BYTES {
                 active_style.clear();
             }
@@ -1020,16 +1015,31 @@ mod tests {
         assert!(update_active_style(&mut style, "\u{1b}[m"));
         assert_eq!(style, "");
 
+        assert!(update_active_style(&mut style, "\u{1b}[31m"));
         for rejected in [
             "\u{1b}[8m",
             "\u{1b}[1;8m",
+            "\u{1b}[0;8m",
+            "\u{1b}[0;38;2;0;0;0;8m",
             "\u{1b}[8:0m",
+            "\u{1b}[65544m",
             "\u{1b}[38;2;8m",
             "\u{1b}[38;5;;8m",
             "\u{1b}[38;2;999;8;1m",
+            "\u{1b}[38;2;999;0;31m",
+            "\u{1b}[38;2;256;38;5;8m",
+            "\u{1b}[38;2;;1;38;5;8m",
+            "\u{1b}[38;02;1;38;5;8m",
+            "\u{1b}[38;2;1;256;38;5;8m",
+            "\u{1b}[38;2;1;2;256;38;5;8m",
+            "\u{1b}[48;5;256;38;5;8m",
+            "\u{1b}[58;2;256;38;5;8m",
         ] {
             assert!(!update_active_style(&mut style, rejected), "{rejected:?}");
+            assert_eq!(style, "\u{1b}[31m", "rejected {rejected:?} mutated style");
         }
+        assert!(update_active_style(&mut style, "\u{1b}[0m"));
+        assert_eq!(style, "");
         assert!(update_active_style(&mut style, "\u{1b}[38;5;8m"));
         assert!(update_active_style(&mut style, "\u{1b}[38;2;8;8;8m"));
         for _ in 0..400 {
